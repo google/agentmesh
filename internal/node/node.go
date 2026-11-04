@@ -2385,50 +2385,57 @@ const (
 	meshEventKeyRotation     = "key_rotation"
 )
 
-// listenForControlPlaneEvents listens to the topic established by the control plane
+// listenForControlPlaneEvents listens to the topic established by the
+// control plane, opening the subscription again whenever it is lost.
 func (n *AgentMeshNode) listenForControlPlaneEvents(ctx context.Context) {
-	topic, err := n.PubSub.Join(api.GossipEvents)
-	if err != nil {
-		return
-	}
-	defer func() { _ = topic.Close() }()
-
-	sub, err := topic.Subscribe()
-	if err != nil {
-		return
-	}
-	defer sub.Cancel()
-
-	for {
-		msg, err := sub.Next(ctx)
+	var topic *pubsub.Topic
+	defer func() {
+		if topic != nil {
+			_ = topic.Close()
+		}
+	}()
+	open := func() (meshEventSubscription, error) {
+		if topic == nil {
+			t, err := n.PubSub.Join(api.GossipEvents)
+			if err != nil {
+				return nil, &meshEventsStageError{stage: meshEventsStageJoin, err: err}
+			}
+			topic = t
+		}
+		sub, err := topic.Subscribe()
 		if err != nil {
-			return
+			return nil, &meshEventsStageError{stage: meshEventsStageSubscribe, err: err}
 		}
+		return sub, nil
+	}
+	runMeshEventSubscription(ctx, open, n.handleMeshEventMessage, n.triggerControlPlaneSync, meshEventsRetryMin, meshEventsRetryMax)
+}
 
-		// validateMeshEvent already rejected anything unsigned, misspelled or
-		// stale; what arrives here is a genuine control-plane event. The limit
-		// is on the author, so a burst from one control plane cannot be
-		// blamed on the router that relayed it.
-		if !n.rateLimiter.Allow(msg.GetFrom().String()) {
-			logger.Warnw("[Mesh Event] rate limit exceeded, dropping message", "event", meshEventRateLimitDrop, "peer", msg.GetFrom().String())
-			continue
-		}
+// handleMeshEventMessage acts on one message from the mesh events topic.
+func (n *AgentMeshNode) handleMeshEventMessage(msg *pubsub.Message) {
+	// validateMeshEvent already rejected anything unsigned, misspelled or
+	// stale; what arrives here is a genuine control-plane event. The limit
+	// is on the author, so a burst from one control plane cannot be
+	// blamed on the router that relayed it.
+	if !n.rateLimiter.Allow(msg.GetFrom().String()) {
+		logger.Warnw("[Mesh Event] rate limit exceeded, dropping message", "event", meshEventRateLimitDrop, "peer", msg.GetFrom().String())
+		return
+	}
 
-		var event api.MeshEvent
-		if err := proto.Unmarshal(msg.Data, &event); err != nil {
-			logger.Errorf("[Mesh Event] Failed to unmarshal event from %s: %v", msg.ReceivedFrom, err)
-			continue
-		}
+	var event api.MeshEvent
+	if err := proto.Unmarshal(msg.Data, &event); err != nil {
+		logger.Errorf("[Mesh Event] Failed to unmarshal event from %s: %v", msg.ReceivedFrom, err)
+		return
+	}
 
-		switch event.Type {
-		case api.MeshEvent_BANNED:
-			n.handleBannedEvent(&event)
-		case api.MeshEvent_KEY_ROTATION:
-			n.handleKeyRotationEvent(&event)
-		case api.MeshEvent_POLICY_UPDATE:
-			logger.Infow("[Mesh Event] policy update received, triggering sync", "event", meshEventPolicyUpdate, "peer", msg.ReceivedFrom.String())
-			n.triggerControlPlaneSync()
-		}
+	switch event.Type {
+	case api.MeshEvent_BANNED:
+		n.handleBannedEvent(&event)
+	case api.MeshEvent_KEY_ROTATION:
+		n.handleKeyRotationEvent(&event)
+	case api.MeshEvent_POLICY_UPDATE:
+		logger.Infow("[Mesh Event] policy update received, triggering sync", "event", meshEventPolicyUpdate, "peer", msg.ReceivedFrom.String())
+		n.triggerControlPlaneSync()
 	}
 }
 

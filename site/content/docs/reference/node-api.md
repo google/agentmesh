@@ -81,7 +81,13 @@ connections the node turned away before the handshake,
 `agentmesh_node_conns_per_source_ip_limit`, the per-address cap they are
 read against, and `agentmesh_node_streams_refused_total{scope,protocol}`,
 the streams it refused on an admitted connection; see the scalability
-guide.
+guide. `agentmesh_node_mesh_events_subscribed` is `1` while the node holds
+its subscription to the control plane's mesh events (bans, key rotations,
+policy updates); while it is `0` those reach the node only at the next
+control plane sync. `agentmesh_node_mesh_events_subscription_failures_total{stage}`
+counts the times that subscription could not be opened (`join`,
+`subscribe`) or ended while the node ran (`next`); the node opens it again
+with a backoff and syncs with the control plane once it is back.
 
 ## Token endpoint (`/oauth/token`) and revocation (`/oauth/revoke`)
 
