@@ -77,7 +77,7 @@ bootstrap token, `join` runs an interactive OIDC login.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--bootstrap-token-path` | | File containing a bootstrap token. |
+| `--bootstrap-token-path` | | File containing a bootstrap token minted with `"role": "mesh:role:node"`. |
 | `--bootstrap-token` | | The token as a value. Visible in process listings. The file form is preferred. |
 | `--mode` | `mesh` | Initial gateway trust-zone mode when hot-attaching a running gateway daemon (`mesh`, `public`, `both`, or `offline`). |
 | `--offline-access` | `false` | Request an OIDC refresh token, so that the node can re-enroll on its own when its credential expires. |
