@@ -3300,18 +3300,16 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 
 			// Strip any caller-nominated Connection hop-by-hop headers (preserving a
 			// legitimate Upgrade handshake token) and caller-supplied Cookie /
-			// X-Mesh-* headers BEFORE stamping transport-verified identity
+			// X-Mesh-* / X-Peer-Id headers BEFORE stamping transport-verified identity
 			// attribution headers so ReverseProxy cannot strip them (R3-S07-01 /
 			// R3-C01-15).
 			sanitizeInboundConnectionHeaders(r.Header)
 			for name := range r.Header {
 				lower := strings.ToLower(name)
-				if lower == "cookie" || strings.HasPrefix(lower, "x-mesh-") {
+				if lower == "cookie" || strings.HasPrefix(lower, "x-mesh-") || strings.EqualFold(name, api.HeaderPeerID) {
 					delete(r.Header, name)
 				}
 			}
-			r.Header.Set(api.HeaderPeerID, remotePeer.String())
-			r.Header.Set(api.HeaderMeshOrigin, api.MeshOriginRemote)
 			reqCtxWithCaller := WithCallerBiscuit(r.Context(), biscuitBytes)
 			if isTCPTunnel {
 				reqCtxWithCaller = WithEgressTunnelPort(reqCtxWithCaller, tunnelPort)
@@ -3323,31 +3321,8 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 					refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
 					return
 				}
-			} else if claims != nil {
-				if p := claims.Principal(); p != "" {
-					r.Header.Set(api.HeaderMeshPrincipal, p)
-				}
-				if len(claims.Roles) > 0 {
-					r.Header.Set(api.HeaderMeshRoles, strings.Join(claims.Roles, ","))
-				}
-				if formattedClaims := api.FormatClaims(claims.Claims); formattedClaims != "" {
-					r.Header.Set(api.HeaderMeshClaims, formattedClaims)
-				}
-				if formattedLabels := api.FormatLabels(claims.Labels); formattedLabels != "" {
-					r.Header.Set(api.HeaderMeshLabels, formattedLabels)
-				}
-				actorNode := claims.ActorNodePeerID
-				if actorNode == "" {
-					actorNode = claims.NodePeerID
-				}
-				if actorNode == "" {
-					actorNode = remotePeer.String()
-				}
-				r.Header.Set(api.HeaderMeshActorNode, actorNode)
-				if t := claims.InnermostTaskName(); t != "" {
-					r.Header.Set(api.HeaderMeshTask, t)
-				}
 			}
+			populateVerifiedIdentityHeaders(r.Header, remotePeer, claims)
 			if verified != nil {
 				actorNode := verified.actorNode
 				revIDs := slices.Clone(verified.revocationIDs)

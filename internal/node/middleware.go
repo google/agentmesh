@@ -81,6 +81,12 @@ type RequestContext struct {
 	// in the verified caller Biscuit so long-lived streams can detect mid-stream
 	// token revocation.
 	RevocationIDs []string
+
+	// CallerClaims holds verified claims from the caller's Biscuit token, if available.
+	CallerClaims *identity.VerifiedBiscuitClaims
+
+	// CallerBiscuit holds the verified caller's raw Biscuit token bytes.
+	CallerBiscuit []byte
 }
 
 // HTTPRequestFacts is what an HTTP request contributes to policy.
@@ -203,6 +209,12 @@ func (n *AgentMeshNode) WithBiscuitAuth(next func(network.Stream, RequestContext
 		reqCtx.EffectiveExp = verified.effectiveExp
 		reqCtx.ActorNode = verified.actorNode
 		reqCtx.RevocationIDs = verified.revocationIDs
+		if claims, cErr := n.VerifyLocalBiscuit(authFrame.Biscuit); cErr == nil {
+			reqCtx.CallerClaims = claims
+		} else {
+			logger.Warnf("[Auth] VerifyLocalBiscuit failed for %s (%s): %v", remotePeer, truncateForLog(reqCtx.Target), cErr)
+		}
+		reqCtx.CallerBiscuit = authFrame.Biscuit
 
 		// Valid. Mutual auth: return our sealed control-plane-minted identity so
 		// the caller can verify this node's attested facts (e.g. region) before
