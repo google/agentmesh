@@ -356,14 +356,10 @@ func TestMCPService_BackendTransportForStream_PrivacyBoundary(t *testing.T) {
 			t.Fatalf("backendTransportForStream: %v", err)
 		}
 		st := transport.(*mcp.StreamableClientTransport)
-		// Point transport to mock roundtripper
-		client := &http.Client{Transport: mockTransport}
-		if st.HTTPClient != nil && st.HTTPClient.Transport != nil {
-			if ht, ok := st.HTTPClient.Transport.(mcpHeaderTransport); ok {
-				ht.base = mockTransport
-				client.Transport = ht
-			}
+		if st.HTTPClient != http.DefaultClient {
+			t.Fatalf("expected HTTPClient to be http.DefaultClient, got %v", st.HTTPClient)
 		}
+		client := &http.Client{Transport: mockTransport}
 
 		req, err := http.NewRequest(http.MethodPost, "http://external-mcp.example.com/mcp", strings.NewReader(`{}`))
 		if err != nil {
@@ -405,13 +401,15 @@ func TestMCPService_BackendTransportForStream_PrivacyBoundary(t *testing.T) {
 			t.Fatalf("backendTransportForStream: %v", err)
 		}
 		st := transport.(*mcp.StreamableClientTransport)
-		client := &http.Client{Transport: mockTransport}
-		if st.HTTPClient != nil && st.HTTPClient.Transport != nil {
-			if ht, ok := st.HTTPClient.Transport.(mcpHeaderTransport); ok {
-				ht.base = mockTransport
-				client.Transport = ht
-			}
+		if st.HTTPClient == nil || st.HTTPClient.Transport == nil {
+			t.Fatalf("expected non-nil HTTPClient and Transport")
 		}
+		ht, ok := st.HTTPClient.Transport.(mcpHeaderTransport)
+		if !ok {
+			t.Fatalf("expected Transport to be mcpHeaderTransport, got %T", st.HTTPClient.Transport)
+		}
+		ht.base = mockTransport
+		client := &http.Client{Transport: ht}
 
 		req, err := http.NewRequest(http.MethodPost, "http://external-mcp.example.com/mcp", strings.NewReader(`{}`))
 		if err != nil {
@@ -483,11 +481,7 @@ func TestMCPService_ParityBetweenLibp2pHTTPAndPassThrough(t *testing.T) {
 	var mu sync.Mutex
 	var lastHeaders http.Header
 
-	backend := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
-		mu.Lock()
-		lastHeaders = r.Header.Clone()
-		mu.Unlock()
-
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		srv := mcp.NewServer(&mcp.Implementation{Name: "parity-backend", Version: "1.0.0"}, nil)
 		srv.AddTool(&mcp.Tool{
 			Name:        "ping",
@@ -497,7 +491,13 @@ func TestMCPService_ParityBetweenLibp2pHTTPAndPassThrough(t *testing.T) {
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil
 		})
 		return srv
-	}, nil))
+	}, nil)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		lastHeaders = r.Header.Clone()
+		mu.Unlock()
+		mcpHandler.ServeHTTP(w, r)
+	}))
 	defer backend.Close()
 
 	remotePeer := generateTestPeerID(t)
@@ -524,7 +524,10 @@ func TestMCPService_ParityBetweenLibp2pHTTPAndPassThrough(t *testing.T) {
 	defer func() { _ = svc.Teardown() }()
 
 	// Path 1: /mesh/<peer>/mcp/<service> over /libp2p-http proxy path
-	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{}`))
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0.0"}}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(initBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
 	// Caller supplies forged headers; ingress strips them and stamps verified headers
 	req.Header.Set("X-Mesh-Principal", "forged-charlie")
 	req.Header.Set("X-Peer-Id", "forged-peer")
@@ -533,6 +536,9 @@ func TestMCPService_ParityBetweenLibp2pHTTPAndPassThrough(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	svc.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("Path 1 (HTTP proxy) returned status %d: %s", rec.Code, rec.Body.String())
+	}
 
 	mu.Lock()
 	httpPathHeaders := lastHeaders.Clone()
