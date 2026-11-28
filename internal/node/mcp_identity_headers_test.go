@@ -356,14 +356,10 @@ func TestMCPService_BackendTransportForStream_PrivacyBoundary(t *testing.T) {
 			t.Fatalf("backendTransportForStream: %v", err)
 		}
 		st := transport.(*mcp.StreamableClientTransport)
-		// Point transport to mock roundtripper
-		client := &http.Client{Transport: mockTransport}
-		if st.HTTPClient != nil && st.HTTPClient.Transport != nil {
-			if ht, ok := st.HTTPClient.Transport.(mcpHeaderTransport); ok {
-				ht.base = mockTransport
-				client.Transport = ht
-			}
+		if st.HTTPClient != http.DefaultClient {
+			t.Fatalf("expected HTTPClient to be http.DefaultClient, got %v", st.HTTPClient)
 		}
+		client := &http.Client{Transport: mockTransport}
 
 		req, err := http.NewRequest(http.MethodPost, "http://external-mcp.example.com/mcp", strings.NewReader(`{}`))
 		if err != nil {
@@ -405,13 +401,15 @@ func TestMCPService_BackendTransportForStream_PrivacyBoundary(t *testing.T) {
 			t.Fatalf("backendTransportForStream: %v", err)
 		}
 		st := transport.(*mcp.StreamableClientTransport)
-		client := &http.Client{Transport: mockTransport}
-		if st.HTTPClient != nil && st.HTTPClient.Transport != nil {
-			if ht, ok := st.HTTPClient.Transport.(mcpHeaderTransport); ok {
-				ht.base = mockTransport
-				client.Transport = ht
-			}
+		if st.HTTPClient == nil || st.HTTPClient.Transport == nil {
+			t.Fatalf("expected non-nil HTTPClient and Transport")
 		}
+		ht, ok := st.HTTPClient.Transport.(mcpHeaderTransport)
+		if !ok {
+			t.Fatalf("expected Transport to be mcpHeaderTransport, got %T", st.HTTPClient.Transport)
+		}
+		ht.base = mockTransport
+		client := &http.Client{Transport: ht}
 
 		req, err := http.NewRequest(http.MethodPost, "http://external-mcp.example.com/mcp", strings.NewReader(`{}`))
 		if err != nil {
