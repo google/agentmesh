@@ -64,18 +64,7 @@ notice.
 
 ## Roles
 
-Agent Mesh distinguishes between **component roles** and **access roles**:
-
-- **Component roles** (`mesh:role:node` and `mesh:role:router`): Infrastructure identities built into the mesh architecture. They define what kind of binary a peer is:
-  - `mesh:role:router` must be held by a router before the control plane grants it a lease and other nodes trust it to relay traffic and serve ingress.
-  - `mesh:role:node` must be held by a node before peers admit it as an enrolled mesh member.
-  - These names are fixed for the life of the enrollment so a policy mistake can never accidentally promote a node into a router.
-  - **Bootstrap tokens only enroll component roles.** `agentmesh-node` always requests `mesh:role:node` at enrollment. Minting a bootstrap token with an access role (e.g. `--role caller`) fails enrollment.
-- **Access roles** (`caller`, `developer`, `analyst`, etc.): Application-level roles describing what services a member may call (`allowed_services`), serve (`allowed_publish`), or expose on ingress (`allowed_ingress`), and which targets they may reach (`allowed_targets`).
-  - Access roles are attached dynamically through policy bindings (`user:`, `group:`, `email:`, or `node:<peer-id>`).
-  - They take effect live via `POST /policies` without re-enrolling or restarting binaries.
-  - For bootstrap-enrolled nodes, bound custom roles are derived at evaluation time via distributed Biscuit Datalog rules (`role("<role>") <- node("<peer-id>")`) rather than written into the node's Biscuit token on refresh. Thus, inspecting the credential (`/mesh/identity`) or reading `X-Mesh-Roles` will continue to show only `mesh:role:node`. Effective permissions come from policy evaluation against the synced rules, not merely the roles listed in the credential.
-  - Policy changes propagate within the sync jitter window (up to `ControlPlaneSyncInterval / 10`, or 0–90 seconds by default). See the [custom node roles guide](../../guides/custom-node-roles/) for a step-by-step recipe.
+`mesh:role:node` and `mesh:role:router` are reserved component roles that describe the infrastructure binary type and are fixed at enrollment. Any other name defines a custom access role describing permitted services and targets, attached dynamically through policy bindings. See the [custom node roles guide](../../guides/custom-node-roles/).
 
 | Field | Type | Meaning |
 |---|---|---|
