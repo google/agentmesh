@@ -45,6 +45,8 @@ func main() {
 	var (
 		bindAddress          string
 		port                 int
+		tlsCertPath          string
+		tlsKeyPath           string
 		externalURL          string
 		p2pListen            []string
 		dataDir              string
@@ -114,6 +116,9 @@ func main() {
 			// port settled now rather than at bind time.
 			var tun tunnel.Tunnel
 			if tunnelProvider != "" {
+				if tlsCertPath != "" || tlsKeyPath != "" {
+					logger.Fatal("--tunnel cannot be combined with --tls-cert / --tls-key (tunnels terminate public TLS and dial the local listener over HTTP)")
+				}
 				if tunnelToken == "" && externalURL != "" {
 					logger.Fatal("--tunnel and --external-url are mutually exclusive unless --tunnel-token-path / AGENTMESH_TUNNEL_TOKEN is set")
 				}
@@ -146,6 +151,8 @@ func main() {
 			routerTunables.DisallowLoopback = !routerAllowLoopback
 			srv, err := standalone.New(standalone.Options{
 				BindAddress:      net.JoinHostPort(bindAddress, strconv.Itoa(port)),
+				TLSCertPath:      tlsCertPath,
+				TLSKeyPath:       tlsKeyPath,
 				ExternalURL:      externalURL,
 				P2PListen:        p2pListen,
 				DataDir:          dataDir,
@@ -206,6 +213,8 @@ func main() {
 
 	rootCmd.Flags().StringVar(&bindAddress, "bind-address", "0.0.0.0", "Host/IP to bind the single HTTP/WebSocket listener")
 	rootCmd.Flags().IntVar(&port, "port", 0, "TCP port of the single listener; 0 picks a free port, published in the startup banner")
+	rootCmd.Flags().StringVar(&tlsCertPath, "tls-cert", "", "Path to PEM TLS certificate file (leaf + optional intermediates) to serve HTTPS and WSS on the single listener (reloaded every 30s)")
+	rootCmd.Flags().StringVar(&tlsKeyPath, "tls-key", "", "Path to PEM TLS private key file matching --tls-cert")
 	rootCmd.Flags().StringVar(&externalURL, "external-url", "", "Public URL reachable by nodes (or env AGENTMESH_EXTERNAL_URL)")
 	rootCmd.Flags().StringSliceVar(&p2pListen, "p2p-listen", nil, "Optional extra native libp2p listen multiaddrs")
 	rootCmd.Flags().StringVar(&dataDir, "data-dir", ".", "Directory for the database, router key and generated tokens")

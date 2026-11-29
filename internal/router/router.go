@@ -422,13 +422,20 @@ func NewRouter(ctx context.Context, config Options) (*Router, error) {
 // extra Transport(websocket.New, ...) registers the WS transport twice and
 // fails host construction.
 func (r *Router) transportOptions() libp2p.Option {
-	if r.config.HTTPFallbackHandler == nil {
+	var wsOpts []any
+	if r.config.HTTPFallbackHandler != nil {
+		wsOpts = append(wsOpts, ws.WithHTTPHandler(r.config.HTTPFallbackHandler))
+	}
+	if r.config.HTTPFallbackTLSConfig != nil {
+		wsOpts = append(wsOpts, ws.WithTLSConfig(r.config.HTTPFallbackTLSConfig))
+	}
+	if len(wsOpts) == 0 {
 		return libp2p.DefaultTransports
 	}
 	return libp2p.ChainOptions(
 		libp2p.Transport(tcp.NewTCPTransport),
 		libp2p.Transport(libp2pquic.NewTransport),
-		libp2p.Transport(ws.New, ws.WithHTTPHandler(r.config.HTTPFallbackHandler)),
+		libp2p.Transport(ws.New, wsOpts...),
 		libp2p.Transport(libp2pwebtransport.New),
 		libp2p.Transport(libp2pwebrtc.New),
 	)

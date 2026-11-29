@@ -26,6 +26,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/standalone"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -161,10 +162,28 @@ func (c *adminClient) resolveTokenID(idOrPrefix string) (string, error) {
 	}
 }
 
+func newAdminHTTPClient(server, caCertPath string) (*http.Client, error) {
+	if err := tlsconfig.ValidateCACertURL(caCertPath, server); err != nil {
+		return nil, err
+	}
+	tlsCfg, err := tlsconfig.ClientTLSConfig(caCertPath)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	if tlsCfg != nil {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSClientConfig = tlsCfg
+		client.Transport = tr
+	}
+	return client, nil
+}
+
 // newAdminSubcommands wires the token and admin command trees onto root.
 func newAdminSubcommands() []*cobra.Command {
 	var (
 		server         string
+		caCertPath     string
 		adminTokenPath string
 		dataDir        string
 		clientFactory  = func() (*adminClient, error) {
@@ -172,8 +191,12 @@ func newAdminSubcommands() []*cobra.Command {
 			if err != nil {
 				return nil, err
 			}
+			httpClient, err := newAdminHTTPClient(server, caCertPath)
+			if err != nil {
+				return nil, err
+			}
 			return &adminClient{
-				client: &http.Client{Timeout: 10 * time.Second},
+				client: httpClient,
 				server: server,
 				token:  tok,
 			}, nil
@@ -186,6 +209,7 @@ func newAdminSubcommands() []*cobra.Command {
 		cmd.SetOut(os.Stdout)
 		cmd.SetErr(os.Stderr)
 		cmd.PersistentFlags().StringVar(&server, "server", "http://127.0.0.1:8080", "Base URL of the running agentmesh-one server")
+		cmd.PersistentFlags().StringVar(&caCertPath, "ca-cert", "", "Path to PEM CA certificate bundle used to verify --server over HTTPS")
 		cmd.PersistentFlags().StringVar(&adminTokenPath, "admin-token-path", "", "File containing the admin API bearer token (or env AGENTMESH_ADMIN_TOKEN, or read from --data-dir)")
 		cmd.PersistentFlags().StringVar(&dataDir, "data-dir", ".", "agentmesh-one data directory holding the persisted admin token")
 	}

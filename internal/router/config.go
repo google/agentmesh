@@ -15,6 +15,7 @@
 package router
 
 import (
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -101,6 +102,10 @@ type Options struct {
 	// HTTP requests arriving on the router's WebSocket listen addrs, letting a
 	// single port carry both libp2p and REST traffic (single-port mode).
 	HTTPFallbackHandler http.Handler
+	// HTTPFallbackTLSConfig, when set, enables native TLS termination on the
+	// router's WebSocket listener (ws.WithTLSConfig), serving both WSS libp2p
+	// upgrades and HTTPS fallback requests behind one certificate.
+	HTTPFallbackTLSConfig *tls.Config
 	// ConnsPerSourceIP is the inbound connection cap per source address,
 	// and scales the per-address connection rate limit with it. Zero
 	// derives it from HighWaterMark: one address may hold at most a

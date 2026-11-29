@@ -25,6 +25,8 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -42,6 +44,7 @@ import (
 	"github.com/google/agentmesh/internal/controlplane"
 	"github.com/google/agentmesh/internal/router"
 	"github.com/google/agentmesh/internal/storage"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	golog "github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/multiformats/go-multiaddr"
@@ -83,6 +86,10 @@ type Options struct {
 	// BindAddress is the host:port of the single public listener. The host
 	// must be empty or an IP literal.
 	BindAddress string
+	// TLSCertPath and TLSKeyPath enable native TLS (HTTPS + WSS) on the single
+	// public listener with automatic 30s certificate hot-reload.
+	TLSCertPath string
+	TLSKeyPath  string
 	// ExternalURL is the public URL nodes reach this server on; it is turned
 	// into the ws/wss multiaddr the router advertises. Optional.
 	ExternalURL string
@@ -214,13 +221,19 @@ func (o *Options) Default() {
 
 // Validate rejects option combinations Start could not honor.
 func (o *Options) Validate() error {
-	if _, err := wsListenMultiaddr(o.BindAddress); err != nil {
+	if err := tlsconfig.ValidatePair(o.TLSCertPath, o.TLSKeyPath); err != nil {
+		return err
+	}
+	if _, err := wsListenMultiaddr(o.BindAddress, o.TLSCertPath != ""); err != nil {
 		return fmt.Errorf("invalid bind address %q: %w", o.BindAddress, err)
 	}
 	if o.DisableJoinToken && o.JoinToken != "" {
 		return fmt.Errorf("a join token was supplied together with DisableJoinToken")
 	}
 	if o.ExternalURL != "" {
+		if o.TLSCertPath != "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(o.ExternalURL)), "http://") {
+			return fmt.Errorf("invalid external URL %q: cannot use http:// when TLS (--tls-cert / --tls-key) is enabled", o.ExternalURL)
+		}
 		if _, err := externalMultiaddr(o.ExternalURL); err != nil {
 			return fmt.Errorf("invalid external URL %q: %w", o.ExternalURL, err)
 		}
@@ -240,13 +253,16 @@ func (o *Options) Validate() error {
 type Server struct {
 	opts Options
 
-	store      storage.Store
-	cp         *controlplane.Server
-	router     *router.Router
-	mesh       *controlplane.P2PMeshAdapter
-	adminToken string
-	joinToken  string
-	publicAddr string
+	store          storage.Store
+	cp             *controlplane.Server
+	router         *router.Router
+	mesh           *controlplane.P2PMeshAdapter
+	tlsReloader    *tlsconfig.CertReloader
+	reloaderCancel context.CancelFunc
+	reloaderWg     sync.WaitGroup
+	adminToken     string
+	joinToken      string
+	publicAddr     string
 }
 
 // New validates the options and prepares a standalone server.
@@ -267,6 +283,45 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 			_ = s.Close()
 		}
 	}()
+
+	var fallbackTLSConfig *tls.Config
+	if s.opts.TLSCertPath != "" {
+		reloader, err := tlsconfig.NewCertReloader(s.opts.TLSCertPath, s.opts.TLSKeyPath, tlsconfig.ReloaderOptions{
+			OnReload: func(leaf *x509.Certificate) {
+				standaloneTLSCertExpiryTimestampSeconds.Set(float64(leaf.NotAfter.Unix()))
+				logger.Infow("Server TLS certificate reloaded",
+					"cert_path", s.opts.TLSCertPath,
+					"subject", leaf.Subject.String(),
+					"serial", leaf.SerialNumber.String(),
+					"not_after", leaf.NotAfter.UTC().Format(time.RFC3339))
+			},
+			OnError: func(err error) {
+				standaloneTLSCertReloadErrors.Inc()
+				logger.Warnw("Server TLS certificate not reloaded; keeping the certificate in use",
+					"cert_path", s.opts.TLSCertPath,
+					"key_path", s.opts.TLSKeyPath,
+					"error", err)
+			},
+			OnWarn: func(msg string) {
+				logger.Warn(msg)
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("server TLS: %w", err)
+		}
+		if leaf := reloader.Leaf(); leaf != nil {
+			standaloneTLSCertExpiryTimestampSeconds.Set(float64(leaf.NotAfter.Unix()))
+		}
+		s.tlsReloader = reloader
+		fallbackTLSConfig = reloader.ServerTLSConfig()
+		reloaderCtx, reloaderCancel := context.WithCancel(context.Background())
+		s.reloaderCancel = reloaderCancel
+		s.reloaderWg.Add(1)
+		go func() {
+			defer s.reloaderWg.Done()
+			reloader.Start(reloaderCtx)
+		}()
+	}
 
 	if err := os.MkdirAll(s.opts.DataDir, 0o755); err != nil {
 		return fmt.Errorf("failed to create data dir: %w", err)
@@ -376,7 +431,7 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 		(*h).ServeHTTP(w, r)
 	}))
 
-	wsAddr, err := wsListenMultiaddr(s.opts.BindAddress)
+	wsAddr, err := wsListenMultiaddr(s.opts.BindAddress, s.tlsReloader != nil)
 	if err != nil {
 		return err
 	}
@@ -390,7 +445,7 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 	var externalAddrs []string
 	var ingressURL string
 	var publicControlPlaneURL string
-	allowInsecureIngress := true
+	allowInsecureIngress := s.tlsReloader == nil
 	if s.opts.ExternalURL != "" {
 		ext, err := externalMultiaddr(s.opts.ExternalURL)
 		if err != nil {
@@ -428,6 +483,7 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 		// the whole listener.
 		ConnsPerSourceIP:           s.opts.Router.ConnsPerSourceIP,
 		HTTPFallbackHandler:        s.wrapPublicHTTPHandler(mux),
+		HTTPFallbackTLSConfig:      fallbackTLSConfig,
 		IngressURL:                 ingressURL,
 		AllowInsecureIngressHTTP:   allowInsecureIngress,
 		AdvertiseSinglePortIngress: true,
@@ -460,6 +516,11 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 // Close shuts down the router, control plane and store.
 func (s *Server) Close() error {
 	var errs []string
+	if s.reloaderCancel != nil {
+		s.reloaderCancel()
+		s.reloaderWg.Wait()
+		s.reloaderCancel = nil
+	}
 	if s.mesh != nil {
 		if err := s.mesh.Close(); err != nil {
 			errs = append(errs, err.Error())
@@ -494,12 +555,26 @@ func (s *Server) Close() error {
 func (s *Server) Addr() string { return s.publicAddr }
 
 // PublicURL is the base URL clients should reach this server on: the
-// configured external URL, else the bound listener over plain HTTP.
+// configured external URL, else the bound listener over https (when TLS is
+// enabled) or plain http.
 func (s *Server) PublicURL() string {
 	if s.opts.ExternalURL != "" {
 		return strings.TrimRight(s.opts.ExternalURL, "/")
 	}
-	return "http://" + s.publicAddr
+	scheme := "http"
+	if s.tlsReloader != nil {
+		scheme = "https"
+	}
+	return scheme + "://" + s.publicAddr
+}
+
+// ReloadTLSCertificate performs one synchronous reload pass of the server TLS
+// certificate/key pair. No-op when TLS is not enabled.
+func (s *Server) ReloadTLSCertificate() error {
+	if s.tlsReloader == nil {
+		return nil
+	}
+	return s.tlsReloader.Reload()
 }
 
 // IngressURL is the public base URL under which the embedded router serves
@@ -632,7 +707,9 @@ func (s *Server) resolvePublicAddr() (string, error) {
 		host = "0.0.0.0"
 	}
 	for _, a := range s.router.Host.Network().ListenAddresses() {
-		if _, err := a.ValueForProtocol(multiaddr.P_WS); err != nil {
+		_, wsErr := a.ValueForProtocol(multiaddr.P_WS)
+		_, wssErr := a.ValueForProtocol(multiaddr.P_WSS)
+		if wsErr != nil && wssErr != nil {
 			continue
 		}
 		port, err := a.ValueForProtocol(multiaddr.P_TCP)
@@ -692,8 +769,8 @@ func loadOrCreateTokenFile(path, prefix string) (string, error) {
 }
 
 // wsListenMultiaddr turns a host:port bind address into a WebSocket listen
-// multiaddr.
-func wsListenMultiaddr(bind string) (string, error) {
+// multiaddr (/ws for plaintext, /tls/ws when native TLS is enabled).
+func wsListenMultiaddr(bind string, useTLS bool) (string, error) {
 	host, port, err := net.SplitHostPort(bind)
 	if err != nil {
 		return "", err
@@ -705,10 +782,14 @@ func wsListenMultiaddr(bind string) (string, error) {
 	if ip == nil {
 		return "", fmt.Errorf("bind host %q must be an IP literal", host)
 	}
-	if ip.To4() != nil {
-		return fmt.Sprintf("/ip4/%s/tcp/%s/ws", ip, port), nil
+	suffix := "ws"
+	if useTLS {
+		suffix = "tls/ws"
 	}
-	return fmt.Sprintf("/ip6/%s/tcp/%s/ws", ip, port), nil
+	if ip.To4() != nil {
+		return fmt.Sprintf("/ip4/%s/tcp/%s/%s", ip, port, suffix), nil
+	}
+	return fmt.Sprintf("/ip6/%s/tcp/%s/%s", ip, port, suffix), nil
 }
 
 // externalMultiaddr turns a public http(s) URL into the ws/wss multiaddr the
@@ -788,6 +869,16 @@ func ensureRouterKey(keyPath, adminToken string) error {
 var proxiedWithoutExternalURL = promauto.NewCounter(prometheus.CounterOpts{
 	Name: "agentmesh_one_proxied_requests_without_external_url_total",
 	Help: "Requests that arrived with X-Forwarded-* headers while --external-url is not set; the advertised router address and OIDC issuer are not reachable through that proxy",
+})
+
+var standaloneTLSCertExpiryTimestampSeconds = promauto.NewGauge(prometheus.GaugeOpts{
+	Name: "agentmesh_one_tls_cert_expiry_timestamp_seconds",
+	Help: "Unix timestamp at which the active agentmesh-one server TLS certificate expires",
+})
+
+var standaloneTLSCertReloadErrors = promauto.NewCounter(prometheus.CounterOpts{
+	Name: "agentmesh_one_tls_reload_errors_total",
+	Help: "Times the agentmesh-one TLS certificate/key pair could not be reloaded; the active certificate was kept",
 })
 
 // wrapPublicHTTPHandler makes a misconfiguration visible: what this instance

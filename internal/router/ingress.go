@@ -186,7 +186,9 @@ func (r *Router) singlePortWSPort() string {
 		return ""
 	}
 	for _, a := range r.Host.Network().ListenAddresses() {
-		if _, err := a.ValueForProtocol(multiaddr.P_WS); err != nil {
+		_, wsErr := a.ValueForProtocol(multiaddr.P_WS)
+		_, wssErr := a.ValueForProtocol(multiaddr.P_WSS)
+		if wsErr != nil && wssErr != nil {
 			continue
 		}
 		if port, err := a.ValueForProtocol(multiaddr.P_TCP); err == nil {
@@ -194,6 +196,13 @@ func (r *Router) singlePortWSPort() string {
 		}
 	}
 	return ""
+}
+
+func (r *Router) singlePortScheme() string {
+	if r.config.HTTPFallbackTLSConfig != nil {
+		return "https"
+	}
+	return "http"
 }
 
 func (r *Router) leasedIngressURL() string {
@@ -216,7 +225,7 @@ func (r *Router) leasedIngressURL() string {
 		host := strings.TrimSpace(r.config.SinglePortBindHost)
 		if !isUnspecifiedBindHost(host) {
 			if port := r.singlePortWSPort(); port != "" {
-				return "http://" + net.JoinHostPort(host, port) + "/ingress"
+				return r.singlePortScheme() + "://" + net.JoinHostPort(host, port) + "/ingress"
 			}
 		}
 	}
@@ -235,7 +244,7 @@ func (r *Router) effectiveIngressBaseURL() string {
 	}
 	if r.config.AdvertiseSinglePortIngress {
 		if port := r.singlePortWSPort(); port != "" {
-			return "http://" + net.JoinHostPort("127.0.0.1", port) + "/ingress"
+			return r.singlePortScheme() + "://" + net.JoinHostPort("127.0.0.1", port) + "/ingress"
 		}
 	}
 	return strings.TrimSuffix(strings.TrimSpace(r.config.ControlPlaneURL), "/") + "/ingress"
