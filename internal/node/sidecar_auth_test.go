@@ -16,7 +16,6 @@ package node
 
 import (
 	"net/http"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -84,7 +83,7 @@ func TestSidecarReadyzFollowsTheMeshConnection(t *testing.T) {
 		services:       NewServiceRegistry(&fakeDHT{}, 0),
 	}
 	node.Directory = &routerDirectory{host: host, routers: node.attachedRouters, addrs: host.Addrs}
-	socketPath := filepath.Join(t.TempDir(), "agentmesh.sock")
+	socketPath := shortSocketPath(t, "agentmesh.sock")
 	srv, err := StartSidecarServer(node, "127.0.0.1:0", socketPath, "test-token", "", "", "")
 	if err != nil {
 		t.Fatalf("failed to start sidecar server: %v", err)
@@ -145,7 +144,7 @@ func TestMetricsGatedOnTCPButNotOnTheSocket(t *testing.T) {
 		BiscuitTimeout: 500 * time.Millisecond,
 		services:       NewServiceRegistry(&fakeDHT{}, 0),
 	}
-	socketPath := filepath.Join(t.TempDir(), "agentmesh.sock")
+	socketPath := shortSocketPath(t, "agentmesh.sock")
 
 	srv, err := StartSidecarServer(node, "127.0.0.1:0", socketPath, "test-token", "", "", "")
 	if err != nil {

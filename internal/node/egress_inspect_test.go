@@ -417,7 +417,7 @@ func TestExtProcEgressClient(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	sockPath := filepath.Join(t.TempDir(), "callout.sock")
+	sockPath := shortSocketPath(t, "callout.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("net.Listen unix: %v", err)
@@ -682,7 +682,7 @@ func TestGatewayExtProcServer(t *testing.T) {
 	// 3. Egress route via ext_proc on the node's own listeners. The header
 	// mutations carry the brokered Authorization header, so the node answers
 	// the Unix socket and refuses plain TCP.
-	socketPath := filepath.Join(t.TempDir(), "node.sock")
+	socketPath := shortSocketPath(t, "node.sock")
 	sidecar, err := StartSidecarServer(node, "127.0.0.1:0", socketPath, "api-token", "", "", "")
 	if err != nil {
 		t.Fatalf("StartSidecarServer: %v", err)
@@ -835,7 +835,7 @@ func TestGatewayExtProc_UnmodifiedAgentGatewayTraffic(t *testing.T) {
 	}
 	b64Biscuit := base64.StdEncoding.EncodeToString(rawBiscuit)
 
-	socketPath := filepath.Join(t.TempDir(), "node.sock")
+	socketPath := shortSocketPath(t, "node.sock")
 	sidecar, err := StartSidecarServer(node, "127.0.0.1:0", socketPath, "api-token", "", "", "")
 	if err != nil {
 		t.Fatalf("StartSidecarServer: %v", err)

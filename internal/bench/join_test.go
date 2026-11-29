@@ -138,8 +138,11 @@ func fakeFleet(t *testing.T, count int, env map[string]string) JoinOptions {
 		t.Fatal(err)
 	}
 	// t.TempDir carries the test's name, which for a subtest is long enough
-	// to push a member's socket past the Unix path limit.
-	dir, err := os.MkdirTemp("", "agentmesh-join-")
+	// to push a member's socket past the Unix path limit. The prefix is short
+	// too: on macOS $TMPDIR alone is about 50 bytes, and with "agentmesh-join-"
+	// and "fleet" the member socket path came to 102, over JoinOptions' limit
+	// of 100.
+	dir, err := os.MkdirTemp("", "am-join-")
 	if err != nil {
 		t.Fatal(err)
 	}

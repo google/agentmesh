@@ -1559,7 +1559,14 @@ func (s *referenceCalloutServer) Process(stream extprocv3.ExternalProcessor_Proc
 
 func TestCalloutClient_UnixSocketAndMTLS(t *testing.T) {
 	t.Run("unix_socket_4_phase_mutation_and_protected_headers", func(t *testing.T) {
-		sockPath := filepath.Join(t.TempDir(), "callout.sock")
+		// Not t.TempDir: with this test's name, that path passes the 104-byte
+		// sun_path limit on macOS and bind fails with "invalid argument".
+		sockDir, err := os.MkdirTemp("", "am-sock-")
+		if err != nil {
+			t.Fatalf("create a directory for the socket: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "callout.sock")
 		ln, err := net.Listen("unix", sockPath)
 		if err != nil {
 			t.Fatalf("listen unix: %v", err)

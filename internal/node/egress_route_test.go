@@ -76,7 +76,7 @@ func TestLocalEgressRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	socketPath := filepath.Join(t.TempDir(), "node.sock")
+	socketPath := shortSocketPath(t, "node.sock")
 	srv, err := StartSidecarServer(node, "127.0.0.1:0", socketPath, "api-token", "", "", "")
 	if err != nil {
 		t.Fatal(err)
