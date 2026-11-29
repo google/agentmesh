@@ -33,6 +33,22 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// shortSocketPath returns a path for a Unix socket named name in a fresh
+// directory that is removed when the test ends. It does not use t.TempDir:
+// that path embeds the test name, and on macOS, where $TMPDIR is already
+// about 50 bytes, a socket under it often passes the 104-byte sun_path limit,
+// so bind fails with "invalid argument". The integration tests create their
+// socket directories with os.MkdirTemp for the same reason.
+func shortSocketPath(t *testing.T, name string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "am-sock-")
+	if err != nil {
+		t.Fatalf("create a directory for the socket: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, name)
+}
+
 // socketClient talks HTTP over a Unix socket; the host in the URL is ignored.
 func socketClient(path string) *http.Client {
 	return &http.Client{
@@ -70,7 +86,7 @@ func TestSidecarSocketAuthorizesWithoutToken(t *testing.T) {
 		BiscuitTimeout: 500 * time.Millisecond,
 		services:       NewServiceRegistry(&fakeDHT{}, 0),
 	}
-	socketPath := filepath.Join(t.TempDir(), "agentmesh.sock")
+	socketPath := shortSocketPath(t, "agentmesh.sock")
 
 	srv, err := StartSidecarServer(node, "127.0.0.1:0", socketPath, "test-token", "", "", "")
 	if err != nil {
@@ -120,7 +136,7 @@ func TestSidecarSocketOnly(t *testing.T) {
 		BiscuitTimeout: 500 * time.Millisecond,
 		services:       NewServiceRegistry(&fakeDHT{}, 0),
 	}
-	socketPath := filepath.Join(t.TempDir(), "agentmesh.sock")
+	socketPath := shortSocketPath(t, "agentmesh.sock")
 
 	srv, err := StartSidecarServer(node, "", socketPath, "", "", "", "")
 	if err != nil {
@@ -176,7 +192,7 @@ func TestSidecarSocketFailureKeepsTCPServing(t *testing.T) {
 
 func TestListenLocalSocket(t *testing.T) {
 	t.Run("replaces a socket left behind by a crashed node", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "agentmesh.sock")
+		path := shortSocketPath(t, "agentmesh.sock")
 		stale, err := net.Listen("unix", path)
 		if err != nil {
 			t.Fatalf("failed to create the stale socket: %v", err)
@@ -195,7 +211,7 @@ func TestListenLocalSocket(t *testing.T) {
 	})
 
 	t.Run("refuses a socket a live node is using", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "agentmesh.sock")
+		path := shortSocketPath(t, "agentmesh.sock")
 		live, err := net.Listen("unix", path)
 		if err != nil {
 			t.Fatalf("failed to create the live socket: %v", err)
@@ -217,7 +233,7 @@ func TestListenLocalSocket(t *testing.T) {
 	})
 
 	t.Run("refuses to remove a file that is not a socket", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "agentmesh.sock")
+		path := shortSocketPath(t, "agentmesh.sock")
 		if err := os.WriteFile(path, []byte("precious"), 0600); err != nil {
 			t.Fatalf("failed to write the file: %v", err)
 		}

@@ -18,7 +18,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -44,7 +43,7 @@ func TestIdentityEvidenceTrailingSlashReturnsNotFound(t *testing.T) {
 		BiscuitTimeout: 500 * time.Millisecond,
 		services:       NewServiceRegistry(&fakeDHT{}, 0),
 	}
-	socketPath := filepath.Join(t.TempDir(), "agentmesh.sock")
+	socketPath := shortSocketPath(t, "agentmesh.sock")
 
 	srv, err := StartSidecarServer(node, "", socketPath, "", "", "", "")
 	if err != nil {
