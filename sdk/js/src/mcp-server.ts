@@ -150,22 +150,30 @@ async function fanOut<P extends Peer, R>(peers: P[], signal: AbortSignal, fn: (p
   return results;
 }
 
+/** WebMCP's tool annotations; the stdio server does not list them. untrustedContentHint marks results that carry text from other members. */
+export interface ToolAnnotations {
+  readOnlyHint?: boolean;
+  consequentialHint?: boolean;
+  untrustedContentHint?: boolean;
+}
+
 /** One caller tool: what an MCP client lists, and what a call runs. */
 export interface MeshTool {
   name: string;
   description: string;
   inputSchema: z.ZodRawShape;
+  annotations: ToolAnnotations;
   run(args: Record<string, unknown>, extra: { signal: AbortSignal }): Promise<CallToolResult>;
 }
 
 /** The same five caller tools as agentmesh-node; an SDK member hosts no services. */
 export function meshTools(ready: Session | Promise<Session>): MeshTool[] {
   const list: MeshTool[] = [];
-  const add = <S extends z.ZodRawShape>(name: string, config: { description: string; inputSchema: S }, run: (args: z.infer<z.ZodObject<S>>, extra: { signal: AbortSignal }) => Promise<CallToolResult>) => {
+  const add = <S extends z.ZodRawShape>(name: string, config: { description: string; inputSchema: S; annotations: ToolAnnotations }, run: (args: z.infer<z.ZodObject<S>>, extra: { signal: AbortSignal }) => Promise<CallToolResult>) => {
     list.push({ name, ...config, run: run as MeshTool["run"] });
   };
 
-  add("get_mesh_info", { description: "Get information about the mesh network", inputSchema: {} }, async (_args, extra) => {
+  add("get_mesh_info", { description: "Get information about the mesh network", inputSchema: {}, annotations: { readOnlyHint: true } }, async (_args, extra) => {
     const signal = AbortSignal.any([extra.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
     const s = await withSignal(ready, signal);
     const routers = s.routers.filter((r) => s.isHeldRouter(r.peerId)).map((r) => r.peerId).sort();
@@ -173,6 +181,7 @@ export function meshTools(ready: Session | Promise<Session>): MeshTool[] {
   });
 
   add("discover_remote_services", {
+    annotations: { readOnlyHint: true, untrustedContentHint: true },
     description: "Discover remote services by type and optional name. Returns peer_id, srv_name and srv_description. This SDK member has no local_proxy_url; inference and A2A services require an SDK client or an agentmesh-node HTTP proxy.",
     inputSchema: {
       type: z.string().describe("Required. One of: mcp, inference, a2a."),
@@ -212,6 +221,7 @@ export function meshTools(ready: Session | Promise<Session>): MeshTool[] {
   });
 
   add("find_remote_tools", {
+    annotations: { readOnlyHint: true, untrustedContentHint: true },
     description: "Discover MCP tools available on hosted services across the mesh. Optionally narrow by peer_id, service_name, or exact tool_name. intent is accepted but ignored, as in agentmesh-node.",
     inputSchema: {
       intent: z.string().optional().describe("Natural-language description of what the caller is looking for. Reserved for future semantic ranking; currently accepted but ignored."),
@@ -268,6 +278,7 @@ export function meshTools(ready: Session | Promise<Session>): MeshTool[] {
   });
 
   add("describe_remote_tool", {
+    annotations: { readOnlyHint: true, untrustedContentHint: true },
     description: "Return the description, input schema, and output schema for a specific MCP tool on a specific peer.",
     inputSchema: {
       peer_id: z.string().describe("Peer ID of the node hosting the server. Required."),
@@ -282,6 +293,7 @@ export function meshTools(ready: Session | Promise<Session>): MeshTool[] {
   });
 
   add("call_remote_tool", {
+    annotations: { consequentialHint: true, untrustedContentHint: true },
     description: "Call an MCP tool on a remote agent",
     inputSchema: {
       peer_id: z.string().describe("The Peer ID of the target agent"),

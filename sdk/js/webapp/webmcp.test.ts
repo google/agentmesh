@@ -60,6 +60,13 @@ test("WebMCP offers the stdio server's five tools, with the same schemas, to sig
     listed.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema })),
   );
   assert.equal(registered.length, 5);
+  assert.deepEqual(Object.fromEntries(registered.map((tool) => [tool.name, tool.annotations])), {
+    get_mesh_info: { readOnlyHint: true },
+    discover_remote_services: { readOnlyHint: true, untrustedContentHint: true },
+    find_remote_tools: { readOnlyHint: true, untrustedContentHint: true },
+    describe_remote_tool: { readOnlyHint: true, untrustedContentHint: true },
+    call_remote_tool: { consequentialHint: true, untrustedContentHint: true },
+  });
   assert.ok(signals.every((signal) => signal === controller.signal), "every registration ends with the caller's signal");
 
   const info = registered.find((tool) => tool.name === "get_mesh_info")!;

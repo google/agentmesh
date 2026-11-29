@@ -63,6 +63,7 @@
               <input id="server-input" class="mono" type="url" placeholder="https://mesh.example.com" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false">
             </label>
             <p id="server-error" class="field-error" hidden></p>
+            <p id="server-locked" class="field-note" hidden>This device belongs to this mesh. Reset device identity to join another mesh.</p>
             <div id="sign-in-block" class="sign-in" hidden>
               <button id="sign-in" class="btn primary wide" type="button"><svg class="icon"><use href="#i-key"/></svg><span id="sign-in-label">Sign in</span></button>
               <p class="or">or</p>
@@ -86,7 +87,7 @@
             </form>
             <button id="cancel-enroll" class="btn quiet" type="button" hidden>Cancel</button>
             <button id="rejoin-unenroll" class="btn secondary wide" type="button" hidden><svg class="icon"><use href="#i-logout"/></svg><span>Unenroll / Clear Identity</span></button>
-            <button id="welcome-reset" class="btn quiet" type="button" hidden>Reset device identity: the next join gets a new Node ID</button>
+            <button id="welcome-reset" class="btn secondary wide" type="button" hidden>Reset device identity: the next join gets a new Node ID</button>
           </div>
         </div>
 
@@ -149,8 +150,8 @@
             </div>
           </div>
           <div id="agent-card" class="card" hidden>
-            <h3>Local agent</h3>
-            <p class="help">An MCP agent on this computer can find and call mesh tools as this node. It pairs once through a local relay, and the node runs calls from paired agents only.</p>
+            <h3 id="agent-heading">Local agent</h3>
+            <p id="agent-help" class="help">An MCP agent on this computer can find and call mesh tools as this node. It pairs once through a local relay, and the node runs calls from paired agents only.</p>
             <button id="agent-toggle" class="btn primary agent-toggle" type="button"><span id="agent-toggle-label">Connect a local agent</span></button>
             <ul id="agent-paired" class="paired-list" aria-label="Paired agents" hidden></ul>
             <button id="agent-pair-another" class="btn secondary agent-toggle" type="button" hidden>Pair another agent</button>

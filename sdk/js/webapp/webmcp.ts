@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// WebMCP gives the web app's tools to an agent on the same computer through the
-// local relay. Any program there can reach the relay, so a call runs only when a
-// paired agent signed it. Built into the page's bundle only; npm does not ship it.
+// WebMCP gives the web app's tools to the browser's own agent, or to an agent on the
+// same computer through the local relay. Any program there can reach the relay, so
+// a relayed call runs only when a paired agent signed it. Built into the page's
+// bundle only; npm does not ship it.
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod";
-import type { MeshTool } from "../src/mcp-server.ts";
-import type { CallVerifier, PairedAgent } from "./pairing.ts";
+import type { MeshTool, ToolAnnotations } from "../src/mcp-server.ts";
 
 /** The part of document.modelContext this module uses. */
 export interface ModelContext {
@@ -26,13 +26,19 @@ export interface ModelContext {
     name: string;
     description: string;
     inputSchema: object;
+    annotations: ToolAnnotations;
     execute(input: Record<string, unknown>, options?: { signal: AbortSignal }): Promise<CallToolResult>;
   }, options: { signal: AbortSignal }): unknown;
 }
 
+/** Names the agent behind a call and returns its arguments, or throws to refuse it. CallVerifier is the relay's. */
+export interface CallCheck {
+  verify(tool: string, input: Record<string, unknown>): Promise<{ agent: { name: string }; args: Record<string, unknown> }>;
+}
+
 /** What the page records about the calls: each one it ran, and each one it refused. */
 export interface CallLog {
-  called(tool: string, agent: PairedAgent, args: Record<string, unknown>): void;
+  called(tool: string, agent: { name: string }, args: Record<string, unknown>): void;
   refused(tool: string, reason: string): void;
 }
 
@@ -40,7 +46,7 @@ const failure = (text: string): CallToolResult => ({ isError: true, content: [{ 
 const messageOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /** Registers the tools with modelContext until signal aborts, which also cancels their calls. */
-export async function registerWebMCPTools(modelContext: ModelContext, tools: MeshTool[], verifier: CallVerifier, log: CallLog, signal: AbortSignal): Promise<void> {
+export async function registerWebMCPTools(modelContext: ModelContext, tools: MeshTool[], verifier: CallCheck, log: CallLog, signal: AbortSignal): Promise<void> {
   for (const tool of tools) {
     signal.throwIfAborted();
     const schema = z.object(tool.inputSchema);
@@ -49,6 +55,7 @@ export async function registerWebMCPTools(modelContext: ModelContext, tools: Mes
       description: tool.description,
       // The JSON Schema the stdio server lists for the same tool.
       inputSchema: z.toJSONSchema(schema, { target: "draft-7", io: "input" }),
+      annotations: tool.annotations,
       // The agent cancels one call through options; signal withdraws every tool.
       async execute(input, options) {
         let call;

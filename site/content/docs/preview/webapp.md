@@ -287,6 +287,13 @@ your calls.
 Chrome may ask whether the page can reach devices on your local network; allow
 it for this app. **Disconnect local agent** withdraws the tools.
 
+A browser with built-in WebMCP, such as the browser in the Codex desktop app,
+needs no relay and no pairing. In that browser the card is named **Browser
+agent**. Press **Offer tools to this browser's agent**, and the browser's agent
+calls the tools as this node. The relay works only in a browser without
+built-in WebMCP. The app in another browser is another node: join the mesh and
+pair the agent there.
+
 ## Requirements
 
 - An `https` address for the page and for the mesh. On one computer,

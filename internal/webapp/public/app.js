@@ -44,6 +44,12 @@ const POLL_MS = 3_000;
 const APP_URL = new URL(".", location.href).href;
 // A phone has no local agent to serve.
 const AGENT_CAPABLE = matchMedia("(any-pointer: fine)").matches;
+// A browser with its own WebMCP (Codex's) runs the agent itself, so its calls need no relay and no pairing.
+// Read before the polyfill loads, which would make every browser look native.
+const NATIVE_WEBMCP = typeof (/** @type {any} */ (document).modelContext?.registerTool) === "function";
+// Its own preference, so a yes given to paired agents never offers unsigned tools to the browser's agent.
+const AGENT_PREF = NATIVE_WEBMCP ? "browserAgent" : "agent";
+const BROWSER_AGENT = { name: "Browser agent" };
 const serverInput = /** @type {HTMLInputElement} */ (document.getElementById("server-input"));
 
 /** @type {any} */
@@ -417,7 +423,7 @@ function keepStorage() {
 /**
  * keyKept: this browser holds a key from an earlier enrollment, which the welcome view offers to reset.
  * server: the control plane that key belongs to.
- * @returns {{ labels: string, online: boolean, agent: boolean, keyKept: boolean, server: string | undefined }}
+ * @returns {{ labels: string, online: boolean, agent: boolean, browserAgent: boolean, keyKept: boolean, server: string | undefined }}
  */
 function readPrefs() {
   try {
@@ -426,15 +432,16 @@ function readPrefs() {
       labels: typeof saved.labels === "string" ? saved.labels : "",
       online: saved.online !== false,
       agent: saved.agent === true,
+      browserAgent: saved.browserAgent === true,
       keyKept: saved.keyKept === true,
       server: typeof saved.server === "string" ? saved.server : undefined,
     };
   } catch {
-    return { labels: "", online: true, agent: false, keyKept: false, server: undefined };
+    return { labels: "", online: true, agent: false, browserAgent: false, keyKept: false, server: undefined };
   }
 }
 
-/** @param {Partial<{ labels: string, online: boolean, agent: boolean, keyKept: boolean, server: string | undefined }>} patch */
+/** @param {Partial<{ labels: string, online: boolean, agent: boolean, browserAgent: boolean, keyKept: boolean, server: string | undefined }>} patch */
 function writePrefs(patch) {
   try {
     localStorage.setItem(PREFS_KEY, JSON.stringify({ ...readPrefs(), ...patch }));
@@ -518,7 +525,7 @@ async function pairAgent(input) {
 
 /** Offers the node's tools to a local agent while it is connected and the node is online. */
 function syncAgentTools() {
-  if (!(AGENT_CAPABLE && readPrefs().agent && session !== undefined)) {
+  if (!(AGENT_CAPABLE && readPrefs()[AGENT_PREF] && session !== undefined)) {
     agentTools?.abort();
     agentTools = undefined;
     return;
@@ -526,8 +533,10 @@ function syncAgentTools() {
   if (agentTools !== undefined) return;
   const controller = (agentTools = new AbortController());
   const joined = session;
-  agentVerifier ??= new sdk.CallVerifier(readAgents);
-  if (readAgents().length === 0 && readPairing() === undefined) setPairing(true);
+  agentVerifier ??= NATIVE_WEBMCP
+    ? { verify: async (/** @type {string} */ _tool, /** @type {Record<string, unknown>} */ input) => ({ agent: BROWSER_AGENT, args: input }) }
+    : new sdk.CallVerifier(readAgents);
+  if (!NATIVE_WEBMCP && readAgents().length === 0 && readPairing() === undefined) setPairing(true);
   const modelContext = () => /** @type {any} */ (document).modelContext;
   const log = {
     /** @param {string} tool @param {{ name: string }} agent @param {Record<string, unknown>} args */
@@ -541,16 +550,17 @@ function syncAgentTools() {
     inputSchema: { type: "object", properties: { token: { type: "string", description: "The token from the prompt." } }, required: ["token"] },
     execute: (/** @type {any} */ input) => pairAgent(input ?? {}),
   };
-  loadAgentBridge()
+  (NATIVE_WEBMCP ? Promise.resolve() : loadAgentBridge())
     .then(async () => {
-      await modelContext().registerTool(pairTool, { signal: controller.signal });
+      if (!NATIVE_WEBMCP) await modelContext().registerTool(pairTool, { signal: controller.signal });
       await sdk.registerWebMCPTools(modelContext(), sdk.meshTools(joined), agentVerifier, log, controller.signal);
+      if (NATIVE_WEBMCP) return;
       // The page script reconnects on this message, sent as its parent window: the page itself.
       const wake = setInterval(() => window.postMessage({ type: "webmcp.connect" }, location.origin), RELAY_WAKE_MS);
       controller.signal.addEventListener("abort", () => clearInterval(wake), { once: true });
     })
     .catch((err) => {
-      if (!controller.signal.aborted) console.warn("[agentmesh-app] the tools were not offered to a local agent", err);
+      if (!controller.signal.aborted) console.warn("[agentmesh-app] the tools were not offered to the agent", err);
     });
 }
 
@@ -559,7 +569,7 @@ function agentCalled(tool, agent, input) {
   const target = agentCallTarget(tool, input);
   agentCallCount++;
   agentCalls = [{ tool, agent, target, at: Date.now() }, ...agentCalls].slice(0, 5);
-  console.info(`[agentmesh-app] the local agent "${agent}" called ${tool} ${target}`.trimEnd());
+  console.info(`[agentmesh-app] the agent "${agent}" called ${tool} ${target}`.trimEnd());
   render(machine.state);
 }
 
@@ -638,6 +648,11 @@ function render(s) {
   const locked = readPrefs().server;
   if (locked !== undefined) serverInput.value = locked;
   serverInput.readOnly = locked !== undefined;
+  // The rejoin view's way out is Unenroll, which its own text names.
+  const lockedNote = locked !== undefined && !rejoin;
+  $("server-locked").hidden = !lockedNote;
+  if (lockedNote) serverInput.setAttribute("aria-describedby", "server-locked");
+  else serverInput.removeAttribute("aria-describedby");
   $("sign-in-block").hidden = signIn === undefined || s.kind === "enrolling";
   $("sign-in-label").textContent = signIn ? `Sign in with ${signIn.host}` : "";
   $("sign-in-error").hidden = signInError === undefined;
@@ -692,13 +707,16 @@ function render(s) {
       : storagePersisted
         ? "Storage: kept by the browser."
         : "Storage: the browser may clear it. Install the app (Add to Home Screen) to keep this device's identity.";
-  const agent = AGENT_CAPABLE && readPrefs().agent;
+  const agent = AGENT_CAPABLE && readPrefs()[AGENT_PREF];
+  const relay = agent && !NATIVE_WEBMCP;
   $("agent-card").hidden = !AGENT_CAPABLE;
-  $("agent-toggle-label").textContent = agent ? "Disconnect local agent" : "Connect a local agent";
+  $("agent-toggle-label").textContent = NATIVE_WEBMCP
+    ? (agent ? "Stop offering tools to this browser's agent" : "Offer tools to this browser's agent")
+    : (agent ? "Disconnect local agent" : "Connect a local agent");
   $("agent-toggle").classList.toggle("primary", !agent);
   $("agent-toggle").classList.toggle("secondary", agent);
-  const paired = agent ? readAgents() : [];
-  const pairing = agent ? readPairing() : undefined;
+  const paired = relay ? readAgents() : [];
+  const pairing = relay ? readPairing() : undefined;
   $("agent-paired").hidden = paired.length === 0;
   $("agent-paired").replaceChildren(...paired.map((known) => {
     const item = document.createElement("li");
@@ -713,7 +731,7 @@ function render(s) {
     item.append(label, forget);
     return item;
   }));
-  $("agent-pair-another").hidden = !agent || pairing !== undefined;
+  $("agent-pair-another").hidden = !relay || pairing !== undefined;
   $("agent-pair-another").textContent = paired.length === 0 ? "Pair an agent" : "Pair another agent";
   $("agent-setup").hidden = pairing === undefined;
   $("agent-prompt").textContent = pairing === undefined ? "" : agentPrompt(APP_URL, pairing.token, clock(Math.floor(pairing.expires / 1000)));
@@ -725,6 +743,7 @@ function render(s) {
   $("agent-status").textContent =
     s.kind !== "online" ? "The tools are offered while the node is running."
     : used ? `${agentCalls[0].agent}: ${lastCall}, ${agentCallCount} ${agentCallCount === 1 ? "call" : "calls"} so far.`
+    : NATIVE_WEBMCP ? "Waiting for a call from this browser's agent."
     : pairing !== undefined ? "Waiting for your agent. Paste the prompt into it and follow the instructions."
     : "Waiting for a call from a paired agent.";
   $("agent-calls").hidden = !used;
@@ -734,7 +753,7 @@ function render(s) {
     return item;
   }));
   $("agent-line").hidden = !used;
-  $("agent-line-text").textContent = used ? `Local agent ${agentCalls[0].agent} connected, ${lastCall}` : "";
+  $("agent-line-text").textContent = used ? `${NATIVE_WEBMCP ? "" : "Local agent "}${agentCalls[0].agent} connected, ${lastCall}` : "";
   $("credential-line").hidden = s.kind !== "online";
   if (s.kind === "online") {
     $("credential-line").textContent = `Credential renews automatically; valid until ${clock(s.stats.expires)}.`;
@@ -862,8 +881,8 @@ $("unenroll-confirm").addEventListener("click", () => {
 });
 
 $("agent-toggle").addEventListener("click", () => {
-  const agent = !readPrefs().agent;
-  writePrefs({ agent });
+  const agent = !readPrefs()[AGENT_PREF];
+  writePrefs({ [AGENT_PREF]: agent });
   if (!agent) {
     agentCalls = [];
     agentCallCount = 0;
@@ -872,6 +891,12 @@ $("agent-toggle").addEventListener("click", () => {
   syncAgentTools();
   render(machine.state);
 });
+
+if (NATIVE_WEBMCP) {
+  $("agent-heading").textContent = "Browser agent";
+  $("agent-help").textContent = "This browser offers WebMCP tools to its own agent. That agent can find and call mesh tools as this node, with no relay and no pairing.";
+  console.info("[agentmesh-app] this browser has its own WebMCP: the tools go to its agent, without the local relay or pairing");
+}
 
 $("agent-pair-another").addEventListener("click", () => {
   setPairing(true);
