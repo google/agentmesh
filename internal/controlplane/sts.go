@@ -340,6 +340,9 @@ func (s *Server) oidcIssuerURL(r *http.Request) string {
 		return iss
 	}
 	scheme := "http"
+	if s.tlsReloader != nil {
+		scheme = "https"
+	}
 	if r != nil {
 		if r.TLS != nil {
 			scheme = "https"

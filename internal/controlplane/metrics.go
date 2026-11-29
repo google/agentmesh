@@ -78,6 +78,23 @@ var (
 		},
 	)
 
+	// tlsCertExpiryTimestampSeconds reports the Unix expiration timestamp of
+	// the active server TLS leaf certificate when --tls-cert is configured.
+	tlsCertExpiryTimestampSeconds = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "agentmesh_control_plane_tls_cert_expiry_timestamp_seconds",
+			Help: "Unix timestamp at which the active control-plane server TLS certificate expires",
+		},
+	)
+
+	// tlsCertReloadErrors counts failed hot-reload attempts of --tls-cert / --tls-key.
+	tlsCertReloadErrors = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "agentmesh_control_plane_tls_reload_errors_total",
+			Help: "Times the control-plane TLS certificate/key pair could not be reloaded; the active certificate was kept",
+		},
+	)
+
 	// memberAuthRefusalsTotal counts the member credentials presented on a
 	// mesh endpoint that the control plane did not accept, by reason. A
 	// request with no credential is not counted: on /oauth/token that is
