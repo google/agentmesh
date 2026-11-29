@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -182,5 +183,37 @@ func TestResolveAdminToken(t *testing.T) {
 	t.Setenv("AGENTMESH_ADMIN_TOKEN", "")
 	if _, err := resolveAdminToken("", t.TempDir()); err == nil {
 		t.Error("expected an error when no admin token source exists")
+	}
+}
+
+func TestAdminTokenCreateRoleValidation(t *testing.T) {
+	cmds := newAdminSubcommands()
+	var tokenCmd *cobra.Command
+	for _, cmd := range cmds {
+		if cmd.Use == "token" {
+			tokenCmd = cmd
+			break
+		}
+	}
+	if tokenCmd == nil {
+		t.Fatal("token subcommand not found")
+	}
+
+	tokenCmd.SetArgs([]string{"create", "--role", "caller"})
+	err := tokenCmd.Execute()
+	if err == nil {
+		t.Fatal("expected error for invalid role caller, got nil")
+	}
+	if !strings.Contains(err.Error(), "bootstrap tokens only enroll component types") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+
+	tokenCmd.SetArgs([]string{"create", "--role", "analyst"})
+	err = tokenCmd.Execute()
+	if err == nil {
+		t.Fatal("expected error for invalid role analyst, got nil")
+	}
+	if !strings.Contains(err.Error(), "bootstrap tokens only enroll component types") {
+		t.Fatalf("unexpected error message: %v", err)
 	}
 }
