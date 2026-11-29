@@ -29,6 +29,7 @@ downloaded tunnel connector.
 |---|---|---|
 | `--bind-address` | `0.0.0.0` | Host to bind. |
 | `--port` | `0` | TCP port. `0` picks a free one and prints it in the banner. |
+| `--tls-cert`, `--tls-key` | | PEM certificate (leaf + optional intermediates) and matching private key to serve HTTPS and WSS (`/tls/ws`) natively on the single listener (TLS 1.2+, HTTP/2 enabled). Both flags must be set together and cannot be combined with `--tunnel` or an `http://` `--external-url`. Files are polled every 30s for hot-reload; `agentmesh_one_tls_cert_expiry_timestamp_seconds` and `agentmesh_one_tls_reload_errors_total` report certificate expiry and reload errors. |
 | `--external-url` | | Public URL on which nodes reach this instance, for a reverse proxy or a hosted platform. Can also be set with `AGENTMESH_EXTERNAL_URL`. It is the router address members dial and the OIDC issuer the control plane signs with; neither is inferred from request headers. Behind a proxy (Cloud Run, Fly.io, a forwarded Codespaces port) set it, or use `--tunnel`; without it the instance advertises its own listener, logs a warning on the first proxied request and counts them in `agentmesh_one_proxied_requests_without_external_url_total`. |
 | `--tunnel` | | Publish the port through a tunnel provider and use the resulting URL as the external URL. Providers: `cloudflare` (a free quick tunnel on `*.trycloudflare.com` by default, no account needed) and `codespaces` (the `https` URL GitHub Codespaces assigns to the forwarded port, read from `CODESPACE_NAME` and `GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN`; nothing is started, and the log reports whether the port answers from the internet). |
 | `--tunnel-token-path` | | File containing the tunnel provider authentication token (can also be set with `AGENTMESH_TUNNEL_TOKEN`). Use together with `--tunnel <provider> --external-url https://mesh.example.com` for a permanent custom domain. |
@@ -102,6 +103,7 @@ The subcommands talk to a running instance over its HTTP API. Shared flags:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--server` | `http://127.0.0.1:8080` | Base URL of the instance. |
+| `--ca-cert` | | PEM CA certificate bundle used to verify `--server` over HTTPS (custom-only pool; fails fast if `--server` uses `http://`). |
 | `--admin-token-path` | | File containing the admin token. Can also be set with `AGENTMESH_ADMIN_TOKEN`, or read from `--data-dir`. |
 | `--data-dir` | `.` | Where to find the saved admin token. |
 

@@ -35,6 +35,7 @@ replica count.
 |---|---|---|
 | `--control-plane` | `http://127.0.0.1:8080` | Control plane URL. `https://` is required unless the host is loopback. |
 | `--insecure-control-plane` | `false` | Accept plaintext `http://` to a non-loopback host, such as an in-cluster Service. |
+| `--ca-cert` | | PEM CA certificate bundle used strictly to verify the control plane HTTPS and peer router `/wss` TLS certificates (custom-only pool). Fails fast if `--control-plane` uses `http://`. |
 | `--listen` | `/ip4/0.0.0.0/tcp/5001`, `/ip6/::/tcp/5001` | libp2p listen addresses. Repeatable. Add `/ip4/0.0.0.0/udp/5001/quic-v1` for QUIC, and `/ip4/0.0.0.0/udp/5001/quic-v1/webtransport` for WebTransport on the same port. |
 | `--external-addr` | none | Addresses to announce instead of the detected ones, such as `/dnsaddr/bootstrap.example.com` or `/ip4/<public-ip>/tcp/5001`. Repeatable. If the router also listens on `/webtransport`, it announces a `/webtransport` address for each external QUIC address, given here or found under its peer ID in a `/dnsaddr`. A `/dnsaddr` record that names another `/dnsaddr` is not followed. The external QUIC address must reach the port of the `/webtransport` listener. The router adds the certhash, because it changes and cannot be configured. |
 | `--keys-path` | `router.key` | The router's private key. It fixes the peer ID across restarts and belongs on persistent storage. |
@@ -50,7 +51,7 @@ replica count.
 | `--metrics-addr` | off | Serve `/metrics`, `/healthz`, `/readyz` and `/debug/peer` without authentication on this address. `/readyz` returns `200` once the router is enrolled and the libp2p host is up. Keep this address separate from the libp2p ports and inside the cluster. |
 | `--ingress-addr` | off | Serve external HTTP ingress under `/ingress/` (plus `/ingress/healthz` and `/ingress/.well-known/oauth-protected-resource`) on this address. Non-loopback addresses require TLS (`--ingress-tls-cert-path` / `--ingress-tls-key-path`) or `--allow-insecure-ingress-http` behind a TLS-terminating L7 load balancer. |
 | `--ingress-url` | none | Public base URL advertised in the router's lease and rewritten into A2A `AgentCard` and RFC 9728 metadata (for example `https://hub.example.com/ingress`). |
-| `--ingress-tls-cert-path`, `--ingress-tls-key-path` | none | TLS certificate and private key for `--ingress-addr`. |
+| `--ingress-tls-cert-path`, `--ingress-tls-key-path` | none | TLS certificate and private key for `--ingress-addr` (TLS 1.2+, reloaded every 30s). |
 | `--allow-insecure-ingress-http` | `false` | Permit plaintext HTTP on a non-loopback `--ingress-addr` (behind a TLS-terminating L7 proxy) and `http://` in `--ingress-url`. |
 | `--public-control-plane` | derived | Optional public control-plane URL advertised in RFC 9728 and A2A OAuth metadata when `--control-plane` is an internal address. |
 | `--pprof-addr` | off | Serve Go runtime profiles under `/debug/pprof/` on this address, for attributing memory or goroutines the metrics show as held. Unauthenticated, and a heap profile is a dump of process memory, which holds the router's key: bind it to loopback and reach it with `kubectl port-forward`. |
