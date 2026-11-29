@@ -26,30 +26,21 @@ Agent Mesh enforces a strict two-layer role model:
 
 ### Why bootstrap tokens enroll component identities only
 
-When an operator runs:
+Bootstrap tokens are strictly a mechanism to enroll a component identity (`mesh:role:node` or `mesh:role:router`), not to grant application-level access roles.
+
+Attempting to mint a bootstrap token with an access role like `caller`:
 
 ```bash
-agentmesh-one token create --role caller   # Do not do this for enrollment!
+agentmesh-one token create --role caller
 ```
 
-`agentmesh-one` or `POST /admin/bootstrap-tokens` generates a bootstrap token
-carrying `role: "caller"`. However, when you pass that token to `agentmesh-node`:
-
-```bash
-agentmesh-node join https://mesh.example.com --bootstrap-token-path ./tok
-```
-
-The enrollment fails with an error:
+Fails immediately with an error:
 
 ```text
-enrolled biscuit token lacks required role "mesh:role:node"
+Error: invalid role "caller": bootstrap tokens only enroll component types (mesh:role:node or mesh:role:router); custom access roles must be granted via policy bindings
 ```
 
-This is by design: `agentmesh-node` always requests `mesh:role:node`
-(`RequiredRole: api.RoleNode`), and the control plane requires the requested role
-to match the bootstrap token's role. A bootstrap token is strictly a mechanism to
-enroll a component identity (`mesh:role:node` or `mesh:role:router`), not to grant
-application-level access roles.
+The control plane rejects any role other than `mesh:role:node` or `mesh:role:router` on both `POST /admin/bootstrap-tokens` and `POST /user/bootstrap-tokens`. Furthermore, `agentmesh-node join` always requests `mesh:role:node` (`RequiredRole: api.RoleNode`), requiring the requested role to match the bootstrap token's role.
 
 To give a bootstrap-enrolled node a custom access role, you enroll the node with
 `mesh:role:node`, get its PeerID, and bind the custom role to `node:<peer-id>`
@@ -66,7 +57,9 @@ Mint a bootstrap token with the component role `mesh:role:node`.
 Using `agentmesh-one`:
 
 ```bash
-agentmesh-one token create --role mesh:role:node --description "worker-node-1" > node-token
+agentmesh-one token create --server https://mesh.example.com --data-dir ./one \
+  --role mesh:role:node --description "worker-node-1" \
+  | awk '/^Token:/ {print $2}' > node-token
 ```
 
 Or using the control plane admin API with `$AGENTMESH_ADMIN_TOKEN`:
@@ -79,7 +72,7 @@ curl -fsS -X POST https://mesh.example.com/admin/bootstrap-tokens \
   | jq -r .token > node-token
 ```
 
-(The same action is available in the web console under **Bootstrap Tokens** $\rightarrow$
+(The same action is available in the web console under **Bootstrap Tokens** ->
 **+ New Token** by selecting the **Node** role.)
 
 Save the token to a file on the target machine (here `./node-token`). Reading
@@ -118,9 +111,10 @@ agentmesh-node run \
 ```
 
 The node stores its cryptographic key and enrolled credential in
-`<data-dir>/agent.db`. The bootstrap token file is no longer needed after
-enrollment (though keeping `--bootstrap-token-path` configured allows autonomous
-re-enrollment if the control plane database is ever recreated).
+`<data-dir>/agent.db`. For standard single-use bootstrap tokens, the token file
+is consumed upon enrollment and is no longer needed after `agentmesh-node join`
+completes. (Autonomous re-enrollment across control plane restarts requires a
+token specifically created with `--autonomous-recovery` and kept at `--bootstrap-token-path`).
 
 ### 3. Obtain the node's PeerID
 
@@ -198,7 +192,7 @@ role and binding:
   "roles": [
     {
       "name": "mesh:role:router",
-      "allowed_publish": ["*"],
+      "allowed_services": ["*"],
       "allowed_targets": ["*"]
     },
     {
@@ -288,6 +282,7 @@ Using the node's MCP client interface to call `call_remote_tool`:
 curl -s --unix-socket ./n1/agentmesh.sock \
   -X POST http://localhost/mcp \
   -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
   -d '{
     "jsonrpc": "2.0",
     "id": 1,
@@ -327,6 +322,7 @@ Attempt to invoke a service not permitted by the `caller` role (such as
 curl -s --unix-socket ./n1/agentmesh.sock \
   -X POST http://localhost/mcp \
   -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
   -d '{
     "jsonrpc": "2.0",
     "id": 2,

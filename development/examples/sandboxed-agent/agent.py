@@ -5,6 +5,7 @@ the mesh and reaches, by name, what the mesh policy grants that identity: a
 model, an MCP server and an external API whose credential it never holds.
 
     python agent.py               every step below, in order
+    python agent.py id            enroll and print the node's peer ID
     python agent.py models        list the office model
     python agent.py ask "..."     one chat completion
     python agent.py tool          call an MCP tool
@@ -36,8 +37,8 @@ if not os.environ.get("AGENTMESH_DEBUG"):
 mesh = AgentMesh.enroll(
     os.environ.get("AGENTMESH_CONTROL_PLANE_URL", "https://mesh.example.com"),
     bootstrap_token_path=os.environ.get("AGENTMESH_BOOTSTRAP_TOKEN_PATH"),
-    # The role the token was minted for; the policy's grants hang off it.
-    role=os.environ.get("AGENTMESH_ROLE", "agent"),
+    # Enrolls as a node; custom access roles (e.g. "agent") are granted via policy bindings.
+    role=os.environ.get("AGENTMESH_ROLE", "mesh:role:node"),
     state_dir=os.environ.get("AGENTMESH_STATE_DIR", "~/.config/agentmesh/sandboxed-agent"),
     allow_insecure=os.environ.get("AGENTMESH_INSECURE_CONTROL_PLANE") == "true",
 )
@@ -128,7 +129,9 @@ async def github(session, method, path):
 async def run(session, argv):
     say(f"on the mesh as {session.peer_id}")
     step = argv[0] if argv else "all"
-    if step == "models":
+    if step == "id":
+        return
+    elif step == "models":
         await models(session)
     elif step == "ask":
         await ask(session, " ".join(argv[1:]) or "In one sentence, in English: why should an agent never hold API credentials?")

@@ -129,6 +129,24 @@ const (
 	// RoleControlPlane is the role the control plane's own peer presents to
 	// routers when it connects to publish events.
 	RoleControlPlane = "mesh:role:control-plane"
+)
+
+// ValidateBootstrapTokenRole validates that a bootstrap token requests a valid
+// component enrollment role (RoleNode or RoleRouter).
+//
+// RoleControlPlane is intentionally excluded: the control plane never enrolls
+// via a bootstrap token (it is the authority that validates them), and its role
+// is presented only by its own internal peer to routers to publish mesh events.
+// Any other name defines a custom access role which must be granted through
+// policy bindings (e.g. node:<peer-id>) rather than token enrollment.
+func ValidateBootstrapTokenRole(role string) error {
+	if role != RoleNode && role != RoleRouter {
+		return fmt.Errorf("invalid role %q: bootstrap tokens only enroll component types (%s or %s); custom access roles must be granted via policy bindings", role, RoleNode, RoleRouter)
+	}
+	return nil
+}
+
+const (
 
 	// FactUser defines the subject (username/userID) claim extracted from the OIDC token.
 	// Contains: biscuit.String(username)

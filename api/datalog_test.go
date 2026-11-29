@@ -703,3 +703,26 @@ func TestLabelsContradictTreatsSilenceAsUnknown(t *testing.T) {
 		t.Error("a fully satisfying claim must not read as a contradiction")
 	}
 }
+
+func TestValidateBootstrapTokenRole(t *testing.T) {
+	tests := []struct {
+		role    string
+		wantErr bool
+	}{
+		{role: RoleNode, wantErr: false},
+		{role: RoleRouter, wantErr: false},
+		// RoleControlPlane is intentionally excluded: control planes do not enroll via tokens.
+		{role: RoleControlPlane, wantErr: true},
+		{role: "agent", wantErr: true},
+		{role: "caller", wantErr: true},
+		{role: "developer", wantErr: true},
+		{role: "", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		err := ValidateBootstrapTokenRole(tt.role)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("ValidateBootstrapTokenRole(%q) error = %v, wantErr %v", tt.role, err, tt.wantErr)
+		}
+	}
+}
