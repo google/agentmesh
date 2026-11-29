@@ -212,8 +212,8 @@ func (o *Options) Validate() error {
 			return fmt.Errorf("external address %q: %w", s, err)
 		}
 	}
-	if (o.IngressTLSCertPath == "") != (o.IngressTLSKeyPath == "") {
-		return fmt.Errorf("both IngressTLSCertPath and IngressTLSKeyPath must be specified together")
+	if err := tlsconfig.ValidatePair(o.IngressTLSCertPath, o.IngressTLSKeyPath); err != nil {
+		return fmt.Errorf("both IngressTLSCertPath and IngressTLSKeyPath must be specified together: %w", err)
 	}
 	if o.IngressAddr != "" {
 		host, _, err := net.SplitHostPort(o.IngressAddr)

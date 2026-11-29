@@ -17,6 +17,7 @@ package router
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -35,6 +36,7 @@ import (
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	gostream "github.com/libp2p/go-libp2p-gostream"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -99,6 +101,32 @@ func (r *Router) IngressAddr() net.Addr {
 }
 
 func (r *Router) serveIngress(addr string) error {
+	var reloader *tlsconfig.CertReloader
+	if r.config.IngressTLSCertPath != "" {
+		var err error
+		reloader, err = tlsconfig.NewCertReloader(r.config.IngressTLSCertPath, r.config.IngressTLSKeyPath, tlsconfig.ReloaderOptions{
+			OnReload: func(leaf *x509.Certificate) {
+				logger.Infow("[Ingress] TLS certificate reloaded",
+					"cert_path", r.config.IngressTLSCertPath,
+					"subject", leaf.Subject.String(),
+					"serial", leaf.SerialNumber.String(),
+					"not_after", leaf.NotAfter.UTC().Format(time.RFC3339))
+			},
+			OnError: func(err error) {
+				logger.Warnw("[Ingress] TLS certificate not reloaded; keeping the certificate in use",
+					"cert_path", r.config.IngressTLSCertPath,
+					"key_path", r.config.IngressTLSKeyPath,
+					"error", err)
+			},
+			OnWarn: func(msg string) {
+				logger.Warnf("[Ingress] %s", msg)
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("ingress TLS: %w", err)
+		}
+	}
+
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
@@ -109,9 +137,15 @@ func (r *Router) serveIngress(addr string) error {
 		IdleTimeout:       120 * time.Second,
 	}
 	r.ingressAddr = listener.Addr()
-	if r.config.IngressTLSCertPath != "" {
+	if reloader != nil {
+		r.ingressServer.TLSConfig = reloader.ServerTLSConfig()
+		r.wg.Add(1)
 		go func() {
-			if err := r.ingressServer.ServeTLS(listener, r.config.IngressTLSCertPath, r.config.IngressTLSKeyPath); err != nil && err != http.ErrServerClosed {
+			defer r.wg.Done()
+			reloader.Start(r.ctx)
+		}()
+		go func() {
+			if err := r.ingressServer.ServeTLS(listener, "", ""); err != nil && err != http.ErrServerClosed {
 				logger.Errorf("[Ingress] HTTPS server error: %v", err)
 			}
 		}()
