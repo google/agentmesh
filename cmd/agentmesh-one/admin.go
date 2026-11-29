@@ -201,8 +201,8 @@ func newAdminSubcommands() []*cobra.Command {
 		Use:   "create",
 		Short: "Generate a new scoped bootstrap token",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if role != api.RoleNode && role != api.RoleRouter {
-				return fmt.Errorf("invalid role %q: bootstrap tokens only enroll component types (%s or %s); custom access roles must be granted via policy bindings", role, api.RoleNode, api.RoleRouter)
+			if err := api.ValidateBootstrapTokenRole(role); err != nil {
+				return err
 			}
 			c, err := clientFactory()
 			if err != nil {

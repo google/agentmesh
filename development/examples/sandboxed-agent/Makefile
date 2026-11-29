@@ -7,6 +7,7 @@
 #   make mcp                        the MCP reference server on :3001
 #   make mesh                       agentmesh-one on a public https URL (banner prints it)
 #   make tokens URL=https://...     one token for the node, one for the agent
+#   make bind URL=... PEER=12D3...  bind the agent's PeerID to the agent role
 #   make pep URL=https://...        the node, with the GitHub credential on its host
 #   make revoke URL=https://...     take api.github.com off the mesh
 #   make ban URL=... PEER=12D3...   cut one member off
@@ -21,7 +22,7 @@ GITHUB_TOKEN_FILE ?= $(HOME)/.config/agentmesh-demo/github-ro
 MODEL ?= gemma3:1b
 PORT ?= 8090
 
-.PHONY: ollama mcp mesh tokens secrets pep policy revoke ban clean
+.PHONY: ollama mcp mesh tokens bind secrets pep policy revoke ban clean
 
 ollama:
 	docker start agentmesh-demo-ollama 2>/dev/null || \
@@ -45,10 +46,19 @@ tokens:
 	  --max-usages 1 --description "office node" 2>/dev/null \
 	  | awk '/^Token:/ {print $$2}' > "$(DEMO_DIR)/pep-token"
 	@$(AGENTMESH_ONE) token create --server "$(URL)" --data-dir "$(DEMO_DIR)/one" \
-	  --role agent --max-usages 1 --description "agent in the dev sandbox" 2>/dev/null \
+	  --max-usages 1 --description "agent in the dev sandbox" 2>/dev/null \
 	  | awk '/^Token:/ {print $$2}' > "$(DEMO_DIR)/agent-token"
 	@test -s "$(DEMO_DIR)/pep-token" -a -s "$(DEMO_DIR)/agent-token" || { echo "token create failed"; exit 1; }
-	@echo "tokens in $(DEMO_DIR)/pep-token (role mesh:role:node) and $(DEMO_DIR)/agent-token (role agent)"
+	@echo "tokens in $(DEMO_DIR)/pep-token (role mesh:role:node) and $(DEMO_DIR)/agent-token (role mesh:role:node)"
+
+bind:
+	@test -n "$(URL)" -a -n "$(PEER)" || { echo "make bind URL=https://... PEER=12D3KooW..."; exit 1; }
+	@echo "Binding node:$(PEER) to role agent in $(URL)/policies"
+	@curl -sS -H "Authorization: Bearer $(ADMIN_TOKEN)" "$(URL)/admin/policy" \
+	  | jq '.bindings = ((.bindings // []) + [{"role": "agent", "members": ["node:$(PEER)"]}])' \
+	  | curl -sS -X POST "$(URL)/policies" \
+	    -H "Authorization: Bearer $(ADMIN_TOKEN)" \
+	    -H 'Content-Type: application/json' --data @-; echo
 
 secrets:
 	@test -s "$(GITHUB_TOKEN_FILE)" || { echo "GITHUB_TOKEN_FILE=$(GITHUB_TOKEN_FILE) is missing: a read-only fine-grained token for google/agentmesh"; exit 1; }

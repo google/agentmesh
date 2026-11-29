@@ -340,8 +340,8 @@ None of the fields in `broker` is a secret value:
   plane and calls AWS STS `AssumeRoleWithWebIdentity`:
   - `role_arn`: required. IAM role ARN to assume.
   - `session_policy`: optional IAM session policy JSON template intersected with
-    the caller's `TaskAuthorizationRule` (`allowed_permissions` $\rightarrow$
-    `Action`, `allowed_resources` $\rightarrow$ `Resource`).
+    the caller's `TaskAuthorizationRule` (`allowed_permissions` ->
+    `Action`, `allowed_resources` -> `Resource`).
 - **`platform_identity`** (`PlatformIdentity`): uses the egress node's own
   ambient cloud identity (such as the GCE/GKE metadata server) narrowed by
   `scopes`.
