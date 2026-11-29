@@ -44,6 +44,7 @@ Accepted by every subcommand.
 |---|---|---|
 | `--control-plane` | stored value | Control plane URL. `join` enrolls with the URL given as its argument, not with this flag. `https://` is required unless the host is loopback. |
 | `--insecure-control-plane` | `false` | Accept a plaintext `http://` URL to a non-loopback host. Whoever answers that URL becomes the node's trust root. Intended for networks that are already trusted, such as a cluster. |
+| `--ca-cert` | | PEM CA certificate bundle used strictly to verify the mesh control plane HTTPS and router `/tls/ws` (or `/wss`) TLS certificates (custom-only pool; does not affect OIDC issuers or outbound egress). Fails fast if paired with a plaintext `http://` control plane URL (flag or stored). |
 | `--config` | `agentmesh-node.yaml` | Node configuration file. |
 | `--data-dir` | see above | Data directory. |
 | `--audience` | `agentmesh-audience` | Audience of the identity token that `run --cloud-provider` fetches from the metadata server. The interactive login uses the audience that `/info` advertises. |
@@ -100,8 +101,8 @@ explains how to enroll.
 | `--bind-addr` | `127.0.0.1:8080` | TCP address for the local API. An empty value disables TCP. |
 | `--socket-path` | `<data-dir>/agentmesh.sock` | Unix socket for the same API. An empty value disables it. At least one listener is required. |
 | `--api-token-path` | | File containing the bearer token for the TCP listener, or `AGENTMESH_API_TOKEN`. Required when TCP is enabled, unless mTLS is enabled. |
-| `--tls-cert`, `--tls-key` | | Serve the TCP listener over TLS. |
-| `--tls-ca` | | Require client certificates signed by this CA (mTLS). Callers with a verified certificate need no token. |
+| `--tls-cert`, `--tls-key` | | Serve the TCP listener over TLS (TLS 1.2+, reloaded every 30s). |
+| `--tls-ca` | | Require client certificates signed by this CA (mTLS). Callers with a verified certificate need no token. Requires `--tls-cert` and `--tls-key`. |
 | `--metrics-addr` | off | Serve `/metrics`, `/healthz` and `/readyz` without authentication on this address, for scrapers. Do not expose it on shared networks. |
 | `--pprof-addr` | off | Serve Go runtime profiles under `/debug/pprof/` on this address. Unauthenticated, and a heap profile is a dump of process memory, which holds the node's key and the credentials it has seen: bind it to loopback. |
 | `--daemonize` | `false` | Start detached, wait for the API to answer, print the endpoint, token file and log path, and exit. Safe to run repeatedly. Generates `api-token` if no token is configured. Refuses to run on a node that has never enrolled, unless the command also passes `--bootstrap-token-path`, `--bootstrap-token`, `--jwt-path` or `--jwt`. |

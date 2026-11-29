@@ -24,7 +24,8 @@ agentmesh-control-plane admin unban --peer <id>     lift a ban
 | `--allowed-audiences` | `agentmesh-audience` | Audiences accepted in OIDC tokens, comma-separated. |
 | `--oidc-client-id` | first audience | OAuth client ID advertised on `/info`, for providers where it differs from the audience. |
 | `--insecure-skip-tls-verify` | `false` | Skip TLS verification when fetching issuer metadata and keys. For a cluster issuer served with the cluster CA, or a local development issuer. |
-| `--bind-address` | `0.0.0.0:8080` | HTTP listen address. |
+| `--bind-address` | `0.0.0.0:8080` | HTTP/HTTPS listen address. |
+| `--tls-cert`, `--tls-key` | | PEM certificate (leaf + optional intermediates) and matching private key to serve HTTPS on `--bind-address` (TLS 1.2+, HTTP/2 enabled). Both flags must be set together. Files are polled every 30s for hot-reload, keeping the last valid certificate on error; `agentmesh_control_plane_tls_cert_expiry_timestamp_seconds` and `agentmesh_control_plane_tls_reload_errors_total` report certificate expiry and reload errors. When set, `/healthz`, `/readyz` and `/metrics` on `--bind-address` are also served over HTTPS. |
 | `--sts-issuer-url` | from the request | Public URL of this control plane. It is the `issuer` of `/.well-known/openid-configuration` and the `iss` claim of the JWTs that `POST /sts/token` mints. Can also be set with `AGENTMESH_STS_ISSUER_URL`. Without it, the control plane takes the scheme and host of each request and never reads `X-Forwarded-*` headers, so set it behind a TLS-terminating proxy. |
 | `--pprof-addr` | off | Serve Go runtime profiles under `/debug/pprof/` on this address. Unauthenticated, and a heap profile is a dump of process memory, which holds the signing keys and the admin token: bind it to loopback, never to the API address. |
 | `--db-driver` | `sqlite` | `sqlite` or `postgres`. |
