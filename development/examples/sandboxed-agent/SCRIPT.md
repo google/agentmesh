@@ -63,7 +63,7 @@ make mesh
 
 > One command: a control plane, a router and a console, on a public https
 > URL, with the policy in `policy.json`. No standing join token: every
-> member gets a token minted for its role.
+> member gets a token minted for its component role.
 
 ```bash
 # office
@@ -86,11 +86,16 @@ make pep URL=$URL 2>&1 | python3 audit.py
 ```bash
 # sandbox
 export AGENTMESH_CONTROL_PLANE_URL=$URL AGENTMESH_BOOTSTRAP_TOKEN_PATH=~/sandbox/agent-token
+python agent.py id
+# office
+make bind URL=$URL PEER=<the agent's peer ID>
+# sandbox
 python agent.py models
 ```
 
 > The agent is an ordinary Python program with the SDK. It enrolls once,
-> with a single-use token for the role `agent`, and gets an identity.
+> with a single-use token for `mesh:role:node`, and gets an identity.
+> The admin binds its PeerID to the `agent` role in policy.
 > Nothing else runs in the sandbox: no sidecar, no proxy variables, no VPN.
 > The model in the office answers by name.
 

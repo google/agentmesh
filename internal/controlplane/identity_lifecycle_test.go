@@ -436,6 +436,51 @@ func TestUserBootstrapTokenCeilings(t *testing.T) {
 	}
 }
 
+// POST /user/bootstrap-tokens validates component roles before role authorization,
+// returning 400 Bad Request for custom access roles regardless of whether the
+// caller is admin or standard user.
+func TestUserBootstrapTokenRoleValidation(t *testing.T) {
+	h := newLifecycleHarness(t)
+
+	// Non-admin sending a custom access role gets 400 Bad Request (validated before role authorization).
+	status, body := h.do(http.MethodPost, "/user/bootstrap-tokens", h.mintToken(map[string]interface{}{"sub": "user1"}),
+		[]byte(`{"role":"caller"}`), "application/json")
+	if status != http.StatusBadRequest {
+		t.Errorf("non-admin with custom role: got %d (%s), want 400", status, body)
+	}
+	if !strings.Contains(string(body), "bootstrap tokens only enroll component types") {
+		t.Errorf("non-admin custom role error body = %q, want mention of component types", string(body))
+	}
+
+	// Non-admin requesting router role is rejected as 403 Forbidden (valid component role, but admin-only).
+	status, body = h.do(http.MethodPost, "/user/bootstrap-tokens", h.mintToken(map[string]interface{}{"sub": "user1"}),
+		[]byte(`{"role":"mesh:role:router"}`), "application/json")
+	if status != http.StatusForbidden {
+		t.Errorf("non-admin with router role: got %d (%s), want 403", status, body)
+	}
+
+	// Admin sending custom access role gets 400 Bad Request.
+	status, body = h.do(http.MethodPost, "/user/bootstrap-tokens", "super-secret-admin-token",
+		[]byte(`{"role":"caller"}`), "application/json")
+	if status != http.StatusBadRequest {
+		t.Errorf("admin with custom role: got %d (%s), want 400", status, body)
+	}
+
+	// Admin sending router role succeeds with 201 Created.
+	status, body = h.do(http.MethodPost, "/user/bootstrap-tokens", "super-secret-admin-token",
+		[]byte(`{"role":"mesh:role:router"}`), "application/json")
+	if status != http.StatusCreated {
+		t.Errorf("admin with router role: got %d (%s), want 201", status, body)
+	}
+
+	// Standard user sending node role succeeds with 201 Created.
+	status, body = h.do(http.MethodPost, "/user/bootstrap-tokens", h.mintToken(map[string]interface{}{"sub": "user1"}),
+		[]byte(`{"role":"mesh:role:node"}`), "application/json")
+	if status != http.StatusCreated {
+		t.Errorf("non-admin with node role: got %d (%s), want 201", status, body)
+	}
+}
+
 // L11: /user/status must not hand out live biscuits or key material, and
 // mesh-wide state (policy, routers) is admin-only.
 func TestUserStatusTrimsCredentialsAndMeshState(t *testing.T) {
