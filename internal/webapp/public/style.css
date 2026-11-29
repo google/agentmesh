@@ -183,8 +183,9 @@ section:not([hidden]) { animation: rise 0.28s cubic-bezier(0.2, 0.8, 0.2, 1); }
 }
 .field input::placeholder { color: var(--text-3); }
 .field input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); }
-.field input:disabled { background: var(--surface-2); color: var(--text-2); border-color: var(--hairline); }
+.field input:disabled, .field input:read-only { background: var(--surface-2); color: var(--text-2); border-color: var(--hairline); }
 .field-error { font-size: 13px; color: var(--danger); margin: 8px 2px 0; }
+.field-note { font-size: 13px; color: var(--text-3); margin: 8px 2px 0; }
 
 /* Status hero */
 .hero { text-align: center; padding: 30px 20px 20px; }
@@ -272,9 +273,10 @@ section:not([hidden]) { animation: rise 0.28s cubic-bezier(0.2, 0.8, 0.2, 1); }
 .welcome-intro p { margin: 10px auto 0; max-width: 34ch; color: var(--text-2); }
 .welcome-card form { display: grid; gap: 14px; }
 .welcome-card .sign-in .or { margin: 14px 0; font-size: 13px; color: var(--text-3); text-align: center; }
-.welcome-card .field-error { margin-top: -6px; }
+.welcome-card .field-error, .welcome-card .field-note { margin-top: -6px; }
 .welcome-card form .hint { margin-top: -6px; text-align: left; }
 #cancel-enroll { width: 100%; margin-top: 6px; }
+#welcome-reset, #rejoin-unenroll { margin-top: 14px; }
 .hint { margin-top: 16px; font-size: 13px; color: var(--text-3); text-align: center; }
 
 /* Boot and blocked */

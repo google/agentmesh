@@ -187,6 +187,8 @@ test('a local agent pairs with the node through the relay, and only its signed c
     expect(prompt).toContain(install);
 
     await expect.poll(tools, { timeout: 20_000, message: 'the relay lists the page tools' }).toEqual(expect.arrayContaining(['pair_agent', 'get_mesh_info']));
+    const annotations = Object.fromEntries((await relay.client.listTools()).tools.map((tool) => [tool.name, tool.annotations]));
+    expect(annotations.find_remote_tools.readOnlyHint).toBe(true);
     expect((await callRaw('get_mesh_info', {})).content[0].text).toContain('not paired yet');
     expect((await callRaw('pair_agent', { token: '0'.repeat(32) })).content[0].text).toContain('token is wrong, expired or already used');
     expect((await callRaw('pair_agent', { token })).content[0].text).toContain('Paired with the Agent Mesh page as "Claude Code"');
@@ -253,6 +255,56 @@ test('a local agent pairs with the node through the relay, and only its signed c
     for (const stop of stops.reverse()) {
       await stop();
     }
+  }
+});
+
+test('a browser with its own WebMCP calls the tools without a relay or pairing', async ({ browser }) => {
+  const why = stack.missing({ app: true });
+  test.skip(why !== '', why);
+  const samOne = await stack.startSamOne();
+  const context = await browser.newContext();
+  try {
+    // A native document.modelContext, as Codex's browser has, that records the tools the page registers.
+    await context.addInitScript(() => {
+      const tools = new Map();
+      window.__nativeTools = tools;
+      Object.defineProperty(Document.prototype, 'modelContext', { configurable: true, get: () => ({
+        registerTool(tool, { signal }) {
+          tools.set(tool.name, tool);
+          signal.addEventListener('abort', () => tools.delete(tool.name), { once: true });
+        },
+      }) });
+      // What a relay-era Connect a local agent and one pairing left behind.
+      if (localStorage.getItem('agentmesh-app.prefs') === null) {
+        localStorage.setItem('agentmesh-app.prefs', JSON.stringify({ agent: true }));
+        localStorage.setItem('agentmesh-app.agents', JSON.stringify([{ key_id: 'k1', name: 'Claude Code', key: 'AAAA', paired_time: '2026-11-23T00:00:00Z' }]));
+      }
+    });
+    const page = await context.newPage();
+    await watchCSP(page);
+    await page.goto(linkTo(samOne));
+    await joinFromDialog(page, samOne.joinToken);
+    await page.getByRole('button', { name: 'Config' }).click();
+    await expect(page.locator('#agent-heading')).toHaveText('Browser agent');
+    const names = () => page.evaluate(() => [...window.__nativeTools.keys()].sort());
+    expect(await names(), 'the yes given to paired agents offers nothing to the browser agent').toEqual([]);
+    await page.getByRole('button', { name: "Offer tools to this browser's agent" }).click();
+    await expect(page.locator('#agent-status')).toHaveText("Waiting for a call from this browser's agent.");
+    await expect(page.locator('#agent-setup')).toBeHidden();
+    await expect(page.locator('#agent-paired'), 'relay-paired agents do not connect here').toBeHidden();
+
+    await expect.poll(names, { message: 'the page registers the mesh tools, and no pair tool' }).toEqual(['call_remote_tool', 'describe_remote_tool', 'discover_remote_services', 'find_remote_tools', 'get_mesh_info']);
+    expect(await page.evaluate(() => document.querySelector('script[src*="webmcp-relay"]'))).toBeNull();
+    const result = await page.evaluate(() => window.__nativeTools.get('get_mesh_info').execute({}));
+    expect(result.isError, result.content[0].text).toBeFalsy();
+    expect(JSON.parse(result.content[0].text).peer_id).toBe(await nodeId(page));
+    await expect(page.locator('#agent-status')).toContainText('Browser agent: last call get_mesh_info at');
+
+    await page.getByRole('button', { name: "Stop offering tools to this browser's agent" }).click();
+    await expect.poll(names, { message: 'stopping withdraws the tools' }).toEqual([]);
+  } finally {
+    await context.close();
+    await samOne.stop();
   }
 });
 
@@ -457,6 +509,9 @@ test('Sign in shows only when the provider answers the page with its own issuer,
     await page.unroute(`${samOne.localUrl}/register`);
     await expect(page.locator('#welcome-reset')).toBeVisible({ timeout: 5_000 });
     await expect(page.locator('#server-input')).not.toBeEditable();
+    await expect(page.locator('#server-locked'), 'the locked address says how to unlock it').toBeVisible();
+    await expect(page.locator('#server-input')).toHaveAttribute('aria-describedby', 'server-locked');
+    await expect(page.locator('#server-locked')).toHaveText('This device belongs to this mesh. Reset device identity to join another mesh.');
     await page.locator('#join-dialog').getByRole('button', { name: 'Join' }).click();
     await expect(page.locator('#status-text')).toHaveText(`Enrollment failed: This device belongs to the mesh at ${new URL(samOne.localUrl).host}. Reset device identity to join another mesh.`, { timeout: 10_000 });
     await pasteCode(page, 'mesh://enroll?server=https%3A%2F%2Fother.example.com&token=mesh_dev_x');
@@ -556,6 +611,7 @@ test('a banned browser keeps a way to reset its identity, whatever it tries firs
     await page.reload();
     await expect(page.locator('#welcome-title')).toHaveText('Rejoin the mesh', { timeout: 30_000 });
     await expect(page.locator('#rejoin-unenroll')).toBeVisible();
+    await expect(page.locator('#server-locked'), 'the rejoin view names its own way out').toBeHidden();
     // The token the page asks for cannot help a banned key, and the reset stays in reach.
     await pasteCode(page, samOne.joinToken);
     await page.locator('#join-dialog').getByRole('button', { name: 'Join' }).click();
@@ -567,6 +623,8 @@ test('a banned browser keeps a way to reset its identity, whatever it tries firs
     await page.locator('#welcome-reset').click();
     await expect(page.locator('#status')).toContainText('Device identity reset.');
     await expect(page.locator('#welcome-reset')).toBeHidden();
+    await expect(page.locator('#server-locked')).toBeHidden();
+    await expect(page.locator('#server-input')).toBeEditable();
     await pasteCode(page, samOne.joinToken);
     await joinFromDialog(page, samOne.joinToken);
     expect(await nodeId(page)).not.toBe(peer);
