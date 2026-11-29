@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -137,8 +138,11 @@ func StartSidecarServer(node *AgentMeshNode, addr, socketPath, token, certFile, 
 	if addr == "" && socketPath == "" {
 		return nil, fmt.Errorf("no local API listener configured: set --bind-addr, --socket-path, or both")
 	}
-	if (certFile != "") != (keyFile != "") {
+	if err := tlsconfig.ValidatePair(certFile, keyFile); err != nil {
 		return nil, fmt.Errorf("both --tls-cert and --tls-key must be provided to enable TLS")
+	}
+	if caFile != "" && certFile == "" {
+		return nil, fmt.Errorf("--tls-ca requires --tls-cert and --tls-key")
 	}
 
 	var socketListener net.Listener
@@ -199,39 +203,43 @@ func serveSocket(server *http.Server, listener net.Listener, socketPath string) 
 // is reachable by any local process and therefore always demands a token or
 // mutual TLS.
 func serveTCP(server *http.Server, node *AgentMeshNode, addr, token, certFile, keyFile, caFile string) error {
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		return fmt.Errorf("failed to listen on %s: %w", addr, err)
-	}
-
-	actualAddr := listener.Addr().String()
-	node.BoundHTTPAddr = actualAddr
-
 	if certFile != "" && keyFile != "" {
-		tlsConfig := &tls.Config{}
+		reloader, err := newSidecarCertReloader(certFile, keyFile)
+		if err != nil {
+			return fmt.Errorf("sidecar TLS: %w", err)
+		}
+		tlsConfig := reloader.ServerTLSConfig()
 		isMTLS := false
 		if caFile != "" {
-			caCert, err := os.ReadFile(caFile)
+			caCertPool, err := tlsconfig.LoadCACertPool(caFile)
 			if err != nil {
-				_ = listener.Close()
-				return fmt.Errorf("failed to read CA cert: %w", err)
+				return fmt.Errorf("failed to load CA cert: %w", err)
 			}
-			caCertPool := x509.NewCertPool()
-			caCertPool.AppendCertsFromPEM(caCert)
 			tlsConfig.ClientCAs = caCertPool
 			tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
 			isMTLS = true
 		}
 
 		if !isMTLS && token == "" {
-			_ = listener.Close()
 			return fmt.Errorf("token is mandatory when not using mTLS")
 		}
 
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("failed to listen on %s: %w", addr, err)
+		}
+		actualAddr := listener.Addr().String()
+		node.BoundHTTPAddr = actualAddr
+
 		server.TLSConfig = tlsConfig
+		reloaderCtx, cancelReloader := context.WithCancel(context.Background())
+		server.RegisterOnShutdown(cancelReloader)
+		go reloader.Start(reloaderCtx)
+
 		logger.Infof("Starting MCP server on TCP address %s (with TLS Sidecar)", actualAddr)
 		go func() {
-			if err := server.ServeTLS(listener, certFile, keyFile); err != nil && err != http.ErrServerClosed {
+			defer cancelReloader()
+			if err := server.ServeTLS(listener, "", ""); err != nil && err != http.ErrServerClosed {
 				logger.Errorf("Sidecar API server error: %v", err)
 			}
 		}()
@@ -239,9 +247,15 @@ func serveTCP(server *http.Server, node *AgentMeshNode, addr, token, certFile, k
 	}
 
 	if token == "" {
-		_ = listener.Close()
 		return fmt.Errorf("token is mandatory when not using mTLS")
 	}
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("failed to listen on %s: %w", addr, err)
+	}
+	actualAddr := listener.Addr().String()
+	node.BoundHTTPAddr = actualAddr
+
 	logger.Infof("Starting MCP server on TCP address %s", actualAddr)
 	go func() {
 		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
@@ -249,6 +263,27 @@ func serveTCP(server *http.Server, node *AgentMeshNode, addr, token, certFile, k
 		}
 	}()
 	return nil
+}
+
+func newSidecarCertReloader(certFile, keyFile string) (*tlsconfig.CertReloader, error) {
+	return tlsconfig.NewCertReloader(certFile, keyFile, tlsconfig.ReloaderOptions{
+		OnReload: func(leaf *x509.Certificate) {
+			logger.Infow("Sidecar TLS certificate reloaded",
+				"cert_path", certFile,
+				"subject", leaf.Subject.String(),
+				"serial", leaf.SerialNumber.String(),
+				"not_after", leaf.NotAfter.UTC().Format(time.RFC3339))
+		},
+		OnError: func(err error) {
+			logger.Warnw("Sidecar TLS certificate not reloaded; keeping the certificate in use",
+				"cert_path", certFile,
+				"key_path", keyFile,
+				"error", err)
+		},
+		OnWarn: func(msg string) {
+			logger.Warnf("Sidecar %s", msg)
+		},
+	})
 }
 
 // listenLocalSocket binds the local API to a Unix socket whose permissions are
@@ -336,8 +371,17 @@ func StartUnauthSidecarServer(controlPlaneURL, addr, socketPath, certFile, keyFi
 	if addr == "" && socketPath == "" {
 		return nil, fmt.Errorf("no local API listener configured: set --bind-addr, --socket-path, or both")
 	}
-	if (certFile != "") != (keyFile != "") {
+	if err := tlsconfig.ValidatePair(certFile, keyFile); err != nil {
 		return nil, fmt.Errorf("both --tls-cert and --tls-key must be provided to enable TLS")
+	}
+
+	var reloader *tlsconfig.CertReloader
+	if addr != "" && certFile != "" && keyFile != "" {
+		var err error
+		reloader, err = newSidecarCertReloader(certFile, keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("sidecar TLS: %w", err)
+		}
 	}
 
 	var socketListener net.Listener
@@ -359,10 +403,16 @@ func StartUnauthSidecarServer(controlPlaneURL, addr, socketPath, certFile, keyFi
 		}
 
 		actualAddr := listener.Addr().String()
-		if certFile != "" && keyFile != "" {
+		if reloader != nil {
+			server.TLSConfig = reloader.ServerTLSConfig()
+			reloaderCtx, cancelReloader := context.WithCancel(context.Background())
+			server.RegisterOnShutdown(cancelReloader)
+			go reloader.Start(reloaderCtx)
+
 			logger.Infof("Starting Unauthenticated MCP server on TCP address %s (with TLS Sidecar)", actualAddr)
 			go func() {
-				if err := server.ServeTLS(listener, certFile, keyFile); err != nil && err != http.ErrServerClosed {
+				defer cancelReloader()
+				if err := server.ServeTLS(listener, "", ""); err != nil && err != http.ErrServerClosed {
 					logger.Errorf("Unauth Sidecar API server error: %v", err)
 				}
 			}()
