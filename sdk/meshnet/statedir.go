@@ -29,6 +29,7 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/node"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
@@ -200,6 +201,7 @@ func (s *Server) newAgentMeshNode(store *node.Store, privKey crypto.PrivKey) (*n
 		BootstrapTokenPath:        strings.TrimSpace(s.BootstrapTokenPath),
 		TokenSource:               s.tokenSource(),
 		AllowInsecureControlPlane: s.AllowInsecure,
+		CACertPath:                strings.TrimSpace(s.CACertPath),
 		DisableFatalExit:          true,
 		OnStreamRefused:           s.onStreamRefused,
 		BiscuitTimeout:            s.biscuitTimeout,
@@ -378,6 +380,9 @@ func (s *Server) ensureCredential(ctx context.Context) (retErr error) {
 		return errors.New("meshnet: ControlPlaneURL is required when no saved credential exists")
 	}
 
+	if err := tlsconfig.ValidateCACertURL(strings.TrimSpace(s.CACertPath), s.cpURL); err != nil {
+		return err
+	}
 	if err := api.ValidateControlPlaneTransport(s.cpURL, s.AllowInsecure); err != nil {
 		return err
 	}

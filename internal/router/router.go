@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -41,6 +42,7 @@ import (
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/p2plimits"
 	"github.com/google/agentmesh/internal/ratelimit"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	golog "github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p"
 	dht "github.com/libp2p/go-libp2p-kad-dht"
@@ -367,6 +369,9 @@ type Router struct {
 	metricsServer *http.Server
 	metricsAddr   net.Addr
 
+	cpTLSConfig *tls.Config
+	cpTransport *http.Transport
+
 	ingressServer  *http.Server
 	ingressAddr    net.Addr
 	ingressLimiter *ratelimit.PeerRateLimiter
@@ -393,6 +398,12 @@ func NewRouter(ctx context.Context, config Options) (*Router, error) {
 		return nil, err
 	}
 
+	cpTLSConfig, err := tlsconfig.ClientTLSConfig(config.CACertPath)
+	if err != nil {
+		return nil, err
+	}
+	cpTransport := cpclient.NewBaseTransport(cpTLSConfig)
+
 	ctx, cancel := context.WithCancel(ctx)
 
 	handshakeLimiter, err := ratelimit.NewPeerRateLimiter(handshakeLimiterSize)
@@ -408,6 +419,8 @@ func NewRouter(ctx context.Context, config Options) (*Router, error) {
 
 	return &Router{
 		config:           config,
+		cpTLSConfig:      cpTLSConfig,
+		cpTransport:      cpTransport,
 		ctx:              ctx,
 		cancel:           cancel,
 		handshakeLimiter: handshakeLimiter,
@@ -428,6 +441,9 @@ func (r *Router) transportOptions() libp2p.Option {
 	}
 	if r.config.HTTPFallbackTLSConfig != nil {
 		wsOpts = append(wsOpts, ws.WithTLSConfig(r.config.HTTPFallbackTLSConfig))
+	}
+	if r.cpTLSConfig != nil {
+		wsOpts = append(wsOpts, ws.WithTLSClientConfig(r.cpTLSConfig.Clone()))
 	}
 	if len(wsOpts) == 0 {
 		return libp2p.DefaultTransports
@@ -965,7 +981,11 @@ func (r *Router) controlPlane(timeout time.Duration) *cpclient.Client {
 // controlPlaneClient is the client for every request to the control plane;
 // its transport re-checks the plaintext policy on each hop, redirects included.
 func (r *Router) controlPlaneClient(timeout time.Duration) *http.Client {
-	return cpclient.NewHTTPClient(timeout, func() bool { return r.config.AllowInsecureControlPlane }, "agentmesh-router")
+	var base http.RoundTripper
+	if r.cpTransport != nil {
+		base = r.cpTransport
+	}
+	return cpclient.NewHTTPClientWithTransport(timeout, base, func() bool { return r.config.AllowInsecureControlPlane }, "agentmesh-router")
 }
 
 func (r *Router) getTrustedPublicKeys() []ed25519.PublicKey {
@@ -2025,6 +2045,9 @@ func (r *Router) Close() error {
 		}
 	}
 	r.wg.Wait()
+	if r.cpTransport != nil {
+		r.cpTransport.CloseIdleConnections()
+	}
 	return errors.Join(errs...)
 }
 

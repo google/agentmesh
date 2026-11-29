@@ -33,6 +33,7 @@ import (
 func main() {
 	var (
 		controlPlaneURL = flag.String("control-plane", "http://localhost:8080", "URL of the Agent Mesh control plane")
+		caCertPath      = flag.String("ca-cert", "", "Path to PEM CA certificate bundle used to verify --control-plane over HTTPS")
 		adminTokenPath  = flag.String("admin-token-path", "", "Path to file containing the admin token (or env AGENTMESH_ADMIN_TOKEN)")
 		bindAddr        = flag.String("bind-addr", ":8081", "Address to bind the console server")
 		staticDir       = flag.String("static-dir", "", "Directory containing static frontend files (default: assets embedded in the binary)")
@@ -59,6 +60,7 @@ func main() {
 
 	srv, err := console.NewServer(console.Config{
 		ControlPlaneURL: *controlPlaneURL,
+		CACertPath:      *caCertPath,
 		AdminToken:      adminToken,
 		StaticDir:       *staticDir,
 		StaticFS:        console.EmbeddedAssets(),

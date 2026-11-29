@@ -366,7 +366,7 @@ func (n *AgentMeshNode) InteractiveLoginWithMode(ctx context.Context, authURL, t
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	client := n.cpHTTPClient(10 * time.Second)
+	client := n.oidcHTTPClient(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -431,7 +431,7 @@ func (n *AgentMeshNode) DeviceLogin(ctx context.Context, deviceAuthURL, tokenURL
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	client := n.cpHTTPClient(10 * time.Second)
+	client := n.oidcHTTPClient(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("device authorization request failed: %w", err)
@@ -662,7 +662,7 @@ var oidcDiscoveryTimeout = 10 * time.Second
 
 // DiscoverTokenURL discovers the token URL from the OIDC issuer.
 func (n *AgentMeshNode) DiscoverTokenURL(ctx context.Context, issuerURL string) (string, error) {
-	client := n.cpHTTPClient(oidcDiscoveryTimeout)
+	client := n.oidcHTTPClient(oidcDiscoveryTimeout)
 	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, client), issuerURL)
 	if err != nil {
 		return "", fmt.Errorf("failed to create OIDC provider: %w", err)
@@ -697,7 +697,7 @@ type OIDCEndpoints struct {
 
 // DiscoverEndpointsWithDevice discovers token, authorization and device authorization endpoints.
 func (n *AgentMeshNode) DiscoverEndpointsWithDevice(ctx context.Context, issuerURL string) (*OIDCEndpoints, error) {
-	client := n.cpHTTPClient(oidcDiscoveryTimeout)
+	client := n.oidcHTTPClient(oidcDiscoveryTimeout)
 	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, client), issuerURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create OIDC provider: %w", err)
@@ -758,7 +758,7 @@ func (n *AgentMeshNode) RefreshJWT(ctx context.Context, tokenURL, clientID, clie
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	client := n.cpHTTPClient(10 * time.Second)
+	client := n.oidcHTTPClient(10 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", "", err

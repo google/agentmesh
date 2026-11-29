@@ -24,6 +24,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/multiformats/go-multiaddr"
 )
 
@@ -120,6 +121,9 @@ type Options struct {
 	// to a non-loopback host. Off by default: whoever answers that URL is
 	// the trust root.
 	AllowInsecureControlPlane bool
+	// CACertPath names a PEM CA certificate bundle used to verify the control
+	// plane HTTPS and peer router /wss TLS certificates (custom-only pool).
+	CACertPath string
 	// MetricsAddr, when set, serves /metrics, /healthz and /readyz on a
 	// plain HTTP listener separate from the libp2p ports. Off by default:
 	// the listener is unauthenticated, so the operator names where it binds.
@@ -245,6 +249,9 @@ func (o *Options) Validate() error {
 		return fmt.Errorf("public_control_plane_url: %w", err)
 	} else if normalizedPublicCP != "" {
 		o.PublicControlPlaneURL = normalizedPublicCP
+	}
+	if err := tlsconfig.ValidateCACertURL(o.CACertPath, o.ControlPlaneURL); err != nil {
+		return err
 	}
 	return api.ValidateControlPlaneTransport(o.ControlPlaneURL, o.AllowInsecureControlPlane)
 }

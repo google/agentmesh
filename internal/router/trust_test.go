@@ -20,9 +20,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -75,6 +78,53 @@ func TestControlPlaneClientRefusesPlaintextHop(t *testing.T) {
 	_, err = r.controlPlaneClient(time.Second).Do(req)
 	if !errors.Is(err, api.ErrInsecureControlPlaneURL) {
 		t.Fatalf("Do = %v, want %v", err, api.ErrInsecureControlPlaneURL)
+	}
+}
+
+func TestRouterCACertValidationAndTransport(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := proto.Marshal(&api.ControlPlaneInfoResponse{OidcIssuer: "https://issuer.example"})
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatalf("write ca.pem: %v", err)
+	}
+
+	// Misconfiguration: --ca-cert with plaintext http:// fails fast in Validate.
+	badOpts := Options{ControlPlaneURL: "http://127.0.0.1:8080", CACertPath: caPath}
+	badOpts.Default()
+	if err := badOpts.Validate(); err == nil {
+		t.Fatal("Validate with CACertPath and http://: got nil, want error")
+	}
+
+	// Missing CA file fails fast in NewRouter.
+	if _, err := NewRouter(context.Background(), Options{
+		ControlPlaneURL: srv.URL,
+		CACertPath:      filepath.Join(t.TempDir(), "missing.pem"),
+	}); err == nil {
+		t.Fatal("NewRouter with missing CACertPath: got nil, want error")
+	}
+
+	// Valid CACertPath lets the router talk to private-CA HTTPS without AllowInsecureControlPlane.
+	r, err := NewRouter(context.Background(), Options{
+		ControlPlaneURL: srv.URL,
+		CACertPath:      caPath,
+	})
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+
+	info, err := r.controlPlane(5 * time.Second).FetchInfo(context.Background())
+	if err != nil {
+		t.Fatalf("FetchInfo with CACertPath: %v", err)
+	}
+	if info.GetOidcIssuer() != "https://issuer.example" {
+		t.Fatalf("OidcIssuer = %q, want https://issuer.example", info.GetOidcIssuer())
 	}
 }
 
