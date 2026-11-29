@@ -19,11 +19,14 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/tlsconfig"
 )
 
 // Options holds configuration for the control plane.
 type Options struct {
 	ListenAddr     string
+	TLSCertPath    string
+	TLSKeyPath     string
 	DriverName     string
 	DataSourceName string
 	OIDCIssuer     string
@@ -160,6 +163,9 @@ func (o *Options) Validate() error {
 	}
 	if o.DataSourceName == "" {
 		return fmt.Errorf("DataSourceName must be specified")
+	}
+	if err := tlsconfig.ValidatePair(o.TLSCertPath, o.TLSKeyPath); err != nil {
+		return err
 	}
 	if err := api.ValidateDirectoryParameters(o.DHTReplication, o.DHTReprovideInterval); err != nil {
 		return err

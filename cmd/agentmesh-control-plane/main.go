@@ -37,6 +37,8 @@ import (
 
 var (
 	bindAddress            string
+	tlsCertPath            string
+	tlsKeyPath             string
 	pprofAddr              string
 	dbDriver               string
 	dbDSN                  string
@@ -131,6 +133,8 @@ func main() {
 
 			opts := controlplane.Options{
 				ListenAddr:             bindAddress,
+				TLSCertPath:            tlsCertPath,
+				TLSKeyPath:             tlsKeyPath,
 				DriverName:             dbDriver,
 				DataSourceName:         dbDSN,
 				OIDCIssuer:             issuerFlags.OIDCIssuer(),
@@ -196,6 +200,8 @@ func main() {
 	}
 
 	rootCmd.Flags().StringVar(&bindAddress, "bind-address", "0.0.0.0:8080", "Address to listen on for web API services")
+	rootCmd.Flags().StringVar(&tlsCertPath, "tls-cert", "", "Path to PEM TLS certificate file (leaf + optional intermediates) to serve HTTPS on --bind-address (reloaded every 30s)")
+	rootCmd.Flags().StringVar(&tlsKeyPath, "tls-key", "", "Path to PEM TLS private key file matching --tls-cert")
 	rootCmd.Flags().StringVar(&pprofAddr, "pprof-addr", "", "Serve Go runtime profiles under /debug/pprof/ on this address (e.g. 127.0.0.1:6060); unauthenticated and a heap profile is a memory dump, so bind it to loopback and reach it through a port-forward; off by default")
 	rootCmd.PersistentFlags().StringVar(&dbDriver, "db-driver", "sqlite", "Database driver (sqlite or postgres)")
 	rootCmd.PersistentFlags().StringVar(&dbDSN, "db-dsn", "control-plane.db", "Database DSN/Connection URL (avoid for postgres: embeds a password; prefer --db-dsn-path or AGENTMESH_DB_DSN)")

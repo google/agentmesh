@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -43,6 +44,7 @@ import (
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/google/agentmesh/internal/storage"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	golog "github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -116,13 +118,14 @@ const (
 
 // Server implements the Agent Mesh Control Plane web app.
 type Server struct {
-	config     Options
-	store      storage.Store
-	httpServer *http.Server
-	listener   net.Listener
-	limiter    *rate.Limiter
-	stsLimiter *ratelimit.PeerRateLimiter
-	oidcSigner OIDCSigner
+	config      Options
+	store       storage.Store
+	httpServer  *http.Server
+	listener    net.Listener
+	tlsReloader *tlsconfig.CertReloader
+	limiter     *rate.Limiter
+	stsLimiter  *ratelimit.PeerRateLimiter
+	oidcSigner  OIDCSigner
 
 	revokedBiscuitsMu sync.RWMutex
 	revokedBiscuits   map[string]time.Time
@@ -197,6 +200,37 @@ func NewServer(config Options, store storage.Store) (*Server, error) {
 		return nil, err
 	}
 
+	var tlsReloader *tlsconfig.CertReloader
+	if config.TLSCertPath != "" {
+		var err error
+		tlsReloader, err = tlsconfig.NewCertReloader(config.TLSCertPath, config.TLSKeyPath, tlsconfig.ReloaderOptions{
+			OnReload: func(leaf *x509.Certificate) {
+				tlsCertExpiryTimestampSeconds.Set(float64(leaf.NotAfter.Unix()))
+				logger.Infow("Server TLS certificate reloaded",
+					"cert_path", config.TLSCertPath,
+					"subject", leaf.Subject.String(),
+					"serial", leaf.SerialNumber.String(),
+					"not_after", leaf.NotAfter.UTC().Format(time.RFC3339))
+			},
+			OnError: func(err error) {
+				tlsCertReloadErrors.Inc()
+				logger.Warnw("Server TLS certificate not reloaded; keeping the certificate in use",
+					"cert_path", config.TLSCertPath,
+					"key_path", config.TLSKeyPath,
+					"error", err)
+			},
+			OnWarn: func(msg string) {
+				logger.Warn(msg)
+			},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("server TLS: %w", err)
+		}
+		if leaf := tlsReloader.Leaf(); leaf != nil {
+			tlsCertExpiryTimestampSeconds.Set(float64(leaf.NotAfter.Unix()))
+		}
+	}
+
 	var operatorKeys *operatorSigningKeys
 	if config.SigningKeyPath != "" {
 		var err error
@@ -232,6 +266,7 @@ func NewServer(config Options, store storage.Store) (*Server, error) {
 	return &Server{
 		config:                config,
 		store:                 store,
+		tlsReloader:           tlsReloader,
 		mesh:                  NewNopMeshAdapter(),
 		limiter:               rate.NewLimiter(rate.Limit(EnrollRateLimit), EnrollBurst),
 		stsLimiter:            stsLimiter,
@@ -292,6 +327,30 @@ func (s *Server) Start() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	if s.tlsReloader != nil {
+		s.httpServer.TLSConfig = s.tlsReloader.ServerTLSConfig()
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.tlsReloader.Start(s.ctx)
+		}()
+		leaf := s.tlsReloader.Leaf()
+		logger.Infow("Agent Mesh Control Plane listening with TLS",
+			"url", "https://"+l.Addr().String(),
+			"cert_path", s.config.TLSCertPath,
+			"subject", leaf.Subject.String(),
+			"not_after", leaf.NotAfter.UTC().Format(time.RFC3339),
+			"reload_interval", tlsconfig.DefaultReloadInterval.String())
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			if err := s.httpServer.ServeTLS(l, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Errorf("HTTPS Server error: %v", err)
+			}
+		}()
+		return nil
+	}
+
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -302,6 +361,15 @@ func (s *Server) Start() error {
 	}()
 
 	return nil
+}
+
+// ReloadTLSCertificate performs one synchronous reload pass of the server TLS
+// certificate/key pair. No-op when TLS is not enabled.
+func (s *Server) ReloadTLSCertificate() error {
+	if s.tlsReloader == nil {
+		return nil
+	}
+	return s.tlsReloader.Reload()
 }
 
 // Init prepares the control plane without binding a listener: it bootstraps
