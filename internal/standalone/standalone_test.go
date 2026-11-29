@@ -16,17 +16,28 @@ package standalone
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	dto "github.com/prometheus/client_model/go"
@@ -37,6 +48,7 @@ import (
 func TestWsListenMultiaddr(t *testing.T) {
 	cases := []struct {
 		bind    string
+		useTLS  bool
 		want    string
 		wantErr bool
 	}{
@@ -44,23 +56,26 @@ func TestWsListenMultiaddr(t *testing.T) {
 		{bind: "127.0.0.1:0", want: "/ip4/127.0.0.1/tcp/0/ws"},
 		{bind: ":9090", want: "/ip4/0.0.0.0/tcp/9090/ws"},
 		{bind: "[::1]:8080", want: "/ip6/::1/tcp/8080/ws"},
+		{bind: "0.0.0.0:8443", useTLS: true, want: "/ip4/0.0.0.0/tcp/8443/tls/ws"},
+		{bind: "127.0.0.1:0", useTLS: true, want: "/ip4/127.0.0.1/tcp/0/tls/ws"},
+		{bind: "[::1]:8443", useTLS: true, want: "/ip6/::1/tcp/8443/tls/ws"},
 		{bind: "example.com:8080", wantErr: true},
 		{bind: "8080", wantErr: true},
 	}
 	for _, tc := range cases {
-		got, err := wsListenMultiaddr(tc.bind)
+		got, err := wsListenMultiaddr(tc.bind, tc.useTLS)
 		if tc.wantErr {
 			if err == nil {
-				t.Errorf("wsListenMultiaddr(%q) = %q, want error", tc.bind, got)
+				t.Errorf("wsListenMultiaddr(%q, %v) = %q, want error", tc.bind, tc.useTLS, got)
 			}
 			continue
 		}
 		if err != nil {
-			t.Errorf("wsListenMultiaddr(%q) failed: %v", tc.bind, err)
+			t.Errorf("wsListenMultiaddr(%q, %v) failed: %v", tc.bind, tc.useTLS, err)
 			continue
 		}
 		if got != tc.want {
-			t.Errorf("wsListenMultiaddr(%q) = %q, want %q", tc.bind, got, tc.want)
+			t.Errorf("wsListenMultiaddr(%q, %v) = %q, want %q", tc.bind, tc.useTLS, got, tc.want)
 		}
 	}
 }
@@ -347,5 +362,254 @@ func TestStandaloneSinglePortIngressAndSeededPolicy(t *testing.T) {
 	}
 	if roleGrantsIngressMode(nodeRole, api.IngressAuthMode_INGRESS_AUTH_MODE_PASSTHROUGH) {
 		t.Errorf("seeded %s role allowed INGRESS_AUTH_MODE_PASSTHROUGH, want denied without explicit --policy-file", api.RoleNode)
+	}
+}
+
+func makeStandaloneTestPKI(t *testing.T, serial int64, notAfter time.Time) (*x509.Certificate, *ecdsa.PrivateKey, []byte, []byte, []byte) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "standalone-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	leafPEM, keyPEM := signStandaloneTestLeaf(t, caCert, caKey, serial, notAfter)
+	return caCert, caKey, caPEM, leafPEM, keyPEM
+}
+
+func signStandaloneTestLeaf(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, serial int64, notAfter time.Time) ([]byte, []byte) {
+	t.Helper()
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate leaf key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(serial),
+		Subject:      pkix.Name{CommonName: "standalone-test-server"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create leaf cert: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		t.Fatalf("marshal leaf key: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+}
+
+func TestStandaloneTLSValidation(t *testing.T) {
+	if _, err := New(Options{DataDir: t.TempDir(), TLSCertPath: "/tmp/only.pem"}); err == nil {
+		t.Fatal("New with TLSCertPath only: got nil, want error")
+	}
+	if _, err := New(Options{DataDir: t.TempDir(), TLSKeyPath: "/tmp/only.key"}); err == nil {
+		t.Fatal("New with TLSKeyPath only: got nil, want error")
+	}
+	if _, err := New(Options{
+		DataDir:     t.TempDir(),
+		TLSCertPath: "/tmp/cert.pem",
+		TLSKeyPath:  "/tmp/key.pem",
+		ExternalURL: "http://mesh.example:8080",
+	}); err == nil {
+		t.Fatal("New with TLS and http:// ExternalURL: got nil, want error")
+	}
+}
+
+func TestStandaloneNativeTLSAndReload(t *testing.T) {
+	dir := t.TempDir()
+	exp1 := time.Now().Add(2 * time.Hour).Truncate(time.Second)
+	exp2 := time.Now().Add(6 * time.Hour).Truncate(time.Second)
+
+	caCert, caKey, caPEM, leaf1, key1 := makeStandaloneTestPKI(t, 31, exp1)
+	leaf2, key2 := signStandaloneTestLeaf(t, caCert, caKey, 42, exp2)
+
+	caPath := filepath.Join(dir, "ca.pem")
+	certPath := filepath.Join(dir, "server.pem")
+	keyPath := filepath.Join(dir, "server.key")
+	for p, b := range map[string][]byte{caPath: caPEM, certPath: leaf1, keyPath: key1} {
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	srv, err := New(Options{
+		BindAddress: "127.0.0.1:0",
+		DataDir:     filepath.Join(dir, "data"),
+		TLSCertPath: certPath,
+		TLSKeyPath:  keyPath,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	if !strings.HasPrefix(srv.PublicURL(), "https://127.0.0.1:") {
+		t.Fatalf("PublicURL() = %q, want https://127.0.0.1:<port>", srv.PublicURL())
+	}
+	wantIngressURL := srv.PublicURL() + "/ingress"
+	if srv.IngressURL() != wantIngressURL {
+		t.Fatalf("IngressURL() = %q, want %q", srv.IngressURL(), wantIngressURL)
+	}
+
+	clientTLS, err := tlsconfig.ClientTLSConfig(caPath)
+	if err != nil {
+		t.Fatalf("ClientTLSConfig: %v", err)
+	}
+	get := func(path string) (*http.Response, int64) {
+		t.Helper()
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSClientConfig = clientTLS.Clone()
+		defer tr.CloseIdleConnections()
+		resp, err := (&http.Client{Transport: tr, Timeout: 5 * time.Second}).Get(srv.PublicURL() + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
+			t.Fatalf("GET %s: missing TLS peer certs", path)
+		}
+		return resp, resp.TLS.PeerCertificates[0].SerialNumber.Int64()
+	}
+
+	// Verify /info over HTTPS/HTTP2 advertises /tls/ws router address and https:// ingress_url.
+	var info api.ControlPlaneInfoResponse
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, serial := get("/info")
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("/info status = %d: %s", resp.StatusCode, string(body))
+		}
+		if serial != 31 {
+			t.Fatalf("initial cert serial = %d, want 31", serial)
+		}
+		if resp.Proto != "HTTP/2.0" {
+			t.Fatalf("proto = %q, want HTTP/2.0", resp.Proto)
+		}
+		info.Reset()
+		if err := proto.Unmarshal(body, &info); err != nil {
+			t.Fatalf("unmarshal /info: %v", err)
+		}
+		if len(info.GetRouters()) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("router lease never appeared on /info: router_addresses=%v", info.GetRouterAddresses())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	var foundTLSWS bool
+	for _, a := range info.GetRouterAddresses() {
+		if strings.Contains(a, "/tls/ws") {
+			foundTLSWS = true
+		}
+	}
+	if !foundTLSWS {
+		t.Fatalf("router_addresses = %v, want at least one /tls/ws address", info.GetRouterAddresses())
+	}
+	if got := info.GetRouters()[0].GetIngressUrl(); got != wantIngressURL {
+		t.Fatalf("/info router ingress_url = %q, want %q", got, wantIngressURL)
+	}
+
+	// Verify /.well-known/openid-configuration derives https:// issuer from r.TLS.
+	discResp, _ := get("/.well-known/openid-configuration")
+	var disc map[string]any
+	if err := json.NewDecoder(discResp.Body).Decode(&disc); err != nil {
+		_ = discResp.Body.Close()
+		t.Fatalf("decode openid-configuration: %v", err)
+	}
+	_ = discResp.Body.Close()
+	if disc["issuer"] != srv.PublicURL() {
+		t.Fatalf("issuer = %v, want %q", disc["issuer"], srv.PublicURL())
+	}
+
+	// Verify RFC 9728 metadata advertises https:// URLs.
+	metaResp, _ := get("/ingress/.well-known/oauth-protected-resource")
+	var meta api.OAuthProtectedResourceMetadata
+	if err := json.NewDecoder(metaResp.Body).Decode(&meta); err != nil {
+		_ = metaResp.Body.Close()
+		t.Fatalf("decode metadata: %v", err)
+	}
+	_ = metaResp.Body.Close()
+	if meta.Resource != wantIngressURL {
+		t.Fatalf("meta.Resource = %q, want %q", meta.Resource, wantIngressURL)
+	}
+	if len(meta.AuthorizationServers) != 1 || meta.AuthorizationServers[0] != srv.PublicURL() {
+		t.Fatalf("meta.AuthorizationServers = %v, want [%s]", meta.AuthorizationServers, srv.PublicURL())
+	}
+
+	// Reject TLS 1.1 client.
+	tls11 := clientTLS.Clone()
+	tls11.MinVersion = tls.VersionTLS11
+	tls11.MaxVersion = tls.VersionTLS11
+	if conn, err := tls.Dial("tcp", srv.Addr(), tls11); err == nil {
+		_ = conn.Close()
+		t.Fatal("TLS 1.1 client connected, want rejection")
+	}
+
+	// Mismatched reload keeps cert 31 and increments reload error counter.
+	var beforeErr dto.Metric
+	_ = standaloneTLSCertReloadErrors.Write(&beforeErr)
+	if err := os.WriteFile(certPath, leaf2, 0o600); err != nil {
+		t.Fatalf("write leaf2: %v", err)
+	}
+	if err := srv.ReloadTLSCertificate(); err == nil {
+		t.Fatal("ReloadTLSCertificate with mismatched key: got nil, want error")
+	}
+	var afterErr dto.Metric
+	_ = standaloneTLSCertReloadErrors.Write(&afterErr)
+	if afterErr.GetCounter().GetValue() != beforeErr.GetCounter().GetValue()+1 {
+		t.Fatalf("reload error counter = %v, want %v", afterErr.GetCounter().GetValue(), beforeErr.GetCounter().GetValue()+1)
+	}
+	resp, serial := get("/healthz")
+	_ = resp.Body.Close()
+	if serial != 31 {
+		t.Fatalf("serial after failed reload = %d, want 31", serial)
+	}
+
+	// Complete rotation and verify new serial 42 is served without restarting.
+	if err := os.WriteFile(keyPath, key2, 0o600); err != nil {
+		t.Fatalf("write key2: %v", err)
+	}
+	if err := srv.ReloadTLSCertificate(); err != nil {
+		t.Fatalf("ReloadTLSCertificate: %v", err)
+	}
+	resp, serial = get("/healthz")
+	_ = resp.Body.Close()
+	if serial != 42 {
+		t.Fatalf("serial after reload = %d, want 42", serial)
+	}
+	var expGauge dto.Metric
+	_ = standaloneTLSCertExpiryTimestampSeconds.Write(&expGauge)
+	if expGauge.GetGauge().GetValue() != float64(exp2.Unix()) {
+		t.Fatalf("expiry gauge = %v, want %v", expGauge.GetGauge().GetValue(), float64(exp2.Unix()))
 	}
 }

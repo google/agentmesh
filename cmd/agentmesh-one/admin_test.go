@@ -15,6 +15,8 @@
 package main
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -182,5 +184,46 @@ func TestResolveAdminToken(t *testing.T) {
 	t.Setenv("AGENTMESH_ADMIN_TOKEN", "")
 	if _, err := resolveAdminToken("", t.TempDir()); err == nil {
 		t.Error("expected an error when no admin token source exists")
+	}
+}
+
+func TestNewAdminHTTPClientCACert(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	certDER, err := x509.ParseCertificate(ts.TLS.Certificates[0].Certificate[0])
+	if err != nil {
+		t.Fatalf("parse test server cert: %v", err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER.Raw})
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatalf("write ca.pem: %v", err)
+	}
+
+	// Reject --ca-cert combined with plaintext http://.
+	if _, err := newAdminHTTPClient("http://127.0.0.1:8080", caPath); err == nil {
+		t.Fatal("newAdminHTTPClient with http:// and --ca-cert: got nil, want error")
+	}
+
+	// Reject missing CA file.
+	if _, err := newAdminHTTPClient(ts.URL, filepath.Join(t.TempDir(), "missing.pem")); err == nil {
+		t.Fatal("newAdminHTTPClient with missing CA: got nil, want error")
+	}
+
+	// Succeed against private-CA HTTPS server when --ca-cert matches.
+	client, err := newAdminHTTPClient(ts.URL, caPath)
+	if err != nil {
+		t.Fatalf("newAdminHTTPClient: %v", err)
+	}
+	resp, err := client.Get(ts.URL)
+	if err != nil {
+		t.Fatalf("GET with --ca-cert: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
 }
