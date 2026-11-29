@@ -2900,6 +2900,10 @@ func (s *Server) HandleAdminBootstrapTokens(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "role is required (e.g. \"mesh:role:node\")", http.StatusBadRequest)
 		return
 	}
+	if req.GetRole() != api.RoleNode && req.GetRole() != api.RoleRouter {
+		http.Error(w, fmt.Sprintf("invalid role %q: bootstrap tokens only enroll component types (%s or %s); custom access roles must be granted via policy bindings", req.GetRole(), api.RoleNode, api.RoleRouter), http.StatusBadRequest)
+		return
+	}
 	if req.GetTtlHours() <= 0 {
 		req.TtlHours = 24
 	}
@@ -3625,6 +3629,10 @@ func (s *Server) HandleUserBootstrapTokens(w http.ResponseWriter, r *http.Reques
 
 	if user.Role != "admin" && req.GetRole() != api.RoleNode {
 		http.Error(w, "Forbidden: Standard users can only generate tokens for node role", http.StatusForbidden)
+		return
+	}
+	if req.GetRole() != api.RoleNode && req.GetRole() != api.RoleRouter {
+		http.Error(w, fmt.Sprintf("invalid role %q: bootstrap tokens only enroll component types (%s or %s); custom access roles must be granted via policy bindings", req.GetRole(), api.RoleNode, api.RoleRouter), http.StatusBadRequest)
 		return
 	}
 	if user.Role != "admin" && req.GetAutonomousRecovery() {
