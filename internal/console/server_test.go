@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net"
 	"net/http"
@@ -713,5 +714,69 @@ func TestNewServer_StampsVersionIntoIndex(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || string(body) != "<span>v9.9.9-test</span>" {
 			t.Errorf("GET %s: got %d %q, want 200 with the stamped version", path, resp.StatusCode, body)
 		}
+	}
+}
+
+func TestNewServer_CACert(t *testing.T) {
+	cp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/info":
+			data, _ := proto.Marshal(&api.ControlPlaneInfoResponse{})
+			w.Header().Set("Content-Type", "application/x-protobuf")
+			_, _ = w.Write(data)
+		case "/admin/status":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cp.Close()
+
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cp.Certificate().Raw}), 0o600); err != nil {
+		t.Fatalf("write ca.pem: %v", err)
+	}
+
+	// Reject --ca-cert with plaintext http://.
+	if _, err := NewServer(Config{
+		ControlPlaneURL: "http://127.0.0.1:8080",
+		CACertPath:      caPath,
+		AdminToken:      "tok",
+		StaticFS:        EmbeddedAssets(),
+	}); err == nil {
+		t.Fatal("NewServer with CACertPath and http://: got nil, want error")
+	}
+
+	// Without CACertPath, startup /info fails TLS verification.
+	if _, err := NewServer(Config{
+		ControlPlaneURL: cp.URL,
+		AdminToken:      "tok",
+		StaticFS:        EmbeddedAssets(),
+	}); err == nil {
+		t.Fatal("NewServer without CACertPath against private CA: got nil, want error")
+	}
+
+	// With CACertPath, both startup /info and /api/* reverse proxy succeed.
+	srv, err := NewServer(Config{
+		ControlPlaneURL: cp.URL,
+		CACertPath:      caPath,
+		AdminToken:      "tok",
+		StaticFS:        EmbeddedAssets(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer(CACertPath): %v", err)
+	}
+	consoleSrv := httptest.NewServer(srv.Handler())
+	defer consoleSrv.Close()
+
+	resp, err := http.Get(consoleSrv.URL + "/api/admin/status")
+	if err != nil {
+		t.Fatalf("GET /api/admin/status: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+		t.Fatalf("/api/admin/status = %d %q, want 200 {\"ok\":true}", resp.StatusCode, string(body))
 	}
 }

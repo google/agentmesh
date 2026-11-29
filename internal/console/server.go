@@ -35,6 +35,8 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/google/agentmesh/api"
+	cpclient "github.com/google/agentmesh/internal/controlplane/client"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/google/agentmesh/internal/version"
 	"golang.org/x/oauth2"
 	"google.golang.org/protobuf/proto"
@@ -42,7 +44,10 @@ import (
 
 type Config struct {
 	ControlPlaneURL string
-	AdminToken      string
+	// CACertPath names a PEM CA certificate bundle used to verify
+	// ControlPlaneURL over HTTPS (custom-only pool; OIDC discovery keeps system roots).
+	CACertPath string
+	AdminToken string
 	// StaticDir serves frontend assets from disk (live-editable, used by the
 	// ui-dev workflow). It takes precedence over StaticFS.
 	StaticDir string
@@ -128,6 +133,14 @@ func NewServer(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid ControlPlaneURL: %w", err)
 	}
+	if err := tlsconfig.ValidateCACertURL(cfg.CACertPath, cfg.ControlPlaneURL); err != nil {
+		return nil, err
+	}
+	cpTLSConfig, err := tlsconfig.ClientTLSConfig(cfg.CACertPath)
+	if err != nil {
+		return nil, err
+	}
+	cpTransport := cpclient.NewBaseTransport(cpTLSConfig)
 
 	var external *url.URL
 	if cfg.ExternalURL != "" {
@@ -150,6 +163,9 @@ func NewServer(cfg Config) (*Server, error) {
 	var clientID string
 
 	client := &http.Client{Timeout: 10 * time.Second}
+	if cpTransport != nil {
+		client.Transport = cpTransport
+	}
 	resp, err := client.Get(cfg.ControlPlaneURL + "/info")
 	if err != nil {
 		return nil, fmt.Errorf("failed to query control-plane info for OIDC discovery: %w", err)
@@ -201,6 +217,9 @@ func NewServer(cfg Config) (*Server, error) {
 				}
 			}
 		},
+	}
+	if cpTransport != nil {
+		proxy.Transport = cpTransport
 	}
 
 	routes := http.NewServeMux()

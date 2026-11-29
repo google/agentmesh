@@ -33,6 +33,7 @@ import (
 	"github.com/google/agentmesh/internal/node"
 	"github.com/google/agentmesh/internal/pprofserver"
 	"github.com/google/agentmesh/internal/secrets"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/google/agentmesh/internal/version"
 	golog "github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p/core/crypto"
@@ -80,6 +81,7 @@ var (
 	headlessFlag                 bool
 	authModeFlag                 string
 	insecureControlPlaneFlag     bool
+	caCertFlag                   string
 	daemonizeFlag                bool
 	resetAllFlag                 bool
 	assumeYesFlag                bool
@@ -291,10 +293,17 @@ func main() {
 		Version: version.String(),
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			node.SetAllowInsecureControlPlane(insecureControlPlaneFlag)
+			if err := node.SetCACertPath(caCertFlag); err != nil {
+				return err
+			}
 			// The stored URL is checked at request time by the same policy;
 			// this only turns a flag-supplied URL into an immediate error.
 			if controlPlaneAddr != "" {
-				return api.ValidateControlPlaneTransport(normalizeControlPlaneURL(controlPlaneAddr), insecureControlPlaneFlag)
+				normalized := normalizeControlPlaneURL(controlPlaneAddr)
+				if err := tlsconfig.ValidateCACertURL(caCertFlag, normalized); err != nil {
+					return err
+				}
+				return api.ValidateControlPlaneTransport(normalized, insecureControlPlaneFlag)
 			}
 			return nil
 		},
@@ -421,6 +430,9 @@ func main() {
 						logger.Fatal("No control plane specified: pass --control-plane <url> for the mesh this node should join.")
 					}
 					targetControlPlane := normalizeControlPlaneURL(defaultControlPlane(store, controlPlaneAddr))
+					if err := tlsconfig.ValidateCACertURL(caCertFlag, targetControlPlane); err != nil {
+						logger.Fatalf("Invalid --ca-cert configuration: %v", err)
+					}
 					jwtStr, controlPlaneInfo, err = interactiveJoin(ctx, store, targetControlPlane)
 					if err != nil {
 						logger.Fatalf("Failed to join: %v", err)
@@ -468,6 +480,7 @@ func main() {
 					DiscoveryConcurrency:     discoveryConcurrencyFlag,
 					BackendProbeTimeout:      backendProbeTimeoutFlag,
 					SecretsDir:               secretsDirFlag,
+					CACertPath:               caCertFlag,
 				}
 			}
 
@@ -495,12 +508,15 @@ func main() {
 				}
 				logger.Infoln("Using stored identity.")
 
+				stored, _ := store.LoadControlPlaneURL()
 				if controlPlaneAddr != "" {
-					stored, _ := store.LoadControlPlaneURL()
 					normalizedAddr := normalizeControlPlaneURL(controlPlaneAddr)
 					if stored != "" && normalizedAddr != normalizeControlPlaneURL(stored) {
 						logger.Fatalf("--control-plane %q does not match the mesh this node's stored identity was enrolled with (%s). A node's identity is only valid for the mesh that issued it: re-run with --join to switch interactively (%q clears it non-interactively), rather than pointing this one at a different mesh.", controlPlaneAddr, stored, "agentmesh-node reset")
 					}
+				}
+				if err := tlsconfig.ValidateCACertURL(caCertFlag, stored); err != nil {
+					logger.Fatalf("%v (run %q and re-enroll against https://)", err, "agentmesh-node reset")
 				}
 
 				if len(controlPlanePubKey) == 0 {
@@ -682,6 +698,12 @@ func main() {
 			}
 
 			targetControlPlane = normalizeControlPlaneURL(targetControlPlane)
+			if err := tlsconfig.ValidateCACertURL(caCertFlag, targetControlPlane); err != nil {
+				logger.Fatalf("Invalid --ca-cert configuration: %v", err)
+			}
+			if err := api.ValidateControlPlaneTransport(targetControlPlane, insecureControlPlaneFlag); err != nil {
+				logger.Fatalf("%v", err)
+			}
 
 			bootstrapTokenFlag = resolveSecretFlag("bootstrap-token", bootstrapTokenFlag, bootstrapTokenPathFlag)
 
@@ -760,6 +782,7 @@ func main() {
 				RequiredRole:             api.RoleNode,
 				ControlPlaneSyncInterval: controlPlaneSyncIntervalFlag,
 				BootstrapTokenPath:       bootstrapTokenPathFlag,
+				CACertPath:               caCertFlag,
 			})
 			if err != nil {
 				logger.Fatalf("Failed to initialize node for enrollment: %v", err)
@@ -894,6 +917,7 @@ func main() {
 	runCmd.Flags().StringVar(&secretsDirFlag, "secrets-dir", node.DefaultSecretsDir, "Directory holding the credentials named by the control plane's egress destinations, one file per credential name")
 	rootCmd.PersistentFlags().StringVar(&controlPlaneAddr, "control-plane", "", "Control plane URL")
 	rootCmd.PersistentFlags().BoolVar(&insecureControlPlaneFlag, "insecure-control-plane", false, "Accept a plaintext http:// control plane URL to a non-loopback host (whoever answers it becomes this node's trust root; only for networks you already trust)")
+	rootCmd.PersistentFlags().StringVar(&caCertFlag, "ca-cert", "", "Path to PEM CA certificate bundle used to verify mesh control plane and router TLS certificates (applies to mesh connections only; does not affect OIDC or egress)")
 	rootCmd.PersistentFlags().StringVar(&configFile, "config", node.DefaultConfigFile, "Path to agentmesh-node.yaml configuration file")
 	rootCmd.PersistentFlags().StringVar(&oidcIssuerFlag, "oidc-issuer", "", "OIDC Issuer URL")
 	rootCmd.PersistentFlags().StringVar(&deviceAuthURLFlag, "device-auth-url", "", "OIDC Device Authorization URL")

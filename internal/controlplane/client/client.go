@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -134,11 +135,25 @@ func DoWithChallenge(httpClient *http.Client, now func() time.Time, build func(t
 	return resp, nil
 }
 
+// NewBaseTransport returns a cloned http.DefaultTransport configured with
+// tlsCfg (preserving HTTP/2 and connection pooling defaults). Returns nil when
+// tlsCfg is nil so callers share http.DefaultTransport. Callers should create
+// one base transport per lifecycle and call CloseIdleConnections on teardown.
+func NewBaseTransport(tlsCfg *tls.Config) *http.Transport {
+	if tlsCfg == nil {
+		return nil
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = tlsCfg.Clone()
+	return tr
+}
+
 // transport applies api.ValidateControlPlaneTransport to every request,
 // redirects included, so a plaintext hop is refused wherever the URL came
 // from. allowInsecure is read per request: the node learns the operator's
 // choice after its clients exist.
 type transport struct {
+	base          http.RoundTripper
 	allowInsecure func() bool
 	userAgent     string
 }
@@ -149,16 +164,36 @@ func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	cloned := req.Clone(req.Context())
 	cloned.Header.Set("User-Agent", t.userAgent)
-	return http.DefaultTransport.RoundTrip(cloned)
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(cloned)
 }
 
 // NewHTTPClient is the HTTP client for every request a mesh component makes
-// to its control plane. A nil allowInsecure never allows plaintext.
+// to its control plane using http.DefaultTransport. A nil allowInsecure never
+// allows plaintext.
 func NewHTTPClient(timeout time.Duration, allowInsecure func() bool, component string) *http.Client {
+	return NewHTTPClientWithTransport(timeout, nil, allowInsecure, component)
+}
+
+// NewHTTPClientWithTransport is like NewHTTPClient but routes requests through
+// base (falling back to http.DefaultTransport when base is nil), allowing
+// callers to share a custom-CA *http.Transport across requests without leaking
+// connection pools.
+func NewHTTPClientWithTransport(timeout time.Duration, base http.RoundTripper, allowInsecure func() bool, component string) *http.Client {
 	if allowInsecure == nil {
 		allowInsecure = func() bool { return false }
 	}
-	return &http.Client{Timeout: timeout, Transport: transport{allowInsecure: allowInsecure, userAgent: component + "/" + version.String()}}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: transport{
+			base:          base,
+			allowInsecure: allowInsecure,
+			userAgent:     component + "/" + version.String(),
+		},
+	}
 }
 
 // Client reads the pull side of the mesh protocol from one control plane.

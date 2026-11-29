@@ -16,13 +16,21 @@ package client
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"errors"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -332,4 +340,92 @@ func TestHTTPClientTransportPolicy(t *testing.T) {
 	if err == nil || errors.Is(err, api.ErrInsecureControlPlaneURL) {
 		t.Fatalf("with the opt-in the policy must not be what fails: %v", err)
 	}
+}
+
+func TestNewHTTPClientWithCustomCATransport(t *testing.T) {
+	var remotes syncRemoteAddrs
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remotes.record(r.RemoteAddr)
+		writeProto(t, w, &api.ControlPlaneInfoResponse{OidcIssuer: "https://issuer.example"})
+	}))
+	defer srv.Close()
+
+	otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate other key: %v", err)
+	}
+	otherTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(99),
+		Subject:               pkix.Name{CommonName: "untrusted-other"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	otherDER, err := x509.CreateCertificate(rand.Reader, otherTmpl, otherTmpl, &otherKey.PublicKey, otherKey)
+	if err != nil {
+		t.Fatalf("create other cert: %v", err)
+	}
+	otherSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeProto(t, w, &api.ControlPlaneInfoResponse{})
+	}))
+	otherSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{otherDER}, PrivateKey: otherKey}},
+	}
+	otherSrv.StartTLS()
+	defer otherSrv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	baseTr := NewBaseTransport(&tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool})
+	defer baseTr.CloseIdleConnections()
+
+	// Multiple clients sharing one base transport succeed without allowInsecure
+	// and reuse the underlying keep-alive connection.
+	for i := 0; i < 3; i++ {
+		c := NewHTTPClientWithTransport(5*time.Second, baseTr, nil, "agentmesh-node")
+		info, err := New(srv.URL, c).FetchInfo(context.Background())
+		if err != nil {
+			t.Fatalf("call %d FetchInfo: %v", i, err)
+		}
+		if info.GetOidcIssuer() != "https://issuer.example" {
+			t.Fatalf("call %d OidcIssuer = %q, want https://issuer.example", i, info.GetOidcIssuer())
+		}
+	}
+	if got := remotes.unique(); got != 1 {
+		t.Fatalf("unique client remote addresses across 3 calls = %d, want 1 (connection reuse)", got)
+	}
+
+	// A server signed by a different CA is rejected (custom-only pinning).
+	c := NewHTTPClientWithTransport(5*time.Second, baseTr, nil, "agentmesh-node")
+	if _, err := New(otherSrv.URL, c).FetchInfo(context.Background()); err == nil {
+		t.Fatal("FetchInfo against untrusted CA succeeded, want TLS verification error")
+	}
+
+	// Plaintext non-loopback http:// is still rejected even with a custom transport.
+	if _, err := New("http://agentmesh-control-plane.invalid:8080", c).FetchInfo(context.Background()); !errors.Is(err, api.ErrInsecureControlPlaneURL) {
+		t.Fatalf("plaintext http:// err = %v, want %v", err, api.ErrInsecureControlPlaneURL)
+	}
+}
+
+type syncRemoteAddrs struct {
+	first atomic.Pointer[string]
+	count atomic.Int32
+}
+
+func (s *syncRemoteAddrs) record(addr string) {
+	if s.first.CompareAndSwap(nil, &addr) {
+		s.count.Store(1)
+		return
+	}
+	if first := s.first.Load(); first != nil && *first != addr {
+		s.count.Add(1)
+	}
+}
+
+func (s *syncRemoteAddrs) unique() int {
+	return int(s.count.Load())
 }

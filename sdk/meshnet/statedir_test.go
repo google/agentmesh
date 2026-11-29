@@ -385,6 +385,17 @@ func TestEnrollmentAndRenewal(t *testing.T) {
 			t.Fatalf("ensureCredential err = %v, want api.ErrInsecureControlPlaneURL", err)
 		}
 	})
+
+	t.Run("rejects_CACertPath_with_plaintext_http", func(t *testing.T) {
+		s := &Server{
+			ControlPlaneURL: "http://127.0.0.1:8080",
+			BootstrapToken:  "boot-secret",
+			CACertPath:      "/tmp/ca.pem",
+		}
+		if err := s.ensureCredential(ctx); err == nil {
+			t.Fatal("ensureCredential with CACertPath and http://: got nil, want error")
+		}
+	})
 }
 
 func TestStateDirLockAndEphemeralTempCleanup(t *testing.T) {

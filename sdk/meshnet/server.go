@@ -115,6 +115,10 @@ type Server struct {
 	// loopback/private peer multiaddrs during local development and integration tests.
 	AllowInsecure bool
 
+	// CACertPath names a PEM CA certificate bundle used strictly to verify the
+	// mesh control plane HTTPS and router /wss TLS certificates (custom-only pool).
+	CACertPath string
+
 	// Registerer, when non-nil, registers per-Server state gauges and refusal
 	// counters wrapped with peer_id="<id>" so multiple Servers can share one
 	// Prometheus registry without colliding. Collectors are unregistered on

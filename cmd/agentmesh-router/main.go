@@ -53,6 +53,7 @@ func init() {
 var (
 	controlPlaneURL          string
 	insecureControlPlane     bool
+	caCertPath               string
 	listenAddrs              []string
 	externalAddrs            []string
 	controlPlaneSyncInterval time.Duration
@@ -97,6 +98,7 @@ func main() {
 			opts := router.Options{
 				ControlPlaneURL:           controlPlaneURL,
 				AllowInsecureControlPlane: insecureControlPlane,
+				CACertPath:                caCertPath,
 				ListenAddrs:               listenAddrs,
 				ExternalAddrs:             externalAddrs,
 				ControlPlaneSyncInterval:  controlPlaneSyncInterval,
@@ -158,6 +160,7 @@ func main() {
 
 	rootCmd.Flags().StringVar(&controlPlaneURL, "control-plane", "http://127.0.0.1:8080", "Control Plane web service URL")
 	rootCmd.Flags().BoolVar(&insecureControlPlane, "insecure-control-plane", false, "Accept a plaintext http:// control plane URL to a non-loopback host (whoever answers it becomes this router's trust root; only for networks you already trust)")
+	rootCmd.Flags().StringVar(&caCertPath, "ca-cert", "", "Path to PEM CA certificate bundle used to verify mesh control plane and peer router TLS certificates")
 	rootCmd.Flags().StringSliceVar(&listenAddrs, "listen", []string{"/ip4/0.0.0.0/tcp/5001", "/ip6/::/tcp/5001"}, "libp2p Listen Addresses")
 	rootCmd.Flags().StringSliceVar(&externalAddrs, "external-addr", []string{}, "External addresses to announce to control plane")
 	rootCmd.Flags().DurationVar(&controlPlaneSyncInterval, "control-plane-sync-interval", router.DefaultControlPlaneSyncInterval, "How often the lease is renewed and signing keys, the router list, bans and the mesh policy are pulled from the control plane; a mesh event pulls at once. Keep it well below the control plane's --lease-duration and --key-grace-period.")

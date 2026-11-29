@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -43,6 +44,7 @@ import (
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/p2plimits"
 	"github.com/google/agentmesh/internal/ratelimit"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	lru "github.com/hashicorp/golang-lru/v2"
 	golog "github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p"
@@ -59,6 +61,11 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
+	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	libp2pwebrtc "github.com/libp2p/go-libp2p/p2p/transport/webrtc"
+	ws "github.com/libp2p/go-libp2p/p2p/transport/websocket"
+	libp2pwebtransport "github.com/libp2p/go-libp2p/p2p/transport/webtransport"
 	"github.com/libp2p/go-msgio"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/multiformats/go-multiaddr"
@@ -187,7 +194,9 @@ func admissionHolds(m *sync.Map, p peer.ID) bool {
 }
 
 type AgentMeshNode struct {
-	config Options
+	config      Options
+	cpTLSConfig *tls.Config
+	cpTransport *http.Transport
 	// enrollBootstrapFn is EnrollBootstrap unless a test injects the step.
 	enrollBootstrapFn func(ctx context.Context, controlPlaneURL, bootstrapToken string) error
 	// lastReenroll is when recoverEnrollment last spent the bootstrap token.
@@ -469,6 +478,12 @@ func NewAgentMeshNode(cfg Options) (*AgentMeshNode, error) {
 		return nil, err
 	}
 
+	cpTLSConfig, err := tlsconfig.ClientTLSConfig(cfg.CACertPath)
+	if err != nil {
+		return nil, err
+	}
+	cpTransport := cpclient.NewBaseTransport(cpTLSConfig)
+
 	var trustedKeys []TrustedKey
 	if cfg.Store != nil {
 		if stored, err := cfg.Store.LoadTrustedKeys(); err != nil {
@@ -491,6 +506,8 @@ func NewAgentMeshNode(cfg Options) (*AgentMeshNode, error) {
 
 	node := &AgentMeshNode{
 		config:                  cfg,
+		cpTLSConfig:             cpTLSConfig,
+		cpTransport:             cpTransport,
 		Store:                   cfg.Store,
 		trustedKeys:             trustedKeys,
 		peerLastEventTime:       make(map[string]int64),
@@ -506,7 +523,6 @@ func NewAgentMeshNode(cfg Options) (*AgentMeshNode, error) {
 		logger:                  golog.Logger("agentmesh-node"),
 	}
 
-	var err error
 	node.rateLimiter, err = ratelimit.NewPeerRateLimiterWithRate(RateLimiterSize, 20, 30)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create rate limiter: %w", err)
@@ -634,7 +650,7 @@ func (n *AgentMeshNode) Start(ctx context.Context) error {
 	// the connection to the peer ID.
 	opts := []libp2p.Option{
 		libp2p.Identity(n.config.PrivKey),
-		libp2p.DefaultTransports,
+		n.transportOptions(),
 		libp2p.Security(libp2ptls.ID, libp2ptls.New),
 		libp2p.Security(noise.ID, noise.New),
 		libp2p.ConnectionGater(gater),
@@ -2236,7 +2252,27 @@ func (n *AgentMeshNode) Teardown() error {
 			errs = append(errs, err)
 		}
 	}
+	if n.cpTransport != nil {
+		n.cpTransport.CloseIdleConnections()
+	}
 	return errors.Join(errs...)
+}
+
+// transportOptions mirrors libp2p.DefaultTransports, installing the mesh
+// custom-CA TLS client config on the WebSocket dialer when --ca-cert is set
+// so /tls/ws and /wss dials to agentmesh-one verify against the same CA.
+func (n *AgentMeshNode) transportOptions() libp2p.Option {
+	tlsCfg := n.meshTLSConfig()
+	if tlsCfg == nil {
+		return libp2p.DefaultTransports
+	}
+	return libp2p.ChainOptions(
+		libp2p.Transport(tcp.NewTCPTransport),
+		libp2p.Transport(libp2pquic.NewTransport),
+		libp2p.Transport(ws.New, ws.WithTLSClientConfig(tlsCfg.Clone())),
+		libp2p.Transport(libp2pwebtransport.New),
+		libp2p.Transport(libp2pwebrtc.New),
+	)
 }
 
 func (n *AgentMeshNode) IsServiceRegistered(serviceName string) bool {

@@ -178,6 +178,10 @@ type Options struct {
 	// URLs on non-loopback hosts for this node instance without mutating the
 	// process-wide flag.
 	AllowInsecureControlPlane bool
+	// CACertPath names a PEM CA certificate bundle used strictly to verify the
+	// mesh control plane HTTPS and router /wss TLS certificates (custom-only
+	// pool; does not apply to OIDC issuers or outbound egress).
+	CACertPath string
 	// DisableFatalExit suppresses process-terminating logger.Fatalf calls on
 	// router dropout when the node runs embedded inside a host Go application.
 	DisableFatalExit bool
