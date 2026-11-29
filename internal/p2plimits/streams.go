@@ -34,7 +34,6 @@ const (
 	StreamScopeProtocolPeer = "protocol_peer"
 	StreamScopeService      = "service"
 	StreamScopeServicePeer  = "service_peer"
-	StreamScopePeer         = "peer"
 	// StreamScopeConn is the system or transient scope, where the manager
 	// does not yet know the protocol.
 	StreamScopeConn = "conn"
@@ -125,7 +124,16 @@ func (s *StreamRefusals) BlockStream(_ peer.ID, _ network.Direction) {
 	s.refusedStream(StreamScopeConn, "")
 }
 
-func (s *StreamRefusals) BlockPeer(peer.ID) { s.refusedStream(StreamScopePeer, "") }
+// BlockPeer is a connection the manager refused to attach to its peer: its
+// peer scope has no room for it. libp2p calls it from a connection
+// scope's SetPeer, never for a stream (a stream refused at its peer scope
+// arrives through BlockStream), so it is said as a connection refusal and
+// kept out of the stream counter.
+func (s *StreamRefusals) BlockPeer(p peer.ID) {
+	s.report("conn peer", func(n uint64) string {
+		return fmt.Sprintf("[Conn] Refused %d connection(s) at the peer scope since the last report, the last for peer %s: the peer scope has no room for them; the dialer sees the connection close", n, p)
+	})
+}
 
 func (s *StreamRefusals) BlockProtocol(proto protocol.ID) {
 	s.refusedStream(StreamScopeProtocol, string(proto))
