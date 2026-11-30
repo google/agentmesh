@@ -83,7 +83,7 @@ mkdir -p "${WORK_DIR}/one" "${WORK_DIR}/node"
 echo "== The operator's signing key and the directory sites fetch it from"
 "${WORK_DIR}/signer" -generate-key "${WORK_DIR}/signing-key.pem"
 "${WORK_DIR}/signer" -key "${WORK_DIR}/signing-key.pem" -directory > "${WORK_DIR}/directory.json"
-KEY_ID="$(json_field keys < "${WORK_DIR}/directory.json" | python3 -c 'import ast, sys; print(ast.literal_eval(sys.stdin.read())[0]["kid"])')"
+KEY_ID="$(python3 -c 'import json, sys; print(json.load(sys.stdin)["keys"][0]["kid"])' < "${WORK_DIR}/directory.json")"
 echo "  keyid ${KEY_ID}, to be served at ${SIGNATURE_AGENT}"
 
 "${WORK_DIR}/demo-site" -addr "127.0.0.1:${SITE_PORT}" -directory "${WORK_DIR}/directory.json" \

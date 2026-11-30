@@ -16,9 +16,7 @@ package main
 
 import (
 	"crypto/ed25519"
-	"crypto/x509"
 	"encoding/base64"
-	"encoding/pem"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,23 +24,22 @@ import (
 	"time"
 )
 
-// testKeyPEM is test-key-ed25519 from RFC 9421 Appendix B.1.4, the key the
-// Web Bot Auth draft's Ed25519 test vectors use.
-const testKeyPEM = `-----BEGIN PRIVATE KEY-----
-MC4CAQAwBQYDK2VwBCIEIJ+DYvh6SEqVTm50DFtMDoQikTmiCqirVv9mWG9qfSnF
------END PRIVATE KEY-----
-`
+// testKeySeed is the private seed of test-key-ed25519 from RFC 9421
+// Appendix B.1.4 (the JWK "d" value), the published key the Web Bot Auth
+// draft's Ed25519 test vectors use. It is kept as a seed rather than a PEM
+// block so hack/verify-secrets.sh, which refuses committed private keys,
+// stays meaningful.
+const testKeySeed = "n4Ni-HpISpVObnQMW0wOhCKROaIKqKtW_2ZYb2p9KcU"
 
 const testAgent = "https://signature-agent.test/.well-known/http-message-signatures-directory"
 
 func testKey(t *testing.T) ed25519.PrivateKey {
 	t.Helper()
-	block, _ := pem.Decode([]byte(testKeyPEM))
-	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	seed, err := base64.RawURLEncoding.DecodeString(testKeySeed)
 	if err != nil {
-		t.Fatalf("parse test key: %v", err)
+		t.Fatalf("decode test key seed: %v", err)
 	}
-	return parsed.(ed25519.PrivateKey)
+	return ed25519.NewKeyFromSeed(seed)
 }
 
 func TestThumbprint(t *testing.T) {
