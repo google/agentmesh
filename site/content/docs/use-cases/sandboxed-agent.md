@@ -50,7 +50,8 @@ request and presents it to GitHub. See
 [egress destinations](../../guides/egress-destinations/).
 
 **One program in the sandbox** ([`agent.py`](https://github.com/google/agentmesh/blob/main/development/examples/sandboxed-agent/agent.py)).
-It enrolls once with a single-use token minted for the role `agent`, then
+It enrolls once with a single-use token minted for the component role `mesh:role:node`
+and receives the `agent` role via a policy binding (`node:<peer-id>`). It then
 discovers each service by name and calls it: `/v1/models` and a chat
 completion, an MCP tool, and three requests to GitHub of which the policy
 allows one.
@@ -63,7 +64,7 @@ On the office machine, from `development/examples/sandboxed-agent/`:
 make ollama                      # the office model, in Docker
 make mcp                         # the MCP reference server on :3001, in its own terminal
 make mesh                        # agentmesh-one on a public https URL; copy the API URL from the banner
-make tokens URL=$URL             # one token for the node, one for the agent
+make tokens URL=$URL             # one token for the node, one for the agent (both mesh:role:node)
 GITHUB_TOKEN_FILE=~/github-ro make pep URL=$URL 2>&1 | python3 audit.py
 ```
 
@@ -76,6 +77,18 @@ agent token the admin handed you:
 
 ```bash
 export AGENTMESH_CONTROL_PLANE_URL=$URL AGENTMESH_BOOTSTRAP_TOKEN_PATH=./agent-token
+python agent.py id               # enrolls and prints: on the mesh as <peer id>
+```
+
+Back in the office, bind the agent's PeerID to the `agent` role:
+
+```bash
+make bind URL=$URL PEER=<peer id>
+```
+
+Then in the sandbox, run the agent:
+
+```bash
 python agent.py                  # every step, or one of: models, ask, tool, github GET /user
 ```
 

@@ -16,6 +16,7 @@
       ]
     }
   ],
+  "bindings": [],
   "egress": [
     { "name": "api.github.com", "credential": "github-ro", "served_by": ["site=office"] }
   ]

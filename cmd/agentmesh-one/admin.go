@@ -201,6 +201,9 @@ func newAdminSubcommands() []*cobra.Command {
 		Use:   "create",
 		Short: "Generate a new scoped bootstrap token",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := api.ValidateBootstrapTokenRole(role); err != nil {
+				return err
+			}
 			c, err := clientFactory()
 			if err != nil {
 				return err
@@ -216,7 +219,7 @@ func newAdminSubcommands() []*cobra.Command {
 			return nil
 		},
 	}
-	tokenCreate.Flags().StringVar(&role, "role", api.RoleNode, "Role bound to the token")
+	tokenCreate.Flags().StringVar(&role, "role", api.RoleNode, "Component role bound to the token (mesh:role:node or mesh:role:router)")
 	tokenCreate.Flags().IntVar(&ttlHours, "ttl-hours", 24, "Token validity in hours")
 	tokenCreate.Flags().IntVar(&maxUsages, "max-usages", 1, "How many enrollments the token allows")
 	tokenCreate.Flags().StringVar(&description, "description", "", "Free-form note stored with the token")

@@ -228,7 +228,7 @@ for i in $(seq 1 30); do
 done
 pause 2
 
-caption "One token per member, minted for its role. The office node gets mesh:role:node and the label site=office; the agent gets the role agent."
+caption "One token per member, minted for its component role. Both get mesh:role:node; the agent role is granted to the sandbox node via policy binding."
 type_in "$ADMIN" "export URL=$URL"
 expect "$ADMIN" "make tokens URL=\$URL" 'tokens in' 30
 # The developer receives the token out of band; here, over ssh.
@@ -245,10 +245,13 @@ expect "$NODE" "make pep URL=\$URL 2>&1 | python3 audit.py" 'Agent Mesh Node Onl
 pause 2
 
 # 3. The developer's program joins
-caption "The agent is an ordinary Python program with the SDK. The admin handed the developer the single-use token out of band. It enrolls once and gets an identity: no sidecar, no proxy variables, no VPN."
+caption "The agent is an ordinary Python program with the SDK. The admin handed the developer the single-use token out of band. It enrolls as a node and gets an identity: no sidecar, no proxy variables, no VPN."
 type_in "$SANDBOX" "export AGENTMESH_CONTROL_PLANE_URL=$URL AGENTMESH_BOOTSTRAP_TOKEN_PATH=~/sandbox/agent-token"
-expect "$SANDBOX" "python agent.py models" '← 200  gemma3' 90
+expect "$SANDBOX" "python agent.py id" 'on the mesh as 12D3KooW' 30
 PEER=$(grab "$SANDBOX" 'on the mesh as 12D3KooW[A-Za-z0-9]+' | awk '{print $NF}')
+type_in "$ADMIN" "make bind URL=\$URL PEER=$PEER"
+pause 1
+expect "$SANDBOX" "python agent.py models" '← 200  gemma3' 90
 pause 1
 
 # 4. A model, a tool

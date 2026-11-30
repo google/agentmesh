@@ -2817,6 +2817,10 @@ func (s *Server) HandleAdminBootstrapTokens(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "role is required (e.g. \"mesh:role:node\")", http.StatusBadRequest)
 		return
 	}
+	if err := api.ValidateBootstrapTokenRole(req.GetRole()); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if req.GetTtlHours() <= 0 {
 		req.TtlHours = 24
 	}
@@ -3535,6 +3539,10 @@ func (s *Server) HandleUserBootstrapTokens(w http.ResponseWriter, r *http.Reques
 		req.Role = api.RoleNode
 	}
 
+	if err := api.ValidateBootstrapTokenRole(req.GetRole()); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if user.Role != "admin" && req.GetRole() != api.RoleNode {
 		http.Error(w, "Forbidden: Standard users can only generate tokens for node role", http.StatusForbidden)
 		return

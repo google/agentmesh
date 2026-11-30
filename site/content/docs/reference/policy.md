@@ -64,9 +64,11 @@ notice.
 
 ## Roles
 
+`mesh:role:node` and `mesh:role:router` are reserved component roles that describe the infrastructure binary type and are fixed at enrollment. Any other name defines a custom access role describing permitted services and targets, attached dynamically through policy bindings. See the [custom node roles guide](../../guides/custom-node-roles/).
+
 | Field | Type | Meaning |
 |---|---|---|
-| `name` | string, required, unique | The role name. `mesh:role:node` and `mesh:role:router` are the roles that the two binaries request at enrollment. Any other name is an ordinary role. |
+| `name` | string, required, unique | The role name. `mesh:role:node` and `mesh:role:router` are reserved component roles that the two binaries request at enrollment. Any other name defines a custom access role. |
 | `allowed_services` | list of service patterns | Services that holders may call. |
 | `allowed_publish` | list of service patterns | Services that holders may serve. A router keeps a member's directory record only for a service its credential grants here, and a caller sends a request to a provider it reached by name only when the provider's credential does. If absent, holders may publish nothing but an egress destination whose `served_by` selects them. See [Publishing](#publishing). |
 | `allowed_ingress` | list of ingress grants | Inbound services (`a2a`, `mcp`, `inference`, or `*`) that holders may expose on router HTTP ingress. Each entry has `services` (required) and optional `allowed_auth_modes` (`INGRESS_AUTH_MODE_EDGE`, `INGRESS_AUTH_MODE_PASSTHROUGH`; empty grants `EDGE` only). See the [external ingress guide](../../guides/external-ingress/). |
@@ -287,8 +289,13 @@ and UTF-8 (for example `group:Engineering Team`), and may not contain `"`,
 
 `role:` is not a member, because a role cannot grant a role. A bootstrap
 token enrollment carries no OIDC claims. Such a node receives the token's
-role and the roles bound to `mesh:system:authenticated` or to its
-`node:<peer-id>`. A binding on claims adds nothing to such a node.
+component role (`mesh:role:node`) and any access roles bound to
+`mesh:system:authenticated` or to its `node:<peer-id>`. A binding on claims
+adds nothing to such a node. Roles bound to `node:<peer-id>` take effect via
+distributed Datalog rules without updating the node's Biscuit credential, so the
+credential still lists only `mesh:role:node` while policy evaluation authorizes
+the calls. Grants propagate within the sync jitter window (0–90 seconds by
+default); see the [custom node roles guide](../../guides/custom-node-roles/).
 
 ## Egress destinations
 
@@ -333,8 +340,8 @@ None of the fields in `broker` is a secret value:
   plane and calls AWS STS `AssumeRoleWithWebIdentity`:
   - `role_arn`: required. IAM role ARN to assume.
   - `session_policy`: optional IAM session policy JSON template intersected with
-    the caller's `TaskAuthorizationRule` (`allowed_permissions` $\rightarrow$
-    `Action`, `allowed_resources` $\rightarrow$ `Resource`).
+    the caller's `TaskAuthorizationRule` (`allowed_permissions` ->
+    `Action`, `allowed_resources` -> `Resource`).
 - **`platform_identity`** (`PlatformIdentity`): uses the egress node's own
   ambient cloud identity (such as the GCE/GKE metadata server) narrowed by
   `scopes`.
@@ -399,11 +406,15 @@ At enrollment, refresh, and token exchange, the control plane mints into the
 credential one `role()` fact per role and the compiled `granted_*` facts of
 every role. For an identity that the identity provider authenticates, the
 control plane resolves the roles from the bindings. A member that enrolled
-with a bootstrap token gets only the token's role. The control
-plane also renders the policy as Datalog rules served as `datalog_rules` at
-`GET /policies`. Nodes, routers and SDK members fetch this text
-(`--control-plane-sync-interval`, 15 minutes for a node, 5 for a router) and
-add it to their authorizer as it arrives.
+with a bootstrap token receives only the token's component role (`mesh:role:node`)
+in its credential. Access roles bound to its `node:<peer-id>` are not written
+into the Biscuit, even on refresh. Instead, the control plane renders the
+policy as Datalog rules served as `datalog_rules` at `GET /policies` (e.g.
+`role("caller") <- node("...")`). Nodes, routers and SDK members fetch this text
+(`--control-plane-sync-interval`, 15 minutes for a node, 5 for a router;
+propagating within the sync jitter window of 0–90 seconds) and add it to their
+authorizer as it arrives. When a node presents its credential, effective
+permissions are derived from these synced rules during authorizer evaluation.
 
 At the destination node, in this order:
 
