@@ -1,0 +1,33 @@
+{
+  "roles": [
+    {
+      "name": "mesh:role:node",
+      "allowed_targets": ["*"],
+      "allowed_labels": ["site=edge"]
+    }
+  ],
+  "egress": [
+    {
+      "name": "shop.example",
+      "target_url": "http://127.0.0.1:18893",
+      "preserve_host": true,
+      "served_by": ["site=edge"],
+      "broker": {
+        "oidc_federation": {
+          "token_endpoint": "http://127.0.0.1:18893/sts/token",
+          "audience": "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/agents/providers/agentmesh"
+        }
+      },
+      "inspection": {
+        "inspectors": [
+          {
+            "ext_proc": {
+              "target": "127.0.0.1:18892",
+              "processing_mode": { "response_header_mode": "SKIP" }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
