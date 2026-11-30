@@ -299,6 +299,20 @@ func (r *Router) requireIngress(provider peer.ID, svcType api.ServiceType, svcNa
 	return nil
 }
 
+// requireIngressDocuments checks that the admitted member's credential grants
+// publishing signed read-only ingress documents in the mesh directory.
+func (r *Router) requireIngressDocuments(provider peer.ID) error {
+	v, ok := r.credentials.Load(provider)
+	if !ok {
+		return &directoryDeniedError{service: "ingress-documents", err: errors.New("no credential held for the member")}
+	}
+	cred := v.(memberCredential)
+	if err := identity.RequireIngressDocuments(cred.biscuit, cred.key, r.meshPolicyRules(), r.config.BiscuitTimeout); err != nil {
+		return &directoryDeniedError{service: "ingress-documents", err: err}
+	}
+	return nil
+}
+
 // recordProvider is whose record a provide or withdraw is about: the
 // sender's own, or the member a peer router names, which only a router may.
 func (r *Router) recordProvider(remote peer.ID, named string) (provider peer.ID, placed bool, err error) {
@@ -370,13 +384,40 @@ func (r *Router) directoryProvide(ctx context.Context, remote peer.ID, q *api.Di
 			return nil, invalidDirectoryRequest("%w", err)
 		}
 	}
+	now := time.Now()
+	var docSignTime time.Time
+	if q.GetDocuments() != nil {
+		if q.GetService() != "" || !bytes.Equal(q.GetKey(), api.PeerKey(provider)) {
+			return nil, invalidDirectoryRequest("ingress documents may only be published under the provider's own peer key")
+		}
+		if q.GetIngress() != nil {
+			return nil, invalidDirectoryRequest("ingress documents cannot be combined with service ingress metadata")
+		}
+		bundle, err := api.VerifySignedIngressDocuments(provider, q.GetDocuments(), now)
+		if err != nil {
+			return nil, invalidDirectoryRequest("invalid signed ingress documents: %w", err)
+		}
+		docSignTime = bundle.GetSignTime().AsTime()
+		if !placed {
+			if err := r.requireIngressDocuments(provider); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if r.records == nil {
 		return nil, errDirectoryNotUp
 	}
-	r.records.putWithIngress(q.GetKey(), provider, addrs, q.GetIngress(), time.Now())
+	if !r.records.putRecord(q.GetKey(), provider, addrs, q.GetIngress(), q.GetDocuments(), docSignTime, now) {
+		return nil, invalidDirectoryRequest("stale ingress document sign_time for %s", provider)
+	}
 	if !placed {
 		r.placeRecord(ctx, provider, &api.DirectoryRequest{Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
-			Key: q.GetKey(), Addrs: q.GetAddrs(), Provider: provider.String(), Service: q.GetService(), Ingress: cloneServiceIngress(q.GetIngress()),
+			Key:       q.GetKey(),
+			Addrs:     q.GetAddrs(),
+			Provider:  provider.String(),
+			Service:   q.GetService(),
+			Ingress:   cloneServiceIngress(q.GetIngress()),
+			Documents: api.CloneSignedIngressDocuments(q.GetDocuments()),
 		}}})
 	}
 	return &api.DirectoryResponse{}, nil
@@ -618,6 +659,10 @@ func (r *Router) findProviders(ctx context.Context, key []byte, limit int) []pro
 			if merged[i].ingress == nil && entry.ingress != nil {
 				merged[i].ingress = entry.ingress
 			}
+			if entry.documents != nil && (merged[i].documents == nil || entry.docSignTime.After(merged[i].docSignTime)) {
+				merged[i].documents = entry.documents
+				merged[i].docSignTime = entry.docSignTime
+			}
 		}
 	}
 	return merged
@@ -658,6 +703,7 @@ func (r *Router) freshRecords(entries []providerEntry, limit int) []*api.PeerRec
 		}
 		rec := peerRecord(entry.info)
 		rec.Ingress = cloneServiceIngress(entry.ingress)
+		rec.Documents = api.CloneSignedIngressDocuments(entry.documents)
 		records = append(records, rec)
 	}
 	return frameRecords(records)
@@ -739,9 +785,22 @@ func providerEntryOfRecord(rec *api.PeerRecord) (providerEntry, error) {
 	if err := api.ValidatePeerRecordIngress(rec.GetIngress()); err != nil {
 		return providerEntry{}, err
 	}
+	var docs *api.SignedIngressDocuments
+	var docSignTime time.Time
+	if rec.GetDocuments() != nil {
+		bundle, err := api.VerifySignedIngressDocuments(p, rec.GetDocuments(), time.Now())
+		if err != nil {
+			logger.Warnf("[Directory] Dropping invalid or expired ingress documents on peer record %s: %v", p, err)
+		} else {
+			docs = api.CloneSignedIngressDocuments(rec.GetDocuments())
+			docSignTime = bundle.GetSignTime().AsTime()
+		}
+	}
 	return providerEntry{
-		info:    peer.AddrInfo{ID: p, Addrs: addrs},
-		ingress: cloneServiceIngress(rec.GetIngress()),
+		info:        peer.AddrInfo{ID: p, Addrs: addrs},
+		ingress:     cloneServiceIngress(rec.GetIngress()),
+		documents:   docs,
+		docSignTime: docSignTime,
 	}, nil
 }
 
@@ -765,7 +824,11 @@ func (r *Router) directoryFindPeer(ctx context.Context, remote peer.ID, q *api.D
 	}
 	if r.isPeerAuthenticated(p) && r.Host.Network().Connectedness(p) == network.Connected {
 		if addrs := r.Host.Peerstore().Addrs(p); len(addrs) > 0 {
-			records := frameRecords([]*api.PeerRecord{peerRecord(peer.AddrInfo{ID: p, Addrs: addrs})})
+			rec := peerRecord(peer.AddrInfo{ID: p, Addrs: addrs})
+			if r.records != nil {
+				rec.Documents = r.records.peerDocuments(p, time.Now())
+			}
+			records := frameRecords([]*api.PeerRecord{rec})
 			if len(records) == 0 {
 				return &api.DirectoryResponse{}, nil
 			}

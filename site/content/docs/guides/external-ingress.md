@@ -231,6 +231,25 @@ in `target_url` (`http://user:pass@host`) is rejected at config validation and
 service registration so node-local static backend credentials can never be
 injected on unauthenticated external passthrough routes.
 
+## Signed read-only ingress documents (Kademlia DHT)
+
+In addition to proxying live inbound services (`a2a`, `mcp`, `inference`), nodes granted `allow_ingress_documents` on their `PolicyRole` (or selected by an `EgressDestination` with `signing.publish_public_key: true` or `ingress_documents`) can publish signed read-only metadata documents under their `PeerKey` in the Kademlia directory. Routers serve them at:
+
+```text
+GET/HEAD /ingress/<peer_id>/<document_path>
+```
+
+For example:
+- `/ingress/<peer_id>/.well-known/jwks.json`
+- `/ingress/<peer_id>/.well-known/http-message-signatures-directory`
+- `/ingress/<peer_id>/.well-known/ucp-profile.json`
+
+Security properties:
+- **Zero inbound stream to the node:** Routers look up `PeerKey(<peer_id>)` across Kademlia-closest routers and serve verified documents directly from the directory.
+- **Offline Ed25519 authenticity & rollback protection:** Every `IngressDocumentBundle` is signed by `<peer_id>`'s Ed25519 libp2p identity key (`peerID.ExtractPublicKey()`), bounded by `expire_time`, and checked for monotonic `sign_time` on `Provide`, Kademlia `Place`, `FindPeer`, and before HTTP serving.
+- **Router-origin XSS protection:** Only `application/json`, `application/*+json`, and `text/plain` media types and a strict allowlist of extra headers (`signature`, `signature-input`, `content-digest`, `cache-control`) are accepted; routers always emit `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`. Reserved service-type prefixes (`a2a`, `mcp`, `inference`, `egress`) cannot be shadowed, and banned peers immediately return `404`.
+- **In-mesh offline lookup:** Other mesh nodes can call `LookupPeerDocuments(ctx, peerID)` (via `DirectoryFindPeer`) and verify the same signed bundle offline without trusting intermediate routers.
+
 ## Operator deployment
 
 ### `agentmesh-one` (local, VM, or Cloud Run)

@@ -136,6 +136,54 @@ func (d *routerDirectory) ProvideWithIngress(ctx context.Context, key []byte, se
 	return nil
 }
 
+// documentDirectoryProvider is an optional Directory extension supported by
+// routerDirectory for attaching signed read-only ingress documents to a PeerKey
+// announcement.
+type documentDirectoryProvider interface {
+	ProvideWithDocuments(ctx context.Context, key []byte, docs *api.SignedIngressDocuments) error
+}
+
+// documentDirectoryLookup is an optional Directory extension for fetching and
+// offline-verifying another peer's signed ingress documents via FindPeer.
+type documentDirectoryLookup interface {
+	FindPeerDocuments(ctx context.Context, p peer.ID) (*api.IngressDocumentBundle, error)
+}
+
+func (d *routerDirectory) ProvideWithDocuments(ctx context.Context, key []byte, docs *api.SignedIngressDocuments) error {
+	addrs := d.addrs()
+	if len(addrs) > api.DirectoryMaxAddrs {
+		addrs = addrs[:api.DirectoryMaxAddrs]
+	}
+	rec := &api.DirectoryProvide{
+		Key:       key,
+		Addrs:     make([]string, 0, len(addrs)),
+		Documents: api.CloneSignedIngressDocuments(docs),
+	}
+	for _, a := range addrs {
+		rec.Addrs = append(rec.Addrs, a.String())
+	}
+	if _, err := d.request(ctx, directoryOpProvide, &api.DirectoryRequest{Request: &api.DirectoryRequest_Provide{Provide: rec}}); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	d.announced = addrs
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *routerDirectory) FindPeerDocuments(ctx context.Context, p peer.ID) (*api.IngressDocumentBundle, error) {
+	resp, err := d.request(ctx, directoryOpFindPeer, &api.DirectoryRequest{Request: &api.DirectoryRequest_FindPeer{
+		FindPeer: &api.DirectoryFindPeer{PeerId: p.String()},
+	}})
+	if err != nil {
+		return nil, err
+	}
+	if resp.GetPeer() == nil || resp.GetPeer().GetDocuments() == nil {
+		return nil, routing.ErrNotFound
+	}
+	return api.VerifySignedIngressDocuments(p, resp.GetPeer().GetDocuments(), time.Now())
+}
+
 func (d *routerDirectory) Withdraw(ctx context.Context, key []byte) error {
 	_, err := d.request(ctx, directoryOpWithdraw, &api.DirectoryRequest{Request: &api.DirectoryRequest_Withdraw{Withdraw: &api.DirectoryWithdraw{Key: key}}})
 	return err

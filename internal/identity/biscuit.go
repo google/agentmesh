@@ -501,6 +501,7 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 	// caller the actor node speaks for, not a member that publishes.
 	var allPublish []string
 	var allIngress []*api.IngressGrant
+	var allowIngressDocs bool
 	for _, role := range roles {
 		if err := addFact(biscuit.Fact{Predicate: biscuit.Predicate{
 			Name: api.FactRole,
@@ -531,6 +532,9 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 			if !delegated {
 				allPublish = append(allPublish, pr.AllowedPublish...)
 				allIngress = append(allIngress, pr.AllowedIngress...)
+				if pr.GetAllowIngressDocuments() {
+					allowIngressDocs = true
+				}
 			}
 
 			for _, customEntry := range pr.CustomDatalog {
@@ -581,6 +585,11 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 	for _, fact := range api.BuildIngressDatalogFacts(allIngress) {
 		if err := addFact(fact); err != nil {
 			errs = append(errs, fmt.Errorf("failed to add ingress fact: %w", err))
+		}
+	}
+	if allowIngressDocs {
+		if err := addFact(api.MarkerFact(api.FactGrantedIngressDocuments)); err != nil {
+			errs = append(errs, fmt.Errorf("failed to add ingress documents grant fact: %w", err))
 		}
 	}
 
@@ -957,6 +966,27 @@ func RequireIngress(b *biscuit.Biscuit, key ed25519.PublicKey, svcType, svcName,
 	}
 	if err := authorizer.Authorize(); err != nil {
 		return fmt.Errorf("credential does not grant %s ingress for %s://%s: %w", mode, svcType, svcName, err)
+	}
+	return nil
+}
+
+// RequireIngressDocuments reports whether the credential grants publishing
+// signed read-only ingress documents in the mesh directory: api.IngressDocumentPolicies
+// over the token's granted_ingress_documents(true) fact or mesh policy rules
+// derived from PolicyRole.allow_ingress_documents or EgressDestination.
+func RequireIngressDocuments(b *biscuit.Biscuit, key ed25519.PublicKey, policyRules []biscuit.Rule, timeout time.Duration) error {
+	authorizer, err := newAuthorizer(b, key, timeout)
+	if err != nil {
+		return fmt.Errorf("failed to create authorizer: %w", err)
+	}
+	for _, r := range policyRules {
+		authorizer.AddRule(r)
+	}
+	for _, p := range api.IngressDocumentPolicies {
+		authorizer.AddPolicy(p)
+	}
+	if err := authorizer.Authorize(); err != nil {
+		return fmt.Errorf("credential does not grant publishing ingress documents: %w", err)
 	}
 	return nil
 }

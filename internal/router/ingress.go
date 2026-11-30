@@ -49,6 +49,7 @@ import (
 
 const (
 	ingressModeMetadata = "metadata"
+	ingressModeDocument = "document"
 	ingressModeUnknown  = "unknown"
 
 	ingressOutcomeAllow           = "allow"
@@ -74,7 +75,7 @@ var routerIngressRequestsTotal = promauto.NewCounterVec(
 )
 
 func init() {
-	for _, mode := range []string{api.IngressAuthModeStringEdge, api.IngressAuthModeStringPassthrough, ingressModeMetadata, ingressModeUnknown} {
+	for _, mode := range []string{api.IngressAuthModeStringEdge, api.IngressAuthModeStringPassthrough, ingressModeMetadata, ingressModeDocument, ingressModeUnknown} {
 		for _, outcome := range []string{
 			ingressOutcomeAllow,
 			ingressOutcomeDeny,
@@ -294,6 +295,104 @@ func (r *Router) effectivePublicControlPlaneURL() string {
 	return strings.TrimSuffix(strings.TrimSpace(r.config.ControlPlaneURL), "/")
 }
 
+func (r *Router) effectiveIngressAuthority() string {
+	u, err := url.Parse(r.effectiveIngressBaseURL())
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Host)
+}
+
+// handleIngressDocument serves read-only signed documents published by
+// targetPeer in the Kademlia directory directly from the router without opening
+// an inbound stream to the target node.
+func (r *Router) handleIngressDocument(w http.ResponseWriter, req *http.Request, clientIP string, targetPeer peer.ID, docPath string) {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeInvalid).Inc()
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if r.ingressLimiter != nil && !r.ingressLimiter.Allow("unauth:"+clientIP) {
+		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeRateLimited).Inc()
+		logger.Warnf("[Ingress] Rate limit exceeded for document request from %s", clientIP)
+		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+		return
+	}
+	if err := api.ValidateIngressDocumentPath(docPath); err != nil {
+		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeInvalid).Inc()
+		logger.Debugf("[Ingress] Rejecting invalid document path %q from %s: %v", docPath, clientIP, err)
+		http.Error(w, "Invalid document path", http.StatusBadRequest)
+		return
+	}
+
+	records, err := r.lookupProviders(req.Context(), "", api.PeerKey(targetPeer), 1)
+	if err != nil {
+		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeBadGateway).Inc()
+		logger.Warnf("[Ingress] Directory lookup failed for peer %s documents: %v", targetPeer, err)
+		http.Error(w, "Document lookup failed", http.StatusBadGateway)
+		return
+	}
+	var signedDocs *api.SignedIngressDocuments
+	for _, rec := range records {
+		if recPID, decErr := peer.Decode(rec.GetPeerId()); decErr == nil && recPID == targetPeer && rec.GetDocuments() != nil {
+			signedDocs = rec.GetDocuments()
+			break
+		}
+	}
+	if signedDocs == nil {
+		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeNotFound).Inc()
+		http.Error(w, "Document not found", http.StatusNotFound)
+		return
+	}
+
+	bundle, err := api.VerifySignedIngressDocuments(targetPeer, signedDocs, time.Now())
+	if err != nil {
+		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeNotFound).Inc()
+		logger.Warnf("[Ingress] Refusing unverified or expired documents for peer %s: %v", targetPeer, err)
+		http.Error(w, "Document not found", http.StatusNotFound)
+		return
+	}
+	doc := api.FindIngressDocument(bundle, docPath)
+	if doc == nil {
+		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeNotFound).Inc()
+		http.Error(w, "Document not found", http.StatusNotFound)
+		return
+	}
+
+	// Enforce strict non-executable response headers to protect the router origin.
+	w.Header().Set("Content-Type", doc.GetContentType())
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Cache-Control", "public, max-age=300")
+
+	servingAuthority := r.effectiveIngressAuthority()
+	sigAuthority := strings.ToLower(strings.TrimSpace(doc.GetSignatureAuthority()))
+	allowSigHeaders := sigAuthority == "" || (servingAuthority != "" && sigAuthority == servingAuthority)
+
+	for k, v := range doc.GetHeaders() {
+		lower := strings.ToLower(k)
+		if (lower == "signature" || lower == "signature-input") && !allowSigHeaders {
+			continue
+		}
+		w.Header().Set(k, v)
+	}
+
+	routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeAllow).Inc()
+	logger.Infow("Border Crossing",
+		"direction", "inbound",
+		"mode", ingressModeDocument,
+		"client_ip", clientIP,
+		"target_peer_id", targetPeer.String(),
+		"document_path", docPath,
+		"method", req.Method,
+	)
+	w.WriteHeader(http.StatusOK)
+	if req.Method != http.MethodHead {
+		_, _ = w.Write(doc.GetBody())
+	}
+}
+
 func (r *Router) handleIngressProtectedResourceMetadata(w http.ResponseWriter, _ *http.Request) {
 	base := r.effectiveIngressBaseURL()
 	var servers []string
@@ -355,20 +454,12 @@ func (r *Router) handleIngressRequest(w http.ResponseWriter, req *http.Request, 
 	}
 
 	trimmed := strings.TrimPrefix(req.URL.Path, "/ingress/")
-	parts := strings.SplitN(trimmed, "/", 4)
-	if len(parts) < 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+	peerIDStr, rest, hasRest := strings.Cut(trimmed, "/")
+	if peerIDStr == "" || !hasRest || rest == "" {
 		routerIngressRequestsTotal.WithLabelValues(ingressModeUnknown, ingressOutcomeInvalid).Inc()
 		logger.Debugf("[Ingress] Rejecting malformed ingress path from %s", clientIP)
-		http.Error(w, "Invalid ingress path: expected /ingress/<peer_id>/<service_type>/<service_name>", http.StatusBadRequest)
+		http.Error(w, "Invalid ingress path: expected /ingress/<peer_id>/<service_type>/<service_name> or /ingress/<peer_id>/<document_path>", http.StatusBadRequest)
 		return
-	}
-	peerIDStr := parts[0]
-	serviceTypeStr := strings.ToLower(parts[1])
-	serviceName := parts[2]
-	subpath := ""
-	hasTrailingOrSubpath := len(parts) == 4
-	if hasTrailingOrSubpath {
-		subpath = parts[3]
 	}
 
 	targetPeer, err := peer.Decode(peerIDStr)
@@ -378,6 +469,34 @@ func (r *Router) handleIngressRequest(w http.ResponseWriter, req *http.Request, 
 		http.Error(w, "Invalid peer ID", http.StatusBadRequest)
 		return
 	}
+	if _, banned := r.bannedPeers.Load(targetPeer); banned {
+		routerIngressRequestsTotal.WithLabelValues(ingressModeUnknown, ingressOutcomeNotFound).Inc()
+		logger.Warnf("[Ingress] Refusing ingress request to banned peer %s", targetPeer)
+		http.Error(w, "Service not found", http.StatusNotFound)
+		return
+	}
+
+	firstSeg, _, _ := strings.Cut(rest, "/")
+	if _, svcErr := api.ParseServiceType(strings.ToLower(firstSeg)); svcErr != nil {
+		r.handleIngressDocument(w, req, clientIP, targetPeer, rest)
+		return
+	}
+
+	parts := strings.SplitN(trimmed, "/", 4)
+	if len(parts) < 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		routerIngressRequestsTotal.WithLabelValues(ingressModeUnknown, ingressOutcomeInvalid).Inc()
+		logger.Debugf("[Ingress] Rejecting malformed ingress path from %s", clientIP)
+		http.Error(w, "Invalid ingress path: expected /ingress/<peer_id>/<service_type>/<service_name>", http.StatusBadRequest)
+		return
+	}
+	serviceTypeStr := strings.ToLower(parts[1])
+	serviceName := parts[2]
+	subpath := ""
+	hasTrailingOrSubpath := len(parts) == 4
+	if hasTrailingOrSubpath {
+		subpath = parts[3]
+	}
+
 	svcType, err := api.ParseServiceType(serviceTypeStr)
 	if err != nil {
 		routerIngressRequestsTotal.WithLabelValues(ingressModeUnknown, ingressOutcomeInvalid).Inc()
@@ -395,12 +514,6 @@ func (r *Router) handleIngressRequest(w http.ResponseWriter, req *http.Request, 
 		routerIngressRequestsTotal.WithLabelValues(ingressModeUnknown, ingressOutcomeInvalid).Inc()
 		logger.Debugf("[Ingress] Rejecting invalid service name from %s: %v", clientIP, err)
 		http.Error(w, "Invalid service name", http.StatusBadRequest)
-		return
-	}
-	if _, banned := r.bannedPeers.Load(targetPeer); banned {
-		routerIngressRequestsTotal.WithLabelValues(ingressModeUnknown, ingressOutcomeNotFound).Inc()
-		logger.Warnf("[Ingress] Refusing ingress request to banned peer %s", targetPeer)
-		http.Error(w, "Service not found", http.StatusNotFound)
 		return
 	}
 

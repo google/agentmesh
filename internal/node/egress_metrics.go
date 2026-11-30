@@ -28,7 +28,7 @@ var (
 	egressDecisionsTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "agentmesh_node_egress_decisions_total",
-			Help: "Requests for egress destinations this node serves, by destination and outcome (allow, deny, not_assigned, credential_unavailable)",
+			Help: "Requests for egress destinations this node serves, by destination and outcome (allow, deny, not_assigned, credential_unavailable, signing_failed, transform_failed)",
 		},
 		[]string{"destination", "outcome"},
 	)
@@ -47,6 +47,8 @@ const (
 	egressOutcomeDeny                  = "deny"
 	egressOutcomeNotAssigned           = "not_assigned"
 	egressOutcomeCredentialUnavailable = "credential_unavailable"
+	egressOutcomeSigningFailed         = "signing_failed"
+	egressOutcomeTransformFailed       = "transform_failed"
 )
 
 func recordEgressDecision(destination, outcome string) {

@@ -74,6 +74,7 @@ type EgressService struct {
 	secretsDir        string
 	exchanger         CloudTokenExchanger
 	isStaticSecret    bool
+	signer            *egressSigner
 	modelArmorBaseURL string
 	modelArmorClient  *http.Client
 	extProcMu         sync.Mutex
@@ -113,6 +114,9 @@ func newEgressServiceForNode(node *AgentMeshNode, d *api.EgressDestination, secr
 	}
 	if cred := api.EgressStaticSecret(d); cred != "" && (filepath.Base(cred) != cred || cred == "." || cred == "..") {
 		return nil, fmt.Errorf("egress %s: credential %q must be a file name", d.GetName(), cred)
+	}
+	if sigKey := d.GetSigning().GetKey(); sigKey != "" && (filepath.Base(sigKey) != sigKey || sigKey == "." || sigKey == "..") {
+		return nil, fmt.Errorf("egress %s: signing.key %q must be a file name", d.GetName(), sigKey)
 	}
 	cloned := proto.Clone(d).(*api.EgressDestination)
 	s := &EgressService{
@@ -202,6 +206,13 @@ func (s *EgressService) Init(ctx context.Context) error {
 			return err
 		}
 	}
+	if s.destination.GetSigning() != nil {
+		signer, err := loadEgressSigner(s.secretsDir, s.destination.GetSigning())
+		if err != nil {
+			return err
+		}
+		s.signer = signer
+	}
 	allowLocal := s.allowsLocalTarget()
 	var proxyTransport http.RoundTripper
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
@@ -217,9 +228,21 @@ func (s *EgressService) Init(ctx context.Context) error {
 			},
 		}
 	}
+	if s.signer != nil {
+		proxyTransport = &egressSigningRoundTripper{base: proxyTransport, svc: s}
+	}
 
 	proxy := &httputil.ReverseProxy{
 		Transport: proxyTransport,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			var signErr *errEgressSigning
+			if errors.As(err, &signErr) {
+				refuse(w, http.StatusBadGateway, "egress request signing failed", proxyStatusConfigurationError)
+				return
+			}
+			logger.Warnf("[Egress] %s: proxy error: %v", s.info.Name, err)
+			w.WriteHeader(http.StatusBadGateway)
+		},
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(s.target)
 			if s.destination.GetPreserveHost() {
@@ -233,6 +256,12 @@ func (s *EgressService) Init(ctx context.Context) error {
 			for name := range pr.Out.Header {
 				lower := strings.ToLower(name)
 				if lower == "authorization" || lower == "cookie" || strings.HasPrefix(lower, "x-mesh-") || strings.HasPrefix(lower, "x-forwarded-") || strings.EqualFold(name, api.HeaderPeerID) {
+					delete(pr.Out.Header, name)
+				}
+				if s.signer != nil && (lower == "signature" || lower == "signature-input" || lower == "content-digest") {
+					delete(pr.Out.Header, name)
+				}
+				if s.managesSignatureAgent() && lower == "signature-agent" {
 					delete(pr.Out.Header, name)
 				}
 			}
@@ -463,6 +492,9 @@ func (n *AgentMeshNode) applyEgressAssignments(ctx context.Context, assigned []*
 	recordEgressAssignment("registered", registered)
 	recordEgressAssignment("withdrawn", withdrawn)
 	recordEgressAssignment("refused", len(errs))
+	if registered+withdrawn > 0 {
+		n.triggerReprovide()
+	}
 	return errors.Join(errs...)
 }
 

@@ -1,0 +1,59 @@
+{
+  "roles": [
+    {
+      "name": "mesh:role:router",
+      "allowed_targets": ["*"],
+      "allowed_services": ["*"]
+    },
+    {
+      "name": "mesh:role:node",
+      "allowed_targets": ["*"],
+      "allowed_services": ["egress://flowers.ucpsandbox.com"]
+    }
+  ],
+  "egress": [
+    {
+      "name": "flowers.ucpsandbox.com",
+      "served_by": ["mesh:role:node"],
+      "signing": {
+        "key": "commerce-operator.pem",
+        "tag": "web-bot-auth",
+        "publish_public_key": true,
+        "extra_headers": ["ucp-agent", "idempotency-key"]
+      },
+      "ingress_documents": [
+        {
+          "path": ".well-known/ucp-profile.json",
+          "content_type": "application/json",
+          "body_template": "{\"ucp\":{\"version\":\"2026-08-25\",\"capabilities\":{\"dev.ucp.shopping.checkout\":[{\"version\":\"2026-08-25\"}]}},\"keys\":{{public_jwks}},\"signing_keys\":{{public_jwks}}}"
+        }
+      ],
+      "transforms": [
+        {
+          "set_headers": {
+            "UCP-Agent": "profile=\"{{ingress_url}}/.well-known/ucp-profile.json\""
+          },
+          "default_headers": {
+            "Idempotency-Key": "{{uuid}}"
+          }
+        },
+        {
+          "match": {
+            "methods": ["POST"],
+            "path_prefix": "/mcp",
+            "json_equals": {
+              "method": "tools/call"
+            }
+          },
+          "set_json": [
+            {
+              "path": ["params", "arguments", "meta", "ucp-agent", "profile"],
+              "value": "{{ingress_url}}/.well-known/ucp-profile.json",
+              "only_if_absent": true
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
