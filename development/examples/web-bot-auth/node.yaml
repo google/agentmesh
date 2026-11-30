@@ -1,0 +1,5 @@
+# The egress node. shop.example is assigned to it by the mesh policy
+# (egress.served_by selects the label below), not declared here.
+version: "v1alpha1"
+labels:
+  site: edge
