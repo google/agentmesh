@@ -213,6 +213,11 @@ const (
 	// in a token.
 	FactIngress = "ingress"
 
+	// FactGrantedIngressDocuments permits a member to publish signed read-only
+	// ingress documents under its peer key in the mesh directory. Carried as
+	// granted_ingress_documents(true) (marker fact).
+	FactGrantedIngressDocuments = "granted_ingress_documents"
+
 	// FactGrantedTargetAllTypes allows target access to all network targets (unrestricted).
 	// Contains: biscuit.Bool(true) (marker fact)
 	FactGrantedTargetAllTypes = "granted_target_all_types"
@@ -480,6 +485,10 @@ var (
 	// fact covers both the service and the mode.
 	IngressPolicies []biscuit.Policy
 
+	// IngressDocumentPolicies decide whether a member may publish signed
+	// read-only ingress documents in the mesh directory.
+	IngressDocumentPolicies []biscuit.Policy
+
 	// BaselineSources is the Datalog text every variable above is parsed from.
 	// The SDKs embed this text (see hack/gen-sdk-datalog) so that a provider
 	// written in another language evaluates the same authorizer as agentmesh-node.
@@ -581,6 +590,12 @@ func init() {
 			panic(fmt.Sprintf("failed to parse ingress policy %d: %v", i, err))
 		}
 		IngressPolicies = append(IngressPolicies, p)
+	}
+
+	if p, err := parser.FromStringPolicy(fmt.Sprintf(`allow if %s(true)`, FactGrantedIngressDocuments)); err != nil {
+		panic(fmt.Sprintf("failed to parse ingress documents policy: %v", err))
+	} else {
+		IngressDocumentPolicies = append(IngressDocumentPolicies, p)
 	}
 
 	// 2. Target Evaluation Rules

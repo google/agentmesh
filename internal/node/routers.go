@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -157,13 +158,61 @@ func selectRouters(cands []routerCandidate, k int, selector, prefer map[string]s
 // built later.
 func (n *AgentMeshNode) setRouterCatalog(cands []routerCandidate) {
 	n.mu.Lock()
+	prevBase := n.publicIngressBaseURLLocked()
 	n.routerCatalog = cands
+	nextBase := n.publicIngressBaseURLLocked()
 	n.mu.Unlock()
 	if n.Host != nil {
 		for _, c := range cands {
 			n.Host.Peerstore().AddAddrs(c.ID, c.Addrs, peerstore.PermanentAddrTTL)
 		}
 	}
+	if nextBase != prevBase && n.services != nil {
+		n.triggerReprovide()
+	}
+}
+
+func (n *AgentMeshNode) publicIngressBaseURLLocked() string {
+	if n.Host == nil {
+		return ""
+	}
+	peerSuffix := "/" + n.Host.ID().String()
+	// Prefer an attached router with an IngressURL; fall back to any catalog router.
+	var fallback string
+	for _, c := range n.routerCatalog {
+		u := strings.TrimSuffix(strings.TrimSpace(c.IngressURL), "/")
+		if u == "" {
+			continue
+		}
+		if n.attached[c.ID] {
+			return u + peerSuffix
+		}
+		if fallback == "" {
+			fallback = u + peerSuffix
+		}
+	}
+	return fallback
+}
+
+// PublicIngressBaseURL returns "<router_ingress_url>/<peer_id>" from an
+// attached router (falling back to any router in the catalog with external
+// ingress enabled), or "" when no router advertises an ingress URL.
+func (n *AgentMeshNode) PublicIngressBaseURL() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.publicIngressBaseURLLocked()
+}
+
+func (n *AgentMeshNode) ingressAuthority() string {
+	base := n.PublicIngressBaseURL()
+	if base == "" {
+		return ""
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Host)
 }
 
 func (n *AgentMeshNode) routerCandidates() []routerCandidate {

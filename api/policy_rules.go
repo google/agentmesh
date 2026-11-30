@@ -260,6 +260,9 @@ func BuildPolicyRules(roles []*PolicyRole, bindings []*PolicyBinding) (rules []P
 		for _, fact := range BuildIngressDatalogFacts(role.AllowedIngress) {
 			add(fact.Predicate, fromRole)
 		}
+		if role.GetAllowIngressDocuments() {
+			add(MarkerFact(FactGrantedIngressDocuments).Predicate, fromRole)
+		}
 
 		hasUnrestricted := false
 		var nonWildcardTargets []string

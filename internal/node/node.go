@@ -268,6 +268,7 @@ type AgentMeshNode struct {
 	// multiplexes external HTTP traffic for many external callers.
 	externalIngressLimiter *ratelimit.PeerRateLimiter
 	services               *ServiceRegistry
+	staticIngressDocs      map[string]*api.IngressDocument
 	BoundHTTPAddr          string
 	BoundSocketPath        string
 	AllowLoopback          bool
@@ -903,11 +904,36 @@ func (n *AgentMeshNode) announceAll(ctx context.Context) int {
 	withheld := n.services.ReprovideAll(ctx)
 	provideCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	signedDocs, docErr := n.buildSignedIngressDocuments(time.Now())
+	if docErr != nil {
+		logger.Warnf("[Directory] Building signed ingress documents: %v", docErr)
+	}
+	if signedDocs != nil {
+		if dp, ok := n.Directory.(documentDirectoryProvider); ok {
+			err := dp.ProvideWithDocuments(provideCtx, api.PeerKey(n.Host.ID()), signedDocs)
+			if err == nil {
+				return withheld
+			}
+			if ctx.Err() == nil && !errors.Is(err, errNoDirectoryRouter) {
+				logger.Warnf("[Directory] Announcing signed ingress documents refused (falling back to plain peer record): %v", err)
+			}
+		}
+	}
 	if err := n.Directory.Provide(provideCtx, api.PeerKey(n.Host.ID()), ""); err != nil && ctx.Err() == nil && !errors.Is(err, errNoDirectoryRouter) {
 		// With no router attached the directory client has said so already.
 		logger.Warnf("[Directory] Announcing where this node is reached: %v", err)
 	}
 	return withheld
+}
+
+// LookupPeerDocuments fetches and offline-verifies targetPeer's signed ingress
+// documents from the mesh directory via FindPeer.
+func (n *AgentMeshNode) LookupPeerDocuments(ctx context.Context, targetPeer peer.ID) (*api.IngressDocumentBundle, error) {
+	dl, ok := n.Directory.(documentDirectoryLookup)
+	if !ok {
+		return nil, errors.New("directory implementation does not support peer document lookup")
+	}
+	return dl.FindPeerDocuments(ctx, targetPeer)
 }
 
 // startReprovideLoop re-announces the node's services and its own record

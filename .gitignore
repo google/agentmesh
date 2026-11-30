@@ -77,5 +77,6 @@ key.properties
 google-services.json
 
 
-# Recordings of development/examples/sandboxed-agent/record.sh
+# Recordings of development/examples/*/record.sh
 development/examples/sandboxed-agent/out/
+development/examples/egress-commerce/out/

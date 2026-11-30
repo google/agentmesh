@@ -29,6 +29,36 @@ import (
 // able to name a path.
 var credentialNameSyntax = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
 
+var (
+	httpHeaderTokenSyntax = regexp.MustCompile(`^[a-zA-Z0-9!#$%&'*+.^_` + "`" + `|~-]{1,64}$`)
+	httpMethodTokenSyntax = regexp.MustCompile(`^[A-Z]{2,16}$`)
+	sigLabelSyntax        = regexp.MustCompile(`^[a-z*][a-z0-9_.*-]{0,31}$`)
+	sigTagSyntax          = regexp.MustCompile(`^[a-zA-Z0-9._:/-]{1,64}$`)
+)
+
+const (
+	// DefaultEgressSigningMaxBodyBytes bounds request bodies buffered for
+	// transforms and RFC 9530 Content-Digest when max_body_bytes is unset.
+	DefaultEgressSigningMaxBodyBytes = 4 * 1024 * 1024
+	// MaxEgressSigningMaxBodyBytes is the hard upper cap for max_body_bytes.
+	MaxEgressSigningMaxBodyBytes = 16 * 1024 * 1024
+	// MaxEgressTransformsPerDestination caps declarative transforms per destination.
+	MaxEgressTransformsPerDestination = 16
+	// MaxEgressJSONMutationsPerTransform caps JSON mutations per transform.
+	MaxEgressJSONMutationsPerTransform = 16
+	// MaxEgressJSONPathDepth caps nested JSON object path segments.
+	MaxEgressJSONPathDepth = 16
+)
+
+// EgressPublishesDocuments reports whether d requires serving nodes to publish
+// signed read-only ingress documents in the mesh directory.
+func EgressPublishesDocuments(d *EgressDestination) bool {
+	if d == nil {
+		return false
+	}
+	return d.GetSigning().GetPublishPublicKey() || len(d.GetIngressDocuments()) > 0
+}
+
 // EgressStaticSecret returns the static secret file name configured on d,
 // whether specified via broker.static_secret or the shorthand credential field.
 func EgressStaticSecret(d *EgressDestination) string {
@@ -112,6 +142,15 @@ func ValidateEgressDestination(d *EgressDestination, roleNames map[string]bool) 
 		default:
 			return fmt.Errorf("egress %q: inspector[%d] must specify model_armor or ext_proc", d.GetName(), i)
 		}
+	}
+	if err := validateHTTPMessageSignature(d.GetName(), d.GetMode(), d.GetSigning()); err != nil {
+		return err
+	}
+	if err := validateEgressTransforms(d.GetName(), d.GetMode(), d.GetTransforms()); err != nil {
+		return err
+	}
+	if err := validateEgressIngressDocuments(d.GetName(), d.GetMode(), d.GetIngressDocuments()); err != nil {
+		return err
 	}
 	if len(d.GetServedBy()) == 0 {
 		return fmt.Errorf("egress %q: served_by must select at least one role or label", d.GetName())
@@ -238,12 +277,16 @@ func EgressServedBy(d *EgressDestination, roles []string, labels map[string]stri
 // grants publishing alone.
 func WithEgressPublish(policyRoles []*PolicyRole, egress []*EgressDestination, roles []string, labels map[string]string) []*PolicyRole {
 	var served []string
+	publishDocs := false
 	for _, d := range egress {
 		if d == nil || ValidateEgressName(d.GetName()) != nil {
 			continue
 		}
 		if EgressServedBy(d, roles, labels) {
 			served = append(served, ServiceTypeStringEgress+"://"+d.GetName())
+			if EgressPublishesDocuments(d) {
+				publishDocs = true
+			}
 		}
 	}
 	if len(served) == 0 || len(roles) == 0 {
@@ -255,6 +298,9 @@ func WithEgressPublish(policyRoles []*PolicyRole, egress []*EgressDestination, r
 		if pr != nil && pr.GetName() == roles[0] {
 			cp := proto.Clone(pr).(*PolicyRole)
 			cp.AllowedPublish = append(cp.AllowedPublish, served...)
+			if publishDocs {
+				cp.AllowIngressDocuments = true
+			}
 			out = append(out, cp)
 			found = true
 			continue
@@ -262,18 +308,17 @@ func WithEgressPublish(policyRoles []*PolicyRole, egress []*EgressDestination, r
 		out = append(out, pr)
 	}
 	if !found {
-		out = append(out, &PolicyRole{Name: roles[0], AllowedPublish: served})
+		out = append(out, &PolicyRole{Name: roles[0], AllowedPublish: served, AllowIngressDocuments: publishDocs})
 	}
 	return out
 }
 
 // BuildEgressServingRules grants each destination to the nodes that serve it:
 // granted_service_exact("egress", name) and granted_publish_exact("egress", name)
-// <- role(r) or <- label(k, v) for every served_by entry. The serving node
-// evaluates its own credential when a local client asks for the destination,
-// and the router and the callers evaluate it when the node publishes, so
-// both grants have to reach them; the rules travel with the mesh policy like
-// every other grant.
+// <- role(r) or <- label(k, v) for every served_by entry. Destinations with
+// signing.publish_public_key or ingress_documents also derive
+// granted_ingress_documents(true) so serving nodes may publish signed
+// read-only documents in the mesh directory.
 func BuildEgressServingRules(egress []*EgressDestination) []PolicyRule {
 	var rules []PolicyRule
 	for _, d := range egress {
@@ -284,6 +329,9 @@ func BuildEgressServingRules(egress []*EgressDestination) []PolicyRule {
 		heads := []biscuit.Predicate{
 			{Name: FactGrantedServiceExact, IDs: destination},
 			{Name: FactGrantedPublishExact, IDs: destination},
+		}
+		if EgressPublishesDocuments(d) {
+			heads = append(heads, MarkerFact(FactGrantedIngressDocuments).Predicate)
 		}
 		for _, sel := range d.GetServedBy() {
 			var body biscuit.Predicate
@@ -305,4 +353,163 @@ func BuildEgressServingRules(egress []*EgressDestination) []PolicyRule {
 		}
 	}
 	return rules
+}
+
+func validateHTTPMessageSignature(destName string, mode EgressMode, sig *HTTPMessageSignature) error {
+	if sig == nil {
+		return nil
+	}
+	if mode == EgressMode_EGRESS_MODE_TCP {
+		return fmt.Errorf("egress %q: signing is not supported in EGRESS_MODE_TCP", destName)
+	}
+	if sig.GetKey() == "" || !credentialNameSyntax.MatchString(sig.GetKey()) {
+		return fmt.Errorf("egress %q: signing.key %q must be a file name of 1-64 chars of [a-zA-Z0-9_.-], not a path or a value", destName, sig.GetKey())
+	}
+	if label := sig.GetLabel(); label != "" && !sigLabelSyntax.MatchString(label) {
+		return fmt.Errorf("egress %q: signing.label %q is not a valid RFC 8941 signature label", destName, label)
+	}
+	if tag := sig.GetTag(); tag != "" && !sigTagSyntax.MatchString(tag) {
+		return fmt.Errorf("egress %q: signing.tag %q has invalid characters", destName, tag)
+	}
+	for _, h := range sig.GetExtraHeaders() {
+		if h == "" || strings.HasPrefix(h, "@") || strings.HasPrefix(h, ":") || h != strings.ToLower(h) || !httpHeaderTokenSyntax.MatchString(h) {
+			return fmt.Errorf("egress %q: signing.extra_headers entry %q must be a lowercase HTTP header name", destName, h)
+		}
+	}
+	if u := sig.GetKeyDirectoryUrl(); u != "" {
+		if err := validateEgressTargetURL(u); err != nil {
+			return fmt.Errorf("egress %q: signing.key_directory_url: %w", destName, err)
+		}
+	}
+	if sig.GetMaxBodyBytes() > MaxEgressSigningMaxBodyBytes {
+		return fmt.Errorf("egress %q: signing.max_body_bytes %d exceeds maximum %d", destName, sig.GetMaxBodyBytes(), MaxEgressSigningMaxBodyBytes)
+	}
+	return nil
+}
+
+func isProtectedEgressTransformHeader(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "authorization", "cookie", "host", "signature", "signature-input", "content-digest",
+		"content-length", "transfer-encoding", "connection", "te", "upgrade", "proxy-authorization":
+		return true
+	}
+	if strings.HasPrefix(lower, "x-mesh-") || strings.HasPrefix(lower, "x-forwarded-") || strings.EqualFold(lower, HeaderPeerID) {
+		return true
+	}
+	return false
+}
+
+func validateEgressTransformHeaderMap(destName string, idx int, field string, headers map[string]string) error {
+	for k, v := range headers {
+		if !httpHeaderTokenSyntax.MatchString(k) {
+			return fmt.Errorf("egress %q: transforms[%d].%s has invalid header name %q", destName, idx, field, k)
+		}
+		if isProtectedEgressTransformHeader(k) {
+			return fmt.Errorf("egress %q: transforms[%d].%s cannot modify protected header %q", destName, idx, field, k)
+		}
+		if strings.ContainsAny(v, "\r\n\x00") || len(v) > MaxIngressDocumentHeaderValueLen {
+			return fmt.Errorf("egress %q: transforms[%d].%s[%q] contains forbidden control characters or exceeds max length", destName, idx, field, k)
+		}
+	}
+	return nil
+}
+
+func validateEgressTransforms(destName string, mode EgressMode, transforms []*EgressTransform) error {
+	if len(transforms) == 0 {
+		return nil
+	}
+	if mode == EgressMode_EGRESS_MODE_TCP {
+		return fmt.Errorf("egress %q: transforms are not supported in EGRESS_MODE_TCP", destName)
+	}
+	if len(transforms) > MaxEgressTransformsPerDestination {
+		return fmt.Errorf("egress %q: %d transforms exceeds max %d", destName, len(transforms), MaxEgressTransformsPerDestination)
+	}
+	for i, tr := range transforms {
+		if tr == nil {
+			return fmt.Errorf("egress %q: transforms[%d] is nil", destName, i)
+		}
+		if m := tr.GetMatch(); m != nil {
+			for _, method := range m.GetMethods() {
+				if !httpMethodTokenSyntax.MatchString(method) {
+					return fmt.Errorf("egress %q: transforms[%d].match.methods has invalid method %q", destName, i, method)
+				}
+			}
+			if pp := m.GetPathPrefix(); pp != "" {
+				if !strings.HasPrefix(pp, "/") || HasDotSegment(pp) || strings.ContainsAny(pp, "\r\n\x00") {
+					return fmt.Errorf("egress %q: transforms[%d].match.path_prefix %q must start with '/' and contain no dot segments", destName, i, pp)
+				}
+			}
+			if len(m.GetJsonEquals()) > 8 {
+				return fmt.Errorf("egress %q: transforms[%d].match.json_equals has too many entries (max 8)", destName, i)
+			}
+			for k := range m.GetJsonEquals() {
+				if strings.TrimSpace(k) == "" {
+					return fmt.Errorf("egress %q: transforms[%d].match.json_equals has empty field path", destName, i)
+				}
+			}
+		}
+		if err := validateEgressTransformHeaderMap(destName, i, "set_headers", tr.GetSetHeaders()); err != nil {
+			return err
+		}
+		if err := validateEgressTransformHeaderMap(destName, i, "default_headers", tr.GetDefaultHeaders()); err != nil {
+			return err
+		}
+		if len(tr.GetSetJson()) > MaxEgressJSONMutationsPerTransform {
+			return fmt.Errorf("egress %q: transforms[%d].set_json has %d entries, max %d", destName, i, len(tr.GetSetJson()), MaxEgressJSONMutationsPerTransform)
+		}
+		for j, mut := range tr.GetSetJson() {
+			if mut == nil || len(mut.GetPath()) == 0 || len(mut.GetPath()) > MaxEgressJSONPathDepth {
+				return fmt.Errorf("egress %q: transforms[%d].set_json[%d].path must have 1..%d segments", destName, i, j, MaxEgressJSONPathDepth)
+			}
+			for _, seg := range mut.GetPath() {
+				if seg == "" {
+					return fmt.Errorf("egress %q: transforms[%d].set_json[%d].path contains empty segment", destName, i, j)
+				}
+			}
+		}
+		if len(tr.GetSetHeaders()) == 0 && len(tr.GetDefaultHeaders()) == 0 && len(tr.GetSetJson()) == 0 {
+			return fmt.Errorf("egress %q: transforms[%d] must specify set_headers, default_headers, or set_json", destName, i)
+		}
+	}
+	return nil
+}
+
+func validateEgressIngressDocuments(destName string, mode EgressMode, docs []*EgressIngressDocument) error {
+	if len(docs) == 0 {
+		return nil
+	}
+	if mode == EgressMode_EGRESS_MODE_TCP {
+		return fmt.Errorf("egress %q: ingress_documents are not supported in EGRESS_MODE_TCP", destName)
+	}
+	if len(docs) > MaxIngressDocumentsPerPeer {
+		return fmt.Errorf("egress %q: %d ingress_documents exceeds max %d", destName, len(docs), MaxIngressDocumentsPerPeer)
+	}
+	seen := make(map[string]bool, len(docs))
+	for i, doc := range docs {
+		if doc == nil {
+			return fmt.Errorf("egress %q: ingress_documents[%d] is nil", destName, i)
+		}
+		if err := ValidateIngressDocumentPath(doc.GetPath()); err != nil {
+			return fmt.Errorf("egress %q: ingress_documents[%d]: %w", destName, i, err)
+		}
+		if seen[doc.GetPath()] {
+			return fmt.Errorf("egress %q: duplicate ingress_documents path %q", destName, doc.GetPath())
+		}
+		seen[doc.GetPath()] = true
+		ct := doc.GetContentType()
+		if ct == "" {
+			ct = "application/json"
+		}
+		if err := ValidateIngressDocumentContentType(ct); err != nil {
+			return fmt.Errorf("egress %q: ingress_documents[%d]: %w", destName, i, err)
+		}
+		if len(doc.GetBodyTemplate()) == 0 || len(doc.GetBodyTemplate()) > MaxIngressDocumentBytes {
+			return fmt.Errorf("egress %q: ingress_documents[%d].body_template must be 1..%d bytes", destName, i, MaxIngressDocumentBytes)
+		}
+		if err := ValidateIngressDocumentHeaders(doc.GetHeaders()); err != nil {
+			return fmt.Errorf("egress %q: ingress_documents[%d]: %w", destName, i, err)
+		}
+	}
+	return nil
 }

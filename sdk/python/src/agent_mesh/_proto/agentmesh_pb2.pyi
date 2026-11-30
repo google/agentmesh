@@ -252,18 +252,20 @@ class DirectoryParameters(_message.Message):
     def __init__(self, replication: _Optional[int] = ..., reprovide_interval: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., record_ttl: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class DirectoryProvide(_message.Message):
-    __slots__ = ["addrs", "ingress", "key", "provider", "service"]
+    __slots__ = ["addrs", "documents", "ingress", "key", "provider", "service"]
     ADDRS_FIELD_NUMBER: _ClassVar[int]
+    DOCUMENTS_FIELD_NUMBER: _ClassVar[int]
     INGRESS_FIELD_NUMBER: _ClassVar[int]
     KEY_FIELD_NUMBER: _ClassVar[int]
     PROVIDER_FIELD_NUMBER: _ClassVar[int]
     SERVICE_FIELD_NUMBER: _ClassVar[int]
     addrs: _containers.RepeatedScalarFieldContainer[str]
+    documents: SignedIngressDocuments
     ingress: ServiceIngress
     key: bytes
     provider: str
     service: str
-    def __init__(self, key: _Optional[bytes] = ..., addrs: _Optional[_Iterable[str]] = ..., provider: _Optional[str] = ..., service: _Optional[str] = ..., ingress: _Optional[_Union[ServiceIngress, _Mapping]] = ...) -> None: ...
+    def __init__(self, key: _Optional[bytes] = ..., addrs: _Optional[_Iterable[str]] = ..., provider: _Optional[str] = ..., service: _Optional[str] = ..., ingress: _Optional[_Union[ServiceIngress, _Mapping]] = ..., documents: _Optional[_Union[SignedIngressDocuments, _Mapping]] = ...) -> None: ...
 
 class DirectoryRequest(_message.Message):
     __slots__ = ["find_peer", "find_providers", "provide", "withdraw"]
@@ -318,28 +320,108 @@ class EgressAssignmentsResponse(_message.Message):
     def __init__(self, egress: _Optional[_Iterable[_Union[EgressDestination, _Mapping]]] = ...) -> None: ...
 
 class EgressDestination(_message.Message):
-    __slots__ = ["broker", "credential", "forward_context", "inspection", "mode", "name", "ports", "preserve_host", "served_by", "target_url"]
+    __slots__ = ["broker", "credential", "forward_context", "ingress_documents", "inspection", "mode", "name", "ports", "preserve_host", "served_by", "signing", "target_url", "transforms"]
     BROKER_FIELD_NUMBER: _ClassVar[int]
     CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
     FORWARD_CONTEXT_FIELD_NUMBER: _ClassVar[int]
+    INGRESS_DOCUMENTS_FIELD_NUMBER: _ClassVar[int]
     INSPECTION_FIELD_NUMBER: _ClassVar[int]
     MODE_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     PORTS_FIELD_NUMBER: _ClassVar[int]
     PRESERVE_HOST_FIELD_NUMBER: _ClassVar[int]
     SERVED_BY_FIELD_NUMBER: _ClassVar[int]
+    SIGNING_FIELD_NUMBER: _ClassVar[int]
     TARGET_URL_FIELD_NUMBER: _ClassVar[int]
+    TRANSFORMS_FIELD_NUMBER: _ClassVar[int]
     broker: CredentialBroker
     credential: str
     forward_context: bool
+    ingress_documents: _containers.RepeatedCompositeFieldContainer[EgressIngressDocument]
     inspection: Inspection
     mode: EgressMode
     name: str
     ports: _containers.RepeatedScalarFieldContainer[int]
     preserve_host: bool
     served_by: _containers.RepeatedScalarFieldContainer[str]
+    signing: HTTPMessageSignature
     target_url: str
-    def __init__(self, name: _Optional[str] = ..., target_url: _Optional[str] = ..., credential: _Optional[str] = ..., served_by: _Optional[_Iterable[str]] = ..., broker: _Optional[_Union[CredentialBroker, _Mapping]] = ..., inspection: _Optional[_Union[Inspection, _Mapping]] = ..., mode: _Optional[_Union[EgressMode, str]] = ..., ports: _Optional[_Iterable[int]] = ..., preserve_host: bool = ..., forward_context: bool = ...) -> None: ...
+    transforms: _containers.RepeatedCompositeFieldContainer[EgressTransform]
+    def __init__(self, name: _Optional[str] = ..., target_url: _Optional[str] = ..., credential: _Optional[str] = ..., served_by: _Optional[_Iterable[str]] = ..., broker: _Optional[_Union[CredentialBroker, _Mapping]] = ..., inspection: _Optional[_Union[Inspection, _Mapping]] = ..., mode: _Optional[_Union[EgressMode, str]] = ..., ports: _Optional[_Iterable[int]] = ..., preserve_host: bool = ..., forward_context: bool = ..., signing: _Optional[_Union[HTTPMessageSignature, _Mapping]] = ..., transforms: _Optional[_Iterable[_Union[EgressTransform, _Mapping]]] = ..., ingress_documents: _Optional[_Iterable[_Union[EgressIngressDocument, _Mapping]]] = ...) -> None: ...
+
+class EgressIngressDocument(_message.Message):
+    __slots__ = ["body_template", "content_type", "headers", "path"]
+    class HeadersEntry(_message.Message):
+        __slots__ = ["key", "value"]
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    BODY_TEMPLATE_FIELD_NUMBER: _ClassVar[int]
+    CONTENT_TYPE_FIELD_NUMBER: _ClassVar[int]
+    HEADERS_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    body_template: str
+    content_type: str
+    headers: _containers.ScalarMap[str, str]
+    path: str
+    def __init__(self, path: _Optional[str] = ..., content_type: _Optional[str] = ..., body_template: _Optional[str] = ..., headers: _Optional[_Mapping[str, str]] = ...) -> None: ...
+
+class EgressJSONMutation(_message.Message):
+    __slots__ = ["only_if_absent", "path", "raw_json", "value"]
+    ONLY_IF_ABSENT_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    RAW_JSON_FIELD_NUMBER: _ClassVar[int]
+    VALUE_FIELD_NUMBER: _ClassVar[int]
+    only_if_absent: bool
+    path: _containers.RepeatedScalarFieldContainer[str]
+    raw_json: bool
+    value: str
+    def __init__(self, path: _Optional[_Iterable[str]] = ..., value: _Optional[str] = ..., raw_json: bool = ..., only_if_absent: bool = ...) -> None: ...
+
+class EgressTransform(_message.Message):
+    __slots__ = ["default_headers", "match", "set_headers", "set_json"]
+    class DefaultHeadersEntry(_message.Message):
+        __slots__ = ["key", "value"]
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    class SetHeadersEntry(_message.Message):
+        __slots__ = ["key", "value"]
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    DEFAULT_HEADERS_FIELD_NUMBER: _ClassVar[int]
+    MATCH_FIELD_NUMBER: _ClassVar[int]
+    SET_HEADERS_FIELD_NUMBER: _ClassVar[int]
+    SET_JSON_FIELD_NUMBER: _ClassVar[int]
+    default_headers: _containers.ScalarMap[str, str]
+    match: EgressTransformMatch
+    set_headers: _containers.ScalarMap[str, str]
+    set_json: _containers.RepeatedCompositeFieldContainer[EgressJSONMutation]
+    def __init__(self, match: _Optional[_Union[EgressTransformMatch, _Mapping]] = ..., set_headers: _Optional[_Mapping[str, str]] = ..., default_headers: _Optional[_Mapping[str, str]] = ..., set_json: _Optional[_Iterable[_Union[EgressJSONMutation, _Mapping]]] = ...) -> None: ...
+
+class EgressTransformMatch(_message.Message):
+    __slots__ = ["json_equals", "methods", "path_prefix"]
+    class JsonEqualsEntry(_message.Message):
+        __slots__ = ["key", "value"]
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    JSON_EQUALS_FIELD_NUMBER: _ClassVar[int]
+    METHODS_FIELD_NUMBER: _ClassVar[int]
+    PATH_PREFIX_FIELD_NUMBER: _ClassVar[int]
+    json_equals: _containers.ScalarMap[str, str]
+    methods: _containers.RepeatedScalarFieldContainer[str]
+    path_prefix: str
+    def __init__(self, methods: _Optional[_Iterable[str]] = ..., path_prefix: _Optional[str] = ..., json_equals: _Optional[_Mapping[str, str]] = ...) -> None: ...
 
 class EnrollRequest(_message.Message):
     __slots__ = ["challenge_signature", "challenge_unix_ms", "jwt", "labels", "peer_id", "public_key", "requested_role"]
@@ -504,6 +586,26 @@ class HTTPGrant(_message.Message):
     service: str
     def __init__(self, service: _Optional[str] = ..., methods: _Optional[_Iterable[str]] = ..., paths: _Optional[_Iterable[str]] = ...) -> None: ...
 
+class HTTPMessageSignature(_message.Message):
+    __slots__ = ["disable_content_digest", "extra_headers", "key", "key_directory_url", "label", "max_body_bytes", "publish_public_key", "tag"]
+    DISABLE_CONTENT_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    EXTRA_HEADERS_FIELD_NUMBER: _ClassVar[int]
+    KEY_DIRECTORY_URL_FIELD_NUMBER: _ClassVar[int]
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    MAX_BODY_BYTES_FIELD_NUMBER: _ClassVar[int]
+    PUBLISH_PUBLIC_KEY_FIELD_NUMBER: _ClassVar[int]
+    TAG_FIELD_NUMBER: _ClassVar[int]
+    disable_content_digest: bool
+    extra_headers: _containers.RepeatedScalarFieldContainer[str]
+    key: str
+    key_directory_url: str
+    label: str
+    max_body_bytes: int
+    publish_public_key: bool
+    tag: str
+    def __init__(self, key: _Optional[str] = ..., label: _Optional[str] = ..., disable_content_digest: bool = ..., extra_headers: _Optional[_Iterable[str]] = ..., tag: _Optional[str] = ..., publish_public_key: bool = ..., key_directory_url: _Optional[str] = ..., max_body_bytes: _Optional[int] = ...) -> None: ...
+
 class IdentityEvidenceResponse(_message.Message):
     __slots__ = ["biscuit", "biscuit_expire_time", "check_time", "control_plane_url", "peer_id", "trusted_control_plane_keys"]
     BISCUIT_EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
@@ -519,6 +621,39 @@ class IdentityEvidenceResponse(_message.Message):
     peer_id: str
     trusted_control_plane_keys: _containers.RepeatedScalarFieldContainer[bytes]
     def __init__(self, peer_id: _Optional[str] = ..., biscuit: _Optional[bytes] = ..., biscuit_expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., control_plane_url: _Optional[str] = ..., trusted_control_plane_keys: _Optional[_Iterable[bytes]] = ..., check_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class IngressDocument(_message.Message):
+    __slots__ = ["body", "content_type", "headers", "path", "signature_authority"]
+    class HeadersEntry(_message.Message):
+        __slots__ = ["key", "value"]
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    BODY_FIELD_NUMBER: _ClassVar[int]
+    CONTENT_TYPE_FIELD_NUMBER: _ClassVar[int]
+    HEADERS_FIELD_NUMBER: _ClassVar[int]
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    SIGNATURE_AUTHORITY_FIELD_NUMBER: _ClassVar[int]
+    body: bytes
+    content_type: str
+    headers: _containers.ScalarMap[str, str]
+    path: str
+    signature_authority: str
+    def __init__(self, path: _Optional[str] = ..., content_type: _Optional[str] = ..., body: _Optional[bytes] = ..., headers: _Optional[_Mapping[str, str]] = ..., signature_authority: _Optional[str] = ...) -> None: ...
+
+class IngressDocumentBundle(_message.Message):
+    __slots__ = ["documents", "expire_time", "peer_id", "sign_time"]
+    DOCUMENTS_FIELD_NUMBER: _ClassVar[int]
+    EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SIGN_TIME_FIELD_NUMBER: _ClassVar[int]
+    documents: _containers.RepeatedCompositeFieldContainer[IngressDocument]
+    expire_time: _timestamp_pb2.Timestamp
+    peer_id: str
+    sign_time: _timestamp_pb2.Timestamp
+    def __init__(self, peer_id: _Optional[str] = ..., documents: _Optional[_Iterable[_Union[IngressDocument, _Mapping]]] = ..., sign_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class IngressGrant(_message.Message):
     __slots__ = ["allowed_auth_modes", "services"]
@@ -675,14 +810,16 @@ class PeerEvidenceResponse(_message.Message):
     def __init__(self, peer_id: _Optional[str] = ..., biscuit: _Optional[bytes] = ..., verifying_key: _Optional[bytes] = ..., roles: _Optional[_Iterable[str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., revocation_ids: _Optional[_Iterable[str]] = ..., check_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class PeerRecord(_message.Message):
-    __slots__ = ["addrs", "ingress", "peer_id"]
+    __slots__ = ["addrs", "documents", "ingress", "peer_id"]
     ADDRS_FIELD_NUMBER: _ClassVar[int]
+    DOCUMENTS_FIELD_NUMBER: _ClassVar[int]
     INGRESS_FIELD_NUMBER: _ClassVar[int]
     PEER_ID_FIELD_NUMBER: _ClassVar[int]
     addrs: _containers.RepeatedScalarFieldContainer[str]
+    documents: SignedIngressDocuments
     ingress: ServiceIngress
     peer_id: str
-    def __init__(self, peer_id: _Optional[str] = ..., addrs: _Optional[_Iterable[str]] = ..., ingress: _Optional[_Union[ServiceIngress, _Mapping]] = ...) -> None: ...
+    def __init__(self, peer_id: _Optional[str] = ..., addrs: _Optional[_Iterable[str]] = ..., ingress: _Optional[_Union[ServiceIngress, _Mapping]] = ..., documents: _Optional[_Union[SignedIngressDocuments, _Mapping]] = ...) -> None: ...
 
 class PlatformIdentity(_message.Message):
     __slots__ = ["scopes"]
@@ -738,15 +875,17 @@ class PolicyConfigUpdateResponse(_message.Message):
     def __init__(self, success: bool = ..., error: _Optional[str] = ...) -> None: ...
 
 class PolicyRole(_message.Message):
-    __slots__ = ["allowed_ingress", "allowed_labels", "allowed_publish", "allowed_services", "allowed_targets", "custom_datalog", "http", "name"]
+    __slots__ = ["allow_ingress_documents", "allowed_ingress", "allowed_labels", "allowed_publish", "allowed_services", "allowed_targets", "custom_datalog", "http", "name"]
     ALLOWED_INGRESS_FIELD_NUMBER: _ClassVar[int]
     ALLOWED_LABELS_FIELD_NUMBER: _ClassVar[int]
     ALLOWED_PUBLISH_FIELD_NUMBER: _ClassVar[int]
     ALLOWED_SERVICES_FIELD_NUMBER: _ClassVar[int]
     ALLOWED_TARGETS_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_INGRESS_DOCUMENTS_FIELD_NUMBER: _ClassVar[int]
     CUSTOM_DATALOG_FIELD_NUMBER: _ClassVar[int]
     HTTP_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
+    allow_ingress_documents: bool
     allowed_ingress: _containers.RepeatedCompositeFieldContainer[IngressGrant]
     allowed_labels: _containers.RepeatedScalarFieldContainer[str]
     allowed_publish: _containers.RepeatedScalarFieldContainer[str]
@@ -755,7 +894,7 @@ class PolicyRole(_message.Message):
     custom_datalog: _containers.RepeatedScalarFieldContainer[str]
     http: _containers.RepeatedCompositeFieldContainer[HTTPGrant]
     name: str
-    def __init__(self, name: _Optional[str] = ..., allowed_targets: _Optional[_Iterable[str]] = ..., allowed_services: _Optional[_Iterable[str]] = ..., custom_datalog: _Optional[_Iterable[str]] = ..., allowed_labels: _Optional[_Iterable[str]] = ..., http: _Optional[_Iterable[_Union[HTTPGrant, _Mapping]]] = ..., allowed_publish: _Optional[_Iterable[str]] = ..., allowed_ingress: _Optional[_Iterable[_Union[IngressGrant, _Mapping]]] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., allowed_targets: _Optional[_Iterable[str]] = ..., allowed_services: _Optional[_Iterable[str]] = ..., custom_datalog: _Optional[_Iterable[str]] = ..., allowed_labels: _Optional[_Iterable[str]] = ..., http: _Optional[_Iterable[_Union[HTTPGrant, _Mapping]]] = ..., allowed_publish: _Optional[_Iterable[str]] = ..., allowed_ingress: _Optional[_Iterable[_Union[IngressGrant, _Mapping]]] = ..., allow_ingress_documents: bool = ...) -> None: ...
 
 class RegisterServiceRequest(_message.Message):
     __slots__ = ["command", "service", "target_url"]
@@ -912,6 +1051,14 @@ class ServiceIngress(_message.Message):
     allow: _containers.RepeatedScalarFieldContainer[str]
     auth_mode: IngressAuthMode
     def __init__(self, auth_mode: _Optional[_Union[IngressAuthMode, str]] = ..., allow: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class SignedIngressDocuments(_message.Message):
+    __slots__ = ["payload", "peer_signature"]
+    PAYLOAD_FIELD_NUMBER: _ClassVar[int]
+    PEER_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    payload: bytes
+    peer_signature: bytes
+    def __init__(self, payload: _Optional[bytes] = ..., peer_signature: _Optional[bytes] = ...) -> None: ...
 
 class TaskAuthorizationRule(_message.Message):
     __slots__ = ["display_name", "expire_time", "name", "rules"]

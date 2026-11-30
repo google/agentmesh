@@ -4014,6 +4014,9 @@ func validatePolicyConfig(req *api.PolicyConfig) error {
 		factBudget += len(api.BuildServiceDatalogFacts(r.AllowedServices))
 		factBudget += len(api.BuildPublishDatalogFacts(r.AllowedPublish))
 		factBudget += len(api.BuildIngressDatalogFacts(r.AllowedIngress))
+		if r.GetAllowIngressDocuments() {
+			factBudget++
+		}
 		factBudget += len(api.BuildTargetDatalogFacts(r.AllowedTargets))
 		factBudget += len(r.CustomDatalog)
 		for _, g := range r.Http {

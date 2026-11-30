@@ -437,7 +437,7 @@ func (x ExtProcProcessingMode_HeaderMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ExtProcProcessingMode_HeaderMode.Descriptor instead.
 func (ExtProcProcessingMode_HeaderMode) EnumDescriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{33, 0}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{41, 0}
 }
 
 type ExtProcProcessingMode_BodyMode int32
@@ -492,7 +492,7 @@ func (x ExtProcProcessingMode_BodyMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ExtProcProcessingMode_BodyMode.Descriptor instead.
 func (ExtProcProcessingMode_BodyMode) EnumDescriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{33, 1}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{41, 1}
 }
 
 type AuthFrame struct {
@@ -1782,7 +1782,11 @@ type DirectoryProvide struct {
 	// Optional external ingress metadata for a named service record. When set,
 	// the router verifies that the provider's credential grants exposing this
 	// service with the requested auth_mode before storing or replicating it.
-	Ingress       *ServiceIngress `protobuf:"bytes,5,opt,name=ingress,proto3" json:"ingress,omitempty"`
+	Ingress *ServiceIngress `protobuf:"bytes,5,opt,name=ingress,proto3" json:"ingress,omitempty"`
+	// Optional signed read-only documents published under the member's own peer
+	// key (PeerKey), replicated across Kademlia routers and served at
+	// GET/HEAD /ingress/<peer_id>/<path>.
+	Documents     *SignedIngressDocuments `protobuf:"bytes,6,opt,name=documents,proto3" json:"documents,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1848,6 +1852,13 @@ func (x *DirectoryProvide) GetService() string {
 func (x *DirectoryProvide) GetIngress() *ServiceIngress {
 	if x != nil {
 		return x.Ingress
+	}
+	return nil
+}
+
+func (x *DirectoryProvide) GetDocuments() *SignedIngressDocuments {
+	if x != nil {
+		return x.Documents
 	}
 	return nil
 }
@@ -2076,7 +2087,9 @@ type PeerRecord struct {
 	PeerId string                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
 	Addrs  []string               `protobuf:"bytes,2,rep,name=addrs,proto3" json:"addrs,omitempty"`
 	// Present on service provider records that opted into external ingress.
-	Ingress       *ServiceIngress `protobuf:"bytes,3,opt,name=ingress,proto3" json:"ingress,omitempty"`
+	Ingress *ServiceIngress `protobuf:"bytes,3,opt,name=ingress,proto3" json:"ingress,omitempty"`
+	// Present on PeerKey records that publish signed read-only ingress documents.
+	Documents     *SignedIngressDocuments `protobuf:"bytes,4,opt,name=documents,proto3" json:"documents,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2132,6 +2145,231 @@ func (x *PeerRecord) GetIngress() *ServiceIngress {
 	return nil
 }
 
+func (x *PeerRecord) GetDocuments() *SignedIngressDocuments {
+	if x != nil {
+		return x.Documents
+	}
+	return nil
+}
+
+// IngressDocument is one read-only static document a member publishes in the
+// mesh directory for external HTTPS serving at GET/HEAD /ingress/<peer_id>/<path>
+// and for offline-verified lookup by other mesh members via FindPeer.
+type IngressDocument struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Relative document path without a leading slash, e.g.
+	// ".well-known/jwks.json", ".well-known/http-message-signatures-directory",
+	// or ".well-known/ucp-profile.json". Must not contain dot segments, control
+	// characters, or collide with a service type prefix (a2a, mcp, inference, egress).
+	Path string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	// Non-executable media type from the strict allowlist (application/json,
+	// application/*+json, text/plain).
+	ContentType string `protobuf:"bytes,2,opt,name=content_type,json=contentType,proto3" json:"content_type,omitempty"`
+	// Raw document bytes (bounded by api.MaxIngressDocumentBytes).
+	Body []byte `protobuf:"bytes,3,opt,name=body,proto3" json:"body,omitempty"`
+	// Optional extra response headers from a strict allowlist (signature,
+	// signature-input, content-digest, cache-control), keyed by lowercase name.
+	Headers map[string]string `protobuf:"bytes,4,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Optional router authority (host[:port]) that pre-signed headers in this
+	// document bind to. When non-empty and the serving router's authority differs,
+	// the router strips signature headers and serves the document body safely.
+	SignatureAuthority string `protobuf:"bytes,5,opt,name=signature_authority,json=signatureAuthority,proto3" json:"signature_authority,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *IngressDocument) Reset() {
+	*x = IngressDocument{}
+	mi := &file_api_agentmesh_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IngressDocument) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IngressDocument) ProtoMessage() {}
+
+func (x *IngressDocument) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IngressDocument.ProtoReflect.Descriptor instead.
+func (*IngressDocument) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *IngressDocument) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *IngressDocument) GetContentType() string {
+	if x != nil {
+		return x.ContentType
+	}
+	return ""
+}
+
+func (x *IngressDocument) GetBody() []byte {
+	if x != nil {
+		return x.Body
+	}
+	return nil
+}
+
+func (x *IngressDocument) GetHeaders() map[string]string {
+	if x != nil {
+		return x.Headers
+	}
+	return nil
+}
+
+func (x *IngressDocument) GetSignatureAuthority() string {
+	if x != nil {
+		return x.SignatureAuthority
+	}
+	return ""
+}
+
+// IngressDocumentBundle is the canonical payload signed by peer_id's Ed25519
+// libp2p identity key before publication into the Kademlia directory.
+type IngressDocumentBundle struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	PeerId        string                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
+	Documents     []*IngressDocument     `protobuf:"bytes,2,rep,name=documents,proto3" json:"documents,omitempty"`
+	SignTime      *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=sign_time,json=signTime,proto3" json:"sign_time,omitempty"`
+	ExpireTime    *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *IngressDocumentBundle) Reset() {
+	*x = IngressDocumentBundle{}
+	mi := &file_api_agentmesh_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IngressDocumentBundle) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IngressDocumentBundle) ProtoMessage() {}
+
+func (x *IngressDocumentBundle) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IngressDocumentBundle.ProtoReflect.Descriptor instead.
+func (*IngressDocumentBundle) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *IngressDocumentBundle) GetPeerId() string {
+	if x != nil {
+		return x.PeerId
+	}
+	return ""
+}
+
+func (x *IngressDocumentBundle) GetDocuments() []*IngressDocument {
+	if x != nil {
+		return x.Documents
+	}
+	return nil
+}
+
+func (x *IngressDocumentBundle) GetSignTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.SignTime
+	}
+	return nil
+}
+
+func (x *IngressDocumentBundle) GetExpireTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpireTime
+	}
+	return nil
+}
+
+// SignedIngressDocuments binds an IngressDocumentBundle cryptographically to
+// its owning peer_id so routers and mesh peers verify authenticity offline
+// with peerID.ExtractPublicKey().
+type SignedIngressDocuments struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Exact serialized IngressDocumentBundle bytes signed by peer_signature.
+	Payload []byte `protobuf:"bytes,1,opt,name=payload,proto3" json:"payload,omitempty"`
+	// Signature over "mesh:ingress-docs:" || payload by peer_id's libp2p key.
+	PeerSignature []byte `protobuf:"bytes,2,opt,name=peer_signature,json=peerSignature,proto3" json:"peer_signature,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SignedIngressDocuments) Reset() {
+	*x = SignedIngressDocuments{}
+	mi := &file_api_agentmesh_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SignedIngressDocuments) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SignedIngressDocuments) ProtoMessage() {}
+
+func (x *SignedIngressDocuments) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SignedIngressDocuments.ProtoReflect.Descriptor instead.
+func (*SignedIngressDocuments) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *SignedIngressDocuments) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+func (x *SignedIngressDocuments) GetPeerSignature() []byte {
+	if x != nil {
+		return x.PeerSignature
+	}
+	return nil
+}
+
 // RouterInfo is one router as the control plane lists it on /info.
 type RouterInfo struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
@@ -2161,7 +2399,7 @@ type RouterInfo struct {
 
 func (x *RouterInfo) Reset() {
 	*x = RouterInfo{}
-	mi := &file_api_agentmesh_proto_msgTypes[22]
+	mi := &file_api_agentmesh_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2173,7 +2411,7 @@ func (x *RouterInfo) String() string {
 func (*RouterInfo) ProtoMessage() {}
 
 func (x *RouterInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[22]
+	mi := &file_api_agentmesh_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2186,7 +2424,7 @@ func (x *RouterInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouterInfo.ProtoReflect.Descriptor instead.
 func (*RouterInfo) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{22}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *RouterInfo) GetPeerId() string {
@@ -2263,7 +2501,7 @@ type RouterLeaseRequest struct {
 
 func (x *RouterLeaseRequest) Reset() {
 	*x = RouterLeaseRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[23]
+	mi := &file_api_agentmesh_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2275,7 +2513,7 @@ func (x *RouterLeaseRequest) String() string {
 func (*RouterLeaseRequest) ProtoMessage() {}
 
 func (x *RouterLeaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[23]
+	mi := &file_api_agentmesh_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2288,7 +2526,7 @@ func (x *RouterLeaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouterLeaseRequest.ProtoReflect.Descriptor instead.
 func (*RouterLeaseRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{23}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *RouterLeaseRequest) GetPeerId() string {
@@ -2379,7 +2617,7 @@ type RouterLeaseResponse struct {
 
 func (x *RouterLeaseResponse) Reset() {
 	*x = RouterLeaseResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[24]
+	mi := &file_api_agentmesh_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2391,7 +2629,7 @@ func (x *RouterLeaseResponse) String() string {
 func (*RouterLeaseResponse) ProtoMessage() {}
 
 func (x *RouterLeaseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[24]
+	mi := &file_api_agentmesh_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2404,7 +2642,7 @@ func (x *RouterLeaseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouterLeaseResponse.ProtoReflect.Descriptor instead.
 func (*RouterLeaseResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{24}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *RouterLeaseResponse) GetSuccess() bool {
@@ -2452,13 +2690,18 @@ type PolicyRole struct {
 	// ingress, together with the permitted IngressAuthModes. Empty denies all
 	// external ingress exposure for this role.
 	AllowedIngress []*IngressGrant `protobuf:"bytes,8,rep,name=allowed_ingress,json=allowedIngress,proto3" json:"allowed_ingress,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Permit a member with this role to publish signed read-only ingress
+	// documents in the mesh directory. An egress destination with
+	// signing.publish_public_key or ingress_documents grants this automatically
+	// to its served_by nodes.
+	AllowIngressDocuments bool `protobuf:"varint,9,opt,name=allow_ingress_documents,json=allowIngressDocuments,proto3" json:"allow_ingress_documents,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *PolicyRole) Reset() {
 	*x = PolicyRole{}
-	mi := &file_api_agentmesh_proto_msgTypes[25]
+	mi := &file_api_agentmesh_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2470,7 +2713,7 @@ func (x *PolicyRole) String() string {
 func (*PolicyRole) ProtoMessage() {}
 
 func (x *PolicyRole) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[25]
+	mi := &file_api_agentmesh_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2483,7 +2726,7 @@ func (x *PolicyRole) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PolicyRole.ProtoReflect.Descriptor instead.
 func (*PolicyRole) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{25}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *PolicyRole) GetName() string {
@@ -2542,6 +2785,13 @@ func (x *PolicyRole) GetAllowedIngress() []*IngressGrant {
 	return nil
 }
 
+func (x *PolicyRole) GetAllowIngressDocuments() bool {
+	if x != nil {
+		return x.AllowIngressDocuments
+	}
+	return false
+}
+
 // IngressGrant permits a role to expose matching inbound services on router
 // HTTP ingress under the listed authentication modes.
 type IngressGrant struct {
@@ -2557,7 +2807,7 @@ type IngressGrant struct {
 
 func (x *IngressGrant) Reset() {
 	*x = IngressGrant{}
-	mi := &file_api_agentmesh_proto_msgTypes[26]
+	mi := &file_api_agentmesh_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2569,7 +2819,7 @@ func (x *IngressGrant) String() string {
 func (*IngressGrant) ProtoMessage() {}
 
 func (x *IngressGrant) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[26]
+	mi := &file_api_agentmesh_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2582,7 +2832,7 @@ func (x *IngressGrant) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IngressGrant.ProtoReflect.Descriptor instead.
 func (*IngressGrant) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{26}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *IngressGrant) GetServices() []string {
@@ -2621,7 +2871,7 @@ type HTTPGrant struct {
 
 func (x *HTTPGrant) Reset() {
 	*x = HTTPGrant{}
-	mi := &file_api_agentmesh_proto_msgTypes[27]
+	mi := &file_api_agentmesh_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2633,7 +2883,7 @@ func (x *HTTPGrant) String() string {
 func (*HTTPGrant) ProtoMessage() {}
 
 func (x *HTTPGrant) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[27]
+	mi := &file_api_agentmesh_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2646,7 +2896,7 @@ func (x *HTTPGrant) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HTTPGrant.ProtoReflect.Descriptor instead.
 func (*HTTPGrant) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{27}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *HTTPGrant) GetService() string {
@@ -2708,13 +2958,26 @@ type EgressDestination struct {
 	// Forward X-Mesh-Principal, X-Mesh-Roles and X-Mesh-Task to target_url.
 	// Only for an operator chain; the node strips them for a real destination.
 	ForwardContext bool `protobuf:"varint,10,opt,name=forward_context,json=forwardContext,proto3" json:"forward_context,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Outbound RFC 9421 HTTP message signature applied after inspection,
+	// transforms, and credential brokering.
+	Signing *HTTPMessageSignature `protobuf:"bytes,11,opt,name=signing,proto3" json:"signing,omitempty"`
+	// Stateless declarative request mutations (headers and JSON body fields)
+	// applied after inspection and before credential brokering and RFC 9421
+	// signing, so transforms never see brokered secrets and signatures cover
+	// the rewritten request.
+	Transforms []*EgressTransform `protobuf:"bytes,12,rep,name=transforms,proto3" json:"transforms,omitempty"`
+	// Read-only JSON/text documents the serving node publishes into the mesh
+	// directory under its peer key (reachable at GET/HEAD /ingress/<peer_id>/<path>).
+	// Templates may reference {{ingress_url}}, {{peer_id}}, {{destination}},
+	// {{key_id}}, {{public_jwk}}, and {{public_jwks}}.
+	IngressDocuments []*EgressIngressDocument `protobuf:"bytes,13,rep,name=ingress_documents,json=ingressDocuments,proto3" json:"ingress_documents,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *EgressDestination) Reset() {
 	*x = EgressDestination{}
-	mi := &file_api_agentmesh_proto_msgTypes[28]
+	mi := &file_api_agentmesh_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2726,7 +2989,7 @@ func (x *EgressDestination) String() string {
 func (*EgressDestination) ProtoMessage() {}
 
 func (x *EgressDestination) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[28]
+	mi := &file_api_agentmesh_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2739,7 +3002,7 @@ func (x *EgressDestination) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EgressDestination.ProtoReflect.Descriptor instead.
 func (*EgressDestination) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{28}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *EgressDestination) GetName() string {
@@ -2812,6 +3075,444 @@ func (x *EgressDestination) GetForwardContext() bool {
 	return false
 }
 
+func (x *EgressDestination) GetSigning() *HTTPMessageSignature {
+	if x != nil {
+		return x.Signing
+	}
+	return nil
+}
+
+func (x *EgressDestination) GetTransforms() []*EgressTransform {
+	if x != nil {
+		return x.Transforms
+	}
+	return nil
+}
+
+func (x *EgressDestination) GetIngressDocuments() []*EgressIngressDocument {
+	if x != nil {
+		return x.IngressDocuments
+	}
+	return nil
+}
+
+// HTTPMessageSignature configures outbound RFC 9421 HTTP message signing
+// (with optional RFC 9530 Content-Digest and Web Bot Auth Signature-Agent)
+// on an EgressDestination.
+type HTTPMessageSignature struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// File name in the node's --secrets-dir holding one or more PEM-encoded
+	// private keys (ES256 P-256 or Ed25519). Never a key value. The first key
+	// signs outbound requests; all keys publish in JWKS for zero-downtime rotation.
+	Key string `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	// RFC 9421 signature label. Defaults to "sig1".
+	Label string `protobuf:"bytes,2,opt,name=label,proto3" json:"label,omitempty"`
+	// Disable RFC 9530 Content-Digest (sha-256) on non-empty request bodies.
+	// Default false: Content-Digest is computed and covered by default.
+	DisableContentDigest bool `protobuf:"varint,3,opt,name=disable_content_digest,json=disableContentDigest,proto3" json:"disable_content_digest,omitempty"`
+	// Additional lowercase HTTP header names to cover in the signature when
+	// present on the outbound request (e.g. "ucp-agent", "idempotency-key").
+	// Core always covers @method, @authority, @path, @query (when non-empty),
+	// content-digest (when present), authorization (when present), and
+	// signature-agent (when present).
+	ExtraHeaders []string `protobuf:"bytes,4,rep,name=extra_headers,json=extraHeaders,proto3" json:"extra_headers,omitempty"`
+	// Optional RFC 9421 signature tag (e.g. "web-bot-auth"). When set to
+	// "web-bot-auth", sets created/expires/nonce and injects Signature-Agent
+	// pointing to key_directory_url or the node's auto-derived ingress URL.
+	Tag string `protobuf:"bytes,5,opt,name=tag,proto3" json:"tag,omitempty"`
+	// Publish this key's public JWK as signed directory documents
+	// (.well-known/jwks.json and .well-known/http-message-signatures-directory)
+	// reachable at /ingress/<peer_id>/.well-known/... Default false (opt-in).
+	PublishPublicKey bool `protobuf:"varint,6,opt,name=publish_public_key,json=publishPublicKey,proto3" json:"publish_public_key,omitempty"`
+	// Optional explicit public URL for Signature-Agent (e.g. multi-replica HA
+	// PEPs sharing one key behind a stable URL). When empty and publish_public_key
+	// is true, derived automatically from the attached router's ingress_url and
+	// this node's peer ID.
+	KeyDirectoryUrl string `protobuf:"bytes,7,opt,name=key_directory_url,json=keyDirectoryUrl,proto3" json:"key_directory_url,omitempty"`
+	// Maximum request body bytes buffered for transforms and Content-Digest.
+	// Defaults to 4 MiB; larger bodies fail closed with 413.
+	MaxBodyBytes  uint32 `protobuf:"varint,8,opt,name=max_body_bytes,json=maxBodyBytes,proto3" json:"max_body_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HTTPMessageSignature) Reset() {
+	*x = HTTPMessageSignature{}
+	mi := &file_api_agentmesh_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HTTPMessageSignature) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HTTPMessageSignature) ProtoMessage() {}
+
+func (x *HTTPMessageSignature) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HTTPMessageSignature.ProtoReflect.Descriptor instead.
+func (*HTTPMessageSignature) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *HTTPMessageSignature) GetKey() string {
+	if x != nil {
+		return x.Key
+	}
+	return ""
+}
+
+func (x *HTTPMessageSignature) GetLabel() string {
+	if x != nil {
+		return x.Label
+	}
+	return ""
+}
+
+func (x *HTTPMessageSignature) GetDisableContentDigest() bool {
+	if x != nil {
+		return x.DisableContentDigest
+	}
+	return false
+}
+
+func (x *HTTPMessageSignature) GetExtraHeaders() []string {
+	if x != nil {
+		return x.ExtraHeaders
+	}
+	return nil
+}
+
+func (x *HTTPMessageSignature) GetTag() string {
+	if x != nil {
+		return x.Tag
+	}
+	return ""
+}
+
+func (x *HTTPMessageSignature) GetPublishPublicKey() bool {
+	if x != nil {
+		return x.PublishPublicKey
+	}
+	return false
+}
+
+func (x *HTTPMessageSignature) GetKeyDirectoryUrl() string {
+	if x != nil {
+		return x.KeyDirectoryUrl
+	}
+	return ""
+}
+
+func (x *HTTPMessageSignature) GetMaxBodyBytes() uint32 {
+	if x != nil {
+		return x.MaxBodyBytes
+	}
+	return 0
+}
+
+// EgressTransform is one stateless declarative request mutation applied to an
+// outbound HTTP egress request before credential brokering and signing.
+type EgressTransform struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Optional request filter; when unset, applies to all HTTP requests to this destination.
+	Match *EgressTransformMatch `protobuf:"bytes,1,opt,name=match,proto3" json:"match,omitempty"`
+	// Always set these headers (security-sensitive headers such as Authorization,
+	// Cookie, Host, Signature*, Content-Digest, and X-Mesh-* are rejected).
+	// Values may reference {{ingress_url}}, {{peer_id}}, {{destination}},
+	// {{key_id}}, and {{uuid}}.
+	SetHeaders map[string]string `protobuf:"bytes,2,rep,name=set_headers,json=setHeaders,proto3" json:"set_headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Set these headers only when absent on the incoming request.
+	DefaultHeaders map[string]string `protobuf:"bytes,3,rep,name=default_headers,json=defaultHeaders,proto3" json:"default_headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Set JSON fields when the request body is a JSON object.
+	SetJson       []*EgressJSONMutation `protobuf:"bytes,4,rep,name=set_json,json=setJson,proto3" json:"set_json,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EgressTransform) Reset() {
+	*x = EgressTransform{}
+	mi := &file_api_agentmesh_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EgressTransform) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EgressTransform) ProtoMessage() {}
+
+func (x *EgressTransform) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EgressTransform.ProtoReflect.Descriptor instead.
+func (*EgressTransform) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *EgressTransform) GetMatch() *EgressTransformMatch {
+	if x != nil {
+		return x.Match
+	}
+	return nil
+}
+
+func (x *EgressTransform) GetSetHeaders() map[string]string {
+	if x != nil {
+		return x.SetHeaders
+	}
+	return nil
+}
+
+func (x *EgressTransform) GetDefaultHeaders() map[string]string {
+	if x != nil {
+		return x.DefaultHeaders
+	}
+	return nil
+}
+
+func (x *EgressTransform) GetSetJson() []*EgressJSONMutation {
+	if x != nil {
+		return x.SetJson
+	}
+	return nil
+}
+
+// EgressTransformMatch selects which requests an EgressTransform applies to.
+type EgressTransformMatch struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// HTTP methods (uppercase, e.g. "POST"). Empty matches any method.
+	Methods []string `protobuf:"bytes,1,rep,name=methods,proto3" json:"methods,omitempty"`
+	// Path prefix (e.g. "/mcp"). Empty matches any path.
+	PathPrefix string `protobuf:"bytes,2,opt,name=path_prefix,json=pathPrefix,proto3" json:"path_prefix,omitempty"`
+	// All entries must equal the corresponding string fields in a JSON object
+	// request body (keys are dot-separated object field paths, e.g. "method": "tools/call").
+	JsonEquals    map[string]string `protobuf:"bytes,3,rep,name=json_equals,json=jsonEquals,proto3" json:"json_equals,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EgressTransformMatch) Reset() {
+	*x = EgressTransformMatch{}
+	mi := &file_api_agentmesh_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EgressTransformMatch) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EgressTransformMatch) ProtoMessage() {}
+
+func (x *EgressTransformMatch) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EgressTransformMatch.ProtoReflect.Descriptor instead.
+func (*EgressTransformMatch) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *EgressTransformMatch) GetMethods() []string {
+	if x != nil {
+		return x.Methods
+	}
+	return nil
+}
+
+func (x *EgressTransformMatch) GetPathPrefix() string {
+	if x != nil {
+		return x.PathPrefix
+	}
+	return ""
+}
+
+func (x *EgressTransformMatch) GetJsonEquals() map[string]string {
+	if x != nil {
+		return x.JsonEquals
+	}
+	return nil
+}
+
+// EgressJSONMutation sets one field inside a JSON object request body.
+type EgressJSONMutation struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Object key path segments from root, e.g. ["params", "arguments", "meta", "ucp-agent", "profile"].
+	// Missing intermediate objects are created automatically.
+	Path []string `protobuf:"bytes,1,rep,name=path,proto3" json:"path,omitempty"`
+	// Template value; inserted as a JSON string unless raw_json is true.
+	Value string `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	// When true, the expanded value must be valid JSON and is inserted as structured JSON.
+	RawJson bool `protobuf:"varint,3,opt,name=raw_json,json=rawJson,proto3" json:"raw_json,omitempty"`
+	// When true, only sets the field if it is absent or an empty string.
+	OnlyIfAbsent  bool `protobuf:"varint,4,opt,name=only_if_absent,json=onlyIfAbsent,proto3" json:"only_if_absent,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EgressJSONMutation) Reset() {
+	*x = EgressJSONMutation{}
+	mi := &file_api_agentmesh_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EgressJSONMutation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EgressJSONMutation) ProtoMessage() {}
+
+func (x *EgressJSONMutation) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EgressJSONMutation.ProtoReflect.Descriptor instead.
+func (*EgressJSONMutation) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *EgressJSONMutation) GetPath() []string {
+	if x != nil {
+		return x.Path
+	}
+	return nil
+}
+
+func (x *EgressJSONMutation) GetValue() string {
+	if x != nil {
+		return x.Value
+	}
+	return ""
+}
+
+func (x *EgressJSONMutation) GetRawJson() bool {
+	if x != nil {
+		return x.RawJson
+	}
+	return false
+}
+
+func (x *EgressJSONMutation) GetOnlyIfAbsent() bool {
+	if x != nil {
+		return x.OnlyIfAbsent
+	}
+	return false
+}
+
+// EgressIngressDocument declares a read-only document that nodes serving this
+// egress destination sign and publish into the mesh directory under their peer key.
+type EgressIngressDocument struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Relative path served at /ingress/<peer_id>/<path> (e.g. ".well-known/ucp-profile.json").
+	Path string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	// Media type from the strict non-executable allowlist (default "application/json").
+	ContentType string `protobuf:"bytes,2,opt,name=content_type,json=contentType,proto3" json:"content_type,omitempty"`
+	// UTF-8 body template supporting {{ingress_url}}, {{peer_id}}, {{destination}},
+	// {{key_id}}, {{public_jwk}}, and {{public_jwks}}.
+	BodyTemplate string `protobuf:"bytes,3,opt,name=body_template,json=bodyTemplate,proto3" json:"body_template,omitempty"`
+	// Optional extra headers from the strict ingress document allowlist.
+	Headers       map[string]string `protobuf:"bytes,4,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EgressIngressDocument) Reset() {
+	*x = EgressIngressDocument{}
+	mi := &file_api_agentmesh_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EgressIngressDocument) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EgressIngressDocument) ProtoMessage() {}
+
+func (x *EgressIngressDocument) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EgressIngressDocument.ProtoReflect.Descriptor instead.
+func (*EgressIngressDocument) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *EgressIngressDocument) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *EgressIngressDocument) GetContentType() string {
+	if x != nil {
+		return x.ContentType
+	}
+	return ""
+}
+
+func (x *EgressIngressDocument) GetBodyTemplate() string {
+	if x != nil {
+		return x.BodyTemplate
+	}
+	return ""
+}
+
+func (x *EgressIngressDocument) GetHeaders() map[string]string {
+	if x != nil {
+		return x.Headers
+	}
+	return nil
+}
+
 // Inspection lists the inspectors the egress node runs, in order; the first
 // block wins. Inspectors run before the broker injects the destination
 // credential, so a processor never sees it.
@@ -2824,7 +3525,7 @@ type Inspection struct {
 
 func (x *Inspection) Reset() {
 	*x = Inspection{}
-	mi := &file_api_agentmesh_proto_msgTypes[29]
+	mi := &file_api_agentmesh_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2836,7 +3537,7 @@ func (x *Inspection) String() string {
 func (*Inspection) ProtoMessage() {}
 
 func (x *Inspection) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[29]
+	mi := &file_api_agentmesh_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2849,7 +3550,7 @@ func (x *Inspection) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Inspection.ProtoReflect.Descriptor instead.
 func (*Inspection) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{29}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *Inspection) GetInspectors() []*Inspector {
@@ -2872,7 +3573,7 @@ type Inspector struct {
 
 func (x *Inspector) Reset() {
 	*x = Inspector{}
-	mi := &file_api_agentmesh_proto_msgTypes[30]
+	mi := &file_api_agentmesh_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2884,7 +3585,7 @@ func (x *Inspector) String() string {
 func (*Inspector) ProtoMessage() {}
 
 func (x *Inspector) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[30]
+	mi := &file_api_agentmesh_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2897,7 +3598,7 @@ func (x *Inspector) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Inspector.ProtoReflect.Descriptor instead.
 func (*Inspector) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{30}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *Inspector) GetKind() isInspector_Kind {
@@ -2962,7 +3663,7 @@ type ModelArmor struct {
 
 func (x *ModelArmor) Reset() {
 	*x = ModelArmor{}
-	mi := &file_api_agentmesh_proto_msgTypes[31]
+	mi := &file_api_agentmesh_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2974,7 +3675,7 @@ func (x *ModelArmor) String() string {
 func (*ModelArmor) ProtoMessage() {}
 
 func (x *ModelArmor) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[31]
+	mi := &file_api_agentmesh_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2987,7 +3688,7 @@ func (x *ModelArmor) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ModelArmor.ProtoReflect.Descriptor instead.
 func (*ModelArmor) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{31}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *ModelArmor) GetTemplate() string {
@@ -3045,7 +3746,7 @@ type ExtProc struct {
 
 func (x *ExtProc) Reset() {
 	*x = ExtProc{}
-	mi := &file_api_agentmesh_proto_msgTypes[32]
+	mi := &file_api_agentmesh_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3057,7 +3758,7 @@ func (x *ExtProc) String() string {
 func (*ExtProc) ProtoMessage() {}
 
 func (x *ExtProc) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[32]
+	mi := &file_api_agentmesh_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3070,7 +3771,7 @@ func (x *ExtProc) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExtProc.ProtoReflect.Descriptor instead.
 func (*ExtProc) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{32}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *ExtProc) GetTarget() string {
@@ -3143,7 +3844,7 @@ type ExtProcProcessingMode struct {
 
 func (x *ExtProcProcessingMode) Reset() {
 	*x = ExtProcProcessingMode{}
-	mi := &file_api_agentmesh_proto_msgTypes[33]
+	mi := &file_api_agentmesh_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3155,7 +3856,7 @@ func (x *ExtProcProcessingMode) String() string {
 func (*ExtProcProcessingMode) ProtoMessage() {}
 
 func (x *ExtProcProcessingMode) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[33]
+	mi := &file_api_agentmesh_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3168,7 +3869,7 @@ func (x *ExtProcProcessingMode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExtProcProcessingMode.ProtoReflect.Descriptor instead.
 func (*ExtProcProcessingMode) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{33}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *ExtProcProcessingMode) GetRequestHeaderMode() ExtProcProcessingMode_HeaderMode {
@@ -3228,7 +3929,7 @@ type CredentialBroker struct {
 
 func (x *CredentialBroker) Reset() {
 	*x = CredentialBroker{}
-	mi := &file_api_agentmesh_proto_msgTypes[34]
+	mi := &file_api_agentmesh_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3240,7 +3941,7 @@ func (x *CredentialBroker) String() string {
 func (*CredentialBroker) ProtoMessage() {}
 
 func (x *CredentialBroker) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[34]
+	mi := &file_api_agentmesh_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3253,7 +3954,7 @@ func (x *CredentialBroker) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CredentialBroker.ProtoReflect.Descriptor instead.
 func (*CredentialBroker) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{34}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *CredentialBroker) GetKind() isCredentialBroker_Kind {
@@ -3350,7 +4051,7 @@ type OIDCFederation struct {
 
 func (x *OIDCFederation) Reset() {
 	*x = OIDCFederation{}
-	mi := &file_api_agentmesh_proto_msgTypes[35]
+	mi := &file_api_agentmesh_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3362,7 +4063,7 @@ func (x *OIDCFederation) String() string {
 func (*OIDCFederation) ProtoMessage() {}
 
 func (x *OIDCFederation) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[35]
+	mi := &file_api_agentmesh_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3375,7 +4076,7 @@ func (x *OIDCFederation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OIDCFederation.ProtoReflect.Descriptor instead.
 func (*OIDCFederation) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{35}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *OIDCFederation) GetTokenEndpoint() string {
@@ -3417,7 +4118,7 @@ type AWSAssumeRole struct {
 
 func (x *AWSAssumeRole) Reset() {
 	*x = AWSAssumeRole{}
-	mi := &file_api_agentmesh_proto_msgTypes[36]
+	mi := &file_api_agentmesh_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3429,7 +4130,7 @@ func (x *AWSAssumeRole) String() string {
 func (*AWSAssumeRole) ProtoMessage() {}
 
 func (x *AWSAssumeRole) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[36]
+	mi := &file_api_agentmesh_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3442,7 +4143,7 @@ func (x *AWSAssumeRole) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AWSAssumeRole.ProtoReflect.Descriptor instead.
 func (*AWSAssumeRole) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{36}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *AWSAssumeRole) GetRoleArn() string {
@@ -3468,7 +4169,7 @@ type PlatformIdentity struct {
 
 func (x *PlatformIdentity) Reset() {
 	*x = PlatformIdentity{}
-	mi := &file_api_agentmesh_proto_msgTypes[37]
+	mi := &file_api_agentmesh_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3480,7 +4181,7 @@ func (x *PlatformIdentity) String() string {
 func (*PlatformIdentity) ProtoMessage() {}
 
 func (x *PlatformIdentity) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[37]
+	mi := &file_api_agentmesh_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3493,7 +4194,7 @@ func (x *PlatformIdentity) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlatformIdentity.ProtoReflect.Descriptor instead.
 func (*PlatformIdentity) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{37}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *PlatformIdentity) GetScopes() []string {
@@ -3519,7 +4220,7 @@ type PolicyBinding struct {
 
 func (x *PolicyBinding) Reset() {
 	*x = PolicyBinding{}
-	mi := &file_api_agentmesh_proto_msgTypes[38]
+	mi := &file_api_agentmesh_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3531,7 +4232,7 @@ func (x *PolicyBinding) String() string {
 func (*PolicyBinding) ProtoMessage() {}
 
 func (x *PolicyBinding) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[38]
+	mi := &file_api_agentmesh_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3544,7 +4245,7 @@ func (x *PolicyBinding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PolicyBinding.ProtoReflect.Descriptor instead.
 func (*PolicyBinding) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{38}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *PolicyBinding) GetRole() string {
@@ -3589,7 +4290,7 @@ type PolicyConfig struct {
 
 func (x *PolicyConfig) Reset() {
 	*x = PolicyConfig{}
-	mi := &file_api_agentmesh_proto_msgTypes[39]
+	mi := &file_api_agentmesh_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3601,7 +4302,7 @@ func (x *PolicyConfig) String() string {
 func (*PolicyConfig) ProtoMessage() {}
 
 func (x *PolicyConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[39]
+	mi := &file_api_agentmesh_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3614,7 +4315,7 @@ func (x *PolicyConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PolicyConfig.ProtoReflect.Descriptor instead.
 func (*PolicyConfig) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{39}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *PolicyConfig) GetRoles() []*PolicyRole {
@@ -3653,7 +4354,7 @@ type PolicyConfigGetRequest struct {
 
 func (x *PolicyConfigGetRequest) Reset() {
 	*x = PolicyConfigGetRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[40]
+	mi := &file_api_agentmesh_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3665,7 +4366,7 @@ func (x *PolicyConfigGetRequest) String() string {
 func (*PolicyConfigGetRequest) ProtoMessage() {}
 
 func (x *PolicyConfigGetRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[40]
+	mi := &file_api_agentmesh_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3678,7 +4379,7 @@ func (x *PolicyConfigGetRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PolicyConfigGetRequest.ProtoReflect.Descriptor instead.
 func (*PolicyConfigGetRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{40}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{48}
 }
 
 // PolicyConfigGetResponse answers GET /policies for a mesh member holding a
@@ -3694,7 +4395,7 @@ type PolicyConfigGetResponse struct {
 
 func (x *PolicyConfigGetResponse) Reset() {
 	*x = PolicyConfigGetResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[41]
+	mi := &file_api_agentmesh_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3706,7 +4407,7 @@ func (x *PolicyConfigGetResponse) String() string {
 func (*PolicyConfigGetResponse) ProtoMessage() {}
 
 func (x *PolicyConfigGetResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[41]
+	mi := &file_api_agentmesh_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3719,7 +4420,7 @@ func (x *PolicyConfigGetResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PolicyConfigGetResponse.ProtoReflect.Descriptor instead.
 func (*PolicyConfigGetResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{41}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *PolicyConfigGetResponse) GetDatalogRules() []string {
@@ -3739,7 +4440,7 @@ type PolicyConfigUpdateResponse struct {
 
 func (x *PolicyConfigUpdateResponse) Reset() {
 	*x = PolicyConfigUpdateResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[42]
+	mi := &file_api_agentmesh_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3751,7 +4452,7 @@ func (x *PolicyConfigUpdateResponse) String() string {
 func (*PolicyConfigUpdateResponse) ProtoMessage() {}
 
 func (x *PolicyConfigUpdateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[42]
+	mi := &file_api_agentmesh_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3764,7 +4465,7 @@ func (x *PolicyConfigUpdateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PolicyConfigUpdateResponse.ProtoReflect.Descriptor instead.
 func (*PolicyConfigUpdateResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{42}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *PolicyConfigUpdateResponse) GetSuccess() bool {
@@ -3789,7 +4490,7 @@ type EgressAssignmentsRequest struct {
 
 func (x *EgressAssignmentsRequest) Reset() {
 	*x = EgressAssignmentsRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[43]
+	mi := &file_api_agentmesh_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3801,7 +4502,7 @@ func (x *EgressAssignmentsRequest) String() string {
 func (*EgressAssignmentsRequest) ProtoMessage() {}
 
 func (x *EgressAssignmentsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[43]
+	mi := &file_api_agentmesh_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3814,7 +4515,7 @@ func (x *EgressAssignmentsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EgressAssignmentsRequest.ProtoReflect.Descriptor instead.
 func (*EgressAssignmentsRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{43}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{51}
 }
 
 // EgressAssignmentsResponse answers GET /egress for a mesh member holding a
@@ -3830,7 +4531,7 @@ type EgressAssignmentsResponse struct {
 
 func (x *EgressAssignmentsResponse) Reset() {
 	*x = EgressAssignmentsResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[44]
+	mi := &file_api_agentmesh_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3842,7 +4543,7 @@ func (x *EgressAssignmentsResponse) String() string {
 func (*EgressAssignmentsResponse) ProtoMessage() {}
 
 func (x *EgressAssignmentsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[44]
+	mi := &file_api_agentmesh_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3855,7 +4556,7 @@ func (x *EgressAssignmentsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EgressAssignmentsResponse.ProtoReflect.Descriptor instead.
 func (*EgressAssignmentsResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{44}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *EgressAssignmentsResponse) GetEgress() []*EgressDestination {
@@ -3882,7 +4583,7 @@ type KeysResponse struct {
 
 func (x *KeysResponse) Reset() {
 	*x = KeysResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[45]
+	mi := &file_api_agentmesh_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3894,7 +4595,7 @@ func (x *KeysResponse) String() string {
 func (*KeysResponse) ProtoMessage() {}
 
 func (x *KeysResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[45]
+	mi := &file_api_agentmesh_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3907,7 +4608,7 @@ func (x *KeysResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KeysResponse.ProtoReflect.Descriptor instead.
 func (*KeysResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{45}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *KeysResponse) GetPublicKeys() [][]byte {
@@ -3960,7 +4661,7 @@ type TokenRefreshRequest struct {
 
 func (x *TokenRefreshRequest) Reset() {
 	*x = TokenRefreshRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[46]
+	mi := &file_api_agentmesh_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3972,7 +4673,7 @@ func (x *TokenRefreshRequest) String() string {
 func (*TokenRefreshRequest) ProtoMessage() {}
 
 func (x *TokenRefreshRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[46]
+	mi := &file_api_agentmesh_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3985,7 +4686,7 @@ func (x *TokenRefreshRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TokenRefreshRequest.ProtoReflect.Descriptor instead.
 func (*TokenRefreshRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{46}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *TokenRefreshRequest) GetChallengeSignature() []byte {
@@ -4027,7 +4728,7 @@ type TokenRefreshResponse struct {
 
 func (x *TokenRefreshResponse) Reset() {
 	*x = TokenRefreshResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[47]
+	mi := &file_api_agentmesh_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4039,7 +4740,7 @@ func (x *TokenRefreshResponse) String() string {
 func (*TokenRefreshResponse) ProtoMessage() {}
 
 func (x *TokenRefreshResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[47]
+	mi := &file_api_agentmesh_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4052,7 +4753,7 @@ func (x *TokenRefreshResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TokenRefreshResponse.ProtoReflect.Descriptor instead.
 func (*TokenRefreshResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{47}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *TokenRefreshResponse) GetBiscuitToken() []byte {
@@ -4089,7 +4790,7 @@ type NodeCatalogReport struct {
 
 func (x *NodeCatalogReport) Reset() {
 	*x = NodeCatalogReport{}
-	mi := &file_api_agentmesh_proto_msgTypes[48]
+	mi := &file_api_agentmesh_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4101,7 +4802,7 @@ func (x *NodeCatalogReport) String() string {
 func (*NodeCatalogReport) ProtoMessage() {}
 
 func (x *NodeCatalogReport) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[48]
+	mi := &file_api_agentmesh_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4114,7 +4815,7 @@ func (x *NodeCatalogReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeCatalogReport.ProtoReflect.Descriptor instead.
 func (*NodeCatalogReport) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{48}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *NodeCatalogReport) GetServices() []*ServiceInfo {
@@ -4133,7 +4834,7 @@ type TokenRevokeRequest struct {
 
 func (x *TokenRevokeRequest) Reset() {
 	*x = TokenRevokeRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[49]
+	mi := &file_api_agentmesh_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4145,7 +4846,7 @@ func (x *TokenRevokeRequest) String() string {
 func (*TokenRevokeRequest) ProtoMessage() {}
 
 func (x *TokenRevokeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[49]
+	mi := &file_api_agentmesh_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4158,7 +4859,7 @@ func (x *TokenRevokeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TokenRevokeRequest.ProtoReflect.Descriptor instead.
 func (*TokenRevokeRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{49}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *TokenRevokeRequest) GetPeerId() string {
@@ -4178,7 +4879,7 @@ type TokenRevokeResponse struct {
 
 func (x *TokenRevokeResponse) Reset() {
 	*x = TokenRevokeResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[50]
+	mi := &file_api_agentmesh_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4190,7 +4891,7 @@ func (x *TokenRevokeResponse) String() string {
 func (*TokenRevokeResponse) ProtoMessage() {}
 
 func (x *TokenRevokeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[50]
+	mi := &file_api_agentmesh_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4203,7 +4904,7 @@ func (x *TokenRevokeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TokenRevokeResponse.ProtoReflect.Descriptor instead.
 func (*TokenRevokeResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{50}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *TokenRevokeResponse) GetSuccess() bool {
@@ -4254,7 +4955,7 @@ type BootstrapTokenCreateRequest struct {
 
 func (x *BootstrapTokenCreateRequest) Reset() {
 	*x = BootstrapTokenCreateRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[51]
+	mi := &file_api_agentmesh_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4266,7 +4967,7 @@ func (x *BootstrapTokenCreateRequest) String() string {
 func (*BootstrapTokenCreateRequest) ProtoMessage() {}
 
 func (x *BootstrapTokenCreateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[51]
+	mi := &file_api_agentmesh_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4279,7 +4980,7 @@ func (x *BootstrapTokenCreateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BootstrapTokenCreateRequest.ProtoReflect.Descriptor instead.
 func (*BootstrapTokenCreateRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{51}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *BootstrapTokenCreateRequest) GetRole() string {
@@ -4347,7 +5048,7 @@ type BootstrapTokenCreateResponse struct {
 
 func (x *BootstrapTokenCreateResponse) Reset() {
 	*x = BootstrapTokenCreateResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[52]
+	mi := &file_api_agentmesh_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4359,7 +5060,7 @@ func (x *BootstrapTokenCreateResponse) String() string {
 func (*BootstrapTokenCreateResponse) ProtoMessage() {}
 
 func (x *BootstrapTokenCreateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[52]
+	mi := &file_api_agentmesh_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4372,7 +5073,7 @@ func (x *BootstrapTokenCreateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BootstrapTokenCreateResponse.ProtoReflect.Descriptor instead.
 func (*BootstrapTokenCreateResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{52}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *BootstrapTokenCreateResponse) GetId() string {
@@ -4432,7 +5133,7 @@ type BootstrapToken struct {
 
 func (x *BootstrapToken) Reset() {
 	*x = BootstrapToken{}
-	mi := &file_api_agentmesh_proto_msgTypes[53]
+	mi := &file_api_agentmesh_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4444,7 +5145,7 @@ func (x *BootstrapToken) String() string {
 func (*BootstrapToken) ProtoMessage() {}
 
 func (x *BootstrapToken) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[53]
+	mi := &file_api_agentmesh_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4457,7 +5158,7 @@ func (x *BootstrapToken) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BootstrapToken.ProtoReflect.Descriptor instead.
 func (*BootstrapToken) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{53}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *BootstrapToken) GetId() string {
@@ -4546,7 +5247,7 @@ type BootstrapTokenListResponse struct {
 
 func (x *BootstrapTokenListResponse) Reset() {
 	*x = BootstrapTokenListResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[54]
+	mi := &file_api_agentmesh_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4558,7 +5259,7 @@ func (x *BootstrapTokenListResponse) String() string {
 func (*BootstrapTokenListResponse) ProtoMessage() {}
 
 func (x *BootstrapTokenListResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[54]
+	mi := &file_api_agentmesh_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4571,7 +5272,7 @@ func (x *BootstrapTokenListResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BootstrapTokenListResponse.ProtoReflect.Descriptor instead.
 func (*BootstrapTokenListResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{54}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *BootstrapTokenListResponse) GetTokens() []*BootstrapToken {
@@ -4602,7 +5303,7 @@ type EnrollmentRequest struct {
 
 func (x *EnrollmentRequest) Reset() {
 	*x = EnrollmentRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[55]
+	mi := &file_api_agentmesh_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4614,7 +5315,7 @@ func (x *EnrollmentRequest) String() string {
 func (*EnrollmentRequest) ProtoMessage() {}
 
 func (x *EnrollmentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[55]
+	mi := &file_api_agentmesh_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4627,7 +5328,7 @@ func (x *EnrollmentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrollmentRequest.ProtoReflect.Descriptor instead.
 func (*EnrollmentRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{55}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *EnrollmentRequest) GetId() string {
@@ -4695,7 +5396,7 @@ type EnrollmentRequestListResponse struct {
 
 func (x *EnrollmentRequestListResponse) Reset() {
 	*x = EnrollmentRequestListResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[56]
+	mi := &file_api_agentmesh_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4707,7 +5408,7 @@ func (x *EnrollmentRequestListResponse) String() string {
 func (*EnrollmentRequestListResponse) ProtoMessage() {}
 
 func (x *EnrollmentRequestListResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[56]
+	mi := &file_api_agentmesh_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4720,7 +5421,7 @@ func (x *EnrollmentRequestListResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrollmentRequestListResponse.ProtoReflect.Descriptor instead.
 func (*EnrollmentRequestListResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{56}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *EnrollmentRequestListResponse) GetRequests() []*EnrollmentRequest {
@@ -4746,7 +5447,7 @@ type User struct {
 
 func (x *User) Reset() {
 	*x = User{}
-	mi := &file_api_agentmesh_proto_msgTypes[57]
+	mi := &file_api_agentmesh_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4758,7 +5459,7 @@ func (x *User) String() string {
 func (*User) ProtoMessage() {}
 
 func (x *User) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[57]
+	mi := &file_api_agentmesh_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4771,7 +5472,7 @@ func (x *User) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use User.ProtoReflect.Descriptor instead.
 func (*User) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{57}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *User) GetId() string {
@@ -4834,7 +5535,7 @@ type EnrolledNode struct {
 
 func (x *EnrolledNode) Reset() {
 	*x = EnrolledNode{}
-	mi := &file_api_agentmesh_proto_msgTypes[58]
+	mi := &file_api_agentmesh_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4846,7 +5547,7 @@ func (x *EnrolledNode) String() string {
 func (*EnrolledNode) ProtoMessage() {}
 
 func (x *EnrolledNode) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[58]
+	mi := &file_api_agentmesh_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4859,7 +5560,7 @@ func (x *EnrolledNode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrolledNode.ProtoReflect.Descriptor instead.
 func (*EnrolledNode) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{58}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *EnrolledNode) GetPeerId() string {
@@ -4956,7 +5657,7 @@ type RouterLease struct {
 
 func (x *RouterLease) Reset() {
 	*x = RouterLease{}
-	mi := &file_api_agentmesh_proto_msgTypes[59]
+	mi := &file_api_agentmesh_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4968,7 +5669,7 @@ func (x *RouterLease) String() string {
 func (*RouterLease) ProtoMessage() {}
 
 func (x *RouterLease) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[59]
+	mi := &file_api_agentmesh_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4981,7 +5682,7 @@ func (x *RouterLease) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouterLease.ProtoReflect.Descriptor instead.
 func (*RouterLease) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{59}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *RouterLease) GetPeerId() string {
@@ -5045,7 +5746,7 @@ type NodeServices struct {
 
 func (x *NodeServices) Reset() {
 	*x = NodeServices{}
-	mi := &file_api_agentmesh_proto_msgTypes[60]
+	mi := &file_api_agentmesh_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5057,7 +5758,7 @@ func (x *NodeServices) String() string {
 func (*NodeServices) ProtoMessage() {}
 
 func (x *NodeServices) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[60]
+	mi := &file_api_agentmesh_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5070,7 +5771,7 @@ func (x *NodeServices) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeServices.ProtoReflect.Descriptor instead.
 func (*NodeServices) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{60}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *NodeServices) GetServices() []*ServiceInfo {
@@ -5105,7 +5806,7 @@ type AdminStatusResponse struct {
 
 func (x *AdminStatusResponse) Reset() {
 	*x = AdminStatusResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[61]
+	mi := &file_api_agentmesh_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5117,7 +5818,7 @@ func (x *AdminStatusResponse) String() string {
 func (*AdminStatusResponse) ProtoMessage() {}
 
 func (x *AdminStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[61]
+	mi := &file_api_agentmesh_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5130,7 +5831,7 @@ func (x *AdminStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AdminStatusResponse.ProtoReflect.Descriptor instead.
 func (*AdminStatusResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{61}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *AdminStatusResponse) GetUsers() []*User {
@@ -5198,7 +5899,7 @@ type UserStatusResponse struct {
 
 func (x *UserStatusResponse) Reset() {
 	*x = UserStatusResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[62]
+	mi := &file_api_agentmesh_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5210,7 +5911,7 @@ func (x *UserStatusResponse) String() string {
 func (*UserStatusResponse) ProtoMessage() {}
 
 func (x *UserStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[62]
+	mi := &file_api_agentmesh_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5223,7 +5924,7 @@ func (x *UserStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserStatusResponse.ProtoReflect.Descriptor instead.
 func (*UserStatusResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{62}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *UserStatusResponse) GetUser() *User {
@@ -5276,7 +5977,7 @@ type NodeListResponse struct {
 
 func (x *NodeListResponse) Reset() {
 	*x = NodeListResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[63]
+	mi := &file_api_agentmesh_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5288,7 +5989,7 @@ func (x *NodeListResponse) String() string {
 func (*NodeListResponse) ProtoMessage() {}
 
 func (x *NodeListResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[63]
+	mi := &file_api_agentmesh_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5301,7 +6002,7 @@ func (x *NodeListResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeListResponse.ProtoReflect.Descriptor instead.
 func (*NodeListResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{63}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *NodeListResponse) GetNodes() []*EnrolledNode {
@@ -5332,7 +6033,7 @@ type IdentityEvidenceResponse struct {
 
 func (x *IdentityEvidenceResponse) Reset() {
 	*x = IdentityEvidenceResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[64]
+	mi := &file_api_agentmesh_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5344,7 +6045,7 @@ func (x *IdentityEvidenceResponse) String() string {
 func (*IdentityEvidenceResponse) ProtoMessage() {}
 
 func (x *IdentityEvidenceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[64]
+	mi := &file_api_agentmesh_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5357,7 +6058,7 @@ func (x *IdentityEvidenceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IdentityEvidenceResponse.ProtoReflect.Descriptor instead.
 func (*IdentityEvidenceResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{64}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *IdentityEvidenceResponse) GetPeerId() string {
@@ -5418,7 +6119,7 @@ type PeerEvidenceResponse struct {
 
 func (x *PeerEvidenceResponse) Reset() {
 	*x = PeerEvidenceResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[65]
+	mi := &file_api_agentmesh_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5430,7 +6131,7 @@ func (x *PeerEvidenceResponse) String() string {
 func (*PeerEvidenceResponse) ProtoMessage() {}
 
 func (x *PeerEvidenceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[65]
+	mi := &file_api_agentmesh_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5443,7 +6144,7 @@ func (x *PeerEvidenceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PeerEvidenceResponse.ProtoReflect.Descriptor instead.
 func (*PeerEvidenceResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{65}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *PeerEvidenceResponse) GetPeerId() string {
@@ -5528,7 +6229,7 @@ type MemberCredential struct {
 
 func (x *MemberCredential) Reset() {
 	*x = MemberCredential{}
-	mi := &file_api_agentmesh_proto_msgTypes[66]
+	mi := &file_api_agentmesh_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5540,7 +6241,7 @@ func (x *MemberCredential) String() string {
 func (*MemberCredential) ProtoMessage() {}
 
 func (x *MemberCredential) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[66]
+	mi := &file_api_agentmesh_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5553,7 +6254,7 @@ func (x *MemberCredential) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MemberCredential.ProtoReflect.Descriptor instead.
 func (*MemberCredential) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{66}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *MemberCredential) GetControlPlaneUrl() string {
@@ -5620,7 +6321,7 @@ type TrustedSigningKey struct {
 
 func (x *TrustedSigningKey) Reset() {
 	*x = TrustedSigningKey{}
-	mi := &file_api_agentmesh_proto_msgTypes[67]
+	mi := &file_api_agentmesh_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5632,7 +6333,7 @@ func (x *TrustedSigningKey) String() string {
 func (*TrustedSigningKey) ProtoMessage() {}
 
 func (x *TrustedSigningKey) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[67]
+	mi := &file_api_agentmesh_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5645,7 +6346,7 @@ func (x *TrustedSigningKey) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrustedSigningKey.ProtoReflect.Descriptor instead.
 func (*TrustedSigningKey) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{67}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{75}
 }
 
 func (x *TrustedSigningKey) GetPublicKey() []byte {
@@ -5674,7 +6375,7 @@ type OIDCSession struct {
 
 func (x *OIDCSession) Reset() {
 	*x = OIDCSession{}
-	mi := &file_api_agentmesh_proto_msgTypes[68]
+	mi := &file_api_agentmesh_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5686,7 +6387,7 @@ func (x *OIDCSession) String() string {
 func (*OIDCSession) ProtoMessage() {}
 
 func (x *OIDCSession) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[68]
+	mi := &file_api_agentmesh_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5699,7 +6400,7 @@ func (x *OIDCSession) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OIDCSession.ProtoReflect.Descriptor instead.
 func (*OIDCSession) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{68}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *OIDCSession) GetIssuer() string {
@@ -5751,7 +6452,7 @@ type TaskAuthorizationRule struct {
 
 func (x *TaskAuthorizationRule) Reset() {
 	*x = TaskAuthorizationRule{}
-	mi := &file_api_agentmesh_proto_msgTypes[69]
+	mi := &file_api_agentmesh_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5763,7 +6464,7 @@ func (x *TaskAuthorizationRule) String() string {
 func (*TaskAuthorizationRule) ProtoMessage() {}
 
 func (x *TaskAuthorizationRule) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[69]
+	mi := &file_api_agentmesh_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5776,7 +6477,7 @@ func (x *TaskAuthorizationRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskAuthorizationRule.ProtoReflect.Descriptor instead.
 func (*TaskAuthorizationRule) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{69}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *TaskAuthorizationRule) GetName() string {
@@ -5828,7 +6529,7 @@ type TaskRule struct {
 
 func (x *TaskRule) Reset() {
 	*x = TaskRule{}
-	mi := &file_api_agentmesh_proto_msgTypes[70]
+	mi := &file_api_agentmesh_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5840,7 +6541,7 @@ func (x *TaskRule) String() string {
 func (*TaskRule) ProtoMessage() {}
 
 func (x *TaskRule) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[70]
+	mi := &file_api_agentmesh_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5853,7 +6554,7 @@ func (x *TaskRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskRule.ProtoReflect.Descriptor instead.
 func (*TaskRule) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{70}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *TaskRule) GetDescription() string {
@@ -5902,7 +6603,7 @@ type TaskOperation struct {
 
 func (x *TaskOperation) Reset() {
 	*x = TaskOperation{}
-	mi := &file_api_agentmesh_proto_msgTypes[71]
+	mi := &file_api_agentmesh_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5914,7 +6615,7 @@ func (x *TaskOperation) String() string {
 func (*TaskOperation) ProtoMessage() {}
 
 func (x *TaskOperation) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[71]
+	mi := &file_api_agentmesh_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5927,7 +6628,7 @@ func (x *TaskOperation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TaskOperation.ProtoReflect.Descriptor instead.
 func (*TaskOperation) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{71}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *TaskOperation) GetAllowedTools() []string {
@@ -5987,7 +6688,7 @@ type TokenExchangeRequest struct {
 
 func (x *TokenExchangeRequest) Reset() {
 	*x = TokenExchangeRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[72]
+	mi := &file_api_agentmesh_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5999,7 +6700,7 @@ func (x *TokenExchangeRequest) String() string {
 func (*TokenExchangeRequest) ProtoMessage() {}
 
 func (x *TokenExchangeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[72]
+	mi := &file_api_agentmesh_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6012,7 +6713,7 @@ func (x *TokenExchangeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TokenExchangeRequest.ProtoReflect.Descriptor instead.
 func (*TokenExchangeRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{72}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *TokenExchangeRequest) GetSubjectToken() string {
@@ -6062,7 +6763,7 @@ type TokenExchangeResponse struct {
 
 func (x *TokenExchangeResponse) Reset() {
 	*x = TokenExchangeResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[73]
+	mi := &file_api_agentmesh_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6074,7 +6775,7 @@ func (x *TokenExchangeResponse) String() string {
 func (*TokenExchangeResponse) ProtoMessage() {}
 
 func (x *TokenExchangeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[73]
+	mi := &file_api_agentmesh_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6087,7 +6788,7 @@ func (x *TokenExchangeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TokenExchangeResponse.ProtoReflect.Descriptor instead.
 func (*TokenExchangeResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{73}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{81}
 }
 
 func (x *TokenExchangeResponse) GetBiscuitToken() []byte {
@@ -6143,7 +6844,7 @@ type STSTokenRequest struct {
 
 func (x *STSTokenRequest) Reset() {
 	*x = STSTokenRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[74]
+	mi := &file_api_agentmesh_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6155,7 +6856,7 @@ func (x *STSTokenRequest) String() string {
 func (*STSTokenRequest) ProtoMessage() {}
 
 func (x *STSTokenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[74]
+	mi := &file_api_agentmesh_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6168,7 +6869,7 @@ func (x *STSTokenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use STSTokenRequest.ProtoReflect.Descriptor instead.
 func (*STSTokenRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{74}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *STSTokenRequest) GetBiscuit() []byte {
@@ -6219,7 +6920,7 @@ type STSTokenResponse struct {
 
 func (x *STSTokenResponse) Reset() {
 	*x = STSTokenResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[75]
+	mi := &file_api_agentmesh_proto_msgTypes[83]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6231,7 +6932,7 @@ func (x *STSTokenResponse) String() string {
 func (*STSTokenResponse) ProtoMessage() {}
 
 func (x *STSTokenResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[75]
+	mi := &file_api_agentmesh_proto_msgTypes[83]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6244,7 +6945,7 @@ func (x *STSTokenResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use STSTokenResponse.ProtoReflect.Descriptor instead.
 func (*STSTokenResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{75}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{83}
 }
 
 func (x *STSTokenResponse) GetJwt() string {
@@ -6295,7 +6996,7 @@ type RevocationsResponse struct {
 
 func (x *RevocationsResponse) Reset() {
 	*x = RevocationsResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[76]
+	mi := &file_api_agentmesh_proto_msgTypes[84]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6307,7 +7008,7 @@ func (x *RevocationsResponse) String() string {
 func (*RevocationsResponse) ProtoMessage() {}
 
 func (x *RevocationsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[76]
+	mi := &file_api_agentmesh_proto_msgTypes[84]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6320,7 +7021,7 @@ func (x *RevocationsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevocationsResponse.ProtoReflect.Descriptor instead.
 func (*RevocationsResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{76}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{84}
 }
 
 func (x *RevocationsResponse) GetRevocationIds() []string {
@@ -6454,13 +7155,14 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x0efind_providers\x18\x02 \x01(\v2$.agentmesh.v1.DirectoryFindProvidersH\x00R\rfindProviders\x12>\n" +
 	"\tfind_peer\x18\x03 \x01(\v2\x1f.agentmesh.v1.DirectoryFindPeerH\x00R\bfindPeer\x12=\n" +
 	"\bwithdraw\x18\x04 \x01(\v2\x1f.agentmesh.v1.DirectoryWithdrawH\x00R\bwithdrawB\t\n" +
-	"\arequest\"\xa8\x01\n" +
+	"\arequest\"\xec\x01\n" +
 	"\x10DirectoryProvide\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
 	"\x05addrs\x18\x02 \x03(\tR\x05addrs\x12\x1a\n" +
 	"\bprovider\x18\x03 \x01(\tR\bprovider\x12\x18\n" +
 	"\aservice\x18\x04 \x01(\tR\aservice\x126\n" +
-	"\aingress\x18\x05 \x01(\v2\x1c.agentmesh.v1.ServiceIngressR\aingress\"A\n" +
+	"\aingress\x18\x05 \x01(\v2\x1c.agentmesh.v1.ServiceIngressR\aingress\x12B\n" +
+	"\tdocuments\x18\x06 \x01(\v2$.agentmesh.v1.SignedIngressDocumentsR\tdocuments\"A\n" +
 	"\x11DirectoryWithdraw\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x1a\n" +
 	"\bprovider\x18\x02 \x01(\tR\bprovider\"@\n" +
@@ -6472,12 +7174,31 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x11DirectoryResponse\x126\n" +
 	"\tproviders\x18\x01 \x03(\v2\x18.agentmesh.v1.PeerRecordR\tproviders\x12,\n" +
 	"\x04peer\x18\x02 \x01(\v2\x18.agentmesh.v1.PeerRecordR\x04peer\x12\x14\n" +
-	"\x05error\x18\x03 \x01(\tR\x05error\"s\n" +
+	"\x05error\x18\x03 \x01(\tR\x05error\"\xb7\x01\n" +
 	"\n" +
 	"PeerRecord\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12\x14\n" +
 	"\x05addrs\x18\x02 \x03(\tR\x05addrs\x126\n" +
-	"\aingress\x18\x03 \x01(\v2\x1c.agentmesh.v1.ServiceIngressR\aingress\"\xaa\x02\n" +
+	"\aingress\x18\x03 \x01(\v2\x1c.agentmesh.v1.ServiceIngressR\aingress\x12B\n" +
+	"\tdocuments\x18\x04 \x01(\v2$.agentmesh.v1.SignedIngressDocumentsR\tdocuments\"\x8f\x02\n" +
+	"\x0fIngressDocument\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12!\n" +
+	"\fcontent_type\x18\x02 \x01(\tR\vcontentType\x12\x12\n" +
+	"\x04body\x18\x03 \x01(\fR\x04body\x12D\n" +
+	"\aheaders\x18\x04 \x03(\v2*.agentmesh.v1.IngressDocument.HeadersEntryR\aheaders\x12/\n" +
+	"\x13signature_authority\x18\x05 \x01(\tR\x12signatureAuthority\x1a:\n" +
+	"\fHeadersEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xe3\x01\n" +
+	"\x15IngressDocumentBundle\x12\x17\n" +
+	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12;\n" +
+	"\tdocuments\x18\x02 \x03(\v2\x1d.agentmesh.v1.IngressDocumentR\tdocuments\x127\n" +
+	"\tsign_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\bsignTime\x12;\n" +
+	"\vexpire_time\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"expireTime\"Y\n" +
+	"\x16SignedIngressDocuments\x12\x18\n" +
+	"\apayload\x18\x01 \x01(\fR\apayload\x12%\n" +
+	"\x0epeer_signature\x18\x02 \x01(\fR\rpeerSignature\"\xaa\x02\n" +
 	"\n" +
 	"RouterInfo\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12\x1c\n" +
@@ -6508,7 +7229,7 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12;\n" +
 	"\vexpire_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"expireTime\"\xdd\x02\n" +
+	"expireTime\"\x95\x03\n" +
 	"\n" +
 	"PolicyRole\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12'\n" +
@@ -6518,14 +7239,15 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x0eallowed_labels\x18\x05 \x03(\tR\rallowedLabels\x12+\n" +
 	"\x04http\x18\x06 \x03(\v2\x17.agentmesh.v1.HTTPGrantR\x04http\x12'\n" +
 	"\x0fallowed_publish\x18\a \x03(\tR\x0eallowedPublish\x12C\n" +
-	"\x0fallowed_ingress\x18\b \x03(\v2\x1a.agentmesh.v1.IngressGrantR\x0eallowedIngress\"w\n" +
+	"\x0fallowed_ingress\x18\b \x03(\v2\x1a.agentmesh.v1.IngressGrantR\x0eallowedIngress\x126\n" +
+	"\x17allow_ingress_documents\x18\t \x01(\bR\x15allowIngressDocuments\"w\n" +
 	"\fIngressGrant\x12\x1a\n" +
 	"\bservices\x18\x01 \x03(\tR\bservices\x12K\n" +
 	"\x12allowed_auth_modes\x18\x02 \x03(\x0e2\x1d.agentmesh.v1.IngressAuthModeR\x10allowedAuthModes\"U\n" +
 	"\tHTTPGrant\x12\x18\n" +
 	"\aservice\x18\x01 \x01(\tR\aservice\x12\x18\n" +
 	"\amethods\x18\x02 \x03(\tR\amethods\x12\x14\n" +
-	"\x05paths\x18\x03 \x03(\tR\x05paths\"\x87\x03\n" +
+	"\x05paths\x18\x03 \x03(\tR\x05paths\"\xd6\x04\n" +
 	"\x11EgressDestination\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
@@ -6542,7 +7264,55 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x05ports\x18\b \x03(\rR\x05ports\x12#\n" +
 	"\rpreserve_host\x18\t \x01(\bR\fpreserveHost\x12'\n" +
 	"\x0fforward_context\x18\n" +
-	" \x01(\bR\x0eforwardContext\"E\n" +
+	" \x01(\bR\x0eforwardContext\x12<\n" +
+	"\asigning\x18\v \x01(\v2\".agentmesh.v1.HTTPMessageSignatureR\asigning\x12=\n" +
+	"\n" +
+	"transforms\x18\f \x03(\v2\x1d.agentmesh.v1.EgressTransformR\n" +
+	"transforms\x12P\n" +
+	"\x11ingress_documents\x18\r \x03(\v2#.agentmesh.v1.EgressIngressDocumentR\x10ingressDocuments\"\xab\x02\n" +
+	"\x14HTTPMessageSignature\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05label\x18\x02 \x01(\tR\x05label\x124\n" +
+	"\x16disable_content_digest\x18\x03 \x01(\bR\x14disableContentDigest\x12#\n" +
+	"\rextra_headers\x18\x04 \x03(\tR\fextraHeaders\x12\x10\n" +
+	"\x03tag\x18\x05 \x01(\tR\x03tag\x12,\n" +
+	"\x12publish_public_key\x18\x06 \x01(\bR\x10publishPublicKey\x12*\n" +
+	"\x11key_directory_url\x18\a \x01(\tR\x0fkeyDirectoryUrl\x12$\n" +
+	"\x0emax_body_bytes\x18\b \x01(\rR\fmaxBodyBytes\"\xb6\x03\n" +
+	"\x0fEgressTransform\x128\n" +
+	"\x05match\x18\x01 \x01(\v2\".agentmesh.v1.EgressTransformMatchR\x05match\x12N\n" +
+	"\vset_headers\x18\x02 \x03(\v2-.agentmesh.v1.EgressTransform.SetHeadersEntryR\n" +
+	"setHeaders\x12Z\n" +
+	"\x0fdefault_headers\x18\x03 \x03(\v21.agentmesh.v1.EgressTransform.DefaultHeadersEntryR\x0edefaultHeaders\x12;\n" +
+	"\bset_json\x18\x04 \x03(\v2 .agentmesh.v1.EgressJSONMutationR\asetJson\x1a=\n" +
+	"\x0fSetHeadersEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aA\n" +
+	"\x13DefaultHeadersEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xe5\x01\n" +
+	"\x14EgressTransformMatch\x12\x18\n" +
+	"\amethods\x18\x01 \x03(\tR\amethods\x12\x1f\n" +
+	"\vpath_prefix\x18\x02 \x01(\tR\n" +
+	"pathPrefix\x12S\n" +
+	"\vjson_equals\x18\x03 \x03(\v22.agentmesh.v1.EgressTransformMatch.JsonEqualsEntryR\n" +
+	"jsonEquals\x1a=\n" +
+	"\x0fJsonEqualsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x7f\n" +
+	"\x12EgressJSONMutation\x12\x12\n" +
+	"\x04path\x18\x01 \x03(\tR\x04path\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value\x12\x19\n" +
+	"\braw_json\x18\x03 \x01(\bR\arawJson\x12$\n" +
+	"\x0eonly_if_absent\x18\x04 \x01(\bR\fonlyIfAbsent\"\xfb\x01\n" +
+	"\x15EgressIngressDocument\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12!\n" +
+	"\fcontent_type\x18\x02 \x01(\tR\vcontentType\x12#\n" +
+	"\rbody_template\x18\x03 \x01(\tR\fbodyTemplate\x12J\n" +
+	"\aheaders\x18\x04 \x03(\v20.agentmesh.v1.EgressIngressDocument.HeadersEntryR\aheaders\x1a:\n" +
+	"\fHeadersEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"E\n" +
 	"\n" +
 	"Inspection\x127\n" +
 	"\n" +
@@ -6878,7 +7648,7 @@ func file_api_agentmesh_proto_rawDescGZIP() []byte {
 }
 
 var file_api_agentmesh_proto_enumTypes = make([]protoimpl.EnumInfo, 9)
-var file_api_agentmesh_proto_msgTypes = make([]protoimpl.MessageInfo, 86)
+var file_api_agentmesh_proto_msgTypes = make([]protoimpl.MessageInfo, 99)
 var file_api_agentmesh_proto_goTypes = []any{
 	(EnrollmentStatus)(0),                 // 0: agentmesh.v1.EnrollmentStatus
 	(ServiceType)(0),                      // 1: agentmesh.v1.ServiceType
@@ -6911,186 +7681,214 @@ var file_api_agentmesh_proto_goTypes = []any{
 	(*DirectoryFindPeer)(nil),             // 28: agentmesh.v1.DirectoryFindPeer
 	(*DirectoryResponse)(nil),             // 29: agentmesh.v1.DirectoryResponse
 	(*PeerRecord)(nil),                    // 30: agentmesh.v1.PeerRecord
-	(*RouterInfo)(nil),                    // 31: agentmesh.v1.RouterInfo
-	(*RouterLeaseRequest)(nil),            // 32: agentmesh.v1.RouterLeaseRequest
-	(*RouterLeaseResponse)(nil),           // 33: agentmesh.v1.RouterLeaseResponse
-	(*PolicyRole)(nil),                    // 34: agentmesh.v1.PolicyRole
-	(*IngressGrant)(nil),                  // 35: agentmesh.v1.IngressGrant
-	(*HTTPGrant)(nil),                     // 36: agentmesh.v1.HTTPGrant
-	(*EgressDestination)(nil),             // 37: agentmesh.v1.EgressDestination
-	(*Inspection)(nil),                    // 38: agentmesh.v1.Inspection
-	(*Inspector)(nil),                     // 39: agentmesh.v1.Inspector
-	(*ModelArmor)(nil),                    // 40: agentmesh.v1.ModelArmor
-	(*ExtProc)(nil),                       // 41: agentmesh.v1.ExtProc
-	(*ExtProcProcessingMode)(nil),         // 42: agentmesh.v1.ExtProcProcessingMode
-	(*CredentialBroker)(nil),              // 43: agentmesh.v1.CredentialBroker
-	(*OIDCFederation)(nil),                // 44: agentmesh.v1.OIDCFederation
-	(*AWSAssumeRole)(nil),                 // 45: agentmesh.v1.AWSAssumeRole
-	(*PlatformIdentity)(nil),              // 46: agentmesh.v1.PlatformIdentity
-	(*PolicyBinding)(nil),                 // 47: agentmesh.v1.PolicyBinding
-	(*PolicyConfig)(nil),                  // 48: agentmesh.v1.PolicyConfig
-	(*PolicyConfigGetRequest)(nil),        // 49: agentmesh.v1.PolicyConfigGetRequest
-	(*PolicyConfigGetResponse)(nil),       // 50: agentmesh.v1.PolicyConfigGetResponse
-	(*PolicyConfigUpdateResponse)(nil),    // 51: agentmesh.v1.PolicyConfigUpdateResponse
-	(*EgressAssignmentsRequest)(nil),      // 52: agentmesh.v1.EgressAssignmentsRequest
-	(*EgressAssignmentsResponse)(nil),     // 53: agentmesh.v1.EgressAssignmentsResponse
-	(*KeysResponse)(nil),                  // 54: agentmesh.v1.KeysResponse
-	(*TokenRefreshRequest)(nil),           // 55: agentmesh.v1.TokenRefreshRequest
-	(*TokenRefreshResponse)(nil),          // 56: agentmesh.v1.TokenRefreshResponse
-	(*NodeCatalogReport)(nil),             // 57: agentmesh.v1.NodeCatalogReport
-	(*TokenRevokeRequest)(nil),            // 58: agentmesh.v1.TokenRevokeRequest
-	(*TokenRevokeResponse)(nil),           // 59: agentmesh.v1.TokenRevokeResponse
-	(*BootstrapTokenCreateRequest)(nil),   // 60: agentmesh.v1.BootstrapTokenCreateRequest
-	(*BootstrapTokenCreateResponse)(nil),  // 61: agentmesh.v1.BootstrapTokenCreateResponse
-	(*BootstrapToken)(nil),                // 62: agentmesh.v1.BootstrapToken
-	(*BootstrapTokenListResponse)(nil),    // 63: agentmesh.v1.BootstrapTokenListResponse
-	(*EnrollmentRequest)(nil),             // 64: agentmesh.v1.EnrollmentRequest
-	(*EnrollmentRequestListResponse)(nil), // 65: agentmesh.v1.EnrollmentRequestListResponse
-	(*User)(nil),                          // 66: agentmesh.v1.User
-	(*EnrolledNode)(nil),                  // 67: agentmesh.v1.EnrolledNode
-	(*RouterLease)(nil),                   // 68: agentmesh.v1.RouterLease
-	(*NodeServices)(nil),                  // 69: agentmesh.v1.NodeServices
-	(*AdminStatusResponse)(nil),           // 70: agentmesh.v1.AdminStatusResponse
-	(*UserStatusResponse)(nil),            // 71: agentmesh.v1.UserStatusResponse
-	(*NodeListResponse)(nil),              // 72: agentmesh.v1.NodeListResponse
-	(*IdentityEvidenceResponse)(nil),      // 73: agentmesh.v1.IdentityEvidenceResponse
-	(*PeerEvidenceResponse)(nil),          // 74: agentmesh.v1.PeerEvidenceResponse
-	(*MemberCredential)(nil),              // 75: agentmesh.v1.MemberCredential
-	(*TrustedSigningKey)(nil),             // 76: agentmesh.v1.TrustedSigningKey
-	(*OIDCSession)(nil),                   // 77: agentmesh.v1.OIDCSession
-	(*TaskAuthorizationRule)(nil),         // 78: agentmesh.v1.TaskAuthorizationRule
-	(*TaskRule)(nil),                      // 79: agentmesh.v1.TaskRule
-	(*TaskOperation)(nil),                 // 80: agentmesh.v1.TaskOperation
-	(*TokenExchangeRequest)(nil),          // 81: agentmesh.v1.TokenExchangeRequest
-	(*TokenExchangeResponse)(nil),         // 82: agentmesh.v1.TokenExchangeResponse
-	(*STSTokenRequest)(nil),               // 83: agentmesh.v1.STSTokenRequest
-	(*STSTokenResponse)(nil),              // 84: agentmesh.v1.STSTokenResponse
-	(*RevocationsResponse)(nil),           // 85: agentmesh.v1.RevocationsResponse
-	nil,                                   // 86: agentmesh.v1.EnrollRequest.LabelsEntry
-	nil,                                   // 87: agentmesh.v1.BootstrapEnrollRequest.LabelsEntry
-	nil,                                   // 88: agentmesh.v1.CommandBackend.EnvEntry
-	nil,                                   // 89: agentmesh.v1.RouterInfo.LabelsEntry
-	nil,                                   // 90: agentmesh.v1.PolicyBinding.ClaimsEntry
-	nil,                                   // 91: agentmesh.v1.EnrollmentRequest.LabelsEntry
-	nil,                                   // 92: agentmesh.v1.EnrolledNode.LabelsEntry
-	nil,                                   // 93: agentmesh.v1.AdminStatusResponse.NodeCatalogEntry
-	nil,                                   // 94: agentmesh.v1.PeerEvidenceResponse.LabelsEntry
-	(*durationpb.Duration)(nil),           // 95: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil),         // 96: google.protobuf.Timestamp
+	(*IngressDocument)(nil),               // 31: agentmesh.v1.IngressDocument
+	(*IngressDocumentBundle)(nil),         // 32: agentmesh.v1.IngressDocumentBundle
+	(*SignedIngressDocuments)(nil),        // 33: agentmesh.v1.SignedIngressDocuments
+	(*RouterInfo)(nil),                    // 34: agentmesh.v1.RouterInfo
+	(*RouterLeaseRequest)(nil),            // 35: agentmesh.v1.RouterLeaseRequest
+	(*RouterLeaseResponse)(nil),           // 36: agentmesh.v1.RouterLeaseResponse
+	(*PolicyRole)(nil),                    // 37: agentmesh.v1.PolicyRole
+	(*IngressGrant)(nil),                  // 38: agentmesh.v1.IngressGrant
+	(*HTTPGrant)(nil),                     // 39: agentmesh.v1.HTTPGrant
+	(*EgressDestination)(nil),             // 40: agentmesh.v1.EgressDestination
+	(*HTTPMessageSignature)(nil),          // 41: agentmesh.v1.HTTPMessageSignature
+	(*EgressTransform)(nil),               // 42: agentmesh.v1.EgressTransform
+	(*EgressTransformMatch)(nil),          // 43: agentmesh.v1.EgressTransformMatch
+	(*EgressJSONMutation)(nil),            // 44: agentmesh.v1.EgressJSONMutation
+	(*EgressIngressDocument)(nil),         // 45: agentmesh.v1.EgressIngressDocument
+	(*Inspection)(nil),                    // 46: agentmesh.v1.Inspection
+	(*Inspector)(nil),                     // 47: agentmesh.v1.Inspector
+	(*ModelArmor)(nil),                    // 48: agentmesh.v1.ModelArmor
+	(*ExtProc)(nil),                       // 49: agentmesh.v1.ExtProc
+	(*ExtProcProcessingMode)(nil),         // 50: agentmesh.v1.ExtProcProcessingMode
+	(*CredentialBroker)(nil),              // 51: agentmesh.v1.CredentialBroker
+	(*OIDCFederation)(nil),                // 52: agentmesh.v1.OIDCFederation
+	(*AWSAssumeRole)(nil),                 // 53: agentmesh.v1.AWSAssumeRole
+	(*PlatformIdentity)(nil),              // 54: agentmesh.v1.PlatformIdentity
+	(*PolicyBinding)(nil),                 // 55: agentmesh.v1.PolicyBinding
+	(*PolicyConfig)(nil),                  // 56: agentmesh.v1.PolicyConfig
+	(*PolicyConfigGetRequest)(nil),        // 57: agentmesh.v1.PolicyConfigGetRequest
+	(*PolicyConfigGetResponse)(nil),       // 58: agentmesh.v1.PolicyConfigGetResponse
+	(*PolicyConfigUpdateResponse)(nil),    // 59: agentmesh.v1.PolicyConfigUpdateResponse
+	(*EgressAssignmentsRequest)(nil),      // 60: agentmesh.v1.EgressAssignmentsRequest
+	(*EgressAssignmentsResponse)(nil),     // 61: agentmesh.v1.EgressAssignmentsResponse
+	(*KeysResponse)(nil),                  // 62: agentmesh.v1.KeysResponse
+	(*TokenRefreshRequest)(nil),           // 63: agentmesh.v1.TokenRefreshRequest
+	(*TokenRefreshResponse)(nil),          // 64: agentmesh.v1.TokenRefreshResponse
+	(*NodeCatalogReport)(nil),             // 65: agentmesh.v1.NodeCatalogReport
+	(*TokenRevokeRequest)(nil),            // 66: agentmesh.v1.TokenRevokeRequest
+	(*TokenRevokeResponse)(nil),           // 67: agentmesh.v1.TokenRevokeResponse
+	(*BootstrapTokenCreateRequest)(nil),   // 68: agentmesh.v1.BootstrapTokenCreateRequest
+	(*BootstrapTokenCreateResponse)(nil),  // 69: agentmesh.v1.BootstrapTokenCreateResponse
+	(*BootstrapToken)(nil),                // 70: agentmesh.v1.BootstrapToken
+	(*BootstrapTokenListResponse)(nil),    // 71: agentmesh.v1.BootstrapTokenListResponse
+	(*EnrollmentRequest)(nil),             // 72: agentmesh.v1.EnrollmentRequest
+	(*EnrollmentRequestListResponse)(nil), // 73: agentmesh.v1.EnrollmentRequestListResponse
+	(*User)(nil),                          // 74: agentmesh.v1.User
+	(*EnrolledNode)(nil),                  // 75: agentmesh.v1.EnrolledNode
+	(*RouterLease)(nil),                   // 76: agentmesh.v1.RouterLease
+	(*NodeServices)(nil),                  // 77: agentmesh.v1.NodeServices
+	(*AdminStatusResponse)(nil),           // 78: agentmesh.v1.AdminStatusResponse
+	(*UserStatusResponse)(nil),            // 79: agentmesh.v1.UserStatusResponse
+	(*NodeListResponse)(nil),              // 80: agentmesh.v1.NodeListResponse
+	(*IdentityEvidenceResponse)(nil),      // 81: agentmesh.v1.IdentityEvidenceResponse
+	(*PeerEvidenceResponse)(nil),          // 82: agentmesh.v1.PeerEvidenceResponse
+	(*MemberCredential)(nil),              // 83: agentmesh.v1.MemberCredential
+	(*TrustedSigningKey)(nil),             // 84: agentmesh.v1.TrustedSigningKey
+	(*OIDCSession)(nil),                   // 85: agentmesh.v1.OIDCSession
+	(*TaskAuthorizationRule)(nil),         // 86: agentmesh.v1.TaskAuthorizationRule
+	(*TaskRule)(nil),                      // 87: agentmesh.v1.TaskRule
+	(*TaskOperation)(nil),                 // 88: agentmesh.v1.TaskOperation
+	(*TokenExchangeRequest)(nil),          // 89: agentmesh.v1.TokenExchangeRequest
+	(*TokenExchangeResponse)(nil),         // 90: agentmesh.v1.TokenExchangeResponse
+	(*STSTokenRequest)(nil),               // 91: agentmesh.v1.STSTokenRequest
+	(*STSTokenResponse)(nil),              // 92: agentmesh.v1.STSTokenResponse
+	(*RevocationsResponse)(nil),           // 93: agentmesh.v1.RevocationsResponse
+	nil,                                   // 94: agentmesh.v1.EnrollRequest.LabelsEntry
+	nil,                                   // 95: agentmesh.v1.BootstrapEnrollRequest.LabelsEntry
+	nil,                                   // 96: agentmesh.v1.CommandBackend.EnvEntry
+	nil,                                   // 97: agentmesh.v1.IngressDocument.HeadersEntry
+	nil,                                   // 98: agentmesh.v1.RouterInfo.LabelsEntry
+	nil,                                   // 99: agentmesh.v1.EgressTransform.SetHeadersEntry
+	nil,                                   // 100: agentmesh.v1.EgressTransform.DefaultHeadersEntry
+	nil,                                   // 101: agentmesh.v1.EgressTransformMatch.JsonEqualsEntry
+	nil,                                   // 102: agentmesh.v1.EgressIngressDocument.HeadersEntry
+	nil,                                   // 103: agentmesh.v1.PolicyBinding.ClaimsEntry
+	nil,                                   // 104: agentmesh.v1.EnrollmentRequest.LabelsEntry
+	nil,                                   // 105: agentmesh.v1.EnrolledNode.LabelsEntry
+	nil,                                   // 106: agentmesh.v1.AdminStatusResponse.NodeCatalogEntry
+	nil,                                   // 107: agentmesh.v1.PeerEvidenceResponse.LabelsEntry
+	(*durationpb.Duration)(nil),           // 108: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil),         // 109: google.protobuf.Timestamp
 }
 var file_api_agentmesh_proto_depIdxs = []int32{
 	5,   // 0: agentmesh.v1.RouterGoAway.reason:type_name -> agentmesh.v1.RouterGoAway.Reason
-	95,  // 1: agentmesh.v1.RouterGoAway.retry_after:type_name -> google.protobuf.Duration
+	108, // 1: agentmesh.v1.RouterGoAway.retry_after:type_name -> google.protobuf.Duration
 	6,   // 2: agentmesh.v1.MeshEvent.type:type_name -> agentmesh.v1.MeshEvent.Type
-	96,  // 3: agentmesh.v1.MeshEvent.event_time:type_name -> google.protobuf.Timestamp
-	86,  // 4: agentmesh.v1.EnrollRequest.labels:type_name -> agentmesh.v1.EnrollRequest.LabelsEntry
-	96,  // 5: agentmesh.v1.EnrollResponse.expire_time:type_name -> google.protobuf.Timestamp
-	87,  // 6: agentmesh.v1.BootstrapEnrollRequest.labels:type_name -> agentmesh.v1.BootstrapEnrollRequest.LabelsEntry
+	109, // 3: agentmesh.v1.MeshEvent.event_time:type_name -> google.protobuf.Timestamp
+	94,  // 4: agentmesh.v1.EnrollRequest.labels:type_name -> agentmesh.v1.EnrollRequest.LabelsEntry
+	109, // 5: agentmesh.v1.EnrollResponse.expire_time:type_name -> google.protobuf.Timestamp
+	95,  // 6: agentmesh.v1.BootstrapEnrollRequest.labels:type_name -> agentmesh.v1.BootstrapEnrollRequest.LabelsEntry
 	0,   // 7: agentmesh.v1.BootstrapEnrollResponse.status:type_name -> agentmesh.v1.EnrollmentStatus
-	96,  // 8: agentmesh.v1.BootstrapEnrollResponse.expire_time:type_name -> google.protobuf.Timestamp
+	109, // 8: agentmesh.v1.BootstrapEnrollResponse.expire_time:type_name -> google.protobuf.Timestamp
 	2,   // 9: agentmesh.v1.ServiceIngress.auth_mode:type_name -> agentmesh.v1.IngressAuthMode
 	1,   // 10: agentmesh.v1.ServiceInfo.type:type_name -> agentmesh.v1.ServiceType
 	17,  // 11: agentmesh.v1.ServiceInfo.ingress:type_name -> agentmesh.v1.ServiceIngress
-	88,  // 12: agentmesh.v1.CommandBackend.env:type_name -> agentmesh.v1.CommandBackend.EnvEntry
+	96,  // 12: agentmesh.v1.CommandBackend.env:type_name -> agentmesh.v1.CommandBackend.EnvEntry
 	18,  // 13: agentmesh.v1.RegisterServiceRequest.service:type_name -> agentmesh.v1.ServiceInfo
 	19,  // 14: agentmesh.v1.RegisterServiceRequest.command:type_name -> agentmesh.v1.CommandBackend
-	31,  // 15: agentmesh.v1.ControlPlaneInfoResponse.routers:type_name -> agentmesh.v1.RouterInfo
+	34,  // 15: agentmesh.v1.ControlPlaneInfoResponse.routers:type_name -> agentmesh.v1.RouterInfo
 	23,  // 16: agentmesh.v1.ControlPlaneInfoResponse.directory:type_name -> agentmesh.v1.DirectoryParameters
-	95,  // 17: agentmesh.v1.DirectoryParameters.reprovide_interval:type_name -> google.protobuf.Duration
-	95,  // 18: agentmesh.v1.DirectoryParameters.record_ttl:type_name -> google.protobuf.Duration
+	108, // 17: agentmesh.v1.DirectoryParameters.reprovide_interval:type_name -> google.protobuf.Duration
+	108, // 18: agentmesh.v1.DirectoryParameters.record_ttl:type_name -> google.protobuf.Duration
 	25,  // 19: agentmesh.v1.DirectoryRequest.provide:type_name -> agentmesh.v1.DirectoryProvide
 	27,  // 20: agentmesh.v1.DirectoryRequest.find_providers:type_name -> agentmesh.v1.DirectoryFindProviders
 	28,  // 21: agentmesh.v1.DirectoryRequest.find_peer:type_name -> agentmesh.v1.DirectoryFindPeer
 	26,  // 22: agentmesh.v1.DirectoryRequest.withdraw:type_name -> agentmesh.v1.DirectoryWithdraw
 	17,  // 23: agentmesh.v1.DirectoryProvide.ingress:type_name -> agentmesh.v1.ServiceIngress
-	30,  // 24: agentmesh.v1.DirectoryResponse.providers:type_name -> agentmesh.v1.PeerRecord
-	30,  // 25: agentmesh.v1.DirectoryResponse.peer:type_name -> agentmesh.v1.PeerRecord
-	17,  // 26: agentmesh.v1.PeerRecord.ingress:type_name -> agentmesh.v1.ServiceIngress
-	89,  // 27: agentmesh.v1.RouterInfo.labels:type_name -> agentmesh.v1.RouterInfo.LabelsEntry
-	95,  // 28: agentmesh.v1.RouterLeaseRequest.ttl:type_name -> google.protobuf.Duration
-	96,  // 29: agentmesh.v1.RouterLeaseResponse.expire_time:type_name -> google.protobuf.Timestamp
-	36,  // 30: agentmesh.v1.PolicyRole.http:type_name -> agentmesh.v1.HTTPGrant
-	35,  // 31: agentmesh.v1.PolicyRole.allowed_ingress:type_name -> agentmesh.v1.IngressGrant
-	2,   // 32: agentmesh.v1.IngressGrant.allowed_auth_modes:type_name -> agentmesh.v1.IngressAuthMode
-	43,  // 33: agentmesh.v1.EgressDestination.broker:type_name -> agentmesh.v1.CredentialBroker
-	38,  // 34: agentmesh.v1.EgressDestination.inspection:type_name -> agentmesh.v1.Inspection
-	3,   // 35: agentmesh.v1.EgressDestination.mode:type_name -> agentmesh.v1.EgressMode
-	39,  // 36: agentmesh.v1.Inspection.inspectors:type_name -> agentmesh.v1.Inspector
-	40,  // 37: agentmesh.v1.Inspector.model_armor:type_name -> agentmesh.v1.ModelArmor
-	41,  // 38: agentmesh.v1.Inspector.ext_proc:type_name -> agentmesh.v1.ExtProc
-	4,   // 39: agentmesh.v1.ModelArmor.response:type_name -> agentmesh.v1.ResponseInspection
-	95,  // 40: agentmesh.v1.ModelArmor.timeout:type_name -> google.protobuf.Duration
-	42,  // 41: agentmesh.v1.ExtProc.processing_mode:type_name -> agentmesh.v1.ExtProcProcessingMode
-	95,  // 42: agentmesh.v1.ExtProc.message_timeout:type_name -> google.protobuf.Duration
-	7,   // 43: agentmesh.v1.ExtProcProcessingMode.request_header_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
-	7,   // 44: agentmesh.v1.ExtProcProcessingMode.response_header_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
-	8,   // 45: agentmesh.v1.ExtProcProcessingMode.request_body_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.BodyMode
-	8,   // 46: agentmesh.v1.ExtProcProcessingMode.response_body_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.BodyMode
-	7,   // 47: agentmesh.v1.ExtProcProcessingMode.request_trailer_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
-	7,   // 48: agentmesh.v1.ExtProcProcessingMode.response_trailer_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
-	44,  // 49: agentmesh.v1.CredentialBroker.oidc_federation:type_name -> agentmesh.v1.OIDCFederation
-	45,  // 50: agentmesh.v1.CredentialBroker.aws_assume_role:type_name -> agentmesh.v1.AWSAssumeRole
-	46,  // 51: agentmesh.v1.CredentialBroker.platform_identity:type_name -> agentmesh.v1.PlatformIdentity
-	90,  // 52: agentmesh.v1.PolicyBinding.claims:type_name -> agentmesh.v1.PolicyBinding.ClaimsEntry
-	34,  // 53: agentmesh.v1.PolicyConfig.roles:type_name -> agentmesh.v1.PolicyRole
-	47,  // 54: agentmesh.v1.PolicyConfig.bindings:type_name -> agentmesh.v1.PolicyBinding
-	37,  // 55: agentmesh.v1.PolicyConfig.egress:type_name -> agentmesh.v1.EgressDestination
-	37,  // 56: agentmesh.v1.EgressAssignmentsResponse.egress:type_name -> agentmesh.v1.EgressDestination
-	96,  // 57: agentmesh.v1.KeysResponse.sign_time:type_name -> google.protobuf.Timestamp
-	96,  // 58: agentmesh.v1.TokenRefreshResponse.expire_time:type_name -> google.protobuf.Timestamp
-	18,  // 59: agentmesh.v1.NodeCatalogReport.services:type_name -> agentmesh.v1.ServiceInfo
-	96,  // 60: agentmesh.v1.BootstrapTokenCreateResponse.expire_time:type_name -> google.protobuf.Timestamp
-	96,  // 61: agentmesh.v1.BootstrapToken.create_time:type_name -> google.protobuf.Timestamp
-	96,  // 62: agentmesh.v1.BootstrapToken.expire_time:type_name -> google.protobuf.Timestamp
-	96,  // 63: agentmesh.v1.BootstrapToken.revoke_time:type_name -> google.protobuf.Timestamp
-	62,  // 64: agentmesh.v1.BootstrapTokenListResponse.tokens:type_name -> agentmesh.v1.BootstrapToken
-	0,   // 65: agentmesh.v1.EnrollmentRequest.status:type_name -> agentmesh.v1.EnrollmentStatus
-	91,  // 66: agentmesh.v1.EnrollmentRequest.labels:type_name -> agentmesh.v1.EnrollmentRequest.LabelsEntry
-	96,  // 67: agentmesh.v1.EnrollmentRequest.create_time:type_name -> google.protobuf.Timestamp
-	96,  // 68: agentmesh.v1.EnrollmentRequest.resolve_time:type_name -> google.protobuf.Timestamp
-	64,  // 69: agentmesh.v1.EnrollmentRequestListResponse.requests:type_name -> agentmesh.v1.EnrollmentRequest
-	96,  // 70: agentmesh.v1.User.create_time:type_name -> google.protobuf.Timestamp
-	92,  // 71: agentmesh.v1.EnrolledNode.labels:type_name -> agentmesh.v1.EnrolledNode.LabelsEntry
-	96,  // 72: agentmesh.v1.EnrolledNode.enroll_time:type_name -> google.protobuf.Timestamp
-	96,  // 73: agentmesh.v1.EnrolledNode.expire_time:type_name -> google.protobuf.Timestamp
-	96,  // 74: agentmesh.v1.RouterLease.last_renewal_time:type_name -> google.protobuf.Timestamp
-	96,  // 75: agentmesh.v1.RouterLease.expire_time:type_name -> google.protobuf.Timestamp
-	18,  // 76: agentmesh.v1.NodeServices.services:type_name -> agentmesh.v1.ServiceInfo
-	96,  // 77: agentmesh.v1.NodeServices.report_time:type_name -> google.protobuf.Timestamp
-	66,  // 78: agentmesh.v1.AdminStatusResponse.users:type_name -> agentmesh.v1.User
-	68,  // 79: agentmesh.v1.AdminStatusResponse.active_routers:type_name -> agentmesh.v1.RouterLease
-	67,  // 80: agentmesh.v1.AdminStatusResponse.enrolled_nodes:type_name -> agentmesh.v1.EnrolledNode
-	64,  // 81: agentmesh.v1.AdminStatusResponse.enrollment_requests:type_name -> agentmesh.v1.EnrollmentRequest
-	62,  // 82: agentmesh.v1.AdminStatusResponse.bootstrap_tokens:type_name -> agentmesh.v1.BootstrapToken
-	48,  // 83: agentmesh.v1.AdminStatusResponse.policy:type_name -> agentmesh.v1.PolicyConfig
-	93,  // 84: agentmesh.v1.AdminStatusResponse.node_catalog:type_name -> agentmesh.v1.AdminStatusResponse.NodeCatalogEntry
-	66,  // 85: agentmesh.v1.UserStatusResponse.user:type_name -> agentmesh.v1.User
-	67,  // 86: agentmesh.v1.UserStatusResponse.enrolled_nodes:type_name -> agentmesh.v1.EnrolledNode
-	62,  // 87: agentmesh.v1.UserStatusResponse.bootstrap_tokens:type_name -> agentmesh.v1.BootstrapToken
-	68,  // 88: agentmesh.v1.UserStatusResponse.active_routers:type_name -> agentmesh.v1.RouterLease
-	48,  // 89: agentmesh.v1.UserStatusResponse.policy:type_name -> agentmesh.v1.PolicyConfig
-	67,  // 90: agentmesh.v1.NodeListResponse.nodes:type_name -> agentmesh.v1.EnrolledNode
-	96,  // 91: agentmesh.v1.IdentityEvidenceResponse.biscuit_expire_time:type_name -> google.protobuf.Timestamp
-	96,  // 92: agentmesh.v1.IdentityEvidenceResponse.check_time:type_name -> google.protobuf.Timestamp
-	94,  // 93: agentmesh.v1.PeerEvidenceResponse.labels:type_name -> agentmesh.v1.PeerEvidenceResponse.LabelsEntry
-	96,  // 94: agentmesh.v1.PeerEvidenceResponse.expire_time:type_name -> google.protobuf.Timestamp
-	96,  // 95: agentmesh.v1.PeerEvidenceResponse.check_time:type_name -> google.protobuf.Timestamp
-	96,  // 96: agentmesh.v1.MemberCredential.expire_time:type_name -> google.protobuf.Timestamp
-	76,  // 97: agentmesh.v1.MemberCredential.trusted_keys:type_name -> agentmesh.v1.TrustedSigningKey
-	77,  // 98: agentmesh.v1.MemberCredential.oidc_session:type_name -> agentmesh.v1.OIDCSession
-	96,  // 99: agentmesh.v1.TrustedSigningKey.receive_time:type_name -> google.protobuf.Timestamp
-	79,  // 100: agentmesh.v1.TaskAuthorizationRule.rules:type_name -> agentmesh.v1.TaskRule
-	96,  // 101: agentmesh.v1.TaskAuthorizationRule.expire_time:type_name -> google.protobuf.Timestamp
-	80,  // 102: agentmesh.v1.TaskRule.operation:type_name -> agentmesh.v1.TaskOperation
-	78,  // 103: agentmesh.v1.TokenExchangeRequest.task_rule:type_name -> agentmesh.v1.TaskAuthorizationRule
-	96,  // 104: agentmesh.v1.TokenExchangeResponse.expire_time:type_name -> google.protobuf.Timestamp
-	96,  // 105: agentmesh.v1.STSTokenResponse.expire_time:type_name -> google.protobuf.Timestamp
-	69,  // 106: agentmesh.v1.AdminStatusResponse.NodeCatalogEntry.value:type_name -> agentmesh.v1.NodeServices
-	107, // [107:107] is the sub-list for method output_type
-	107, // [107:107] is the sub-list for method input_type
-	107, // [107:107] is the sub-list for extension type_name
-	107, // [107:107] is the sub-list for extension extendee
-	0,   // [0:107] is the sub-list for field type_name
+	33,  // 24: agentmesh.v1.DirectoryProvide.documents:type_name -> agentmesh.v1.SignedIngressDocuments
+	30,  // 25: agentmesh.v1.DirectoryResponse.providers:type_name -> agentmesh.v1.PeerRecord
+	30,  // 26: agentmesh.v1.DirectoryResponse.peer:type_name -> agentmesh.v1.PeerRecord
+	17,  // 27: agentmesh.v1.PeerRecord.ingress:type_name -> agentmesh.v1.ServiceIngress
+	33,  // 28: agentmesh.v1.PeerRecord.documents:type_name -> agentmesh.v1.SignedIngressDocuments
+	97,  // 29: agentmesh.v1.IngressDocument.headers:type_name -> agentmesh.v1.IngressDocument.HeadersEntry
+	31,  // 30: agentmesh.v1.IngressDocumentBundle.documents:type_name -> agentmesh.v1.IngressDocument
+	109, // 31: agentmesh.v1.IngressDocumentBundle.sign_time:type_name -> google.protobuf.Timestamp
+	109, // 32: agentmesh.v1.IngressDocumentBundle.expire_time:type_name -> google.protobuf.Timestamp
+	98,  // 33: agentmesh.v1.RouterInfo.labels:type_name -> agentmesh.v1.RouterInfo.LabelsEntry
+	108, // 34: agentmesh.v1.RouterLeaseRequest.ttl:type_name -> google.protobuf.Duration
+	109, // 35: agentmesh.v1.RouterLeaseResponse.expire_time:type_name -> google.protobuf.Timestamp
+	39,  // 36: agentmesh.v1.PolicyRole.http:type_name -> agentmesh.v1.HTTPGrant
+	38,  // 37: agentmesh.v1.PolicyRole.allowed_ingress:type_name -> agentmesh.v1.IngressGrant
+	2,   // 38: agentmesh.v1.IngressGrant.allowed_auth_modes:type_name -> agentmesh.v1.IngressAuthMode
+	51,  // 39: agentmesh.v1.EgressDestination.broker:type_name -> agentmesh.v1.CredentialBroker
+	46,  // 40: agentmesh.v1.EgressDestination.inspection:type_name -> agentmesh.v1.Inspection
+	3,   // 41: agentmesh.v1.EgressDestination.mode:type_name -> agentmesh.v1.EgressMode
+	41,  // 42: agentmesh.v1.EgressDestination.signing:type_name -> agentmesh.v1.HTTPMessageSignature
+	42,  // 43: agentmesh.v1.EgressDestination.transforms:type_name -> agentmesh.v1.EgressTransform
+	45,  // 44: agentmesh.v1.EgressDestination.ingress_documents:type_name -> agentmesh.v1.EgressIngressDocument
+	43,  // 45: agentmesh.v1.EgressTransform.match:type_name -> agentmesh.v1.EgressTransformMatch
+	99,  // 46: agentmesh.v1.EgressTransform.set_headers:type_name -> agentmesh.v1.EgressTransform.SetHeadersEntry
+	100, // 47: agentmesh.v1.EgressTransform.default_headers:type_name -> agentmesh.v1.EgressTransform.DefaultHeadersEntry
+	44,  // 48: agentmesh.v1.EgressTransform.set_json:type_name -> agentmesh.v1.EgressJSONMutation
+	101, // 49: agentmesh.v1.EgressTransformMatch.json_equals:type_name -> agentmesh.v1.EgressTransformMatch.JsonEqualsEntry
+	102, // 50: agentmesh.v1.EgressIngressDocument.headers:type_name -> agentmesh.v1.EgressIngressDocument.HeadersEntry
+	47,  // 51: agentmesh.v1.Inspection.inspectors:type_name -> agentmesh.v1.Inspector
+	48,  // 52: agentmesh.v1.Inspector.model_armor:type_name -> agentmesh.v1.ModelArmor
+	49,  // 53: agentmesh.v1.Inspector.ext_proc:type_name -> agentmesh.v1.ExtProc
+	4,   // 54: agentmesh.v1.ModelArmor.response:type_name -> agentmesh.v1.ResponseInspection
+	108, // 55: agentmesh.v1.ModelArmor.timeout:type_name -> google.protobuf.Duration
+	50,  // 56: agentmesh.v1.ExtProc.processing_mode:type_name -> agentmesh.v1.ExtProcProcessingMode
+	108, // 57: agentmesh.v1.ExtProc.message_timeout:type_name -> google.protobuf.Duration
+	7,   // 58: agentmesh.v1.ExtProcProcessingMode.request_header_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
+	7,   // 59: agentmesh.v1.ExtProcProcessingMode.response_header_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
+	8,   // 60: agentmesh.v1.ExtProcProcessingMode.request_body_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.BodyMode
+	8,   // 61: agentmesh.v1.ExtProcProcessingMode.response_body_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.BodyMode
+	7,   // 62: agentmesh.v1.ExtProcProcessingMode.request_trailer_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
+	7,   // 63: agentmesh.v1.ExtProcProcessingMode.response_trailer_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
+	52,  // 64: agentmesh.v1.CredentialBroker.oidc_federation:type_name -> agentmesh.v1.OIDCFederation
+	53,  // 65: agentmesh.v1.CredentialBroker.aws_assume_role:type_name -> agentmesh.v1.AWSAssumeRole
+	54,  // 66: agentmesh.v1.CredentialBroker.platform_identity:type_name -> agentmesh.v1.PlatformIdentity
+	103, // 67: agentmesh.v1.PolicyBinding.claims:type_name -> agentmesh.v1.PolicyBinding.ClaimsEntry
+	37,  // 68: agentmesh.v1.PolicyConfig.roles:type_name -> agentmesh.v1.PolicyRole
+	55,  // 69: agentmesh.v1.PolicyConfig.bindings:type_name -> agentmesh.v1.PolicyBinding
+	40,  // 70: agentmesh.v1.PolicyConfig.egress:type_name -> agentmesh.v1.EgressDestination
+	40,  // 71: agentmesh.v1.EgressAssignmentsResponse.egress:type_name -> agentmesh.v1.EgressDestination
+	109, // 72: agentmesh.v1.KeysResponse.sign_time:type_name -> google.protobuf.Timestamp
+	109, // 73: agentmesh.v1.TokenRefreshResponse.expire_time:type_name -> google.protobuf.Timestamp
+	18,  // 74: agentmesh.v1.NodeCatalogReport.services:type_name -> agentmesh.v1.ServiceInfo
+	109, // 75: agentmesh.v1.BootstrapTokenCreateResponse.expire_time:type_name -> google.protobuf.Timestamp
+	109, // 76: agentmesh.v1.BootstrapToken.create_time:type_name -> google.protobuf.Timestamp
+	109, // 77: agentmesh.v1.BootstrapToken.expire_time:type_name -> google.protobuf.Timestamp
+	109, // 78: agentmesh.v1.BootstrapToken.revoke_time:type_name -> google.protobuf.Timestamp
+	70,  // 79: agentmesh.v1.BootstrapTokenListResponse.tokens:type_name -> agentmesh.v1.BootstrapToken
+	0,   // 80: agentmesh.v1.EnrollmentRequest.status:type_name -> agentmesh.v1.EnrollmentStatus
+	104, // 81: agentmesh.v1.EnrollmentRequest.labels:type_name -> agentmesh.v1.EnrollmentRequest.LabelsEntry
+	109, // 82: agentmesh.v1.EnrollmentRequest.create_time:type_name -> google.protobuf.Timestamp
+	109, // 83: agentmesh.v1.EnrollmentRequest.resolve_time:type_name -> google.protobuf.Timestamp
+	72,  // 84: agentmesh.v1.EnrollmentRequestListResponse.requests:type_name -> agentmesh.v1.EnrollmentRequest
+	109, // 85: agentmesh.v1.User.create_time:type_name -> google.protobuf.Timestamp
+	105, // 86: agentmesh.v1.EnrolledNode.labels:type_name -> agentmesh.v1.EnrolledNode.LabelsEntry
+	109, // 87: agentmesh.v1.EnrolledNode.enroll_time:type_name -> google.protobuf.Timestamp
+	109, // 88: agentmesh.v1.EnrolledNode.expire_time:type_name -> google.protobuf.Timestamp
+	109, // 89: agentmesh.v1.RouterLease.last_renewal_time:type_name -> google.protobuf.Timestamp
+	109, // 90: agentmesh.v1.RouterLease.expire_time:type_name -> google.protobuf.Timestamp
+	18,  // 91: agentmesh.v1.NodeServices.services:type_name -> agentmesh.v1.ServiceInfo
+	109, // 92: agentmesh.v1.NodeServices.report_time:type_name -> google.protobuf.Timestamp
+	74,  // 93: agentmesh.v1.AdminStatusResponse.users:type_name -> agentmesh.v1.User
+	76,  // 94: agentmesh.v1.AdminStatusResponse.active_routers:type_name -> agentmesh.v1.RouterLease
+	75,  // 95: agentmesh.v1.AdminStatusResponse.enrolled_nodes:type_name -> agentmesh.v1.EnrolledNode
+	72,  // 96: agentmesh.v1.AdminStatusResponse.enrollment_requests:type_name -> agentmesh.v1.EnrollmentRequest
+	70,  // 97: agentmesh.v1.AdminStatusResponse.bootstrap_tokens:type_name -> agentmesh.v1.BootstrapToken
+	56,  // 98: agentmesh.v1.AdminStatusResponse.policy:type_name -> agentmesh.v1.PolicyConfig
+	106, // 99: agentmesh.v1.AdminStatusResponse.node_catalog:type_name -> agentmesh.v1.AdminStatusResponse.NodeCatalogEntry
+	74,  // 100: agentmesh.v1.UserStatusResponse.user:type_name -> agentmesh.v1.User
+	75,  // 101: agentmesh.v1.UserStatusResponse.enrolled_nodes:type_name -> agentmesh.v1.EnrolledNode
+	70,  // 102: agentmesh.v1.UserStatusResponse.bootstrap_tokens:type_name -> agentmesh.v1.BootstrapToken
+	76,  // 103: agentmesh.v1.UserStatusResponse.active_routers:type_name -> agentmesh.v1.RouterLease
+	56,  // 104: agentmesh.v1.UserStatusResponse.policy:type_name -> agentmesh.v1.PolicyConfig
+	75,  // 105: agentmesh.v1.NodeListResponse.nodes:type_name -> agentmesh.v1.EnrolledNode
+	109, // 106: agentmesh.v1.IdentityEvidenceResponse.biscuit_expire_time:type_name -> google.protobuf.Timestamp
+	109, // 107: agentmesh.v1.IdentityEvidenceResponse.check_time:type_name -> google.protobuf.Timestamp
+	107, // 108: agentmesh.v1.PeerEvidenceResponse.labels:type_name -> agentmesh.v1.PeerEvidenceResponse.LabelsEntry
+	109, // 109: agentmesh.v1.PeerEvidenceResponse.expire_time:type_name -> google.protobuf.Timestamp
+	109, // 110: agentmesh.v1.PeerEvidenceResponse.check_time:type_name -> google.protobuf.Timestamp
+	109, // 111: agentmesh.v1.MemberCredential.expire_time:type_name -> google.protobuf.Timestamp
+	84,  // 112: agentmesh.v1.MemberCredential.trusted_keys:type_name -> agentmesh.v1.TrustedSigningKey
+	85,  // 113: agentmesh.v1.MemberCredential.oidc_session:type_name -> agentmesh.v1.OIDCSession
+	109, // 114: agentmesh.v1.TrustedSigningKey.receive_time:type_name -> google.protobuf.Timestamp
+	87,  // 115: agentmesh.v1.TaskAuthorizationRule.rules:type_name -> agentmesh.v1.TaskRule
+	109, // 116: agentmesh.v1.TaskAuthorizationRule.expire_time:type_name -> google.protobuf.Timestamp
+	88,  // 117: agentmesh.v1.TaskRule.operation:type_name -> agentmesh.v1.TaskOperation
+	86,  // 118: agentmesh.v1.TokenExchangeRequest.task_rule:type_name -> agentmesh.v1.TaskAuthorizationRule
+	109, // 119: agentmesh.v1.TokenExchangeResponse.expire_time:type_name -> google.protobuf.Timestamp
+	109, // 120: agentmesh.v1.STSTokenResponse.expire_time:type_name -> google.protobuf.Timestamp
+	77,  // 121: agentmesh.v1.AdminStatusResponse.NodeCatalogEntry.value:type_name -> agentmesh.v1.NodeServices
+	122, // [122:122] is the sub-list for method output_type
+	122, // [122:122] is the sub-list for method input_type
+	122, // [122:122] is the sub-list for extension type_name
+	122, // [122:122] is the sub-list for extension extendee
+	0,   // [0:122] is the sub-list for field type_name
 }
 
 func init() { file_api_agentmesh_proto_init() }
@@ -7108,11 +7906,11 @@ func file_api_agentmesh_proto_init() {
 		(*DirectoryRequest_FindPeer)(nil),
 		(*DirectoryRequest_Withdraw)(nil),
 	}
-	file_api_agentmesh_proto_msgTypes[30].OneofWrappers = []any{
+	file_api_agentmesh_proto_msgTypes[38].OneofWrappers = []any{
 		(*Inspector_ModelArmor)(nil),
 		(*Inspector_ExtProc)(nil),
 	}
-	file_api_agentmesh_proto_msgTypes[34].OneofWrappers = []any{
+	file_api_agentmesh_proto_msgTypes[42].OneofWrappers = []any{
 		(*CredentialBroker_StaticSecret)(nil),
 		(*CredentialBroker_OidcFederation)(nil),
 		(*CredentialBroker_AwsAssumeRole)(nil),
@@ -7124,7 +7922,7 @@ func file_api_agentmesh_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_agentmesh_proto_rawDesc), len(file_api_agentmesh_proto_rawDesc)),
 			NumEnums:      9,
-			NumMessages:   86,
+			NumMessages:   99,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

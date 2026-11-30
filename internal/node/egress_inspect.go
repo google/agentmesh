@@ -145,7 +145,8 @@ func writeImmediateResponse(w http.ResponseWriter, imm *extprocv3.ImmediateRespo
 // Biscuit or the destination's credential.
 func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Request, proxy http.Handler) {
 	inspectors := s.destination.GetInspection().GetInspectors()
-	if len(inspectors) == 0 {
+	transforms := s.destination.GetTransforms()
+	if len(inspectors) == 0 && len(transforms) == 0 && s.signer == nil {
 		auth, callerCtx, err := s.resolveAuthorization(r.Context())
 		if err != nil {
 			logger.Errorf("[Egress] %s: %v", s.info.Name, err)
@@ -173,6 +174,13 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 				maxBytes = int64(ep.GetMaxBufferedBytes())
 				hasExplicitMax = true
 			}
+		}
+	}
+	if len(inspectors) == 0 {
+		maxBytes = s.maxTransformBodyBytes()
+	} else if s.signer != nil || len(transforms) > 0 {
+		if sm := s.maxTransformBodyBytes(); sm > maxBytes {
+			maxBytes = sm
 		}
 	}
 
@@ -217,10 +225,17 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	// Strip caller auth and X-Mesh-* headers on a working copy before any inspector sees them.
+	// Strip caller auth, mesh, and spoofable signature headers on a working copy
+	// before any inspector or transform sees them.
 	for name := range r.Header {
 		lower := strings.ToLower(name)
 		if lower == "authorization" || lower == "cookie" || strings.HasPrefix(lower, "x-mesh-") || strings.HasPrefix(lower, "x-forwarded-") || strings.EqualFold(name, api.HeaderPeerID) {
+			delete(r.Header, name)
+		}
+		if s.signer != nil && (lower == "signature" || lower == "signature-input" || lower == "content-digest") {
+			delete(r.Header, name)
+		}
+		if s.managesSignatureAgent() && lower == "signature-agent" {
 			delete(r.Header, name)
 		}
 	}
@@ -336,6 +351,17 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
+	if len(transforms) > 0 {
+		var err error
+		reqBody, err = applyEgressTransforms(r, reqBody, transforms, s.templateVars())
+		if err != nil {
+			logger.Errorf("[Egress] %s: transform failed: %v", s.info.Name, err)
+			recordEgressDecision(s.info.Name, egressOutcomeTransformFailed)
+			refuse(w, http.StatusBadGateway, "egress request transform failed", proxyStatusConfigurationError)
+			return
+		}
+	}
+
 	auth, _, err := s.resolveAuthorization(r.Context())
 	if err != nil {
 		logger.Errorf("[Egress] %s: %v", s.info.Name, err)
@@ -344,25 +370,30 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	r.Body = io.NopCloser(bytes.NewReader(reqBody))
-	r.ContentLength = int64(len(reqBody))
 	if len(reqBody) > 0 {
+		r.Body = io.NopCloser(bytes.NewReader(reqBody))
+		r.ContentLength = int64(len(reqBody))
 		r.Header.Set("Content-Length", strconv.Itoa(len(reqBody)))
 	} else {
+		r.Body = http.NoBody
+		r.ContentLength = 0
 		r.Header.Del("Content-Length")
 	}
 
 	reqCtx := context.WithValue(r.Context(), egressAuthKey{}, auth)
 	reqCtx = context.WithValue(reqCtx, egressContextKey{}, callerCtx)
+	reqCtx = context.WithValue(reqCtx, egressBodyKey{}, reqBody)
 	r = r.WithContext(reqCtx)
 
 	if !needResponseBuffer {
-		logger.Infow("Egress Inspection Verdict",
-			"destination", s.info.Name,
-			"mesh_task", callerCtx.task,
-			"tier", "inspection_chain",
-			"verdict", "allow",
-		)
+		if len(inspectors) > 0 {
+			logger.Infow("Egress Inspection Verdict",
+				"destination", s.info.Name,
+				"mesh_task", callerCtx.task,
+				"tier", "inspection_chain",
+				"verdict", "allow",
+			)
+		}
 		proxy.ServeHTTP(w, r)
 		return
 	}

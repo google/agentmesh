@@ -140,7 +140,7 @@ without reading logs:
 
 | Metric | Labels | Counts |
 |---|---|---|
-| `agentmesh_node_egress_decisions_total` | `destination`, `outcome` | requests for a destination, by outcome: `allow`, `deny`, `not_assigned` (the node does not serve that name) and `credential_unavailable` (the credential file could not be read when the request arrived) |
+| `agentmesh_node_egress_decisions_total` | `destination`, `outcome` | requests for a destination, by outcome: `allow`, `deny`, `not_assigned` (the node does not serve that name), `credential_unavailable` (the credential file could not be read), `signing_failed`, and `transform_failed` |
 | `agentmesh_node_egress_assignments_total` | `outcome` | assignments applied from the control plane: `registered`, `withdrawn` and `refused` |
 
 `agentmesh_node_services_registered{type="egress"}` is the number of destinations
@@ -178,6 +178,16 @@ attenuation:
     - 'deny if group("external"), method($m), !($m == "GET");'
     - 'deny if port($p), !($p == 443);'
 ```
+
+## Outbound RFC 9421 signing, transforms, and public key documents
+
+For destinations that verify HTTP message signatures (Web Bot Auth, UCP, or signed APIs), an `EgressDestination` can combine three stateless native features without an external sidecar:
+
+1. **`signing` (`HTTPMessageSignature`):** Names a PEM private key bundle (`ES256` P-256 or `Ed25519`) in `--secrets-dir`. The first key signs outbound requests; all keys publish in JWKS for zero-downtime rotation. Signing runs **after** content inspection, transforms, and credential brokering, covering `@method`, `@authority`, `@path`, `@query`, `content-digest` (RFC 9530 SHA-256, enabled by default), `authorization`, `signature-agent`, and any `extra_headers`. Setting `tag: "web-bot-auth"` adds `created`, `expires`, a random `nonce`, and `Signature-Agent` pointing to `key_directory_url` (or the node's auto-derived router ingress URL when `publish_public_key: true`).
+2. **`ingress_documents` (`EgressIngressDocument`):** Publishes read-only JSON or `text/plain` documents into the Kademlia directory under the node's `PeerKey`, signed with its Ed25519 libp2p key and served directly by routers at `GET/HEAD /ingress/<peer_id>/<path>` (zero inbound stream to the PEP). When `signing.publish_public_key: true`, `.well-known/jwks.json` and pre-signed `.well-known/http-message-signatures-directory` are published automatically. Templates may reference `{{ingress_url}}`, `{{peer_id}}`, `{{destination}}`, `{{key_id}}`, `{{public_jwk}}`, and `{{public_jwks}}`.
+3. **`transforms` (`EgressTransform`):** Applies stateless header (`set_headers`, `default_headers`) and JSON body (`set_json`) mutations filtered by HTTP method, path prefix, and JSON field matches (`json_equals`) before credential brokering and signing. Protected headers (`Authorization`, `Cookie`, `Host`, `Signature*`, `Content-Digest`, `X-Mesh-*`) are rejected at policy validation.
+
+See the [Signed Egress, Web Bot Auth & UCP walkthrough](../../use-cases/signed-egress-commerce/) for a complete live example and demo video.
 
 ## Limits
 
