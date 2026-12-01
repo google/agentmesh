@@ -1,5 +1,5 @@
-google-adk==2.11.0
-google-cloud-aiplatform[adk,agent_engines]==2.4.0
-google-genai==2.30.1
-google-auth>=2.35,<3
-requests>=2.32,<3
+google-adk==2.15.0
+google-cloud-aiplatform[adk,agent_engines]==2.10.0
+google-genai==3.6.1
+google-auth>=2.63.1,<3
+requests>=2.34.2,<3
