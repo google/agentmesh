@@ -181,18 +181,21 @@ func (s *EgressService) signatureAgentURL() (string, error) {
 	if s.signer == nil {
 		return "", nil
 	}
-	if explicit := strings.TrimSpace(s.signer.cfg.GetKeyDirectoryUrl()); explicit != "" {
-		return explicit, nil
+	raw := strings.TrimSpace(s.signer.cfg.GetKeyDirectoryUrl())
+	if raw == "" {
+		return "", nil
 	}
-	if s.signer.cfg.GetTag() == httpsig.TagWebBotAuth && s.signer.cfg.GetPublishPublicKey() {
+	if strings.Contains(raw, "{{ingress_url}}") {
+		base := ""
 		if s.node != nil {
-			if base := s.node.PublicIngressBaseURL(); base != "" {
-				return base + "/" + api.WellKnownHTTPSigDirPath, nil
-			}
+			base = s.node.PublicIngressBaseURL()
 		}
-		return "", errors.New("web-bot-auth publish_public_key requires an active router ingress_url or signing.key_directory_url")
+		if base == "" {
+			return "", errors.New("signing.key_directory_url references {{ingress_url}} but no active router ingress_url is available")
+		}
+		raw = strings.ReplaceAll(raw, "{{ingress_url}}", base)
 	}
-	return "", nil
+	return raw, nil
 }
 
 func (s *EgressService) maxTransformBodyBytes() int64 {
@@ -285,24 +288,22 @@ func (rt *egressSigningRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 		outReq.Header.Set("Signature-Agent", label+"="+quotedURL)
 	}
 
+	nonce, err := httpsig.NewNonce()
+	if err != nil {
+		recordEgressDecision(rt.svc.info.Name, egressOutcomeSigningFailed)
+		logger.Errorf("[Egress] %s: failed to generate signing nonce: %v", rt.svc.info.Name, err)
+		return nil, &errEgressSigning{err: err}
+	}
 	now := time.Now().UTC()
 	opts := httpsig.SignOptions{
 		Label:                label,
 		Key:                  key,
 		Created:              now,
 		Expires:              now.Add(5 * time.Minute),
+		Nonce:                nonce,
 		Tag:                  rt.svc.signer.cfg.GetTag(),
 		DisableContentDigest: rt.svc.signer.cfg.GetDisableContentDigest(),
 		ExtraHeaders:         rt.svc.signer.cfg.GetExtraHeaders(),
-	}
-	if opts.Tag == httpsig.TagWebBotAuth {
-		nonce, err := httpsig.NewNonce()
-		if err != nil {
-			recordEgressDecision(rt.svc.info.Name, egressOutcomeSigningFailed)
-			logger.Errorf("[Egress] %s: failed to generate signing nonce: %v", rt.svc.info.Name, err)
-			return nil, &errEgressSigning{err: err}
-		}
-		opts.Nonce = nonce
 	}
 
 	if err := httpsig.SignRequest(outReq, body, opts); err != nil {

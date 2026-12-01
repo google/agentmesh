@@ -1520,9 +1520,9 @@ export const EgressDestinationSchema: GenMessage<EgressDestination> = /*@__PURE_
   messageDesc(file_agentmesh, 31);
 
 /**
- * HTTPMessageSignature configures outbound RFC 9421 HTTP message signing
- * (with optional RFC 9530 Content-Digest and Web Bot Auth Signature-Agent)
- * on an EgressDestination.
+ * HTTPMessageSignature configures generic outbound RFC 9421 HTTP message
+ * signing (with optional RFC 9530 Content-Digest and Signature-Agent) on an
+ * EgressDestination.
  *
  * @generated from message agentmesh.v1.HTTPMessageSignature
  */
@@ -1544,7 +1544,7 @@ export type HTTPMessageSignature = Message<"agentmesh.v1.HTTPMessageSignature"> 
   label: string;
 
   /**
-   * Disable RFC 9530 Content-Digest (sha-256) on non-empty request bodies.
+   * Disable RFC 9530 Content-Digest (sha-256) on request bodies.
    * Default false: Content-Digest is computed and covered by default.
    *
    * @generated from field: bool disable_content_digest = 3;
@@ -1554,18 +1554,17 @@ export type HTTPMessageSignature = Message<"agentmesh.v1.HTTPMessageSignature"> 
   /**
    * Additional lowercase HTTP header names to cover in the signature when
    * present on the outbound request (e.g. "ucp-agent", "idempotency-key").
-   * Core always covers @method, @authority, @path, @query (when non-empty),
-   * content-digest (when present), authorization (when present), and
-   * signature-agent (when present).
+   * Core always covers @method, @authority, @path, @query, content-digest
+   * (when present), content-type (when present), authorization (when present),
+   * and signature-agent (when present).
    *
    * @generated from field: repeated string extra_headers = 4;
    */
   extraHeaders: string[];
 
   /**
-   * Optional RFC 9421 signature tag (e.g. "web-bot-auth"). When set to
-   * "web-bot-auth", sets created/expires/nonce and injects Signature-Agent
-   * pointing to key_directory_url or the node's auto-derived ingress URL.
+   * Optional RFC 9421 signature tag (e.g. "web-bot-auth"). Passed verbatim as
+   * the RFC 9421 tag parameter without protocol-specific branching.
    *
    * @generated from field: string tag = 5;
    */
@@ -1581,10 +1580,10 @@ export type HTTPMessageSignature = Message<"agentmesh.v1.HTTPMessageSignature"> 
   publishPublicKey: boolean;
 
   /**
-   * Optional explicit public URL for Signature-Agent (e.g. multi-replica HA
-   * PEPs sharing one key behind a stable URL). When empty and publish_public_key
-   * is true, derived automatically from the attached router's ingress_url and
-   * this node's peer ID.
+   * Optional public key-directory URL emitted in the Signature-Agent header
+   * (<label>="<url>"). Supports the {{ingress_url}} prefix (for example
+   * "{{ingress_url}}/.well-known/http-message-signatures-directory") or an
+   * explicit external URL. When empty, Signature-Agent is not emitted.
    *
    * @generated from field: string key_directory_url = 7;
    */

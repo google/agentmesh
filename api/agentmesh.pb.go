@@ -3096,9 +3096,9 @@ func (x *EgressDestination) GetIngressDocuments() []*EgressIngressDocument {
 	return nil
 }
 
-// HTTPMessageSignature configures outbound RFC 9421 HTTP message signing
-// (with optional RFC 9530 Content-Digest and Web Bot Auth Signature-Agent)
-// on an EgressDestination.
+// HTTPMessageSignature configures generic outbound RFC 9421 HTTP message
+// signing (with optional RFC 9530 Content-Digest and Signature-Agent) on an
+// EgressDestination.
 type HTTPMessageSignature struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// File name in the node's --secrets-dir holding one or more PEM-encoded
@@ -3107,27 +3107,26 @@ type HTTPMessageSignature struct {
 	Key string `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
 	// RFC 9421 signature label. Defaults to "sig1".
 	Label string `protobuf:"bytes,2,opt,name=label,proto3" json:"label,omitempty"`
-	// Disable RFC 9530 Content-Digest (sha-256) on non-empty request bodies.
+	// Disable RFC 9530 Content-Digest (sha-256) on request bodies.
 	// Default false: Content-Digest is computed and covered by default.
 	DisableContentDigest bool `protobuf:"varint,3,opt,name=disable_content_digest,json=disableContentDigest,proto3" json:"disable_content_digest,omitempty"`
 	// Additional lowercase HTTP header names to cover in the signature when
 	// present on the outbound request (e.g. "ucp-agent", "idempotency-key").
-	// Core always covers @method, @authority, @path, @query (when non-empty),
-	// content-digest (when present), authorization (when present), and
-	// signature-agent (when present).
+	// Core always covers @method, @authority, @path, @query, content-digest
+	// (when present), content-type (when present), authorization (when present),
+	// and signature-agent (when present).
 	ExtraHeaders []string `protobuf:"bytes,4,rep,name=extra_headers,json=extraHeaders,proto3" json:"extra_headers,omitempty"`
-	// Optional RFC 9421 signature tag (e.g. "web-bot-auth"). When set to
-	// "web-bot-auth", sets created/expires/nonce and injects Signature-Agent
-	// pointing to key_directory_url or the node's auto-derived ingress URL.
+	// Optional RFC 9421 signature tag (e.g. "web-bot-auth"). Passed verbatim as
+	// the RFC 9421 tag parameter without protocol-specific branching.
 	Tag string `protobuf:"bytes,5,opt,name=tag,proto3" json:"tag,omitempty"`
 	// Publish this key's public JWK as signed directory documents
 	// (.well-known/jwks.json and .well-known/http-message-signatures-directory)
 	// reachable at /ingress/<peer_id>/.well-known/... Default false (opt-in).
 	PublishPublicKey bool `protobuf:"varint,6,opt,name=publish_public_key,json=publishPublicKey,proto3" json:"publish_public_key,omitempty"`
-	// Optional explicit public URL for Signature-Agent (e.g. multi-replica HA
-	// PEPs sharing one key behind a stable URL). When empty and publish_public_key
-	// is true, derived automatically from the attached router's ingress_url and
-	// this node's peer ID.
+	// Optional public key-directory URL emitted in the Signature-Agent header
+	// (<label>="<url>"). Supports the {{ingress_url}} prefix (for example
+	// "{{ingress_url}}/.well-known/http-message-signatures-directory") or an
+	// explicit external URL. When empty, Signature-Agent is not emitted.
 	KeyDirectoryUrl string `protobuf:"bytes,7,opt,name=key_directory_url,json=keyDirectoryUrl,proto3" json:"key_directory_url,omitempty"`
 	// Maximum request body bytes buffered for transforms and Content-Digest.
 	// Defaults to 4 MiB; larger bodies fail closed with 413.

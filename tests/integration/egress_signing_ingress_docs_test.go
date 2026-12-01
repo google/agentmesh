@@ -149,12 +149,18 @@ func TestNativeEgressSigningAndDHTIngressDocuments(t *testing.T) {
 		}
 
 		// 3. Verify RFC 9421 signature + Content-Digest + covered headers.
-		verified, err := httpsig.VerifyRequest(r, body, jwks.Keys, time.Now().UTC())
+		verified, err := httpsig.VerifyRequestWithOptions(r, body, jwks.Keys, time.Now().UTC(), httpsig.VerifyOptions{
+			RequireTimestamps:       true,
+			MaxLifetime:             24 * time.Hour,
+			RequireAnyComponent:     []string{"@authority", "@target-uri"},
+			RequireCoveredIfPresent: []string{"signature-agent"},
+			RequireThumbprintKID:    true,
+		})
 		if err != nil {
 			http.Error(w, "RFC 9421 verification failed: "+err.Error(), http.StatusUnauthorized)
 			return
 		}
-		if verified.Tag != httpsig.TagWebBotAuth || verified.KeyID != opKey.KID {
+		if verified.Tag != "web-bot-auth" || verified.KeyID != opKey.KID {
 			http.Error(w, "unexpected tag or kid", http.StatusUnauthorized)
 			return
 		}
@@ -213,8 +219,9 @@ func TestNativeEgressSigningAndDHTIngressDocuments(t *testing.T) {
 				ServedBy:     []string{api.RoleNode},
 				Signing: &api.HTTPMessageSignature{
 					Key:              "commerce-operator.pem",
-					Tag:              httpsig.TagWebBotAuth,
+					Tag:              "web-bot-auth",
 					PublishPublicKey: true,
+					KeyDirectoryUrl:  "{{ingress_url}}/.well-known/http-message-signatures-directory",
 					ExtraHeaders:     []string{"ucp-agent", "idempotency-key"},
 				},
 				IngressDocuments: []*api.EgressIngressDocument{
