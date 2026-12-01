@@ -155,7 +155,7 @@ for path in ".well-known/jwks.json" ".well-known/http-message-signatures-directo
     sleep 0.5
   done
   echo "  GET ${URL}"
-  grep -iE '^(HTTP/|content-type:|x-content-type-options:|content-security-policy:|signature:|content-digest:)' "${WORK_DIR}/hdr.txt" || true
+  grep -iE '^(HTTP/|content-type:|x-content-type-options:|content-security-policy:|signature:|signature-input:|content-digest:)' "${WORK_DIR}/hdr.txt" || true
 done
 
 echo "==> 2. Calling live UCP MCP search_catalog (flowers.ucpsandbox.com/mcp)..."
@@ -168,7 +168,7 @@ local_curl -fsS -X POST "http://127.0.0.1:${NODE_PORT}/egress/flowers.ucpsandbox
 import json, sys
 d = json.load(sys.stdin)
 items = d["result"]["structuredContent"]["products"]
-print(f"  Returned {len(items)} live products; first: {items[0][\"id\"]} - {items[0][\"title\"]}")
+print("  Returned {} live products; first: {} - {}".format(len(items), items[0]["id"], items[0]["title"]))
 '
 
 echo "==> 3. Calling live UCP MCP create_checkout (flowers.ucpsandbox.com/mcp)..."
@@ -180,7 +180,7 @@ local_curl -fsS -X POST "http://127.0.0.1:${NODE_PORT}/egress/flowers.ucpsandbox
   | python3 -c '
 import json, sys
 sc = json.load(sys.stdin)["result"]["structuredContent"]
-print(f"  checkout id={sc[\"id\"]} status={sc[\"status\"]} continue_url={sc[\"continue_url\"]}")
+print("  checkout id={} status={} continue_url={}".format(sc["id"], sc["status"], sc["continue_url"]))
 '
 
 echo "==> 4. Calling live UCP REST checkout (flowers.ucpsandbox.com/ucp/checkout-sessions)..."
