@@ -454,15 +454,30 @@ func (r *Router) handleIngressDocument(w http.ResponseWriter, req *http.Request,
 		logger.Debugf("[Ingress] Stripping pre-signed directory headers for %s (%q): signature_authority %q != serving %q", targetPeer, docPath, sigAuthority, servingAuthority)
 	}
 
+	hasContentDigest := false
+	for k := range doc.GetHeaders() {
+		if strings.EqualFold(k, "content-digest") {
+			hasContentDigest = true
+			break
+		}
+	}
+
 	for k, v := range doc.GetHeaders() {
 		lower := strings.ToLower(k)
 		if (lower == "signature" || lower == "signature-input") && !allowSigHeaders {
 			continue
 		}
-		// RFC 9530 §6.3: Content-Digest covers transmitted content (empty on HEAD);
-		// omit Content-Digest on HEAD while preserving Repr-Digest.
-		if req.Method == http.MethodHead && lower == "content-digest" {
-			continue
+		// RFC 9530 §6.3: Content-Digest covers transmitted content (empty on HEAD).
+		// Omit Content-Digest on HEAD, and also omit pre-signed Signature /
+		// Signature-Input when the document carries Content-Digest so HEAD never
+		// serves a signature over an omitted digest.
+		if req.Method == http.MethodHead {
+			if lower == "content-digest" {
+				continue
+			}
+			if hasContentDigest && (lower == "signature" || lower == "signature-input") {
+				continue
+			}
 		}
 		w.Header().Set(k, v)
 	}

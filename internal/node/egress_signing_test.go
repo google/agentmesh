@@ -420,4 +420,24 @@ func TestEgressServiceSigningAndTransformsPipeline(t *testing.T) {
 			t.Errorf("JSON escaping failed: doc=%+v", doc)
 		}
 	})
+
+	t.Run("directory pre-signing produces proof of possession for all rotation keys within limit", func(t *testing.T) {
+		body := []byte(`{"keys":[]}`)
+		now := time.Now().UTC().Truncate(time.Second)
+		sigIn, sig, digest, err := signDirectoryWithinLimit("hub.sam-mesh.dev", body, []*httpsig.Key{primaryKey, secondaryKey}, now, time.Hour)
+		if err != nil {
+			t.Fatalf("signDirectoryWithinLimit: %v", err)
+		}
+		hdr := http.Header{
+			"Signature-Input": {sigIn},
+			"Signature":       {sig},
+			"Content-Digest":  {digest},
+		}
+		if _, err := httpsig.VerifyDirectoryResponse("hub.sam-mesh.dev", body, hdr, []httpsig.JWK{primaryKey.JWK}, now.Add(time.Second)); err != nil {
+			t.Fatalf("VerifyDirectoryResponse(primary): %v", err)
+		}
+		if _, err := httpsig.VerifyDirectoryResponse("hub.sam-mesh.dev", body, hdr, []httpsig.JWK{secondaryKey.JWK}, now.Add(time.Second)); err != nil {
+			t.Fatalf("VerifyDirectoryResponse(secondary): %v", err)
+		}
+	})
 }

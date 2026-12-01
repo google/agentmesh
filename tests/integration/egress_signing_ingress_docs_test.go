@@ -114,7 +114,7 @@ func TestNativeEgressSigningAndDHTIngressDocuments(t *testing.T) {
 			http.Error(w, "missing security headers on directory response", http.StatusBadGateway)
 			return
 		}
-		if dirResp.Header.Get("Signature") == "" || dirResp.Header.Get("Repr-Digest") == "" {
+		if dirResp.Header.Get("Signature") == "" || dirResp.Header.Get("Content-Digest") == "" {
 			http.Error(w, "missing pre-signed directory headers", http.StatusBadGateway)
 			return
 		}
