@@ -62,6 +62,7 @@ export {
   type AdmittedRouter,
   type DiscoveredProvider,
   type JoinOptions,
+  type MCPPublishOptions,
   type Peer,
   type RouterCandidate,
   type SelectRoutersOptions,

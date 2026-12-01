@@ -34,6 +34,10 @@ then takes JSON commands on stdin, one per line, until stdin closes:
   {"cmd": "http", "addr": "<multiaddr>", "service": "a2a://agent",
    "path": "/card", "method": "GET", "body": "..."}
                                            call an HTTP service over the mesh
+  {"cmd": "publish", "name": "calc", "target": "<url>", "headers": {...}}
+                                           publish the MCP server at target
+                                           as mcp://<name>
+  {"cmd": "unpublish", "name": "calc"}     stop publishing it
   {"cmd": "peers"}                          peers that authenticated to us
   {"cmd": "sync"}                           pull keys, bans and routers from
                                            the control plane now
@@ -165,6 +169,12 @@ async def _handle(session: MeshSession, command: dict) -> dict:
                     body=command.get("body"),
                 )
             return {"cmd": cmd, "ok": True, "status": res.status, "headers": res.headers, "body": res.text}
+        if cmd == "publish":
+            service = await session.publish_mcp(command.get("name", ""), command.get("target", ""), headers=command.get("headers"))
+            return {"cmd": cmd, "ok": True, "service": service}
+        if cmd == "unpublish":
+            await session.unpublish_mcp(command.get("name", ""))
+            return {"cmd": cmd, "ok": True}
         return {"cmd": cmd, "ok": False, "error": f"unknown command {cmd!r}"}
     except BaseException as err:  # noqa: BLE001 - the driver wants the failure, not a dead runner
         if isinstance(err, (KeyboardInterrupt, SystemExit, trio.Cancelled)):

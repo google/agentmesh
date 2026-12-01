@@ -28,7 +28,14 @@ import type { Libp2p } from "@libp2p/interface";
 import { tcp } from "@libp2p/tcp";
 import { tls } from "@libp2p/tls";
 import { lpStream } from "@libp2p/utils";
-import { DIRECTORY_PROTOCOL, peerKey } from "./discovery.ts";
+import { DIRECTORY_PROTOCOL, peerKey, serviceKey } from "./discovery.ts";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { CallToolResultSchema, ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { z } from "zod";
 import { multiaddr } from "@multiformats/multiaddr";
 import { createLibp2p } from "libp2p";
 import assert from "node:assert/strict";
@@ -38,11 +45,14 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { AUTH_HANDLER_OPTIONS, AUTH_HANDSHAKE_TIMEOUT_MS, AUTH_PROTOCOL, AuthRejectedError, GOAWAY_MAX_RETRY_AFTER_MS, GOAWAY_PROTOCOL, ROUTER_SHUN_DURATION_MS, authenticateWithPeer, authStreamHandler, clampGoAwayRetryAfterMs } from "./auth.ts";
 import { BiscuitVerificationError, ROLE_ROUTER, loadBiscuit, verifyPeerBiscuit } from "./biscuit.ts";
+import { nodesCatalogChallenge } from "./challenges.ts";
 import { ROLE_NODE } from "./controlplane.ts";
+import { encodeAuthFrame } from "./credential.ts";
+import { NodeCatalogReportSchema, PolicyConfigGetResponseSchema, type NodeCatalogReport } from "./gen/agentmesh_pb.ts";
 import { BootstrapEnrollRequestSchema, BootstrapEnrollResponseSchema, ControlPlaneInfoResponseSchema, EnrollmentStatus, KeysResponseSchema, AuthFrameSchema, DirectoryRequestSchema, DirectoryResponseSchema, PeerRecordSchema, RouterGoAwaySchema, RouterGoAway_Reason, RouterInfoSchema, TokenRefreshRequestSchema, TokenRefreshResponseSchema, type RouterInfo } from "./gen/agentmesh_pb.ts";
-import { Identity } from "./identity.ts";
+import { Identity, verifyEd25519 } from "./identity.ts";
 import { HTTP_HANDLER_OPTIONS, HTTP_PROTOCOL, a2aEndpoint, httpIngressHandler } from "./libp2p-http.ts";
-import { LabelsNotSatisfiedError } from "./mcp.ts";
+import { LabelsNotSatisfiedError, openMCPSession } from "./mcp.ts";
 import { AgentMesh } from "./mesh.ts";
 import { JOIN_SYNC_TIMEOUT_MS, JOIN_TIMEOUT_MS, MeshSession, candidatesFromRouterInfos, joinMesh, selectRouters, type JoinOptions } from "./session.ts";
 
@@ -81,12 +91,30 @@ function mint(peerId: string, role: string, expiration = "2035-01-01T00:00:00Z",
 }
 
 // What the control plane renders for a policy granting the node role every
-// A2A service on any target, and nothing else.
+// A2A service, mcp://calc and the catalog on any target, and nothing else.
 const POLICY_RULES = [
   `granted_service_all("a2a") <- role("mesh:role:node")`,
   `granted_service_all("mesh:system") <- role("mesh:role:node")`,
+  `granted_service_exact("mcp", "calc") <- role("mesh:role:node")`,
+  `granted_service_exact("system", "mesh.catalog") <- role("mesh:role:node")`,
   `target_unrestricted(true) <- role("mesh:role:node")`,
 ];
+
+/** Every POST /nodes/catalog the fake control plane took. */
+const catalogReports: Array<{ authorization: string; ts: number; sig: Uint8Array; report: NodeCatalogReport }> = [];
+/**
+ * When set, the next POST /nodes/catalog is held until release(); a report
+ * that arrives while it is held overtook it, is taken first and releases it.
+ */
+let heldReport: { gate: Promise<void>; release(): void; arrived: boolean } | undefined;
+
+function holdNextReport(): { gate: Promise<void>; release(): void; arrived: boolean } {
+  let release = (): void => {};
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  return { gate, release: () => release(), arrived: false };
+}
+/** How many GET /policies the fake control plane answers with 500 before it answers again. */
+let policyFailures = 0;
 
 function proto(bytes: Uint8Array): Response {
   return new Response(Buffer.from(bytes), { status: 200, headers: { "Content-Type": "application/x-protobuf" } });
@@ -122,6 +150,32 @@ function fakeControlPlane(routerAddresses: string[], routers: RouterInfo[] = [])
     }
     if (req.method === "GET" && path === "/info") {
       return proto(toBinary(ControlPlaneInfoResponseSchema, create(ControlPlaneInfoResponseSchema, { routerAddresses: [...routerAddresses], routers: [...routers] })));
+    }
+    if (req.method === "GET" && path === "/policies") {
+      if (policyFailures > 0) {
+        policyFailures--;
+        return new Response("policy store unavailable", { status: 500 });
+      }
+      return proto(toBinary(PolicyConfigGetResponseSchema, create(PolicyConfigGetResponseSchema, { datalogRules: POLICY_RULES })));
+    }
+    if (req.method === "POST" && path === "/nodes/catalog") {
+      const body = new Uint8Array(await req.arrayBuffer());
+      const hold = heldReport;
+      const first = hold !== undefined && !hold.arrived;
+      if (first) {
+        hold.arrived = true;
+        await hold.gate;
+      }
+      catalogReports.push({
+        authorization: req.headers.get("authorization") ?? "",
+        ts: Number(req.headers.get("x-mesh-challenge-ts")),
+        sig: Buffer.from(req.headers.get("x-mesh-challenge-sig") ?? "", "base64url"),
+        report: fromBinary(NodeCatalogReportSchema, body),
+      });
+      if (!first) {
+        hold?.release();
+      }
+      return new Response(null, { status: 204 });
     }
     return new Response(`no route for ${req.method} ${path}`, { status: 404 });
   }) as typeof fetch;
@@ -186,7 +240,7 @@ before(async () => {
     streamMuxers: [yamux()],
     // identifyPush on the receiving side, as a Go router has it: a member's
     // relay address arrives after it connected.
-    services: { identify: identify(), identifyPush: identifyPush(), relay: circuitRelayServer() },
+    services: { identify: identify(), identifyPush: identifyPush(), relay: circuitRelayServer({ reservations: { applyDefaultLimit: false } }) },
     // Every member here dials from loopback; the per-host inbound rate limit would refuse the later ones.
     connectionManager: { inboundConnectionThreshold: Infinity },
   });
@@ -631,6 +685,359 @@ test("a member announces where it is reached under its peer key and withdraws it
     await silent.close();
     assert.deepEqual(requests, [], "a member with no relayed address announces nothing");
   } finally {
+    await router.unhandle(DIRECTORY_PROTOCOL);
+  }
+});
+
+test("a peer record the router refuses is retried at the next announcement, not at every relay check", async () => {
+  const refused = new Set<string>();
+  const requests = await recordDirectory(refused);
+  const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr]) });
+  const ownKey = Buffer.from(await peerKey(mesh.peerId)).toString("hex");
+  refused.add(`provide:${ownKey}`);
+  const session = await mesh.join({ refreshLeadMs: 0 });
+  try {
+    await until(() => requests.length > 0, "the member never announced");
+    assert.deepEqual(requests, [{ op: "provide", key: ownKey, service: "" }]);
+    requests.length = 0;
+    await session.keepRelay();
+    assert.deepEqual(requests, [], "a relay check with unchanged addresses announced again");
+    await assert.rejects(session.announce(), /does not grant/);
+    assert.deepEqual(requests, [{ op: "provide", key: ownKey, service: "" }], "the next announcement did not try the peer record again");
+  } finally {
+    await session.close();
+    await router.unhandle(DIRECTORY_PROTOCOL);
+  }
+});
+
+/**
+ * A stateful Streamable HTTP MCP server on loopback with add, sub and echo,
+ * as a phone's sensor server or any third-party one: it answers only
+ * requests that carry its bearer token.
+ */
+async function calcServer(): Promise<{ url: string; close(): Promise<void>; hold(): () => void; held(): number; open(): number }> {
+  // While held, requests wait for the release; held counts those that arrived.
+  let gate: Promise<void> | undefined;
+  let held = 0;
+  // A session stays open until its client sends DELETE.
+  const sessions = new Map<string, StreamableHTTPServerTransport>();
+  const server = createServer(async (req, res) => {
+    if (req.headers.authorization !== "Bearer secret") {
+      res.writeHead(401).end();
+      return;
+    }
+    if (gate !== undefined) {
+      held++;
+      await gate;
+    }
+    const id = req.headers["mcp-session-id"];
+    let transport = typeof id === "string" ? sessions.get(id) : undefined;
+    if (transport === undefined) {
+      if (typeof id === "string") {
+        res.writeHead(404).end();
+        return;
+      }
+      const mcp = new McpServer({ name: "calc", version: "0.0.1" });
+      mcp.registerTool("add", { inputSchema: { a: z.number(), b: z.number() } }, async ({ a, b }) => ({ content: [{ type: "text", text: String(a + b) }] }));
+      mcp.registerTool("sub", { inputSchema: { a: z.number(), b: z.number() } }, async ({ a, b }) => ({ content: [{ type: "text", text: String(a - b) }] }));
+      mcp.registerTool("echo", { inputSchema: { n: z.number() } }, async ({ n }) => ({ content: [{ type: "text", text: "y".repeat(n) }] }));
+      const created: StreamableHTTPServerTransport = new StreamableHTTPServerTransport({
+        enableJsonResponse: true,
+        sessionIdGenerator: () => randomUUID(),
+        onsessioninitialized: (sid) => void sessions.set(sid, created),
+        onsessionclosed: (sid) => void sessions.delete(sid),
+      });
+      transport = created;
+      await mcp.connect(transport);
+    }
+    await transport.handleRequest(req, res);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    open: () => sessions.size,
+    url: `http://127.0.0.1:${port}/mcp`,
+    close: () => {
+      server.closeAllConnections();
+      return new Promise((resolve) => server.close(() => resolve()));
+    },
+    hold: () => {
+      let release = (): void => {};
+      gate = new Promise((resolve) => (release = resolve));
+      held = 0;
+      return () => {
+        gate = undefined;
+        release();
+      };
+    },
+    held: () => held,
+  };
+}
+
+/** Waits for cond, polling, and fails naming what never happened. */
+async function until(cond: () => boolean, what: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!cond()) {
+    assert.ok(Date.now() < deadline, what);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+/**
+ * Records every directory request the router takes: its operation, key and
+ * service. A provide naming a service in refused is answered with the
+ * error a router gives a member the policy does not let publish it.
+ */
+async function recordDirectory(
+  refused = new Set<string>(),
+  hold: { gate?: Promise<void> | undefined; held: number } = { held: 0 },
+): Promise<Array<{ op: string; key: string; service: string }>> {
+  const requests: Array<{ op: string; key: string; service: string }> = [];
+  await router.handle(DIRECTORY_PROTOCOL, (stream) => {
+    void (async () => {
+      const lp = lpStream(stream, { maxDataLength: 64 * 1024 });
+      const req = fromBinary(DirectoryRequestSchema, (await lp.read()).subarray());
+      const value = req.request.value as { key?: Uint8Array; service?: string } | undefined;
+      const service = value?.service ?? "";
+      const op = req.request.case ?? "";
+      const key = Buffer.from(value?.key ?? []).toString("hex");
+      requests.push({ op, key, service });
+      // hold.gate, when set, holds the next service provide until it resolves.
+      if (op === "provide" && service !== "" && hold.gate !== undefined) {
+        const gate = hold.gate;
+        hold.gate = undefined;
+        hold.held++;
+        await gate;
+      }
+      const error = refused.has(service) || refused.has(`${op}:${key}`) ? `credential does not grant serving ${service}` : "";
+      await lp.write(toBinary(DirectoryResponseSchema, create(DirectoryResponseSchema, { error })));
+      await stream.close();
+    })();
+  });
+  return requests;
+}
+
+const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString("hex");
+
+test("publishMCP announces mcp://<name> once its server answers and the router accepts, and withdraws it on unpublish and close", async () => {
+  const refused = new Set<string>();
+  const hold: { gate?: Promise<void> | undefined; held: number } = { held: 0 };
+  const requests = await recordDirectory(refused, hold);
+  const calc = await calcServer();
+  const auth = { headers: { Authorization: "Bearer secret" } };
+  try {
+    const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr]) });
+    const session = await mesh.join({ refreshLeadMs: 0 });
+    const [calcKey, calc2Key, typeKey] = [hex(await serviceKey("mcp", "calc")), hex(await serviceKey("mcp", "calc2")), hex(await serviceKey("mcp"))];
+    const ownKey = hex(await peerKey(session.peerId));
+    requests.length = 0;
+    try {
+      // A bad name or URL is refused; a URL with credentials would be logged with them.
+      await assert.rejects(session.publishMCP("mesh.catalog", calc.url, auth), /service name/);
+      await assert.rejects(session.publishMCP("calc", "http://user:secret@127.0.0.1:1/mcp"), /carries credentials/);
+      await assert.rejects(mesh.join({ catalogReportIntervalMs: 0 }), /catalogReportIntervalMs must be positive/);
+      // Past 2^31-1 ms, setTimeout fires at once: the member would report without pause.
+      await assert.rejects(mesh.join({ catalogReportIntervalMs: 2e9 }).then((s) => s.close()), /catalogReportIntervalMs must be positive and at most/);
+
+      // Without its token the server refuses initialize: kept, not announced. Two publishes at once both are.
+      assert.deepEqual(await Promise.all([session.publishMCP("calc", calc.url), session.publishMCP("calc2", calc.url)]), ["mcp://calc", "mcp://calc2"]);
+      assert.equal(requests.length, 0, `announced ${JSON.stringify(requests)} for a server that does not answer`);
+
+      // A router that refuses the record leaves the service kept; the policy change that grants it announces it.
+      refused.add("mcp://calc");
+      assert.equal(await session.publishMCP("calc", calc.url, auth), "mcp://calc");
+      assert.deepEqual(requests, [{ op: "provide", key: calcKey, service: "mcp://calc" }]);
+      // A router that refuses the peer record does not hold back the services: it is provided last.
+      refused.clear();
+      refused.add(`provide:${ownKey}`);
+      requests.length = 0;
+      POLICY_RULES.push(`granted_service_exact("mcp", "calc2") <- role("mesh:role:node")`);
+      try {
+        await session.syncPolicy();
+      } finally {
+        POLICY_RULES.pop();
+      }
+      await until(() => requests.length >= 3, "the policy change announced too little");
+      assert.deepEqual(requests, [
+        { op: "provide", key: calcKey, service: "mcp://calc" },
+        { op: "provide", key: typeKey, service: "mcp://calc" },
+        { op: "provide", key: ownKey, service: "" },
+      ]);
+      refused.clear();
+
+      // The record by type stays while another service of the type is published.
+      await session.publishMCP("calc2", calc.url, auth);
+      requests.length = 0;
+      await session.unpublishMCP("calc");
+      assert.deepEqual(requests, [{ op: "withdraw", key: calcKey, service: "" }]);
+
+      // An unpublish while an announcement probes the server is not undone by that announcement.
+      requests.length = 0;
+      const release = calc.hold();
+      const announcing = session.announce();
+      await until(() => calc.held() > 0, "the announcement never probed calc2");
+      await session.unpublishMCP("calc2");
+      release();
+      await announcing;
+      // The peer record is provided after the services, so it may land between or after the withdrawals.
+      const services = (): typeof requests => requests.filter((r) => r.key !== ownKey);
+      assert.deepEqual(services(), [
+        { op: "withdraw", key: calc2Key, service: "" },
+        { op: "withdraw", key: typeKey, service: "" },
+      ]);
+
+      // An unpublish while an announcement writes the records lands after them, so the records end withdrawn.
+      await session.publishMCP("calc2", calc.url, auth);
+      requests.length = 0;
+      let releaseProvide = (): void => {};
+      hold.gate = new Promise((resolve) => (releaseProvide = resolve));
+      hold.held = 0;
+      const announcingAgain = session.announce();
+      await until(() => hold.held > 0, "the announcement never provided calc2");
+      const unpublishing = session.unpublishMCP("calc2");
+      releaseProvide();
+      await Promise.all([announcingAgain, unpublishing]);
+      assert.deepEqual(services(), [
+        { op: "provide", key: calc2Key, service: "mcp://calc2" },
+        { op: "provide", key: typeKey, service: "mcp://calc2" },
+        { op: "withdraw", key: calc2Key, service: "" },
+        { op: "withdraw", key: typeKey, service: "" },
+      ]);
+
+      // A server that stops answering is withheld at the next announcement; the member's own record is not.
+      await session.publishMCP("calc2", calc.url, auth);
+      requests.length = 0;
+      await calc.close();
+      await session.announce();
+      assert.deepEqual(requests, [{ op: "provide", key: ownKey, service: "" }]);
+
+      // A withdrawal the router fails is logged, and the record by type is still withdrawn.
+      requests.length = 0;
+      refused.add(`withdraw:${calc2Key}`);
+      await session.unpublishMCP("calc2");
+      refused.clear();
+      assert.deepEqual(requests, [
+        { op: "withdraw", key: calc2Key, service: "" },
+        { op: "withdraw", key: typeKey, service: "" },
+      ]);
+    } finally {
+      await session.close();
+    }
+
+    // Leaving withdraws every record and tells the control plane the member serves nothing.
+    // A catalog report in flight at close lands before the empty one, so the control plane keeps no stale list.
+    const restarted = await calcServer();
+    const reportHold = holdNextReport();
+    heldReport = reportHold;
+    const reportsBefore = catalogReports.length;
+    const again = await mesh.join({ refreshLeadMs: 0, catalogReportIntervalMs: 50 });
+    try {
+      await again.publishMCP("calc", restarted.url, auth);
+      await until(() => reportHold.arrived, "no catalog report reached the control plane");
+      requests.length = 0;
+      // The empty report waits for the held one, so close gives up waiting after its bound; the release lets both land.
+      await again.close();
+      reportHold.release();
+      await until(() => catalogReports.length - reportsBefore >= 2, "the empty catalog report never arrived");
+      assert.deepEqual(
+        requests.map((r) => `${r.op} ${r.key}`).sort(),
+        [`withdraw ${calcKey}`, `withdraw ${typeKey}`, `withdraw ${hex(await peerKey(again.peerId))}`].sort(),
+      );
+      assert.deepEqual(catalogReports.slice(reportsBefore).map((r) => r.report.services.length), [1, 0]);
+    } finally {
+      heldReport = undefined;
+      await restarted.close();
+    }
+  } finally {
+    await calc.close();
+    await router.unhandle(DIRECTORY_PROTOCOL);
+  }
+});
+
+test("a published MCP server answers authorized callers, its catalog and the control plane", async () => {
+  await recordDirectory();
+  const calc = await calcServer();
+  const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr]) });
+  // No background pull: the test decides which policy read fails.
+  const member = await mesh.join({ refreshLeadMs: 0, catalogReportIntervalMs: 50, controlPlaneSyncIntervalMs: 0 });
+  const callerMesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr]) });
+  const caller = await callerMesh.join({ refreshLeadMs: 0, reserveRelay: false });
+  try {
+    // A first publish whose policy read fails rejects and leaves nothing behind: the next one serves.
+    policyFailures = 1;
+    await assert.rejects(member.publishMCP("calc", calc.url, { headers: { Authorization: "Bearer secret" } }), /HTTP 500/);
+    await member.publishMCP("calc", calc.url, { headers: { Authorization: "Bearer secret" }, description: "adds and subtracts" });
+
+    assert.deepEqual((await caller.callTool(member.peerId, "mcp://calc", "add", { a: 2, b: 3 })).text, ["5"]);
+
+    // agentmesh-node reads the catalog as encoding/json of []*api.ServiceInfo: the type is a number.
+    const listed = await caller.callTool(member.peerId, "system://mesh.catalog", "list_local_services", { type: "MCP" });
+    assert.deepEqual(JSON.parse(listed.text[0] ?? ""), [{ type: 1, name: "calc", description: "adds and subtracts" }]);
+
+    // A task that allows add is refused sub, and the server never sees it.
+    const task = await caller.attenuate({ name: "tasks/add-only", rules: [{ allowedServices: ["mcp://calc"], operation: { allowedTools: ["add"] } }] });
+    assert.deepEqual((await task.callTool(member.peerId, "mcp://calc", "add", { a: 1, b: 1 })).text, ["2"]);
+    await assert.rejects(task.callTool(member.peerId, "mcp://calc", "sub", { a: 1, b: 1 }), /task authorization denied tool "sub"/);
+    // A "Name" member names sub to a case-insensitive server, so the call is refused, as api.MCPToolCallName refuses it.
+    const raw = await task.openMCP(member.peerId, "mcp://calc");
+    try {
+      const aliased = { method: "tools/call", params: { name: "add", Name: "sub", arguments: { a: 1, b: 1 } } };
+      await assert.rejects(raw.client.request(aliased as Parameters<typeof raw.client.request>[0], CallToolResultSchema), (err: unknown) => err instanceof McpError && err.code === ErrorCode.InvalidParams);
+    } finally {
+      await raw.close();
+    }
+
+    // One stream carries more than 4 MiB each way, and one message over 4 MiB.
+    const big = await caller.openMCP(member.peerId, "mcp://calc");
+    try {
+      const pad = "x".repeat(1 << 20);
+      for (let i = 0; i < 5; i++) {
+        assert.deepEqual((await big.client.callTool({ name: "add", arguments: { a: i, b: 1, pad } })).content, [{ type: "text", text: String(i + 1) }]);
+        assert.deepEqual((await big.client.callTool({ name: "echo", arguments: { n: 1 << 20 } })).content, [{ type: "text", text: "y".repeat(1 << 20) }]);
+      }
+      const echoed = (await big.client.callTool({ name: "echo", arguments: { n: 5 << 20 } })).content as Array<{ text: string }>;
+      assert.equal(echoed[0]?.text.length, 5 << 20);
+    } finally {
+      await big.close();
+    }
+
+    // A caller the policy grants nothing is refused at the handshake.
+    const outsider = Identity.generate();
+    const peer = await createLibp2p({
+      privateKey: privateKeyFromProtobuf(outsider.toLibp2pPrivateKey()),
+      transports: [tcp(), circuitRelayTransport()],
+      connectionEncrypters: [tls()],
+      streamMuxers: [yamux()],
+      services: { identify: identify() },
+    });
+    try {
+      const conn = await peer.dial(member.relayAddresses[0] as ReturnType<typeof multiaddr>);
+      const frame = encodeAuthFrame(mint(outsider.peerId, "mesh:role:viewer"), "mcp://calc");
+      await assert.rejects(openMCPSession(conn, frame, [cpKey]), (err: unknown) => err instanceof AuthRejectedError && /not authorized/.test(err.message));
+    } finally {
+      await peer.stop();
+    }
+
+    // The control plane gets the catalog, signed by the member.
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline && !catalogReports.some((r) => r.authorization === `Bearer ${Buffer.from(mesh.credential.biscuit).toString("base64")}`)) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const report = catalogReports.find((r) => r.authorization === `Bearer ${Buffer.from(mesh.credential.biscuit).toString("base64")}`);
+    assert.ok(report, "the member reported no catalog");
+    assert.ok(verifyEd25519(mesh.identity.publicKeyRaw, nodesCatalogChallenge(mesh.peerId, report.ts), report.sig), "the catalog report's challenge is not signed by the member");
+    assert.deepEqual(report.report.services.map((s) => ({ type: s.type, name: s.name, description: s.description })), [{ type: 1, name: "calc", description: "adds and subtracts" }]);
+
+    // An unpublished service is no longer served.
+    await member.unpublishMCP("calc");
+    await assert.rejects(caller.callTool(member.peerId, "mcp://calc", "add", { a: 2, b: 3 }));
+
+    // Every probe and every caller's stream ended its session on the server.
+    await until(() => calc.open() === 0, "the member left sessions open on the MCP server");
+  } finally {
+    await caller.close();
+    await member.close();
+    await calc.close();
     await router.unhandle(DIRECTORY_PROTOCOL);
   }
 });

@@ -137,11 +137,13 @@ async def request(host: IHost, routers: Iterable[ID], req: pb.DirectoryRequest) 
     raise DirectoryError(f"no held router answered: {last}")
 
 
-async def provide(host: IHost, routers: Iterable[ID], key: bytes, addrs: Iterable[multiaddr.Multiaddr]) -> None:
+async def provide(host: IHost, routers: Iterable[ID], key: bytes, addrs: Iterable[multiaddr.Multiaddr], service: str = "") -> None:
     """Announces this member as a provider of key, reached at addrs, to a
     held router; the router keeps the record and places it on the routers
-    closest to the key."""
-    req = pb.DirectoryRequest(provide=pb.DirectoryProvide(key=key, addrs=[str(a) for a in addrs]))
+    closest to the key. A service record names its service ("mcp://<name>"),
+    which the router checks against the member's publish grant; a peer
+    record names none."""
+    req = pb.DirectoryRequest(provide=pb.DirectoryProvide(key=key, addrs=[str(a) for a in addrs], service=service))
     await request(host, routers, req)
 
 

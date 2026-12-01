@@ -479,7 +479,8 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	handle("/jwks", meshSurface(s.HandleJWKS))
 	handle("/oauth/authorize", noStore(s.HandleOAuthAuthorize))
 	handle("/oauth/token", meshSurface(noStore(s.HandleOAuthToken)))
-	handle("/nodes/catalog", s.HandleNodeCatalog)
+	// meshSurface lets an SDK member running in a browser call this endpoint.
+	handle("/nodes/catalog", meshSurface(s.HandleNodeCatalog))
 	handle("/admin/bootstrap-tokens", noStore(s.HandleAdminBootstrapTokens))
 	handle("/admin/bootstrap-tokens/", noStore(s.HandleAdminBootstrapTokenAction))
 	handle("/admin/enrollments", noStore(s.HandleAdminEnrollments))

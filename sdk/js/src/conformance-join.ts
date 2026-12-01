@@ -35,6 +35,10 @@
 //   {"cmd": "http", "addr": "<multiaddr>", "service": "a2a://agent",
 //    "path": "/card", "method": "GET", "body": "..."}
 //                                            call an HTTP service over the mesh
+//   {"cmd": "publish", "name": "calc", "target": "<url>", "headers": {...}}
+//                                            publish the MCP server at target
+//                                            as mcp://<name>
+//   {"cmd": "unpublish", "name": "calc"}      stop publishing it
 //   {"cmd": "peers"}                          peers that authenticated to us
 //   {"cmd": "sync"}                           pull keys, bans and routers from
 //                                            the control plane now
@@ -185,6 +189,13 @@ async function handle(session: MeshSession, command: Command): Promise<unknown> 
         });
         return { cmd: "http", ok: true, status: res.status, headers: res.headers, body: res.text() };
       }
+      case "publish": {
+        const service = await session.publishMCP(command.name ?? "", command.target ?? "", command.headers !== undefined ? { headers: command.headers } : {});
+        return { cmd: "publish", ok: true, service };
+      }
+      case "unpublish":
+        await session.unpublishMCP(command.name ?? "");
+        return { cmd: "unpublish", ok: true };
       default:
         return failure(command.cmd, new Error(`unknown command ${JSON.stringify(command.cmd)}`));
     }

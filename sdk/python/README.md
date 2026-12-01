@@ -5,8 +5,9 @@ process. It replaces the `agentmesh-node` sidecar for agents written in Python:
 the agent enrolls with the control plane, joins the mesh through a router,
 finds services and calls them, answers A2A requests for the agent itself,
 and follows the control plane's keys, bans and policy while it runs. It
-publishes no service; a tool or a model others should find by name runs
-behind a `agentmesh-node`. Import it as
+publishes MCP servers that run beside it with `publish_mcp`; a model or a
+named agent others should find by name runs behind a `agentmesh-node`.
+Import it as
 `agent_mesh`.
 
 Guide: [google.github.io/agentmesh/docs/guides/native-sdks](https://google.github.io/agentmesh/docs/guides/native-sdks/),

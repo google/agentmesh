@@ -73,7 +73,8 @@ export class StreamTransport implements Transport {
 
   constructor(stream: Stream) {
     this.#stream = stream;
-    this.#lp = lpStream(stream, { maxDataLength: MAX_MCP_MESSAGE_BYTES });
+    // The read buffer holds a whole message; its 4 MiB default would cut one below MAX_MCP_MESSAGE_BYTES.
+    this.#lp = lpStream(stream, { maxDataLength: MAX_MCP_MESSAGE_BYTES, maxBufferSize: 2 * MAX_MCP_MESSAGE_BYTES });
   }
 
   async start(): Promise<void> {
@@ -206,6 +207,8 @@ export async function openMCPSession(
     await requirePublish(provider, decodeAuthFrame(frame).targetService, options.policyRules);
     requireLabels(provider, options.requiredLabels);
     requireEgressLabels(provider, egressRequireLabels);
+    // Detached, or the handshake reader keeps buffering every later message and aborts the stream at its 4 MiB cap.
+    auth.unwrap();
   } catch (err) {
     await stream.close().catch(() => stream.abort(err instanceof Error ? err : new Error(String(err))));
     if (err instanceof BiscuitVerificationError) {

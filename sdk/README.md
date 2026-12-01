@@ -32,19 +32,18 @@ ingress) to the router directory unless `NoAnnounce: true`, answers
 `AttenuateToken()`, `MCPHandler()`, and `InferenceHandler()` in-process; see
 [`sdk/meshnet/README.md`](meshnet/README.md).
 
-In JavaScript (`sdk/js`) and Python (`sdk/python`), an SDK member is an agent,
-not a service provider. It calls what the mesh
-offers: MCP tools, inference and A2A services that `agentmesh-node`s (or
-`sdk/meshnet` Go servers) publish and
-the discovery table names. Inbound, it accepts one thing: A2A requests for
-itself, as `a2a://<name>`, reached by peer ID through a router. It publishes
-no service, writes no directory record and reports no catalog; a tool, a
-model or a named agent in JS/Python that others should find by name runs behind an
-`agentmesh-node`. The reasons are in [Agents, not services](#agents-not-services).
+In JavaScript (`sdk/js`) and Python (`sdk/python`), an SDK member calls what
+the mesh offers: MCP tools, inference and A2A services that `agentmesh-node`s
+(or `sdk/meshnet` Go servers) publish and the discovery table names.
+Inbound, it accepts A2A requests for itself, as `a2a://<name>`, reached by
+peer ID through a router, and it publishes MCP servers that run beside it,
+as `mcp://<name>`, which others find by name. A named inference or A2A
+service runs behind an `agentmesh-node`. The reasons are in
+[Agents and MCP servers](#agents-and-mcp-servers).
 
 ## What exists today
 
-Milestones 1 to 5 are implemented and tested in both languages:
+Milestones 1 to 6 are implemented and tested in both languages:
 
 | Capability | JS | Python |
 | --- | --- | --- |
@@ -66,6 +65,7 @@ Milestones 1 to 5 are implemented and tested in both languages:
 | The mesh as a transport for HTTP clients: `session.fetch()` for fetch-based clients, `MeshTransport` for httpx, so the official A2A SDK's client works unchanged | `fetch` | httpx |
 | Provider authorizer: the baseline Datalog and the mesh policy (`GET /policies`), evaluated as `agentmesh-node` does | yes | yes |
 | A2A ingress for the agent: `/libp2p-http` for `a2a://<name>`, forwarded to an A2A server beside the process or answered in it; not announced anywhere | yes | yes |
+| MCP publishing: a Streamable HTTP MCP server beside the process announced as `mcp://<name>` by name and type, served on `/mesh/mcp/1.0.0` with `system://mesh.catalog`, and reported to `/nodes/catalog` | yes | yes |
 | Control plane pull before join and on `agentmesh-node`'s interval: `/keys` verified against the trusted set, credential refresh after a rotation, `/info` bans and router catalog (`routers` and `router_addresses`) | yes | yes |
 | Gossip events from the control plane (`/mesh/events/v1`, StrictSign): ban enforced at once, key rotation adopted, policy update pulls | yes | yes |
 | Banned peers refused: connections dropped and denied, handshakes and requests refused, dials refused | yes | yes |
@@ -155,8 +155,8 @@ pinned by a test:
   therefore carries the peer ID in the path,
   `http://mesh/mesh/<peer-id>/<type>/<name>/<path>`, the shape of `agentmesh-node`'s
   egress proxy and of an agent card rewritten for the mesh; the host is ignored.
-- A member that publishes nothing has announced no address, so nothing in
-  the directory names one. `agentmesh-node` dials
+- A member that publishes nothing is in no service record, so a caller
+  that names it by peer ID may know no address for it. `agentmesh-node` dials
   `/p2p/<router>/p2p-circuit` for every router it authenticated with when
   it knows nothing else about a peer, as both SDKs do for a peer named by
   ID (`internal/node/mcp.go`, `preparePeerAddrs`).
@@ -318,8 +318,12 @@ length, then the bytes), with a 64 KiB cap on the first frame.
   authorizes the request with the Biscuit authorizer described below and
   answers `AuthResponse`. The stream then carries MCP JSON-RPC messages, each
   one varint-length-prefixed (`StreamTransport` in `internal/node/gate.go`).
-  An empty `target_service` selects the node's own catalog tools. The SDKs
-  are clients of this protocol only; they serve no MCP.
+  An empty `target_service` selects the node's own catalog tools. Both SDKs
+  also serve it for the MCP servers they publish (`mcp-provider.ts`,
+  `mcp_provider.py`): they authorize the frame the same way, answer
+  `system://mesh.catalog` with `list_local_services`, and pass every other
+  stream's messages to the server's Streamable HTTP URL, checking each
+  request against the caller's task rules.
 - `/libp2p-http` (go-libp2p-http; `StartIngressServer` and the egress proxy
   in `internal/node`). Plain HTTP/1.1 on a stream, one request per stream,
   `Host` set to the peer ID, the caller's biscuit in `X-Mesh-Biscuit` and the
@@ -355,7 +359,8 @@ for the name (`<type>` is `mcp`, `inference`, `a2a` or `egress`), with the
 addresses it is reached at; the router keeps the record and places it on
 the routers closest to the key. A consumer asks a router it holds for the
 providers of the same key, dials one and opens `/mesh/mcp/1.0.0`. The SDKs
-look records up and announce none.
+look records up, and announce the two records of each MCP server they
+publish.
 
 A peer that announced nothing is still reachable by peer ID: every router
 relays for the peers it admitted, so a caller dials
@@ -394,31 +399,52 @@ of it is derived in the SDK:
   accepts as a rule (`role("dev") <- true` for a
   `mesh:system:authenticated` binding).
 
-## Agents, not services
+## Agents and MCP servers
 
-An SDK member calls services and accepts A2A requests for its own agent.
-It does not publish services: no MCP server, no named inference or A2A
-service, no directory record, no catalog entry. The reasons:
+An SDK member calls services, accepts A2A requests for its own agent, and
+publishes MCP servers. A named inference or A2A service runs behind an
+`agentmesh-node`.
+
+### MCP servers
+
+`publishMCP(name, url, { headers, description })` (JS) and
+`publish_mcp(name, url, headers=, description=)` (Python) publish a
+Streamable HTTP MCP server beside the process as `mcp://<name>`, as
+`agentmesh-node`'s `ServiceRegistry` publishes one:
+
+- The member announces the record by name and the record by type once the
+  server answers an MCP `initialize` and the router accepts the records,
+  which it does only under a publish grant (`allowed_publish`). Until then
+  every announcement tries again, so a server that starts later or a grant
+  added later takes effect without a restart. A server that stops
+  answering is withheld from the directory.
+- A caller's `/mesh/mcp/1.0.0` stream is authorized with the provider
+  authorizer, then passed to the server with `headers`. The server's token
+  goes in `headers`; a URL with credentials is refused, so they never reach
+  a log. Each request is checked against the caller's task rules.
+- `system://mesh.catalog` answers `list_local_services`, so an
+  `agentmesh-node`'s `find_remote_tools` lists the server's tools.
+- The services are reported to `POST /nodes/catalog` every minute, and an
+  empty catalog is reported when the member leaves.
+- `unpublishMCP` (`unpublish_mcp`) withdraws the record by name, and the
+  record by type with the last service. Leaving withdraws every record.
+
+This is for a process that has MCP servers beside it but cannot run an
+`agentmesh-node`, such as a web app in a phone's WebView with the phone's
+sensors behind a local server. Shipping `agentmesh-node` as a native library
+would tie every node update to a release of the app. The member already
+holds what a provider needs: the relay reservation, the auth handshake and
+the authorizer.
+
+### Agents
+
+The member's own agent is not announced:
 
 - **The agent is the principal; a service is infrastructure.** A harness
-  (LangChain, Claude Code, a browser agent) is an MCP client. The tools it
-  should see through the mesh are the ones `agentmesh-node`s publish. Something
-  that must be reachable by name, a tool, a model, a named agent, is a
-  deployment concern, and the sidecar model exists for it: the `agentmesh-node`
-  beside it publishes the service and enforces the policy once, in Go.
-- **Publishing is the expensive part.** Being a provider needs an
-  announcement loop, a catalog report and records that go stale on every
-  rollout. Accepting requests for the agent itself needs the relay
-  reservation, the auth handshake and the authorizer, all of which a member
-  needs anyway to be verified by a `agentmesh-node` before it is called.
-- **One inbound protocol.** A2A is the protocol for talking to an agent,
-  and the A2A SDKs serve one agent card each. One ingress means one
-  authorizer path to audit in three languages instead of two ingress
-  protocols times a registry of services. The exported authorizer
-  (`authorizeCaller`, `authorize_caller`) decides one request. Under a task
-  rule with `allowed_tools` it allows a request that names no tool only with
-  `allowMCPStreamInit` (`allow_mcp_stream_init`), so an application that
-  serves MCP on it must authorize each message of a session.
+  (LangChain, Claude Code, a browser agent) calls the mesh. An agent that
+  must be reachable by name, and a model, are deployment concerns, and the
+  sidecar model exists for them: the `agentmesh-node` beside it publishes
+  the service and enforces the policy once, in Go.
 - **The browser.** A browser cannot listen. An agent in a browser is
   reachable through a router's relay and nothing else, which is what
   `accept_a2a` is. The JS SDK runs in a page: it reaches the router over
@@ -653,6 +679,19 @@ holds against the control plane's records.
   that verifies only under the new one, and still authenticating with the
   `agentmesh-node`.
 
+### Milestone 6 — publish MCP servers (done)
+
+- `publishMCP` / `publish_mcp` and `unpublishMCP` / `unpublish_mcp`, as
+  `ServiceRegistry.Register` and `Unregister` in
+  `internal/node/service_registry.go`: the records by name and by type,
+  probed and announced again every announcement interval, withdrawn on
+  unpublish and on leaving.
+- `/mesh/mcp/1.0.0` on the provider side, as `WithBiscuitAuth`,
+  `HandleMCPStream` and `HandleStreamPassThrough`, with the member's
+  `system://mesh.catalog`, and the `/nodes/catalog` report.
+- `TestNativeSDKsMesh` has an `agentmesh-node` find and call a server each SDK
+  member publishes.
+
 ### On the testnets
 
 Both testnets run the example programs, unchanged, as canaries beside the
@@ -687,9 +726,8 @@ same commit as the Go components they talk to.
 ### Non-goals
 
 - Rewriting the control plane, router or sandbox components; they stay Go.
-- Publishing services from an SDK: an MCP server, a named inference or A2A
-  service, a directory record or a catalog entry. That is `agentmesh-node`'s job; see
-  [Agents, not services](#agents-not-services).
+- Publishing a named inference or A2A service from an SDK. That is
+  `agentmesh-node`'s job; see [Agents and MCP servers](#agents-and-mcp-servers).
 - Any SDK-only wire protocol. If an SDK needs something the Go node does not
   speak, the Go node learns it first.
 

@@ -17,7 +17,7 @@
 
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { timestampMs, type Timestamp } from "@bufbuild/protobuf/wkt";
-import { enrollChallenge, enrollStatusChallenge, policiesChallenge, refreshChallenge, registerChallenge } from "./challenges.ts";
+import { enrollChallenge, enrollStatusChallenge, nodesCatalogChallenge, policiesChallenge, refreshChallenge, registerChallenge } from "./challenges.ts";
 import {
   BootstrapEnrollRequestSchema,
   BootstrapEnrollResponseSchema,
@@ -26,12 +26,14 @@ import {
   EnrollResponseSchema,
   EnrollmentStatus,
   KeysResponseSchema,
+  NodeCatalogReportSchema,
   PolicyConfigGetResponseSchema,
   TokenRefreshRequestSchema,
   TokenRefreshResponseSchema,
   type BootstrapEnrollResponse,
   type ControlPlaneInfoResponse,
   type KeysResponse,
+  type ServiceInfo,
 } from "./gen/agentmesh_pb.ts";
 import type { Identity } from "./identity.ts";
 import { bytesEqual, toBase64, toBase64Url } from "./bytes.ts";
@@ -398,6 +400,23 @@ export class ControlPlaneClient {
       throw new Error("control plane predates datalog_rules in its policy response; upgrade the control plane");
     }
     return resp.datalogRules;
+  }
+
+  /**
+   * POST /nodes/catalog: the services this member serves, as agentmesh-node
+   * reports its own (ReportCatalog), so the control plane can list them.
+   */
+  async reportCatalog(identity: Identity, biscuit: Uint8Array, services: ServiceInfo[]): Promise<void> {
+    const body = toBinary(NodeCatalogReportSchema, create(NodeCatalogReportSchema, { services }));
+    const authHeader = `Bearer ${toBase64(biscuit)}`;
+    await this.#requestWithChallenge("POST", "/nodes/catalog", (ts) => ({
+      body,
+      headers: {
+        Authorization: authHeader,
+        [HEADER_CHALLENGE_TIMESTAMP]: String(ts),
+        [HEADER_CHALLENGE_SIGNATURE]: toBase64Url(identity.sign(nodesCatalogChallenge(identity.peerId, ts))),
+      },
+    }));
   }
 
   async #requestWithChallenge(

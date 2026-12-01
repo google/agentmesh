@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import type { MessageInitShape } from "@bufbuild/protobuf";
-import type { Connection } from "@libp2p/interface";
+import type { Connection, Logger } from "@libp2p/interface";
 import { timestampMs } from "@bufbuild/protobuf/wkt";
 import { TopicValidatorResult } from "@libp2p/gossipsub";
 import { peerIdFromString } from "@libp2p/peer-id";
@@ -22,6 +22,7 @@ import {
   AUTH_HANDLER_OPTIONS,
   AUTH_PROTOCOL,
   GOAWAY_PROTOCOL,
+  MCP_PROTOCOL,
   ROUTER_SHUN_DURATION_MS,
   authenticateWithPeer,
   authStreamHandler,
@@ -36,6 +37,7 @@ import { findPeer, findProviders, isServiceType, parseServiceTarget, peerKey, pr
 import type { PeerRecord, RouterGoAway, RouterInfo, TaskAuthorizationRuleSchema } from "./gen/agentmesh_pb.ts";
 import { createMeshHost, listenThroughRelay, type MeshHost, type MeshHostOptions, type RelayListener } from "./host.ts";
 import { listMCPTools, openMCPSession, requireEgressLabels, type MCPSession, type MCPSessionOptions } from "./mcp.ts";
+import { catalogEntries, mcpBackend, mcpStreamHandler, probeMCP, type MCPBackend } from "./mcp-provider.ts";
 import type { AgentMesh, ControlPlaneSync } from "./mesh.ts";
 import {
   HTTP_HANDLER_OPTIONS,
@@ -120,6 +122,11 @@ export interface JoinOptions extends MeshHostOptions {
    */
   announceIntervalMs?: number;
   /**
+   * How often the services this member publishes are reported to the
+   * control plane (default 1 minute, agentmesh-node's catalog report interval).
+   */
+  catalogReportIntervalMs?: number;
+  /**
    * agentmesh-node's egress.require_labels for an SDK member: every provider this
    * session calls must attest all of these pairs, on top of a call's
    * requiredLabels. Held on every call, MCP and HTTP alike; no call waives it.
@@ -173,6 +180,14 @@ export interface DiscoveredProvider {
  */
 export type Peer = DiscoveredProvider | string | Multiaddr;
 
+/** How publishMCP reaches the MCP server and describes it to callers. */
+export interface MCPPublishOptions {
+  /** Sent on every request to the server, e.g. an Authorization header it needs. */
+  headers?: Record<string, string>;
+  /** Shown to callers in the member's catalog. */
+  description?: string;
+}
+
 /** A tool call's outcome, as MCP reports it. */
 export interface ToolCallResult {
   isError: boolean;
@@ -196,11 +211,16 @@ const DEFAULT_CONTROL_PLANE_SYNC_MS = 15 * 60 * 1000;
 const FIRST_CONTROL_PLANE_SYNC_MS = 2_000;
 const DEFAULT_CONTROL_PLANE_SYNC_JITTER_MS = 2_000;
 const DEFAULT_RELAY_CHECK_MS = 30 * 1000;
+/** The longest catalog report interval whose jittered wait still fits setTimeout, which fires at once past 2^31-1 ms. */
+const MAX_CATALOG_REPORT_MS = Math.floor((2 ** 31 - 1) / 1.1);
 /**
  * How often a member announces where it is reached: agentmesh-node's default
  * reprovide interval, a third of the mesh's default record TTL.
  */
 const DEFAULT_ANNOUNCE_MS = 5 * 60 * 1000;
+/** agentmesh-node's catalog report interval, and its first report after start. */
+const DEFAULT_CATALOG_REPORT_MS = 60 * 1000;
+const FIRST_CATALOG_REPORT_MS = 5 * 1000;
 /** What close() waits for the member's record to be withdrawn. */
 const WITHDRAW_TIMEOUT_MS = 2 * 1000;
 /**
@@ -241,8 +261,19 @@ export class MeshSession {
   #syncTimer: ReturnType<typeof setTimeout> | undefined;
   #relayTimer: ReturnType<typeof setInterval> | undefined;
   #announceTimer: ReturnType<typeof setInterval> | undefined;
-  /** The addresses of the record last announced under this member's peer key. */
+  /** The addresses the last announcement tried under this member's peer key, stored by the router or not. */
   #announced: string[] = [];
+  /** The MCP servers this member publishes, by service name. */
+  readonly #published = new Map<string, MCPBackend>();
+  /** Set by the first publishMCP, which concurrent ones wait on. */
+  #servingMCP: Promise<void> | undefined;
+  #catalogTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The catalog report in flight, so the empty one on close lands after it. */
+  #reporting: Promise<void> = Promise.resolve();
+  /** The last write of service records; writes take turns so a withdrawal never lands before a provide it follows. */
+  #records: Promise<void> = Promise.resolve();
+  readonly #catalogReportMs: number;
+  readonly #log: Logger;
   #syncing: Promise<ControlPlaneSync> | undefined;
   #refreshing: Promise<void> | undefined;
   /** A triggered pull is due and its timer has not fired yet. */
@@ -311,6 +342,8 @@ export class MeshSession {
     this.#syncIntervalMs = options.controlPlaneSyncIntervalMs ?? DEFAULT_CONTROL_PLANE_SYNC_MS;
     this.#syncJitterMs = options.controlPlaneSyncJitterMs ?? DEFAULT_CONTROL_PLANE_SYNC_JITTER_MS;
     this.#egressRequireLabels = options.egressRequireLabels;
+    this.#catalogReportMs = options.catalogReportIntervalMs ?? DEFAULT_CATALOG_REPORT_MS;
+    this.#log = node.logger.forComponent("agentmesh:session");
     this.#taskBiscuit = taskBiscuit;
     this.#isTaskView = taskBiscuit !== undefined;
     if (!this.#isTaskView) {
@@ -413,7 +446,9 @@ export class MeshSession {
    * routers finds it by ID. Runs after join, when the addresses change and
    * every announceIntervalMs; the record outlives its last announcement by
    * the mesh's record TTL. A member with no relayed address announces
-   * nothing: there is nothing to reach it at.
+   * nothing: there is nothing to reach it at. Each published service is
+   * announced again too, unless its MCP server does not answer, as
+   * agentmesh-node withholds a backend that is down.
    */
   async announce(signal?: AbortSignal): Promise<void> {
     if (this.#closed || this.#isTaskView) {
@@ -423,8 +458,52 @@ export class MeshSession {
     if (addrs.length === 0) {
       return;
     }
-    await provide(this.#directoryRouters(), await peerKey(this.peerId), addrs, signal);
+    // Set first, as agentmesh-node's announceAll: a record refused here is retried at the next announcement, not at every relay check.
     this.#announced = addrs;
+    // The peer record last: a router that refuses it does not hold back the services.
+    for (const backend of this.#published.values()) {
+      await this.#announceService(backend, addrs, signal);
+    }
+    await provide(this.#directoryRouters(), await peerKey(this.peerId), addrs, signal);
+  }
+
+  /**
+   * The two records of a service, by name and by type, as agentmesh-node's
+   * announceServiceKeys, once its server answers. A server that does not
+   * answer, or a record the router refuses, is logged and tried again at
+   * the next announcement.
+   */
+  async #announceService(backend: MCPBackend, addrs: string[], signal?: AbortSignal): Promise<void> {
+    const service = `mcp://${backend.name}`;
+    try {
+      await probeMCP(backend);
+      await this.#writeRecords(async () => {
+        // Unpublished or replaced since: announcing it would bring the record back.
+        if (this.#published.get(backend.name) !== backend) {
+          return;
+        }
+        await provide(this.#directoryRouters(), await serviceKey("mcp", backend.name), addrs, signal, service);
+        await provide(this.#directoryRouters(), await serviceKey("mcp"), addrs, signal, service);
+      });
+    } catch (err) {
+      this.#log.error("withholding %s from the directory: %s", service, errorText(err));
+    }
+  }
+
+  /** Runs write after every service-record write started before it. */
+  #writeRecords(write: () => Promise<void>): Promise<void> {
+    const run = this.#records.then(write);
+    this.#records = run.catch(() => {});
+    return run;
+  }
+
+  /** Withdraws each key in turn with the other record writes; a failure is logged, as agentmesh-node's Unregister does. */
+  #withdrawRecords(keys: Uint8Array[], signal?: AbortSignal): Promise<void> {
+    return this.#writeRecords(async () => {
+      for (const key of keys) {
+        await withdraw(this.#directoryRouters(), key, signal).catch((err: unknown) => this.#log.error("withdrawing a service record: %s", errorText(err)));
+      }
+    });
   }
 
   /** Whether peerId is currently one of the routers this member holds. */
@@ -1165,7 +1244,15 @@ export class MeshSession {
 
   /** Re-reads the mesh policy from the control plane. */
   async syncPolicy(): Promise<void> {
-    this.#policyRules = await this.mesh.controlPlane.policyRules(this.mesh.identity, this.mesh.credential.biscuit);
+    const rules = await this.mesh.controlPlane.policyRules(this.mesh.identity, this.mesh.credential.biscuit);
+    const previous = this.#policyRules;
+    const changed = previous !== undefined && (rules.length !== previous.length || rules.some((rule, i) => rule !== previous[i]));
+    this.#policyRules = rules;
+    if (changed && this.#published.size > 0) {
+      // The policy decides what this member may publish: a record refused under the previous one is announced now, as agentmesh-node does.
+      this.#log("mesh policy changed; announcing this member's records again");
+      void this.announce().catch((err: unknown) => this.#log.error("announcing after a policy change: %s", errorText(err)));
+    }
   }
 
   /**
@@ -1223,31 +1310,120 @@ export class MeshSession {
    * `a2a://<name>` by peer ID, through a router, and the SDK answers
    * /libp2p-http with the spec's url (an A2A server beside this process),
    * handler or listener (in this process; an Express app with the A2A SDK's
-   * handlers is a listener). Nothing is announced: no DHT record, no
-   * catalog entry. A tool, a model or a service others should find by name
-   * is published by a agentmesh-node. Fetches the mesh policy first and keeps it
-   * current; a policy that cannot be read fails the call, since an agent
-   * without it could only authorize what callers carry in their own tokens.
-   * Returns the service target callers use. One agent per session.
+   * handlers is a listener). Nothing is announced: callers reach the agent
+   * by peer ID. A tool others should find by name is published with
+   * publishMCP. Fetches the mesh policy first and keeps it current; a
+   * policy that cannot be read fails the call, since an agent without it
+   * could only authorize what callers carry in their own tokens. Returns
+   * the service target callers use. One agent per session.
    */
   async acceptA2A(spec: A2AEndpointSpec): Promise<string> {
     if (this.endpoint !== undefined) {
       throw new Error(`this session already accepts ${this.endpoint.service}`);
     }
     const endpoint = a2aEndpoint(spec);
-    await this.syncPolicy();
-    const providerOptions: ProviderOptions = {
+    await this.#keepPolicy();
+    await this.node.handle(HTTP_PROTOCOL, ingressHandler(endpoint, this.#providerOptions()), HTTP_HANDLER_OPTIONS);
+    this.endpoint = endpoint;
+    return endpoint.service;
+  }
+
+  /**
+   * Publishes the Streamable HTTP MCP server at url as mcp://<name>, as
+   * agentmesh-node's ServiceRegistry registers an MCP service: other members
+   * find it by name or type in the directory and in this member's catalog
+   * (system://mesh.catalog), and their calls on /mesh/mcp/1.0.0 are
+   * authorized by the mesh policy and passed to url. The records are
+   * announced once the server answers an MCP initialize and the router
+   * accepts them, which it does only for a member the policy lets publish
+   * the service; until then each announcement tries again, so a server
+   * that starts later takes effect by itself, and a grant added later at
+   * the policy change that adds it. Only a bad name or URL rejects, or a
+   * mesh policy that cannot be read on the first publish. Publishing a name
+   * again replaces its server. Returns the service target callers use.
+   */
+  async publishMCP(name: string, url: string, options: MCPPublishOptions = {}): Promise<string> {
+    if (this.#isTaskView) {
+      throw new Error("a task view publishes nothing; publish on the session it was derived from");
+    }
+    const backend = mcpBackend(name, url, options.headers ?? {}, options.description ?? "");
+    this.#servingMCP ??= this.#serveMCP();
+    try {
+      await this.#servingMCP;
+    } catch (err) {
+      this.#servingMCP = undefined;
+      throw err;
+    }
+    // Served before it is announced, so a caller that finds the record reaches it.
+    this.#published.set(name, backend);
+    const addrs = this.relayAddresses.map(String).sort();
+    if (addrs.length > 0) {
+      await this.#announceService(backend, addrs);
+    }
+    return `mcp://${name}`;
+  }
+
+  /**
+   * Stops publishing mcp://<name>: new streams are refused at once (open ones run until they end), its record
+   * is withdrawn, and the record by type with it when no other service is
+   * left. A withdrawal that fails is logged; the record expires within the
+   * record TTL. Unknown names are a no-op.
+   */
+  async unpublishMCP(name: string): Promise<void> {
+    if (!this.#published.delete(name)) {
+      return;
+    }
+    const keys = [await serviceKey("mcp", name)];
+    if (this.#published.size === 0) {
+      keys.push(await serviceKey("mcp"));
+    }
+    await this.#withdrawRecords(keys);
+  }
+
+  /** Serves /mesh/mcp/1.0.0 and reports the catalog from now on; run once, by the first publishMCP. */
+  async #serveMCP(): Promise<void> {
+    await this.#keepPolicy();
+    const services = (): ReadonlyMap<string, MCPBackend> => this.#published;
+    await this.node.handle(MCP_PROTOCOL, mcpStreamHandler({ ...this.#providerOptions(), services, log: this.#log }), AUTH_HANDLER_OPTIONS);
+    this.#scheduleCatalogReport(Math.min(FIRST_CATALOG_REPORT_MS, this.#catalogReportMs));
+  }
+
+  /** What a provider on this member authorizes callers with. */
+  #providerOptions(): ProviderOptions {
+    return {
       trustedKeys: () => this.mesh.credential.controlPlaneKeys,
       ownBiscuit: () => this.mesh.credential.biscuit,
       policyRules: () => this.policyRules,
       isBanned: (peerId) => this.banned.has(peerId),
       onAuthorized: (peerId, verified) => this.authenticatedPeers.set(peerId, verified.expiration),
     };
-    await this.node.handle(HTTP_PROTOCOL, ingressHandler(endpoint, providerOptions), HTTP_HANDLER_OPTIONS);
-    this.#policyTimer = setInterval(() => void this.syncPolicy().catch(() => {}), this.#policySyncMs);
-    this.#policyTimer.unref?.();
-    this.endpoint = endpoint;
-    return endpoint.service;
+  }
+
+  /** Fetches the mesh policy, then re-reads it every policySyncIntervalMs. */
+  async #keepPolicy(): Promise<void> {
+    await this.syncPolicy();
+    if (this.#policyTimer === undefined) {
+      this.#policyTimer = setInterval(() => void this.syncPolicy().catch(() => {}), this.#policySyncMs);
+      this.#policyTimer.unref?.();
+    }
+  }
+
+  /**
+   * Reports the published services to the control plane after delayMs, then
+   * every catalogReportIntervalMs, each wait stretched by up to a tenth so
+   * members started together do not report in lockstep.
+   */
+  #scheduleCatalogReport(delayMs: number): void {
+    if (this.#closed) {
+      return;
+    }
+    this.#catalogTimer = setTimeout(() => {
+      this.#reporting = this.mesh.controlPlane
+        .reportCatalog(this.mesh.identity, this.mesh.credential.biscuit, catalogEntries(this.#published.values()))
+        .catch((err: unknown) => this.#log.error("catalog report to the control plane failed: %s", errorText(err)))
+        .finally(() => this.#scheduleCatalogReport(this.#catalogReportMs * (1 + Math.random() / 10)));
+    }, delayMs);
+    this.#catalogTimer.unref?.();
   }
 
   #scheduleRefresh(): void {
@@ -1274,12 +1450,28 @@ export class MeshSession {
 
   async close(): Promise<void> {
     const announced = this.#announced.length > 0 && !this.#closed && !this.#isTaskView;
+    const reported = this.#servingMCP !== undefined && !this.#closed && !this.#isTaskView;
+    const published = [...this.#published.keys()];
+    this.#published.clear();
     this.#closed = true;
     clearTimeout(this.#refreshTimer);
     clearTimeout(this.#syncTimer);
+    clearTimeout(this.#catalogTimer);
     clearInterval(this.#policyTimer);
     clearInterval(this.#relayTimer);
     clearInterval(this.#announceTimer);
+    if (published.length > 0) {
+      // Best effort, as the peer record below.
+      const keys = await Promise.all([...published.map((name) => serviceKey("mcp", name)), serviceKey("mcp")]);
+      await Promise.race([this.#withdrawRecords(keys, AbortSignal.timeout(WITHDRAW_TIMEOUT_MS)), new Promise((resolve) => setTimeout(resolve, WITHDRAW_TIMEOUT_MS).unref?.())]);
+    }
+    if (reported) {
+      // The control plane lists the last report until it hears otherwise; best effort, bounded as the withdrawals.
+      const report = this.#reporting
+        .then(() => this.mesh.controlPlane.reportCatalog(this.mesh.identity, this.mesh.credential.biscuit, []))
+        .catch((err: unknown) => this.#log.error("empty catalog report to the control plane failed: %s", errorText(err)));
+      await Promise.race([report, new Promise((resolve) => setTimeout(resolve, WITHDRAW_TIMEOUT_MS).unref?.())]);
+    }
     if (announced) {
       // Best effort: the record expires on its own within the record TTL.
       await withdraw(this.#directoryRouters(), await peerKey(this.peerId), AbortSignal.timeout(WITHDRAW_TIMEOUT_MS)).catch(() => {});
@@ -1477,6 +1669,9 @@ export function selectRouters(candidates: readonly RouterCandidate[], k: number,
  * timeoutMs bounds a join whose caller passed no signal.
  */
 export async function joinMesh(mesh: AgentMesh, options: JoinOptions = {}, timeoutMs = JOIN_TIMEOUT_MS): Promise<MeshSession> {
+  if (options.catalogReportIntervalMs !== undefined && !(options.catalogReportIntervalMs > 0 && options.catalogReportIntervalMs <= MAX_CATALOG_REPORT_MS)) {
+    throw new RangeError(`catalogReportIntervalMs must be positive and at most ${MAX_CATALOG_REPORT_MS}, got ${options.catalogReportIntervalMs}`);
+  }
   const signal = options.signal ?? AbortSignal.timeout(timeoutMs);
   // Why the join stopped: the caller's reason, or its own timeout.
   const stopReason = () => (options.signal !== undefined ? errorText(signal.reason) : `timed out after ${timeoutMs}ms`);

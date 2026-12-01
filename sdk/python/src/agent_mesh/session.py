@@ -39,6 +39,7 @@ from ._proto import agentmesh_pb2 as pb
 from .auth import (
     AUTH_PROTOCOL,
     GOAWAY_PROTOCOL,
+    MCP_PROTOCOL,
     ROUTER_SHUN_DURATION,
     auth_stream_handler,
     authenticate_with_peer,
@@ -65,6 +66,7 @@ from .libp2p_http import (
     mesh_url,
 )
 from .mcp_client import ToolCallResult, ToolInfo, open_mcp_session, require_egress_labels, tool_call_result
+from .mcp_provider import MCPBackend, MCPProviderOptions, catalog_entries, mcp_backend, mcp_stream_handler, probe_mcp
 from .relay import STOP_PROTOCOL, dial_through_relay, reserve_relay, split_circuit_address, stop_stream_handler
 from .sync import GOSSIP_EVENTS_TOPIC, BanSet, verify_mesh_event
 
@@ -101,6 +103,9 @@ DEFAULT_CONTROL_PLANE_SYNC_JITTER = 2.0
 # How often a member announces where it is reached: agentmesh-node's default
 # reprovide interval, a third of the mesh's default record TTL.
 DEFAULT_ANNOUNCE_INTERVAL = 5 * 60.0
+# agentmesh-node's catalog report interval, and its first report after start.
+DEFAULT_CATALOG_REPORT_INTERVAL = 60.0
+FIRST_CATALOG_REPORT = 5.0
 # What leaving the mesh waits for the member's record to be withdrawn.
 WITHDRAW_TIMEOUT = 2.0
 # How long a provider's positive egress verdict is kept; agentmesh-node's labelGateTTL.
@@ -328,9 +333,20 @@ class MeshSession:
     reservation_retry: float = DEFAULT_REFRESH_RETRY
     reservation_check_interval: float = RESERVATION_CHECK_INTERVAL
     announce_interval: float = DEFAULT_ANNOUNCE_INTERVAL
+    catalog_report_interval: float = DEFAULT_CATALOG_REPORT_INTERVAL
     _held_router_ids: set[str] = field(default_factory=set, repr=False)
-    # The addresses of the record last announced under this member's peer key.
+    # The addresses the last announcement tried under this member's peer key, stored by the router or not.
     _announced: list[str] = field(default_factory=list, repr=False)
+    # The MCP servers this member publishes, by service name.
+    _published: dict[str, MCPBackend] = field(default_factory=dict, repr=False)
+    _serving_mcp: bool = field(default=False, repr=False)
+    # Held by the first publish_mcp while it starts serving, so a concurrent one waits for it.
+    _serving_lock: trio.Lock = field(default_factory=trio.Lock, repr=False)
+    # Held by each catalog report, so the empty one on leaving lands after one in flight.
+    _report_lock: trio.Lock = field(default_factory=trio.Lock, repr=False)
+    # Held by each write of service records, so a withdrawal never lands before a provide it follows.
+    _records_lock: trio.Lock = field(default_factory=trio.Lock, repr=False)
+    _keeping_policy: bool = field(default=False, repr=False)
     _relay_lock: trio.Lock = field(default_factory=trio.Lock, repr=False)
     _relay_trigger: trio.Event = field(default_factory=trio.Event, repr=False)
     _nursery: Optional[trio.Nursery] = field(default=None, repr=False)
@@ -490,14 +506,38 @@ class MeshSession:
         routers finds it by ID. Runs after join, when the addresses change and
         every announce_interval; the record outlives its last announcement by
         the mesh's record TTL. A member with no relayed address announces
-        nothing: there is nothing to reach it at."""
+        nothing: there is nothing to reach it at. Each published service is
+        announced again too, unless its MCP server does not answer, as
+        agentmesh-node withholds a backend that is down."""
         if self._task_biscuit is not None:
             return
         addrs = sorted(self.relay_addresses)
         if not addrs:
             return
-        await provide(self.host, self._directory_routers(), peer_key(self.host.get_id()), [multiaddr.Multiaddr(a) for a in addrs])
+        # Set first, as agentmesh-node's announceAll: a record refused here is retried at the next announcement, not at every relay check.
         self._announced = addrs
+        # The peer record last: a router that refuses it does not hold back the services.
+        for backend in list(self._published.values()):
+            await self._announce_service(backend, addrs)
+        await provide(self.host, self._directory_routers(), peer_key(self.host.get_id()), [multiaddr.Multiaddr(a) for a in addrs])
+
+    async def _announce_service(self, backend: MCPBackend, addrs: Sequence[str]) -> None:
+        """The two records of a service, by name and by type, as agentmesh-node's
+        announceServiceKeys, once its server answers. A server that does not
+        answer, or a record the router refuses, is logged and tried again at
+        the next announcement."""
+        service = f"mcp://{backend.name}"
+        mas = [multiaddr.Multiaddr(a) for a in addrs]
+        try:
+            await probe_mcp(backend)
+            async with self._records_lock:
+                # Unpublished or replaced since: announcing it would bring the record back.
+                if self._published.get(backend.name) is not backend:
+                    return
+                await provide(self.host, self._directory_routers(), service_key("mcp", backend.name), mas, service)
+                await provide(self.host, self._directory_routers(), service_key("mcp"), mas, service)
+        except Exception as err:  # noqa: BLE001 - the next announcement tries again
+            logger.warning("withholding %s from the directory: %s", service, err)
 
     async def _announce_loop(self) -> None:
         while True:
@@ -517,15 +557,44 @@ class MeshSession:
                 logger.warning("announcing where this member is reached: %s", err)
 
     async def _withdraw_self(self) -> None:
-        """Withdraws this member's record as it leaves; best effort, the record
-        expires on its own within the record TTL."""
-        if not self._announced or self._task_biscuit is not None:
+        """Withdraws this member's records as it leaves, its own and its
+        services', and tells the control plane it serves nothing; best
+        effort, a record expires on its own within the record TTL."""
+        if self._task_biscuit is not None:
             return
-        with trio.move_on_after(WITHDRAW_TIMEOUT):
+        keys = [service_key("mcp", name) for name in self._published] + ([service_key("mcp")] if self._published else [])
+        self._published.clear()
+
+        async def withdraw_one(key: bytes) -> None:
             try:
-                await withdraw(self.host, self._directory_routers(), peer_key(self.host.get_id()))
+                await withdraw(self.host, self._directory_routers(), key)
             except Exception as err:  # noqa: BLE001
                 logger.debug("withdrawing this member's record: %s", err)
+
+        async def withdraw_services() -> None:
+            # After any provide in flight, so an announcement does not put a record back.
+            async with self._records_lock, trio.open_nursery() as each:
+                for key in keys:
+                    each.start_soon(withdraw_one, key)
+
+        async def report_nothing() -> None:
+            # The control plane lists the last report until it hears otherwise.
+            try:
+                async with self._report_lock:
+                    await trio.to_thread.run_sync(
+                        self.mesh.control_plane.report_catalog, self.mesh.identity, self.mesh.credential.biscuit, [], abandon_on_cancel=True
+                    )
+            except Exception as err:  # noqa: BLE001
+                logger.warning("empty catalog report to the control plane failed: %s", err)
+
+        with trio.move_on_after(WITHDRAW_TIMEOUT):
+            async with trio.open_nursery() as nursery:
+                if keys:
+                    nursery.start_soon(withdraw_services)
+                if self._announced:
+                    nursery.start_soon(withdraw_one, peer_key(self.host.get_id()))
+                if self._serving_mcp:
+                    nursery.start_soon(report_nothing)
         self._announced = []
 
     @property
@@ -786,8 +855,21 @@ class MeshSession:
         return list(self._policy_rules or [])
 
     async def sync_policy(self) -> None:
-        """Re-reads the mesh policy from the control plane."""
-        self._policy_rules = await trio.to_thread.run_sync(self.mesh.control_plane.policy_rules, self.mesh.identity, self.mesh.credential.biscuit)
+        """Re-reads the mesh policy from the control plane. The policy decides
+        what this member may publish, so a change announces the published
+        services again, as agentmesh-node does."""
+        rules = await trio.to_thread.run_sync(self.mesh.control_plane.policy_rules, self.mesh.identity, self.mesh.credential.biscuit)
+        changed = self._policy_rules is not None and rules != self._policy_rules
+        self._policy_rules = rules
+        if changed and self._published and self._nursery is not None:
+            logger.info("mesh policy changed; announcing this member's records again")
+            self._nursery.start_soon(self._announce_logged)
+
+    async def _announce_logged(self) -> None:
+        try:
+            await self.announce()
+        except Exception as err:  # noqa: BLE001 - the next announcement retries
+            logger.warning("announcing where this member is reached: %s", err)
 
     async def sync(self) -> "ControlPlaneSync":
         """Pulls keys, bans and router addresses from the control plane now, and
@@ -1050,18 +1132,69 @@ class MeshSession:
         """Makes this member's agent reachable: other members call it as
         `a2a://<name>` by peer ID, through a router, and the SDK answers
         /libp2p-http with target, the base URL of an A2A server beside this
-        process or a handler in it. Nothing is announced: no DHT record, no
-        catalog entry. A tool, a model or a service others should find by
-        name is published by a agentmesh-node. Fetches the mesh policy first and
-        keeps it current; a policy that cannot be read fails the call, since
-        an agent without it could only authorize what callers carry in their
-        own tokens. Returns the service target callers use. One agent per
-        session."""
+        process or a handler in it. Nothing is announced: callers reach the
+        agent by peer ID. A tool others should find by name is published with
+        publish_mcp. Fetches the mesh policy first and keeps it current; a
+        policy that cannot be read fails the call, since an agent without it
+        could only authorize what callers carry in their own tokens. Returns
+        the service target callers use. One agent per session."""
         if self.endpoint is not None:
             raise RuntimeError(f"this session already accepts {self.endpoint.service}")
         endpoint = A2AEndpoint(target=target, name=name)
-        await self.sync_policy()
-        options = ProviderOptions(
+        await self._keep_policy()
+        self.host.set_stream_handler(HTTP_PROTOCOL, http_ingress_handler(endpoint, self._provider_options()))
+        self.endpoint = endpoint
+        return endpoint.service
+
+    async def publish_mcp(self, name: str, url: str, *, headers: Optional[Mapping[str, str]] = None, description: str = "") -> str:
+        """Publishes the Streamable HTTP MCP server at url as mcp://<name>, as
+        agentmesh-node's ServiceRegistry registers an MCP service: other
+        members find it by name or type in the directory and in this member's
+        catalog (system://mesh.catalog), and their calls on /mesh/mcp/1.0.0
+        are authorized by the mesh policy and passed to url. The records are
+        announced once the server answers an MCP initialize and the router
+        accepts them, which it does only for a member the policy lets publish
+        the service; until then each announcement tries again, so a server that
+        starts later takes effect by itself, and a grant added later at the
+        policy change that adds it. Only a bad name or URL raises, or a mesh
+        policy that cannot be read on the first publish. Publishing a name
+        again replaces its server. Returns the service target callers use."""
+        if self._task_biscuit is not None:
+            raise RuntimeError("a task view publishes nothing; publish on the session it was derived from")
+        backend = mcp_backend(name, url, headers or {}, description)
+        async with self._serving_lock:
+            if not self._serving_mcp:
+                await self._keep_policy()
+                options = MCPProviderOptions(provider=self._provider_options(), services=lambda: self._published)
+                self.host.set_stream_handler(MCP_PROTOCOL, mcp_stream_handler(options))
+                self._serving_mcp = True
+                if self._nursery is not None:
+                    self._nursery.start_soon(self._catalog_loop)
+        # Served before it is announced, so a caller that finds the record reaches it.
+        self._published[name] = backend
+        addrs = sorted(self.relay_addresses)
+        if addrs:
+            await self._announce_service(backend, addrs)
+        return f"mcp://{name}"
+
+    async def unpublish_mcp(self, name: str) -> None:
+        """Stops publishing mcp://<name>: new streams are refused at once (open
+        ones run until they end), its record is withdrawn, and the record by type with it when no other
+        service is left. A withdrawal that fails is logged; the record expires
+        within the record TTL. Unknown names are a no-op."""
+        if self._published.pop(name, None) is None:
+            return
+        keys = [service_key("mcp", name)] + ([] if self._published else [service_key("mcp")])
+        async with self._records_lock:
+            for key in keys:
+                try:
+                    await withdraw(self.host, self._directory_routers(), key)
+                except Exception as err:  # noqa: BLE001 - as agentmesh-node's Unregister, logged and not returned
+                    logger.warning("withdrawing a record of mcp://%s: %s", name, err)
+
+    def _provider_options(self) -> ProviderOptions:
+        """What a provider on this member authorizes callers with."""
+        return ProviderOptions(
             authorizer=ProviderAuthorizerOptions(
                 trusted_keys=lambda: self.mesh.credential.control_plane_keys,
                 own_biscuit=lambda: self.mesh.credential.biscuit,
@@ -1070,11 +1203,31 @@ class MeshSession:
             on_authorized=lambda peer, verified, _target: self.authenticated_peers.__setitem__(peer, verified.expiration),
             is_banned=lambda peer: peer in self.banned,
         )
-        self.host.set_stream_handler(HTTP_PROTOCOL, http_ingress_handler(endpoint, options))
-        if self._nursery is not None:
+
+    async def _keep_policy(self) -> None:
+        """Fetches the mesh policy, then re-reads it every policy_sync_interval."""
+        await self.sync_policy()
+        if not self._keeping_policy and self._nursery is not None:
             self._nursery.start_soon(self._policy_loop)
-        self.endpoint = endpoint
-        return endpoint.service
+            self._keeping_policy = True
+
+    async def _catalog_loop(self) -> None:
+        """Reports the published services to the control plane, first after
+        FIRST_CATALOG_REPORT, then every catalog_report_interval, each wait
+        stretched by up to a tenth so members started together do not report
+        in lockstep."""
+        await trio.sleep(min(FIRST_CATALOG_REPORT, self.catalog_report_interval))
+        while True:
+            try:
+                async with self._report_lock:
+                    services = catalog_entries(self._published.values())
+                    # Abandoned on cancel, so a control plane that does not answer cannot hold leaving for the HTTP timeout.
+                    await trio.to_thread.run_sync(
+                        self.mesh.control_plane.report_catalog, self.mesh.identity, self.mesh.credential.biscuit, services, abandon_on_cancel=True
+                    )
+            except Exception as err:  # noqa: BLE001 - the next report tries again
+                logger.warning("catalog report to the control plane failed: %s", err)
+            await trio.sleep(self.catalog_report_interval * (1 + random.random() / 10))
 
     async def _policy_loop(self) -> None:
         while True:
@@ -1109,6 +1262,7 @@ async def join_mesh(
     reservation_lead: float = RESERVATION_RENEW_LEAD,
     reservation_check_interval: float = RESERVATION_CHECK_INTERVAL,
     announce_interval: float = DEFAULT_ANNOUNCE_INTERVAL,
+    catalog_report_interval: float = DEFAULT_CATALOG_REPORT_INTERVAL,
     policy_sync_interval: float = DEFAULT_POLICY_SYNC,
     control_plane_sync_interval: float = DEFAULT_CONTROL_PLANE_SYNC,
     control_plane_sync_jitter: float = DEFAULT_CONTROL_PLANE_SYNC_JITTER,
@@ -1119,6 +1273,8 @@ async def join_mesh(
     credential lists; a peer behind another router is still reached, see
     MeshSession.connect. egress_require_labels is the floor every provider
     this member calls must attest, see MeshSession."""
+    if not catalog_report_interval > 0:
+        raise ValueError(f"catalog_report_interval must be positive, got {catalog_report_interval}")
     # The pull agentmesh-node makes before it starts: a member resuming from its
     # state directory after a key rotation would otherwise verify the routers,
     # which already hold credentials under the new key, against the keys it
@@ -1227,6 +1383,7 @@ async def join_mesh(
                     reservation_retry=refresh_retry,
                     reservation_check_interval=reservation_check_interval,
                     announce_interval=announce_interval,
+                    catalog_report_interval=catalog_report_interval,
                     _nursery=nursery,
                 )
                 session_ref.append(session)

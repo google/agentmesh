@@ -28,7 +28,7 @@ export interface AuthorizeRequest {
   biscuit: Uint8Array;
   /** The peer at the other end of the authenticated connection. */
   peerId: string;
-  /** "mcp://<name>", or "" for the protocol itself (the provider's own catalog). */
+  /** "mcp://<name>", "system://mesh.catalog", or "" for the protocol itself (the provider's own catalog). */
   targetService: string;
   /** The stream protocol; names the service when targetService is "". */
   protocol: string;
@@ -126,6 +126,10 @@ export async function authorizeCaller(req: AuthorizeRequest, options: ProviderAu
   if (req.targetService === "") {
     svcType = BASELINE_DATALOG.system_namespace;
     svcName = req.protocol;
+  } else if (req.targetService === `system://${BASELINE_DATALOG.catalog_target}`) {
+    // As api.ParseServiceTarget splits it: the scheme is the type.
+    svcType = "system";
+    svcName = BASELINE_DATALOG.catalog_target;
   } else {
     let parsed: { type: string; name: string };
     try {

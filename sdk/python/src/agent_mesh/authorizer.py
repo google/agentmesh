@@ -111,6 +111,9 @@ def authorize_caller(req: AuthorizeRequest, options: ProviderAuthorizerOptions) 
     # in the system namespace, as agentmesh-node scopes its own catalog.
     if req.target_service == "":
         svc_type, svc_name = BASELINE_DATALOG["system_namespace"], req.protocol
+    elif req.target_service == "system://" + BASELINE_DATALOG["catalog_target"]:
+        # As api.ParseServiceTarget splits it: the scheme is the type.
+        svc_type, svc_name = "system", BASELINE_DATALOG["catalog_target"]
     else:
         try:
             svc_type, svc_name = parse_service_target(req.target_service)
