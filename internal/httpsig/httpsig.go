@@ -13,17 +13,20 @@
 // limitations under the License.
 
 // Package httpsig implements stateless RFC 9421 HTTP Message Signatures,
-// RFC 9530 Content-Digest, and RFC 7638 JWK SHA-256 thumbprints using only
-// the Go standard library.
+// RFC 9530 Content-Digest / Repr-Digest, RFC 8941 Structured Fields, and
+// RFC 7638 JWK SHA-256 thumbprints using only the Go standard library.
 package httpsig
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -39,10 +42,14 @@ import (
 )
 
 const (
-	// AlgES256 is ECDSA over NIST P-256 with SHA-256.
+	// AlgES256 is JOSE ECDSA over NIST P-256 with SHA-256.
 	AlgES256 = "ES256"
-	// AlgEdDSA is Ed25519.
+	// AlgEdDSA is JOSE Ed25519.
 	AlgEdDSA = "EdDSA"
+	// HTTPAlgES256 is the RFC 9421 IANA HTTP signature algorithm for ECDSA P-256 + SHA-256.
+	HTTPAlgES256 = "ecdsa-p256-sha256"
+	// HTTPAlgEd25519 is the RFC 9421 IANA HTTP signature algorithm for Ed25519.
+	HTTPAlgEd25519 = "ed25519"
 	// DefaultLabel is the default RFC 9421 signature label.
 	DefaultLabel = "sig1"
 	// TagWebBotAuth is the Web Bot Auth RFC 9421 signature tag.
@@ -51,7 +58,12 @@ const (
 	TagHTTPSigDirectory = "http-message-signatures-directory"
 	// ContentTypeHTTPSigDirectory is the media type for WBA key directories.
 	ContentTypeHTTPSigDirectory = "application/http-message-signatures-directory+json"
+
+	maxCreatedFutureSkewSec = 60
+	maxWBALifetimeSec       = 24 * 60 * 60
 )
+
+var p256HalfN = new(big.Int).Rsh(elliptic.P256().Params().N, 1)
 
 // JWK is a public JSON Web Key (RFC 7517 / RFC 8037) for EC P-256 or Ed25519.
 type JWK struct {
@@ -75,6 +87,39 @@ type Key struct {
 	Alg    string
 	KID    string
 	JWK    JWK
+}
+
+// HTTPAlg returns the RFC 9421 §3.3 HTTP Signature Algorithm identifier for k.
+func (k *Key) HTTPAlg() string {
+	if k == nil {
+		return ""
+	}
+	return joseToHTTPAlg(k.Alg)
+}
+
+func joseToHTTPAlg(joseAlg string) string {
+	switch joseAlg {
+	case AlgES256:
+		return HTTPAlgES256
+	case AlgEdDSA:
+		return HTTPAlgEd25519
+	default:
+		return ""
+	}
+}
+
+func expectedHTTPAlgForJWK(jwk JWK) string {
+	switch jwk.Kty {
+	case "EC":
+		if jwk.Crv == "P-256" {
+			return HTTPAlgES256
+		}
+	case "OKP":
+		if jwk.Crv == "Ed25519" {
+			return HTTPAlgEd25519
+		}
+	}
+	return ""
 }
 
 // GenerateES256 creates a fresh P-256 signing key whose KID is its RFC 7638 thumbprint.
@@ -140,15 +185,6 @@ func ParsePEMBundle(raw []byte) ([]*Key, error) {
 	return keys, nil
 }
 
-// LoadPEMFile loads the primary private key from a PEM file.
-func LoadPEMFile(path string) (*Key, error) {
-	keys, err := LoadPEMBundle(path)
-	if err != nil {
-		return nil, err
-	}
-	return keys[0], nil
-}
-
 func parsePEMBlock(block *pem.Block) (*Key, error) {
 	if pkcs8, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
 		signer, ok := pkcs8.(crypto.Signer)
@@ -176,12 +212,18 @@ func PublicJWKFromSigner(s crypto.Signer) (JWK, error) {
 func keyFromSigner(s crypto.Signer) (*Key, error) {
 	switch k := s.(type) {
 	case *ecdsa.PrivateKey:
+		if k == nil || k.Curve == nil {
+			return nil, errors.New("EC private key is nil")
+		}
 		if k.Curve != elliptic.P256() {
 			return nil, fmt.Errorf("unsupported EC curve %s (only P-256 is supported)", k.Curve.Params().Name)
 		}
 		rawPub, err := k.PublicKey.Bytes()
-		if err != nil || len(rawPub) != 65 || rawPub[0] != 0x04 {
+		if err != nil {
 			return nil, fmt.Errorf("encode EC P-256 public key: %w", err)
+		}
+		if len(rawPub) != 65 || rawPub[0] != 0x04 {
+			return nil, fmt.Errorf("unexpected EC P-256 uncompressed public key length %d", len(rawPub))
 		}
 		jwk := JWK{
 			Kty: "EC",
@@ -198,6 +240,9 @@ func keyFromSigner(s crypto.Signer) (*Key, error) {
 		jwk.KID = kid
 		return &Key{Signer: k, Alg: AlgES256, KID: kid, JWK: jwk}, nil
 	case ed25519.PrivateKey:
+		if len(k) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("invalid Ed25519 private key length %d", len(k))
+		}
 		pub := k.Public().(ed25519.PublicKey)
 		jwk := JWK{
 			Kty: "OKP",
@@ -217,72 +262,96 @@ func keyFromSigner(s crypto.Signer) (*Key, error) {
 	}
 }
 
+func marshalCanonicalJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 // Thumbprint computes the RFC 7638 JWK SHA-256 thumbprint (base64url, unpadded).
 func Thumbprint(jwk JWK) (string, error) {
-	var canonical string
+	var canonical []byte
+	var err error
 	switch jwk.Kty {
 	case "EC":
 		if jwk.Crv == "" || jwk.X == "" || jwk.Y == "" {
 			return "", errors.New("EC JWK requires crv, x, and y")
 		}
-		b, err := json.Marshal(struct {
+		canonical, err = marshalCanonicalJSON(struct {
 			Crv string `json:"crv"`
 			Kty string `json:"kty"`
 			X   string `json:"x"`
 			Y   string `json:"y"`
 		}{Crv: jwk.Crv, Kty: jwk.Kty, X: jwk.X, Y: jwk.Y})
-		if err != nil {
-			return "", err
-		}
-		canonical = string(b)
 	case "OKP":
 		if jwk.Crv == "" || jwk.X == "" {
 			return "", errors.New("OKP JWK requires crv and x")
 		}
-		b, err := json.Marshal(struct {
+		if jwk.Y != "" {
+			return "", errors.New("OKP JWK must not include y coordinate")
+		}
+		canonical, err = marshalCanonicalJSON(struct {
 			Crv string `json:"crv"`
 			Kty string `json:"kty"`
 			X   string `json:"x"`
 		}{Crv: jwk.Crv, Kty: jwk.Kty, X: jwk.X})
-		if err != nil {
-			return "", err
-		}
-		canonical = string(b)
 	default:
 		return "", fmt.Errorf("unsupported JWK kty %q", jwk.Kty)
 	}
-	sum := sha256.Sum256([]byte(canonical))
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canonical)
 	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
 }
 
-// ComputeContentDigest computes the RFC 9530 SHA-256 Content-Digest header value
-// over raw body bytes using RFC 8941 standard base64 byte-sequence syntax.
+// ComputeContentDigest computes the RFC 9530 SHA-256 Content-Digest / Repr-Digest
+// header value over raw body bytes using RFC 8941 standard base64 byte-sequence syntax.
 func ComputeContentDigest(body []byte) string {
 	sum := sha256.Sum256(body)
 	return "sha-256=:" + base64.StdEncoding.EncodeToString(sum[:]) + ":"
 }
 
-// NewNonce generates a 128-bit random base64url nonce for RFC 9421 signatures.
+// NewNonce generates a 64-byte random base64url nonce per Web Bot Auth §4.2.2.
 func NewNonce() (string, error) {
-	var b [16]byte
+	var b [64]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", fmt.Errorf("generate signature nonce: %w", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(b[:]), nil
 }
 
-// Component identifies one RFC 9421 covered component, with an optional
-// RFC 9421 §2.1.2 dictionary member key parameter (e.g. "signature-agent";key="sig1").
+// Component identifies one RFC 9421 covered component, with optional
+// RFC 9421 §2.1.2 dictionary member key (;key="...") and §2.4 request-binding (;req).
 type Component struct {
 	Name string
 	Key  string
+	Req  bool
 }
 
-func (c Component) format() string {
-	if c.Key != "" {
-		return fmt.Sprintf("%q;key=%q", c.Name, c.Key)
+func (c Component) format() (string, error) {
+	nameStr, err := FormatSFString(c.Name)
+	if err != nil {
+		return "", fmt.Errorf("component name: %w", err)
 	}
-	return fmt.Sprintf("%q", c.Name)
+	var b strings.Builder
+	b.WriteString(nameStr)
+	if c.Key != "" {
+		keyStr, err := FormatSFString(c.Key)
+		if err != nil {
+			return "", fmt.Errorf("component key parameter: %w", err)
+		}
+		b.WriteString(";key=")
+		b.WriteString(keyStr)
+	}
+	if c.Req {
+		b.WriteString(";req")
+	}
+	return b.String(), nil
 }
 
 // SignOptions configures how SignRequest constructs RFC 9421 headers.
@@ -304,8 +373,19 @@ var coreCoveredHeaders = []string{
 	"content-type",
 }
 
-// SignRequest computes Content-Digest (when body is non-empty and enabled) and
-// adds RFC 9421 Signature-Input and Signature headers to req.
+func methodExpectsBodyDigest(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		return true
+	default:
+		return false
+	}
+}
+
+// SignRequest computes Content-Digest (when enabled and either body is non-empty
+// or method is POST/PUT/PATCH) and attaches RFC 9421 Signature-Input and
+// Signature headers to req. Existing signatures with distinct labels are
+// preserved; duplicate labels return an error.
 func SignRequest(req *http.Request, body []byte, opts SignOptions) error {
 	if req == nil {
 		return errors.New("request is nil")
@@ -317,12 +397,27 @@ func SignRequest(req *http.Request, body []byte, opts SignOptions) error {
 	if label == "" {
 		label = DefaultLabel
 	}
-	if len(body) > 0 && !opts.DisableContentDigest {
-		req.Header.Set("Content-Digest", ComputeContentDigest(body))
+	if err := ValidateSFKey(label); err != nil {
+		return fmt.Errorf("invalid signature label: %w", err)
 	}
 
-	components := selectComponents(req, label, opts.ExtraHeaders)
-	params := formatSignatureParams(components, opts.Key.KID, opts.Created, opts.Expires, opts.Nonce, opts.Tag)
+	effectiveMethod := req.Method
+	if effectiveMethod == "" {
+		effectiveMethod = http.MethodGet
+	}
+	if !opts.DisableContentDigest {
+		if len(body) > 0 || methodExpectsBodyDigest(effectiveMethod) {
+			req.Header.Set("Content-Digest", ComputeContentDigest(body))
+		} else {
+			req.Header.Del("Content-Digest")
+		}
+	}
+
+	components := selectComponents(req, label, opts.ExtraHeaders, opts.DisableContentDigest)
+	params, err := formatSignatureParams(components, opts.Key.HTTPAlg(), opts.Key.KID, opts.Created, opts.Expires, opts.Nonce, opts.Tag)
+	if err != nil {
+		return err
+	}
 	base, err := buildSignatureBase(req, components, params)
 	if err != nil {
 		return err
@@ -333,32 +428,66 @@ func SignRequest(req *http.Request, body []byte, opts SignOptions) error {
 		return err
 	}
 
-	req.Header.Set("Signature-Input", label+"="+params)
-	req.Header.Set("Signature", label+"=:"+base64.StdEncoding.EncodeToString(rawSig)+":")
+	sigInputEntry := label + "=" + params
+	sigEntry := label + "=:" + base64.StdEncoding.EncodeToString(rawSig) + ":"
+	if err := appendSignatureHeader(req.Header, "Signature-Input", label, sigInputEntry); err != nil {
+		return err
+	}
+	if err := appendSignatureHeader(req.Header, "Signature", label, sigEntry); err != nil {
+		return err
+	}
+	return nil
+}
+
+func appendSignatureHeader(hdr http.Header, name, label, entry string) error {
+	existing := combineHeaderValues(hdr.Values(name))
+	if existing == "" {
+		hdr.Set(name, entry)
+		return nil
+	}
+	members, err := parseSFDictionary(existing, false, false)
+	if err != nil {
+		return fmt.Errorf("existing %s header is malformed: %w", name, err)
+	}
+	for _, m := range members {
+		if m.Key == label {
+			return fmt.Errorf("%s already contains label %q", name, label)
+		}
+	}
+	hdr.Set(name, existing+", "+entry)
 	return nil
 }
 
 // SignDirectoryResponse pre-signs a WBA HTTP Message Signatures Directory
-// response for authority using key, covering @authority and content-digest.
-func SignDirectoryResponse(authority string, body []byte, key *Key, now time.Time, ttl time.Duration) (sigInput, sig, digest string, err error) {
+// response for authority using key, covering ("@authority";req "repr-digest")
+// per RFC 9421 §2.4, RFC 9530 §3, and draft-meunier-http-message-signatures-directory.
+// The returned digest is the Repr-Digest header value (valid for both GET and HEAD).
+func SignDirectoryResponse(authority string, body []byte, key *Key, now time.Time, ttl time.Duration) (sigInput, sig, reprDigest string, err error) {
 	if key == nil || key.Signer == nil {
 		return "", "", "", errors.New("signing key is required")
 	}
-	if authority == "" {
-		return "", "", "", errors.New("authority is required")
+	if ttl <= 0 {
+		return "", "", "", fmt.Errorf("directory signature TTL must be positive, got %s", ttl)
 	}
-	digest = ComputeContentDigest(body)
+	normAuth, err := NormalizeAuthority(authority, "https")
+	if err != nil {
+		return "", "", "", fmt.Errorf("directory authority: %w", err)
+	}
+	reprDigest = ComputeContentDigest(body)
 	components := []Component{
-		{Name: "@authority"},
-		{Name: "content-digest"},
+		{Name: "@authority", Req: true},
+		{Name: "repr-digest"},
 	}
-	params := formatSignatureParams(components, key.KID, now.UTC(), now.UTC().Add(ttl), "", TagHTTPSigDirectory)
+	params, err := formatSignatureParams(components, key.HTTPAlg(), key.KID, now.UTC(), now.UTC().Add(ttl), "", TagHTTPSigDirectory)
+	if err != nil {
+		return "", "", "", err
+	}
 	var base strings.Builder
-	base.WriteString(`"@authority": `)
-	base.WriteString(strings.ToLower(authority))
+	base.WriteString(`"@authority";req: `)
+	base.WriteString(normAuth)
 	base.WriteByte('\n')
-	base.WriteString(`"content-digest": `)
-	base.WriteString(digest)
+	base.WriteString(`"repr-digest": `)
+	base.WriteString(reprDigest)
 	base.WriteByte('\n')
 	base.WriteString(`"@signature-params": `)
 	base.WriteString(params)
@@ -369,28 +498,136 @@ func SignDirectoryResponse(authority string, body []byte, key *Key, now time.Tim
 	}
 	sigInput = DefaultLabel + "=" + params
 	sig = DefaultLabel + "=:" + base64.StdEncoding.EncodeToString(rawSig) + ":"
-	return sigInput, sig, digest, nil
+	return sigInput, sig, reprDigest, nil
 }
 
-func selectComponents(req *http.Request, label string, extra []string) []Component {
+// VerifyDirectoryResponse verifies a signed WBA HTTP Message Signatures Directory
+// response for authority against keys.
+func VerifyDirectoryResponse(authority string, body []byte, hdr http.Header, keys []JWK, now time.Time) (*VerifiedSignature, error) {
+	if hdr == nil {
+		return nil, errors.New("response headers are nil")
+	}
+	normAuth, err := NormalizeAuthority(authority, "https")
+	if err != nil {
+		return nil, fmt.Errorf("directory authority: %w", err)
+	}
+	sigInputs, sigs, err := parseSignatureHeaders(hdr)
+	if err != nil {
+		return nil, err
+	}
+	var lastErr error
+	for _, member := range sigInputs {
+		parsed, err := parseSignatureMember(member, true)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		rawSig, ok := sigs[member.Key]
+		if !ok {
+			lastErr = fmt.Errorf("missing Signature entry for label %q", member.Key)
+			continue
+		}
+		if err := validateSignatureTimestamps(parsed, now); err != nil {
+			lastErr = err
+			continue
+		}
+		if parsed.Tag != TagHTTPSigDirectory {
+			lastErr = fmt.Errorf("unexpected directory tag %q", parsed.Tag)
+			continue
+		}
+		if !parsed.hasExactComponent(Component{Name: "@authority", Req: true}) {
+			lastErr = errors.New(`directory signature must cover "@authority";req`)
+			continue
+		}
+		if parsed.HasComponent("repr-digest") && body != nil {
+			if err := verifyDigestHeader(hdr, "Repr-Digest", body); err != nil {
+				lastErr = err
+				continue
+			}
+		}
+		if parsed.HasComponent("content-digest") && body != nil {
+			if err := verifyDigestHeader(hdr, "Content-Digest", body); err != nil {
+				lastErr = err
+				continue
+			}
+		}
+		pubKey, err := findJWKByKID(keys, parsed.KeyID, false)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if err := validateSignatureAlg(parsed, pubKey); err != nil {
+			return nil, err
+		}
+		base, err := buildDirectorySignatureBase(normAuth, hdr, parsed.Components, member.RawValue)
+		if err != nil {
+			return nil, err
+		}
+		if err := verifyBytes(pubKey, []byte(base), rawSig); err != nil {
+			return nil, err
+		}
+		return parsed, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("no verifiable directory signature found")
+}
+
+func buildDirectorySignatureBase(normAuth string, hdr http.Header, components []Component, sigParams string) (string, error) {
+	var b strings.Builder
+	for _, c := range components {
+		var val string
+		var err error
+		if c.Name == "@authority" && c.Req {
+			val = normAuth
+		} else if strings.HasPrefix(c.Name, "@") {
+			return "", fmt.Errorf("unsupported directory derived component %q", c.Name)
+		} else {
+			val, err = resolveHeaderComponentValue(hdr, c)
+			if err != nil {
+				return "", err
+			}
+		}
+		formatted, err := c.format()
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(formatted)
+		b.WriteString(": ")
+		b.WriteString(val)
+		b.WriteByte('\n')
+	}
+	b.WriteString(`"@signature-params": `)
+	b.WriteString(sigParams)
+	return b.String(), nil
+}
+
+func selectComponents(req *http.Request, label string, extra []string, disableContentDigest bool) []Component {
 	comps := []Component{
 		{Name: "@method"},
 		{Name: "@authority"},
 		{Name: "@path"},
-	}
-	if req.URL != nil && req.URL.RawQuery != "" {
-		comps = append(comps, Component{Name: "@query"})
+		{Name: "@query"},
 	}
 	seen := make(map[string]bool, len(coreCoveredHeaders)+len(extra))
 	addHeader := func(h string) {
 		lower := strings.ToLower(strings.TrimSpace(h))
-		if lower == "" || seen[lower] || req.Header.Get(lower) == "" {
+		if lower == "" || seen[lower] {
+			return
+		}
+		if disableContentDigest && lower == "content-digest" {
+			return
+		}
+		vals := req.Header.Values(lower)
+		if len(vals) == 0 {
 			return
 		}
 		seen[lower] = true
 		comp := Component{Name: lower}
 		if lower == "signature-agent" {
-			if _, ok := extractDictionaryMember(req.Header.Get(lower), label); ok {
+			joined := combineHeaderValues(vals)
+			if _, ok := extractCanonicalDictMember(joined, label); ok {
 				comp.Key = label
 			}
 		}
@@ -405,14 +642,18 @@ func selectComponents(req *http.Request, label string, extra []string) []Compone
 	return comps
 }
 
-func formatSignatureParams(components []Component, keyID string, created, expires time.Time, nonce, tag string) string {
+func formatSignatureParams(components []Component, httpAlg, keyID string, created, expires time.Time, nonce, tag string) (string, error) {
 	var b strings.Builder
 	b.WriteByte('(')
 	for i, c := range components {
 		if i > 0 {
 			b.WriteByte(' ')
 		}
-		b.WriteString(c.format())
+		formatted, err := c.format()
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(formatted)
 	}
 	b.WriteByte(')')
 	if !created.IsZero() {
@@ -423,16 +664,39 @@ func formatSignatureParams(components []Component, keyID string, created, expire
 		b.WriteString(";expires=")
 		b.WriteString(strconv.FormatInt(expires.Unix(), 10))
 	}
+	if httpAlg != "" {
+		algStr, err := FormatSFString(httpAlg)
+		if err != nil {
+			return "", fmt.Errorf("alg parameter: %w", err)
+		}
+		b.WriteString(";alg=")
+		b.WriteString(algStr)
+	}
 	if keyID != "" {
-		fmt.Fprintf(&b, ";keyid=%q", keyID)
+		kidStr, err := FormatSFString(keyID)
+		if err != nil {
+			return "", fmt.Errorf("keyid parameter: %w", err)
+		}
+		b.WriteString(";keyid=")
+		b.WriteString(kidStr)
 	}
 	if nonce != "" {
-		fmt.Fprintf(&b, ";nonce=%q", nonce)
+		nonceStr, err := FormatSFString(nonce)
+		if err != nil {
+			return "", fmt.Errorf("nonce parameter: %w", err)
+		}
+		b.WriteString(";nonce=")
+		b.WriteString(nonceStr)
 	}
 	if tag != "" {
-		fmt.Fprintf(&b, ";tag=%q", tag)
+		tagStr, err := FormatSFString(tag)
+		if err != nil {
+			return "", fmt.Errorf("tag parameter: %w", err)
+		}
+		b.WriteString(";tag=")
+		b.WriteString(tagStr)
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 func buildSignatureBase(req *http.Request, components []Component, sigParams string) (string, error) {
@@ -442,7 +706,11 @@ func buildSignatureBase(req *http.Request, components []Component, sigParams str
 		if err != nil {
 			return "", err
 		}
-		b.WriteString(c.format())
+		formatted, err := c.format()
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(formatted)
 		b.WriteString(": ")
 		b.WriteString(val)
 		b.WriteByte('\n')
@@ -452,92 +720,105 @@ func buildSignatureBase(req *http.Request, components []Component, sigParams str
 	return b.String(), nil
 }
 
-func resolveComponentValue(req *http.Request, c Component) (string, error) {
-	switch c.Name {
-	case "@method":
-		return strings.ToUpper(req.Method), nil
-	case "@authority":
-		auth := req.Host
-		if auth == "" && req.URL != nil {
-			auth = req.URL.Host
-		}
-		if auth == "" {
-			return "", errors.New("request has no authority/Host")
-		}
-		return strings.ToLower(auth), nil
-	case "@path":
-		if req.URL == nil || req.URL.Path == "" {
-			return "/", nil
-		}
-		return req.URL.EscapedPath(), nil
-	case "@query":
-		if req.URL == nil || req.URL.RawQuery == "" {
-			return "?", nil
-		}
-		return "?" + req.URL.RawQuery, nil
-	default:
-		vals := req.Header.Values(c.Name)
-		if len(vals) == 0 {
-			return "", fmt.Errorf("covered header %q is missing", c.Name)
-		}
-		trimmed := make([]string, len(vals))
-		for i, v := range vals {
-			trimmed[i] = strings.TrimSpace(v)
-		}
-		joined := strings.Join(trimmed, ", ")
-		if c.Key != "" {
-			member, ok := extractDictionaryMember(joined, c.Key)
-			if !ok {
-				return "", fmt.Errorf("dictionary header %q has no member %q", c.Name, c.Key)
-			}
-			return member, nil
-		}
-		return joined, nil
+func requestScheme(req *http.Request) string {
+	if req.URL != nil && req.URL.Scheme != "" {
+		return strings.ToLower(req.URL.Scheme)
 	}
+	if req.TLS != nil {
+		return "https"
+	}
+	return "http"
 }
 
-func extractDictionaryMember(headerVal, key string) (string, bool) {
-	parts := splitTopLevelComma(headerVal)
-	prefix := key + "="
-	for _, part := range parts {
-		p := strings.TrimSpace(part)
-		if rest, ok := strings.CutPrefix(p, prefix); ok {
-			return strings.TrimSpace(rest), true
+func resolveComponentValue(req *http.Request, c Component) (string, error) {
+	if c.Req {
+		return "", fmt.Errorf("component %q carries ;req on a request signature", c.Name)
+	}
+	if strings.HasPrefix(c.Name, "@") {
+		if c.Key != "" {
+			return "", fmt.Errorf("derived component %q cannot carry ;key parameter", c.Name)
+		}
+		switch c.Name {
+		case "@method":
+			if req.Method == "" {
+				return http.MethodGet, nil
+			}
+			return req.Method, nil
+		case "@authority":
+			auth := req.Host
+			if auth == "" && req.URL != nil {
+				auth = req.URL.Host
+			}
+			if auth == "" {
+				return "", errors.New("request has no authority/Host")
+			}
+			return NormalizeAuthority(auth, requestScheme(req))
+		case "@scheme":
+			return requestScheme(req), nil
+		case "@path":
+			if req.URL == nil || req.URL.Path == "" {
+				return "/", nil
+			}
+			return req.URL.EscapedPath(), nil
+		case "@query":
+			if req.URL == nil || req.URL.RawQuery == "" {
+				return "?", nil
+			}
+			return "?" + req.URL.RawQuery, nil
+		case "@target-uri":
+			if req.URL == nil || !req.URL.IsAbs() {
+				return "", errors.New("request has no absolute target URI")
+			}
+			return req.URL.String(), nil
+		default:
+			return "", fmt.Errorf("unsupported derived component %q", c.Name)
+		}
+	}
+	return resolveHeaderComponentValue(req.Header, c)
+}
+
+func combineHeaderValues(vals []string) string {
+	if len(vals) == 0 {
+		return ""
+	}
+	trimmed := make([]string, len(vals))
+	for i, v := range vals {
+		trimmed[i] = normalizeHTTPFieldValue(v)
+	}
+	return strings.Join(trimmed, ", ")
+}
+
+func resolveHeaderComponentValue(hdr http.Header, c Component) (string, error) {
+	vals := hdr.Values(c.Name)
+	if len(vals) == 0 {
+		return "", fmt.Errorf("covered header %q is missing", c.Name)
+	}
+	joined := combineHeaderValues(vals)
+	if c.Key != "" {
+		member, ok := extractCanonicalDictMember(joined, c.Key)
+		if !ok {
+			return "", fmt.Errorf("dictionary header %q has no member %q", c.Name, c.Key)
+		}
+		return member, nil
+	}
+	return joined, nil
+}
+
+func extractCanonicalDictMember(headerVal, key string) (string, bool) {
+	members, err := parseSFDictionary(headerVal, false, false)
+	if err != nil {
+		return "", false
+	}
+	for _, m := range members {
+		if m.Key == key {
+			s, err := m.serializeValue()
+			if err != nil {
+				return "", false
+			}
+			return s, true
 		}
 	}
 	return "", false
-}
-
-func splitTopLevelComma(s string) []string {
-	var out []string
-	start := 0
-	inQuote := false
-	escaped := false
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if inQuote {
-			switch ch {
-			case '\\':
-				escaped = true
-			case '"':
-				inQuote = false
-			}
-			continue
-		}
-		switch ch {
-		case '"':
-			inQuote = true
-		case ',':
-			out = append(out, s[start:i])
-			start = i + 1
-		}
-	}
-	out = append(out, s[start:])
-	return out
 }
 
 func signBytes(signer crypto.Signer, msg []byte) ([]byte, error) {
@@ -551,11 +832,20 @@ func signBytes(signer crypto.Signer, msg []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Normalize to low-S (s <= N/2) when signing to prevent local ECDSA malleability.
+		// Note: VerifyRequest accepts both low-S and high-S for RFC 9421 §3.3.4 interop;
+		// replay caches MUST key on (keyid, nonce) rather than raw signature bytes.
+		if s.Cmp(p256HalfN) > 0 {
+			s = new(big.Int).Sub(elliptic.P256().Params().N, s)
+		}
 		sig := make([]byte, 64)
 		r.FillBytes(sig[0:32])
 		s.FillBytes(sig[32:64])
 		return sig, nil
 	case ed25519.PrivateKey:
+		if len(k) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("invalid Ed25519 private key length %d", len(k))
+		}
 		return ed25519.Sign(k, msg), nil
 	default:
 		return nil, fmt.Errorf("unsupported signer %T", signer)
@@ -565,11 +855,14 @@ func signBytes(signer crypto.Signer, msg []byte) ([]byte, error) {
 // VerifiedSignature describes a cryptographically verified RFC 9421 signature.
 type VerifiedSignature struct {
 	Label      string
+	Alg        string
 	KeyID      string
 	Tag        string
 	Nonce      string
 	Created    int64
+	HasCreated bool
 	Expires    int64
+	HasExpires bool
 	Components []Component
 }
 
@@ -584,176 +877,333 @@ func (v *VerifiedSignature) HasComponent(name string) bool {
 	return false
 }
 
+func (v *VerifiedSignature) hasExactComponent(want Component) bool {
+	for _, c := range v.Components {
+		if c == want {
+			return true
+		}
+	}
+	return false
+}
+
 // VerifyRequest verifies the RFC 9421 Signature-Input and Signature headers on
-// req against keys, including RFC 9530 Content-Digest verification when covered.
+// req against keys, including multi-signature headers, strict RFC 8941 parsing,
+// RFC 9530 Content-Digest verification when covered, algorithm binding, and
+// Web Bot Auth profile requirements.
 func VerifyRequest(req *http.Request, body []byte, keys []JWK, now time.Time) (*VerifiedSignature, error) {
 	if req == nil {
 		return nil, errors.New("request is nil")
 	}
-	sigInputHdr := strings.TrimSpace(req.Header.Get("Signature-Input"))
-	sigHdr := strings.TrimSpace(req.Header.Get("Signature"))
-	if sigInputHdr == "" || sigHdr == "" {
-		return nil, errors.New("missing Signature-Input or Signature header")
-	}
-
-	label, sigParams, ok := strings.Cut(sigInputHdr, "=")
-	if !ok || strings.TrimSpace(label) == "" {
-		return nil, errors.New("malformed Signature-Input header")
-	}
-	label = strings.TrimSpace(label)
-	sigParams = strings.TrimSpace(sigParams)
-
-	parsed, err := parseSignatureParams(label, sigParams)
+	sigInputs, sigs, err := parseSignatureHeaders(req.Header)
 	if err != nil {
 		return nil, err
 	}
-	if parsed.Expires > 0 && now.Unix() > parsed.Expires {
-		return nil, errors.New("signature expired")
-	}
 
-	if parsed.HasComponent("content-digest") {
-		expected := ComputeContentDigest(body)
-		if got := strings.TrimSpace(req.Header.Get("Content-Digest")); got != expected {
-			return nil, fmt.Errorf("content-digest mismatch: got %q, want %q", got, expected)
+	var lastErr error
+	for _, member := range sigInputs {
+		parsed, err := parseSignatureMember(member, false)
+		if err != nil {
+			lastErr = err
+			if len(sigInputs) == 1 {
+				return nil, err
+			}
+			continue
 		}
-	}
-
-	sigVal, ok := extractDictionaryMember(sigHdr, label)
-	if !ok || !strings.HasPrefix(sigVal, ":") || !strings.HasSuffix(sigVal, ":") {
-		return nil, fmt.Errorf("missing or malformed Signature entry for label %q", label)
-	}
-	rawSig, err := base64.StdEncoding.DecodeString(sigVal[1 : len(sigVal)-1])
-	if err != nil {
-		return nil, fmt.Errorf("decode signature bytes: %w", err)
-	}
-
-	pubKey, err := findJWKByKID(keys, parsed.KeyID)
-	if err != nil {
-		return nil, err
-	}
-	if parsed.Tag == TagWebBotAuth {
-		thumb, err := Thumbprint(pubKey)
-		if err != nil || thumb != parsed.KeyID {
-			return nil, errors.New("web-bot-auth keyid does not match RFC 7638 thumbprint")
+		rawSig, ok := sigs[member.Key]
+		if !ok {
+			lastErr = fmt.Errorf("missing Signature entry for label %q", member.Key)
+			if len(sigInputs) == 1 {
+				return nil, lastErr
+			}
+			continue
 		}
-	}
+		pubKey, err := findJWKByKID(keys, parsed.KeyID, parsed.Tag == TagWebBotAuth)
+		if err != nil {
+			lastErr = err
+			// In multi-signature requests, another label may be signed by our key.
+			continue
+		}
+		if err := validateSignatureTimestamps(parsed, now); err != nil {
+			return nil, err
+		}
+		if err := validateSignatureAlg(parsed, pubKey); err != nil {
+			return nil, err
+		}
+		if parsed.Tag == TagWebBotAuth {
+			if err := validateWebBotAuthRequirements(req, parsed, pubKey); err != nil {
+				return nil, err
+			}
+		}
+		if parsed.HasComponent("content-digest") {
+			if err := verifyDigestHeader(req.Header, "Content-Digest", body); err != nil {
+				return nil, err
+			}
+		}
 
-	base, err := buildSignatureBase(req, parsed.Components, sigParams)
-	if err != nil {
-		return nil, err
+		base, err := buildSignatureBase(req, parsed.Components, member.RawValue)
+		if err != nil {
+			return nil, err
+		}
+		if err := verifyBytes(pubKey, []byte(base), rawSig); err != nil {
+			return nil, err
+		}
+		return parsed, nil
 	}
-	if err := verifyBytes(pubKey, []byte(base), rawSig); err != nil {
-		return nil, err
+	if lastErr != nil {
+		return nil, lastErr
 	}
-	return parsed, nil
+	return nil, errors.New("no verifiable signature found")
 }
 
-func parseSignatureParams(label, params string) (*VerifiedSignature, error) {
-	if !strings.HasPrefix(params, "(") {
-		return nil, errors.New("Signature-Input params must start with '('")
+func parseSignatureHeaders(hdr http.Header) ([]sfDictMember, map[string][]byte, error) {
+	sigInputHdr := combineHeaderValues(hdr.Values("Signature-Input"))
+	sigHdr := combineHeaderValues(hdr.Values("Signature"))
+	if sigInputHdr == "" || sigHdr == "" {
+		return nil, nil, errors.New("missing Signature-Input or Signature header")
 	}
-	closeIdx := strings.IndexByte(params, ')')
-	if closeIdx < 0 {
-		return nil, errors.New("Signature-Input missing closing ')'")
+	sigInputs, err := parseSFDictionary(sigInputHdr, false, true)
+	if err != nil {
+		return nil, nil, fmt.Errorf("malformed Signature-Input header: %w", err)
 	}
-	inner := strings.TrimSpace(params[1:closeIdx])
-	comps, err := parseCoveredComponents(inner)
+	if len(sigInputs) == 0 {
+		return nil, nil, errors.New("empty Signature-Input header")
+	}
+	sigMembers, err := parseSFDictionary(sigHdr, false, false)
+	if err != nil {
+		return nil, nil, fmt.Errorf("malformed Signature header: %w", err)
+	}
+	sigs := make(map[string][]byte, len(sigMembers))
+	for _, m := range sigMembers {
+		if m.IsInnerList || m.Item.Bare.Kind != sfKindByteSeq {
+			return nil, nil, fmt.Errorf("malformed Signature entry for label %q: expected byte sequence", m.Key)
+		}
+		sigs[m.Key] = m.Item.Bare.Bytes
+	}
+	return sigInputs, sigs, nil
+}
+
+func parseSignatureMember(member sfDictMember, allowReq bool) (*VerifiedSignature, error) {
+	if !member.IsInnerList {
+		return nil, fmt.Errorf("Signature-Input entry %q must be an inner list", member.Key)
+	}
+	comps, err := parseCoveredComponentsFromItems(member.Items, allowReq)
 	if err != nil {
 		return nil, err
 	}
 	out := &VerifiedSignature{
-		Label:      label,
+		Label:      member.Key,
 		Components: comps,
 	}
-	rest := strings.TrimSpace(params[closeIdx+1:])
-	for _, seg := range strings.Split(rest, ";") {
-		seg = strings.TrimSpace(seg)
-		if seg == "" {
-			continue
-		}
-		k, v, ok := strings.Cut(seg, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		switch k {
+	for _, p := range member.Params {
+		switch p.Key {
 		case "keyid":
-			out.KeyID = strings.Trim(v, `"`)
+			if p.Val.Kind != sfKindString {
+				return nil, errors.New("keyid parameter must be a string")
+			}
+			out.KeyID = p.Val.Str
+		case "alg":
+			if p.Val.Kind != sfKindString {
+				return nil, errors.New("alg parameter must be a string")
+			}
+			out.Alg = p.Val.Str
 		case "tag":
-			out.Tag = strings.Trim(v, `"`)
+			if p.Val.Kind != sfKindString {
+				return nil, errors.New("tag parameter must be a string")
+			}
+			out.Tag = p.Val.Str
 		case "nonce":
-			out.Nonce = strings.Trim(v, `"`)
+			if p.Val.Kind != sfKindString {
+				return nil, errors.New("nonce parameter must be a string")
+			}
+			out.Nonce = p.Val.Str
 		case "created":
-			n, err := strconv.ParseInt(v, 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("invalid created param %q: %w", v, err)
+			if p.Val.Kind != sfKindInt {
+				return nil, errors.New("created parameter must be an integer")
 			}
-			out.Created = n
+			out.Created = p.Val.Int
+			out.HasCreated = true
 		case "expires":
-			n, err := strconv.ParseInt(v, 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("invalid expires param %q: %w", v, err)
+			if p.Val.Kind != sfKindInt {
+				return nil, errors.New("expires parameter must be an integer")
 			}
-			out.Expires = n
+			out.Expires = p.Val.Int
+			out.HasExpires = true
 		}
 	}
 	return out, nil
 }
 
-func parseCoveredComponents(inner string) ([]Component, error) {
-	if inner == "" {
-		return nil, nil
-	}
-	var comps []Component
-	i := 0
-	for i < len(inner) {
-		for i < len(inner) && inner[i] == ' ' {
-			i++
+func parseCoveredComponentsFromItems(items []sfItem, allowReq bool) ([]Component, error) {
+	comps := make([]Component, 0, len(items))
+	seen := make(map[Component]bool, len(items))
+	for _, it := range items {
+		if it.Bare.Kind != sfKindString {
+			return nil, errors.New("covered component identifier must be a string")
 		}
-		if i >= len(inner) {
-			break
+		name := it.Bare.Str
+		if name == "" {
+			return nil, errors.New("covered component identifier is empty")
 		}
-		if inner[i] != '"' {
-			return nil, fmt.Errorf("expected quoted component at offset %d in %q", i, inner)
+		if name != strings.ToLower(name) {
+			return nil, fmt.Errorf("covered component %q must be lowercase", name)
 		}
-		end := strings.IndexByte(inner[i+1:], '"')
-		if end < 0 {
-			return nil, errors.New("unterminated quoted component")
+		if name == "@signature-params" {
+			return nil, errors.New(`"@signature-params" is forbidden in covered components`)
 		}
-		name := inner[i+1 : i+1+end]
-		i = i + 1 + end + 1
 		comp := Component{Name: name}
-		for i < len(inner) && inner[i] == ';' {
-			i++
-			nextSpace := strings.IndexAny(inner[i:], " ;")
-			var token string
-			if nextSpace < 0 {
-				token = inner[i:]
-				i = len(inner)
-			} else {
-				token = inner[i : i+nextSpace]
-				i += nextSpace
-			}
-			if pk, pv, ok := strings.Cut(token, "="); ok && pk == "key" {
-				comp.Key = strings.Trim(pv, `"`)
+		for _, p := range it.Params {
+			switch p.Key {
+			case "key":
+				if p.Val.Kind != sfKindString || p.Val.Str == "" {
+					return nil, fmt.Errorf("component %q has invalid ;key parameter", name)
+				}
+				comp.Key = p.Val.Str
+			case "req":
+				if !allowReq {
+					return nil, fmt.Errorf("component %q carries unsupported ;req parameter on request signature", name)
+				}
+				if p.Val.Kind != sfKindBool || !p.Val.Bool {
+					return nil, fmt.Errorf("component %q has invalid ;req parameter", name)
+				}
+				comp.Req = true
+			default:
+				return nil, fmt.Errorf("component %q carries unsupported parameter %q", name, p.Key)
 			}
 		}
+		if seen[comp] {
+			return nil, fmt.Errorf("duplicate covered component %q", name)
+		}
+		seen[comp] = true
 		comps = append(comps, comp)
 	}
 	return comps, nil
 }
 
-func findJWKByKID(keys []JWK, kid string) (JWK, error) {
+func validateSignatureTimestamps(parsed *VerifiedSignature, now time.Time) error {
+	nowUnix := now.Unix()
+	if parsed.HasCreated {
+		if parsed.Created < 0 {
+			return fmt.Errorf("negative created timestamp %d", parsed.Created)
+		}
+		if parsed.Created > nowUnix+maxCreatedFutureSkewSec {
+			return fmt.Errorf("signature created timestamp %d is in the future", parsed.Created)
+		}
+	}
+	if parsed.HasExpires {
+		if parsed.Expires <= 0 {
+			return fmt.Errorf("invalid expires timestamp %d", parsed.Expires)
+		}
+		if nowUnix >= parsed.Expires {
+			return errors.New("signature expired")
+		}
+	}
+	if parsed.HasCreated && parsed.HasExpires && parsed.Expires <= parsed.Created {
+		return fmt.Errorf("signature expires (%d) must be after created (%d)", parsed.Expires, parsed.Created)
+	}
+	return nil
+}
+
+func validateSignatureAlg(parsed *VerifiedSignature, pubKey JWK) error {
+	if parsed.Alg == "" {
+		return nil
+	}
+	want := expectedHTTPAlgForJWK(pubKey)
+	if want == "" || parsed.Alg != want {
+		return fmt.Errorf("signature alg %q does not match key algorithm %q", parsed.Alg, want)
+	}
+	return nil
+}
+
+func validateWebBotAuthRequirements(req *http.Request, parsed *VerifiedSignature, pubKey JWK) error {
+	if !parsed.HasCreated || !parsed.HasExpires {
+		return errors.New("web-bot-auth signature requires both created and expires parameters")
+	}
+	if parsed.Expires-parsed.Created > maxWBALifetimeSec {
+		return fmt.Errorf("web-bot-auth signature lifetime %ds exceeds maximum %ds", parsed.Expires-parsed.Created, maxWBALifetimeSec)
+	}
+	if !parsed.HasComponent("@authority") {
+		return errors.New(`web-bot-auth signature must cover "@authority"`)
+	}
+	if len(req.Header.Values("Signature-Agent")) > 0 && !parsed.HasComponent("signature-agent") {
+		return errors.New(`web-bot-auth signature must cover "signature-agent" when Signature-Agent header is present`)
+	}
+	thumb, err := Thumbprint(pubKey)
+	if err != nil || thumb != parsed.KeyID {
+		return errors.New("web-bot-auth keyid does not match RFC 7638 thumbprint")
+	}
+	if pubKey.KID != "" && pubKey.KID != thumb {
+		return errors.New("web-bot-auth JWK kid conflicts with RFC 7638 thumbprint")
+	}
+	return nil
+}
+
+func verifyDigestHeader(hdr http.Header, headerName string, body []byte) error {
+	combined := combineHeaderValues(hdr.Values(headerName))
+	if combined == "" {
+		return fmt.Errorf("missing %s header", headerName)
+	}
+	members, err := parseSFDictionary(combined, true, false)
+	if err != nil {
+		return fmt.Errorf("malformed %s header: %w", headerName, err)
+	}
+	verifiedAny := false
+	for _, m := range members {
+		if m.IsInnerList || m.Item.Bare.Kind != sfKindByteSeq {
+			return fmt.Errorf("malformed %s entry %q: expected byte sequence", headerName, m.Key)
+		}
+		switch m.Key {
+		case "sha-256":
+			sum := sha256.Sum256(body)
+			if subtle.ConstantTimeCompare(m.Item.Bare.Bytes, sum[:]) != 1 {
+				return fmt.Errorf("%s sha-256 mismatch", headerName)
+			}
+			verifiedAny = true
+		case "sha-512":
+			sum := sha512.Sum512(body)
+			if subtle.ConstantTimeCompare(m.Item.Bare.Bytes, sum[:]) != 1 {
+				return fmt.Errorf("%s sha-512 mismatch", headerName)
+			}
+			verifiedAny = true
+		}
+	}
+	if !verifiedAny {
+		return fmt.Errorf("%s header contains no supported digest algorithm (sha-256, sha-512)", headerName)
+	}
+	return nil
+}
+
+func findJWKByKID(keys []JWK, kid string, requireThumbprint bool) (JWK, error) {
+	if kid == "" {
+		return JWK{}, errors.New("signature missing keyid parameter")
+	}
 	for _, k := range keys {
 		if k.Use != "" && k.Use != "sig" {
 			continue
 		}
-		if k.KID == kid {
+		if k.KID != "" {
+			if k.KID == kid {
+				return k, nil
+			}
+			if !requireThumbprint {
+				continue
+			}
+		}
+		// Standard WBA directories omit "kid" and match by RFC 7638 thumbprint.
+		if thumb, err := Thumbprint(k); err == nil && thumb == kid {
+			if k.KID != "" && k.KID != thumb {
+				return JWK{}, fmt.Errorf("JWK kid %q conflicts with RFC 7638 thumbprint %q", k.KID, thumb)
+			}
 			return k, nil
 		}
 	}
 	return JWK{}, fmt.Errorf("signing key %q not found", kid)
+}
+
+func decodeStrictRawURLBase64(s string) ([]byte, error) {
+	if strings.ContainsAny(s, "\r\n \t") {
+		return nil, errors.New("base64url value contains whitespace or line breaks")
+	}
+	return base64.RawURLEncoding.Strict().DecodeString(s)
 }
 
 // PublicKeyFromJWK parses a public EC P-256 or Ed25519 key from a JWK.
@@ -763,21 +1213,25 @@ func PublicKeyFromJWK(jwk JWK) (crypto.PublicKey, error) {
 		if jwk.Crv != "P-256" {
 			return nil, fmt.Errorf("unsupported EC curve %q", jwk.Crv)
 		}
-		xb, err := base64.RawURLEncoding.DecodeString(jwk.X)
+		if jwk.Alg != "" && jwk.Alg != AlgES256 {
+			return nil, fmt.Errorf("EC P-256 JWK has incompatible alg %q", jwk.Alg)
+		}
+		xb, err := decodeStrictRawURLBase64(jwk.X)
 		if err != nil {
 			return nil, fmt.Errorf("decode EC x: %w", err)
 		}
-		yb, err := base64.RawURLEncoding.DecodeString(jwk.Y)
+		yb, err := decodeStrictRawURLBase64(jwk.Y)
 		if err != nil {
 			return nil, fmt.Errorf("decode EC y: %w", err)
 		}
-		if len(xb) == 0 || len(xb) > 32 || len(yb) == 0 || len(yb) > 32 {
-			return nil, errors.New("EC P-256 coordinate has invalid length")
+		// RFC 7518 §6.2.1.2-3: P-256 coordinates MUST be full 32-octet fixed-width values.
+		if len(xb) != 32 || len(yb) != 32 {
+			return nil, fmt.Errorf("EC P-256 coordinates must be 32 octets each (got x=%d, y=%d)", len(xb), len(yb))
 		}
 		var uncompressed [65]byte
 		uncompressed[0] = 0x04
-		copy(uncompressed[1+32-len(xb):33], xb)
-		copy(uncompressed[33+32-len(yb):65], yb)
+		copy(uncompressed[1:33], xb)
+		copy(uncompressed[33:65], yb)
 		pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed[:])
 		if err != nil {
 			return nil, fmt.Errorf("EC JWK point is not valid on P-256: %w", err)
@@ -787,7 +1241,13 @@ func PublicKeyFromJWK(jwk JWK) (crypto.PublicKey, error) {
 		if jwk.Crv != "Ed25519" {
 			return nil, fmt.Errorf("unsupported OKP curve %q", jwk.Crv)
 		}
-		xb, err := base64.RawURLEncoding.DecodeString(jwk.X)
+		if jwk.Alg != "" && jwk.Alg != AlgEdDSA {
+			return nil, fmt.Errorf("Ed25519 JWK has incompatible alg %q", jwk.Alg)
+		}
+		if jwk.Y != "" {
+			return nil, errors.New("OKP Ed25519 JWK must not include y coordinate")
+		}
+		xb, err := decodeStrictRawURLBase64(jwk.X)
 		if err != nil {
 			return nil, fmt.Errorf("decode Ed25519 x: %w", err)
 		}

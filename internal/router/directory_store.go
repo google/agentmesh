@@ -16,6 +16,8 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -29,10 +31,34 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+const (
+	maxDirectoryRecords = 100000
+	maxDocWatermarks    = 100000
+)
+
+var (
+	errDocRollback     = errors.New("stale ingress document sign_time")
+	errRecordStoreFull = errors.New("directory record store at capacity")
+)
+
 var directoryRecordsExpiredTotal = promauto.NewCounter(prometheus.CounterOpts{
 	Name: "agentmesh_router_directory_records_expired_total",
 	Help: "Directory records dropped because their provider stopped announcing them for the mesh's record TTL",
 })
+
+var directoryRecordsRejectedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "agentmesh_router_directory_records_rejected_total",
+	Help: "Directory records refused by the local record store, by reason",
+}, []string{"reason"})
+
+// docWatermark persists monotonic anti-rollback state for a peer's signed
+// ingress documents across null-overwrites, withdrawals, bans, and shorter
+// directory record TTLs until the newest accepted bundle itself expires.
+type docWatermark struct {
+	signTime   time.Time
+	expireTime time.Time
+	payloadSHA [32]byte
+}
 
 // recordStore is the directory records this router holds: its own members'
 // and the copies other routers placed on it, by key and provider. A record
@@ -42,23 +68,27 @@ var directoryRecordsExpiredTotal = promauto.NewCounter(prometheus.CounterOpts{
 type recordStore struct {
 	ttl time.Duration
 
-	mu   sync.Mutex
-	keys map[string]map[peer.ID]*directoryRecord
+	mu            sync.Mutex
+	keys          map[string]map[peer.ID]*directoryRecord
+	count         int
+	docWatermarks map[peer.ID]docWatermark
 }
 
 type directoryRecord struct {
-	addrs       []multiaddr.Multiaddr
-	ingress     *api.ServiceIngress
-	documents   *api.SignedIngressDocuments
-	docSignTime time.Time
-	expires     time.Time
+	addrs         []multiaddr.Multiaddr
+	ingress       *api.ServiceIngress
+	documents     *api.SignedIngressDocuments
+	docSignTime   time.Time
+	docExpireTime time.Time
+	expires       time.Time
 }
 
 type providerEntry struct {
-	info        peer.AddrInfo
-	ingress     *api.ServiceIngress
-	documents   *api.SignedIngressDocuments
-	docSignTime time.Time
+	info          peer.AddrInfo
+	ingress       *api.ServiceIngress
+	documents     *api.SignedIngressDocuments
+	docSignTime   time.Time
+	docExpireTime time.Time
 }
 
 func cloneServiceIngress(ing *api.ServiceIngress) *api.ServiceIngress {
@@ -69,7 +99,11 @@ func cloneServiceIngress(ing *api.ServiceIngress) *api.ServiceIngress {
 }
 
 func newRecordStore(ttl time.Duration) *recordStore {
-	return &recordStore{ttl: ttl, keys: map[string]map[peer.ID]*directoryRecord{}}
+	return &recordStore{
+		ttl:           ttl,
+		keys:          map[string]map[peer.ID]*directoryRecord{},
+		docWatermarks: map[peer.ID]docWatermark{},
+	}
 }
 
 // put stores or replaces the provider's record under key.
@@ -80,51 +114,127 @@ func (s *recordStore) put(key []byte, p peer.ID, addrs []multiaddr.Multiaddr, no
 // putWithIngress stores or replaces the provider's record and optional external
 // ingress configuration under key.
 func (s *recordStore) putWithIngress(key []byte, p peer.ID, addrs []multiaddr.Multiaddr, ingress *api.ServiceIngress, now time.Time) {
-	s.putRecord(key, p, addrs, ingress, nil, time.Time{}, now)
+	_ = s.putRecord(key, p, addrs, ingress, nil, time.Time{}, time.Time{}, now)
 }
 
 // putRecord stores or replaces the provider's record under key. When docs is
-// non-nil and an unexpired record already carries newer signed documents for p
-// (higher docSignTime), putRecord refuses the rollback and returns false.
-func (s *recordStore) putRecord(key []byte, p peer.ID, addrs []multiaddr.Multiaddr, ingress *api.ServiceIngress, docs *api.SignedIngressDocuments, docSignTime time.Time, now time.Time) bool {
+// non-nil, putRecord enforces monotonic anti-rollback against docWatermarks[p]
+// (which survives null-overwrites, withdrawals, bans, and directory record TTL
+// expiry until the accepted bundle itself expires).
+func (s *recordStore) putRecord(key []byte, p peer.ID, addrs []multiaddr.Multiaddr, ingress *api.ServiceIngress, docs *api.SignedIngressDocuments, docSignTime, docExpireTime, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	var payloadSHA [32]byte
+	if docs != nil {
+		payloadSHA = sha256.Sum256(docs.GetPayload())
+		if wm, ok := s.docWatermarks[p]; ok && now.Before(wm.expireTime) {
+			if docSignTime.Before(wm.signTime) || (docSignTime.Equal(wm.signTime) && payloadSHA != wm.payloadSHA) {
+				directoryRecordsRejectedTotal.WithLabelValues("doc_rollback").Inc()
+				return errDocRollback
+			}
+		}
+	}
+
 	providers := s.keys[string(key)]
+	_, exists := providers[p]
+	if !exists && s.count >= maxDirectoryRecords {
+		directoryRecordsRejectedTotal.WithLabelValues("store_full").Inc()
+		return errRecordStoreFull
+	}
 	if providers == nil {
 		providers = map[peer.ID]*directoryRecord{}
 		s.keys[string(key)] = providers
 	}
+	if !exists {
+		s.count++
+	}
+	providers[p] = &directoryRecord{
+		addrs:         slices.Clone(addrs),
+		ingress:       cloneServiceIngress(ingress),
+		documents:     api.CloneSignedIngressDocuments(docs),
+		docSignTime:   docSignTime,
+		docExpireTime: docExpireTime,
+		expires:       now.Add(s.ttl),
+	}
 	if docs != nil {
-		if existing := providers[p]; existing != nil && now.Before(existing.expires) && existing.documents != nil {
-			if docSignTime.Before(existing.docSignTime) {
-				return false
+		s.recordWatermarkLocked(p, docWatermark{
+			signTime:   docSignTime,
+			expireTime: docExpireTime.Add(api.MaxIngressDocumentClockSkew),
+			payloadSHA: payloadSHA,
+		}, now)
+	}
+	return nil
+}
+
+func (s *recordStore) recordWatermarkLocked(p peer.ID, wm docWatermark, now time.Time) {
+	if _, exists := s.docWatermarks[p]; !exists && len(s.docWatermarks) >= maxDocWatermarks {
+		// Sweep expired watermarks first.
+		for k, existing := range s.docWatermarks {
+			if !now.Before(existing.expireTime) {
+				delete(s.docWatermarks, k)
+			}
+		}
+		// If still full, evict the watermark nearest to expiry.
+		if len(s.docWatermarks) >= maxDocWatermarks {
+			var oldestKey peer.ID
+			var oldestExp time.Time
+			for k, existing := range s.docWatermarks {
+				if oldestKey == "" || existing.expireTime.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = existing.expireTime
+				}
+			}
+			if oldestKey != "" {
+				delete(s.docWatermarks, oldestKey)
 			}
 		}
 	}
-	providers[p] = &directoryRecord{
-		addrs:       slices.Clone(addrs),
-		ingress:     cloneServiceIngress(ingress),
-		documents:   api.CloneSignedIngressDocuments(docs),
-		docSignTime: docSignTime,
-		expires:     now.Add(s.ttl),
-	}
-	return true
+	s.docWatermarks[p] = wm
 }
 
 // peerDocuments returns the unexpired signed ingress documents stored under
-// api.PeerKey(p), or nil if none exist.
+// api.PeerKey(p), or nil if none exist or the bundle has expired.
 func (s *recordStore) peerDocuments(p peer.ID, now time.Time) *api.SignedIngressDocuments {
+	docs, _ := s.peerDocumentsWithMeta(p, now)
+	return docs
+}
+
+// peerDocumentsWithMeta returns the unexpired signed ingress documents and
+// sign_time stored under api.PeerKey(p), or (nil, zero) if absent or expired.
+func (s *recordStore) peerDocumentsWithMeta(p peer.ID, now time.Time) (*api.SignedIngressDocuments, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec := s.keys[string(api.PeerKey(p))][p]
 	if rec == nil || !now.Before(rec.expires) || rec.documents == nil {
-		return nil
+		return nil, time.Time{}
 	}
-	return api.CloneSignedIngressDocuments(rec.documents)
+	if !rec.docExpireTime.IsZero() && !now.Before(rec.docExpireTime) {
+		return nil, time.Time{}
+	}
+	return api.CloneSignedIngressDocuments(rec.documents), rec.docSignTime
+}
+
+// clearPeerDocuments clears published documents for p without deleting its
+// anti-rollback watermark (used when mesh policy revokes document publication).
+func (s *recordStore) clearPeerDocuments(p peer.ID) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec := s.keys[string(api.PeerKey(p))][p]
+	if rec == nil || rec.documents == nil {
+		return false
+	}
+	rec.documents = nil
+	rec.docSignTime = time.Time{}
+	rec.docExpireTime = time.Time{}
+	return true
 }
 
 // remove drops the provider's record under key and reports whether there
-// was one.
+// was one. Anti-rollback watermarks are intentionally preserved.
 func (s *recordStore) remove(key []byte, p peer.ID) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -133,6 +243,7 @@ func (s *recordStore) remove(key []byte, p peer.ID) bool {
 		return false
 	}
 	delete(providers, p)
+	s.count--
 	if len(providers) == 0 {
 		delete(s.keys, string(key))
 	}
@@ -140,6 +251,8 @@ func (s *recordStore) remove(key []byte, p peer.ID) bool {
 }
 
 // removePeer drops all records held for p across every key (e.g. when p is banned).
+// Anti-rollback watermarks are intentionally preserved so old bundles cannot be
+// replayed if the peer is later unbanned or placed by a lagging router.
 func (s *recordStore) removePeer(p peer.ID) {
 	if s == nil {
 		return
@@ -147,7 +260,10 @@ func (s *recordStore) removePeer(p peer.ID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for k, providers := range s.keys {
-		delete(providers, p)
+		if _, ok := providers[p]; ok {
+			delete(providers, p)
+			s.count--
+		}
 		if len(providers) == 0 {
 			delete(s.keys, k)
 		}
@@ -164,11 +280,19 @@ func (s *recordStore) providerEntries(key []byte, now time.Time) []providerEntry
 		if !now.Before(rec.expires) {
 			continue
 		}
+		var docs *api.SignedIngressDocuments
+		var docSignTime, docExpireTime time.Time
+		if rec.documents != nil && (rec.docExpireTime.IsZero() || now.Before(rec.docExpireTime)) {
+			docs = api.CloneSignedIngressDocuments(rec.documents)
+			docSignTime = rec.docSignTime
+			docExpireTime = rec.docExpireTime
+		}
 		out = append(out, providerEntry{
-			info:        peer.AddrInfo{ID: p, Addrs: slices.Clone(rec.addrs)},
-			ingress:     cloneServiceIngress(rec.ingress),
-			documents:   api.CloneSignedIngressDocuments(rec.documents),
-			docSignTime: rec.docSignTime,
+			info:          peer.AddrInfo{ID: p, Addrs: slices.Clone(rec.addrs)},
+			ingress:       cloneServiceIngress(rec.ingress),
+			documents:     docs,
+			docSignTime:   docSignTime,
+			docExpireTime: docExpireTime,
 		})
 	}
 	slices.SortFunc(out, func(a, b providerEntry) int { return strings.Compare(string(a.info.ID), string(b.info.ID)) })
@@ -186,7 +310,8 @@ func (s *recordStore) providers(key []byte, now time.Time) []peer.AddrInfo {
 	return out
 }
 
-// sweep drops the records that expired and returns how many.
+// sweep drops the records that expired (and watermarks whose bundles expired)
+// and returns how many records were dropped.
 func (s *recordStore) sweep(now time.Time) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -195,11 +320,17 @@ func (s *recordStore) sweep(now time.Time) int {
 		for p, rec := range providers {
 			if !now.Before(rec.expires) {
 				delete(providers, p)
+				s.count--
 				expired++
 			}
 		}
 		if len(providers) == 0 {
 			delete(s.keys, key)
+		}
+	}
+	for p, wm := range s.docWatermarks {
+		if !now.Before(wm.expireTime) {
+			delete(s.docWatermarks, p)
 		}
 	}
 	return expired
@@ -209,11 +340,7 @@ func (s *recordStore) sweep(now time.Time) int {
 func (s *recordStore) size() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n := 0
-	for _, providers := range s.keys {
-		n += len(providers)
-	}
-	return n
+	return s.count
 }
 
 // recordSweepInterval is how often expired records are dropped: a third

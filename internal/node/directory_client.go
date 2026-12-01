@@ -172,16 +172,67 @@ func (d *routerDirectory) ProvideWithDocuments(ctx context.Context, key []byte, 
 }
 
 func (d *routerDirectory) FindPeerDocuments(ctx context.Context, p peer.ID) (*api.IngressDocumentBundle, error) {
-	resp, err := d.request(ctx, directoryOpFindPeer, &api.DirectoryRequest{Request: &api.DirectoryRequest_FindPeer{
+	start := time.Now()
+	defer func() {
+		directoryRequestSeconds.WithLabelValues(directoryOpFindPeer).Observe(time.Since(start).Seconds())
+	}()
+
+	req := &api.DirectoryRequest{Request: &api.DirectoryRequest_FindPeer{
 		FindPeer: &api.DirectoryFindPeer{PeerId: p.String()},
-	}})
+	}}
+	data, err := proto.Marshal(req)
 	if err != nil {
 		return nil, err
 	}
-	if resp.GetPeer() == nil || resp.GetPeer().GetDocuments() == nil {
+	routers := d.routers()
+	if len(routers) == 0 {
+		directoryRequestsTotal.WithLabelValues(directoryOpFindPeer, directoryResultFailed).Inc()
+		logger.Warnf("[Directory] %s (documents): %v", directoryOpFindPeer, errNoDirectoryRouter)
+		return nil, errNoDirectoryRouter
+	}
+
+	var (
+		bestBundle *api.IngressDocumentBundle
+		sawAnswer  bool
+		lastErr    error
+	)
+	now := time.Now()
+	for _, router := range routers {
+		resp, askErr := d.ask(ctx, router, data)
+		if askErr != nil {
+			lastErr = askErr
+			logger.Warnf("[Directory] %s (documents for %s) through router %s failed: %v", directoryOpFindPeer, p, router, askErr)
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		sawAnswer = true
+		if resp.GetPeer() == nil || resp.GetPeer().GetDocuments() == nil {
+			// Continue asking remaining attached routers: a router holding p locally
+			// may not hold its documents if another router is closer to PeerKey(p).
+			continue
+		}
+		bundle, verifyErr := api.VerifySignedIngressDocuments(p, resp.GetPeer().GetDocuments(), now)
+		if verifyErr != nil {
+			logger.Warnf("[Directory] Dropping unverified ingress documents for %s from router %s: %v", p, router, verifyErr)
+			lastErr = verifyErr
+			continue
+		}
+		if bestBundle == nil || bundle.GetSignTime().AsTime().After(bestBundle.GetSignTime().AsTime()) {
+			bestBundle = bundle
+		}
+	}
+	if bestBundle != nil {
+		directoryRequestsTotal.WithLabelValues(directoryOpFindPeer, directoryResultOK).Inc()
+		return bestBundle, nil
+	}
+	if sawAnswer {
+		directoryRequestsTotal.WithLabelValues(directoryOpFindPeer, directoryResultEmpty).Inc()
 		return nil, routing.ErrNotFound
 	}
-	return api.VerifySignedIngressDocuments(p, resp.GetPeer().GetDocuments(), time.Now())
+	directoryRequestsTotal.WithLabelValues(directoryOpFindPeer, directoryResultFailed).Inc()
+	return nil, fmt.Errorf("%s (documents): no attached router answered: %w", directoryOpFindPeer, lastErr)
 }
 
 func (d *routerDirectory) Withdraw(ctx context.Context, key []byte) error {

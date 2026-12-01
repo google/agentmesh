@@ -253,18 +253,7 @@ func (s *EgressService) Init(ctx context.Context) error {
 			// What the caller sent authenticated it to the node, and what the
 			// node knows about the caller is for policy; none of it is for the
 			// destination, which sees the node's own credential only.
-			for name := range pr.Out.Header {
-				lower := strings.ToLower(name)
-				if lower == "authorization" || lower == "cookie" || strings.HasPrefix(lower, "x-mesh-") || strings.HasPrefix(lower, "x-forwarded-") || strings.EqualFold(name, api.HeaderPeerID) {
-					delete(pr.Out.Header, name)
-				}
-				if s.signer != nil && (lower == "signature" || lower == "signature-input" || lower == "content-digest") {
-					delete(pr.Out.Header, name)
-				}
-				if s.managesSignatureAgent() && lower == "signature-agent" {
-					delete(pr.Out.Header, name)
-				}
-			}
+			stripHopByHopAndCallerHeaders(pr.Out.Header, s.signer != nil)
 			if auth, ok := pr.In.Context().Value(egressAuthKey{}).(string); ok && auth != "" {
 				pr.Out.Header.Set("Authorization", auth)
 			}
@@ -315,11 +304,43 @@ func (s *EgressService) Init(ctx context.Context) error {
 
 type egressAuthKey struct{}
 
+func stripHopByHopAndCallerHeaders(h http.Header, hasSigner bool) {
+	// Strip caller-nominated Connection hop-by-hop headers BEFORE transforms run
+	// so an untrusted caller cannot name operator-injected headers (e.g.
+	// Connection: UCP-Agent, Idempotency-Key) to make ReverseProxy delete them
+	// right before RFC 9421 signing.
+	for _, connVal := range h.Values("Connection") {
+		for _, token := range strings.Split(connVal, ",") {
+			if name := strings.TrimSpace(token); name != "" {
+				h.Del(name)
+			}
+		}
+	}
+	for name := range h {
+		lower := strings.ToLower(name)
+		switch lower {
+		case "authorization", "cookie", "connection", "keep-alive", "proxy-connection",
+			"te", "trailer", "transfer-encoding", "upgrade", "proxy-authorization", "forwarded":
+			delete(h, name)
+			continue
+		}
+		if strings.HasPrefix(lower, "x-mesh-") || strings.HasPrefix(lower, "x-forwarded-") || strings.EqualFold(name, api.HeaderPeerID) {
+			delete(h, name)
+			continue
+		}
+		if hasSigner && (lower == "signature" || lower == "signature-input" || lower == "signature-agent" || lower == "content-digest" || lower == "repr-digest") {
+			delete(h, name)
+		}
+	}
+}
+
 func (s *EgressService) extractCallerContext(ctx context.Context) egressCallerContext {
 	var ec egressCallerContext
 	if s.node != nil {
 		if pid, err := s.node.localPeerID(); err == nil {
 			ec.actorNode = pid.String()
+		} else {
+			logger.Warnf("[Egress] %s: failed to resolve local peer ID for caller context: %v", s.info.Name, err)
 		}
 	}
 	rawBiscuit := CallerBiscuitFromContext(ctx)
@@ -341,6 +362,8 @@ func (s *EgressService) extractCallerContext(ctx context.Context) egressCallerCo
 			ec.task = claims.InnermostTaskName()
 			ec.rules = claims.TaskRules
 			return ec
+		} else {
+			logger.Debugf("[Egress] %s: failed to verify caller biscuit for egress context: %v", s.info.Name, err)
 		}
 	}
 	return ec

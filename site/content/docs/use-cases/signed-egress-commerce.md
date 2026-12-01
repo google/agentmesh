@@ -68,14 +68,17 @@ One `EgressDestination` in [`development/examples/egress-commerce/policy.json`](
     {
       "path": ".well-known/ucp-profile.json",
       "content_type": "application/json",
-      "body_template": "{\"ucp\":{\"version\":\"2026-08-25\",\"capabilities\":{\"dev.ucp.shopping.checkout\":[{\"version\":\"2026-08-25\"}]}},\"keys\":{{public_jwks}},\"signing_keys\":{{public_jwks}}}"
+      "body_template": "{\"ucp\":{\"version\":\"2026-08-25\",\"capabilities\":{\"dev.ucp.shopping.checkout\":[{\"version\":\"2026-08-25\",\"spec\":\"https://ucp.dev/2026-08-25/specification/shopping/checkout/\",\"schema\":\"https://ucp.dev/2026-08-25/schemas/shopping/checkout.json\"}]}},\"keys\":{{public_jwks}}}"
     }
   ],
   "transforms": [
     {
       "set_headers": {
         "UCP-Agent": "profile=\"{{ingress_url}}/.well-known/ucp-profile.json\""
-      },
+      }
+    },
+    {
+      "match": { "methods": ["POST", "PUT", "PATCH", "DELETE"] },
       "default_headers": {
         "Idempotency-Key": "{{uuid}}"
       }

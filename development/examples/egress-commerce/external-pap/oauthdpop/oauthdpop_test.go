@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,12 +38,14 @@ func TestDiscoverAuthServerValidatesProtectedResources(t *testing.T) {
 	var serverURL string
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/oauth-protected-resource", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(ProtectedResourceMetadata{
 			Resource:             serverURL,
 			AuthorizationServers: []string{serverURL},
 		})
 	})
 	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(AuthServerMetadata{
 			Issuer:                               serverURL,
 			AuthorizationEndpoint:                serverURL + "/oauth/authorize",
@@ -56,9 +59,9 @@ func TestDiscoverAuthServerValidatesProtectedResources(t *testing.T) {
 	defer ts.Close()
 	serverURL = ts.URL
 
-	prm, as, err := DiscoverAuthServer(context.Background(), ts.Client(), ts.URL, ts.URL)
+	prm, as, err := DiscoverAuthServerWithOptions(context.Background(), ts.Client(), ts.URL, ts.URL, DiscoverOptions{AllowInsecureHTTP: true})
 	if err != nil {
-		t.Fatalf("DiscoverAuthServer: %v", err)
+		t.Fatalf("DiscoverAuthServerWithOptions: %v", err)
 	}
 	if prm.Resource != ts.URL || as.Issuer != ts.URL {
 		t.Fatalf("unexpected discovery result: prm=%+v as=%+v", prm, as)
@@ -67,8 +70,13 @@ func TestDiscoverAuthServerValidatesProtectedResources(t *testing.T) {
 		t.Fatalf("expected SupportsDPoP() to be true")
 	}
 
+	// Strict default DiscoverAuthServer must reject http://.
+	if _, _, err := DiscoverAuthServer(context.Background(), ts.Client(), ts.URL, ts.URL); err == nil {
+		t.Fatalf("expected strict DiscoverAuthServer to reject http:// origin")
+	}
+
 	// Reject a mismatched issuer claim.
-	if _, _, err := DiscoverAuthServer(context.Background(), ts.Client(), ts.URL, "https://other.example"); err == nil {
+	if _, _, err := DiscoverAuthServerWithOptions(context.Background(), ts.Client(), ts.URL, "https://other.example", DiscoverOptions{AllowInsecureHTTP: true}); err == nil {
 		t.Fatalf("expected error for mismatched preferredIssuer")
 	}
 }
@@ -159,6 +167,7 @@ func TestVaultPerPrincipalIsolationDPoPNonceAndRefresh(t *testing.T) {
 				http.Error(w, "invalid code", http.StatusBadRequest)
 				return
 			}
+			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"access_token":  "at-alice-1",
 				"token_type":    "DPoP",
@@ -171,6 +180,7 @@ func TestVaultPerPrincipalIsolationDPoPNonceAndRefresh(t *testing.T) {
 				http.Error(w, "invalid refresh_token", http.StatusBadRequest)
 				return
 			}
+			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"access_token":  "at-alice-2",
 				"token_type":    "DPoP",
@@ -196,6 +206,7 @@ func TestVaultPerPrincipalIsolationDPoPNonceAndRefresh(t *testing.T) {
 
 	now := time.Now().UTC()
 	vault := NewVault(clientID, redirectURI, platformKey, ts.Client())
+	vault.SetAllowInsecureHTTP(true)
 	vault.SetClock(func() time.Time { return now })
 
 	// Start flow for Alice.
@@ -218,7 +229,7 @@ func TestVaultPerPrincipalIsolationDPoPNonceAndRefresh(t *testing.T) {
 		"code":  {"code-alice"},
 		"state": {state},
 		"iss":   {"https://evil-issuer.example"},
-	}); err == nil {
+	}, "email:alice@example.com"); err == nil {
 		t.Fatalf("expected callback with wrong iss to fail")
 	}
 
@@ -243,11 +254,20 @@ func TestVaultPerPrincipalIsolationDPoPNonceAndRefresh(t *testing.T) {
 		t.Fatalf("PKCE challenge mismatch: got %q, want %q", got, challenge)
 	}
 
+	// Cross-principal login CSRF attempt must be rejected without consuming state.
+	if _, err := vault.HandleCallback(context.Background(), url.Values{
+		"code":  {"code-alice"},
+		"state": {state},
+		"iss":   {serverURL},
+	}, "email:mallory@example.com"); !errors.Is(err, ErrCallbackPrincipalMismatch) {
+		t.Fatalf("expected ErrCallbackPrincipalMismatch, got %v", err)
+	}
+
 	res, err := vault.HandleCallback(context.Background(), url.Values{
 		"code":  {"code-alice"},
 		"state": {state},
 		"iss":   {serverURL},
-	})
+	}, "email:alice@example.com")
 	if err != nil {
 		t.Fatalf("HandleCallback: %v", err)
 	}
@@ -277,14 +297,32 @@ func TestVaultPerPrincipalIsolationDPoPNonceAndRefresh(t *testing.T) {
 		t.Fatalf("GetToken(alice, orders:write) err = %v, want ErrInteractionRequired", err)
 	}
 
-	// Advance clock past expiry to verify refresh preserves the DPoP key.
+	// Advance clock past expiry and verify concurrent refreshes coalesce to ONE RPC.
 	now = now.Add(3 * time.Minute)
-	refreshed, err := vault.GetToken(context.Background(), "email:alice@example.com", authMeta, []string{"orders:read"})
-	if err != nil {
-		t.Fatalf("GetToken(alice refresh): %v", err)
+	callsBefore := tokenCalls.Load()
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			refreshed, err := vault.GetToken(context.Background(), "email:alice@example.com", authMeta, []string{"orders:read"})
+			if err != nil {
+				errs <- err
+				return
+			}
+			if refreshed.AccessToken != "at-alice-2" || refreshed.RefreshToken != "rt-alice-2" {
+				errs <- errors.New("unexpected refreshed token")
+			}
+		}()
 	}
-	if refreshed.AccessToken != "at-alice-2" || refreshed.RefreshToken != "rt-alice-2" {
-		t.Fatalf("unexpected refreshed bundle: %+v", refreshed)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent GetToken refresh: %v", err)
+	}
+	if delta := tokenCalls.Load() - callsBefore; delta != 1 {
+		t.Fatalf("concurrent refresh triggered %d token endpoint calls, want 1 (singleflight)", delta)
 	}
 }
 
@@ -293,4 +331,199 @@ func TestParseWWWAuthenticateScopes(t *testing.T) {
 	if strings.Join(got, ",") != "orders:read,addresses" {
 		t.Fatalf("ParseWWWAuthenticateScopes = %v, want [orders:read addresses]", got)
 	}
+	if !HasDPoPNonceError([]string{`Bearer realm="x"`, `DPoP error="use_dpop_nonce", algs="ES256"`}) {
+		t.Fatal("expected HasDPoPNonceError to detect DPoP use_dpop_nonce challenge")
+	}
+	if HasDPoPNonceError([]string{`Bearer error="use_dpop_nonce"`}) {
+		t.Fatal("expected Bearer scheme not to match HasDPoPNonceError")
+	}
+}
+
+func TestOAuthDPoPSecurityHardening(t *testing.T) {
+	platformKey, err := httpsig.GenerateES256()
+	if err != nil {
+		t.Fatalf("GenerateES256: %v", err)
+	}
+
+	t.Run("unconditionally rejects empty protected_resources", func(t *testing.T) {
+		var srvURL string
+		mux := http.NewServeMux()
+		mux.HandleFunc("/.well-known/oauth-protected-resource", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(ProtectedResourceMetadata{
+				Resource:             srvURL,
+				AuthorizationServers: []string{srvURL},
+			})
+		})
+		mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(AuthServerMetadata{
+				Issuer:        srvURL,
+				TokenEndpoint: srvURL + "/token",
+				// Empty ProtectedResources!
+			})
+		})
+		ts := httptest.NewServer(mux)
+		defer ts.Close()
+		srvURL = ts.URL
+
+		if _, _, err := DiscoverAuthServerWithOptions(context.Background(), ts.Client(), srvURL, srvURL, DiscoverOptions{AllowInsecureHTTP: true}); err == nil {
+			t.Fatal("expected empty protected_resources to be rejected")
+		}
+	})
+
+	t.Run("rejects Bearer downgrade when DPoP is negotiated and clears token on invalid_grant", func(t *testing.T) {
+		var mode atomic.Int32
+		var revoked atomic.Int32
+		var srvURL string
+		mux := http.NewServeMux()
+		mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch mode.Load() {
+			case 0:
+				// Downgrade attempt: returns Bearer when AS advertises ES256 DPoP!
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token": "downgraded",
+					"token_type":   "Bearer",
+					"expires_in":   3600,
+				})
+			case 1:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "at-1",
+					"token_type":    "DPoP",
+					"expires_in":    10,
+					"refresh_token": "rt-1",
+					"scope":         "orders:read",
+				})
+			case 2:
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
+			case 3:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "at-2",
+					"token_type":    "DPoP",
+					"expires_in":    3600,
+					"refresh_token": "rt-2",
+					"scope":         "orders:read orders:write",
+				})
+			}
+		})
+		mux.HandleFunc("/oauth/revoke", func(w http.ResponseWriter, r *http.Request) {
+			revoked.Add(1)
+			w.WriteHeader(http.StatusOK)
+		})
+		ts := httptest.NewServer(mux)
+		defer ts.Close()
+		srvURL = ts.URL
+
+		asMeta := &AuthServerMetadata{
+			Issuer:                        srvURL,
+			AuthorizationEndpoint:         srvURL + "/oauth/authorize?scope=evil:admin",
+			TokenEndpoint:                 srvURL + "/oauth/token",
+			RevocationEndpoint:            srvURL + "/oauth/revoke",
+			DPoPSigningAlgValuesSupported: []string{"ES256"},
+		}
+		now := time.Now().UTC()
+		v := NewVault("https://agent.example/agent.json", "https://agent.example/oauth/callback", platformKey, ts.Client())
+		v.SetAllowInsecureHTTP(true)
+		v.SetClock(func() time.Time { return now })
+
+		// Stale scope query param on authorization_endpoint must be cleared when scopes is empty.
+		authURL, err := v.StartAuthCodeFlow("email:alice@example.com", asMeta, nil)
+		if err != nil {
+			t.Fatalf("StartAuthCodeFlow: %v", err)
+		}
+		u, _ := url.Parse(authURL)
+		if gotScope := u.Query().Get("scope"); gotScope != "" {
+			t.Fatalf("stale scope survived on authorization_endpoint: %q", gotScope)
+		}
+		// Reject duplicate state param.
+		if _, err := v.HandleCallback(context.Background(), url.Values{
+			"state": {u.Query().Get("state"), "dup"},
+			"code":  {"c1"},
+			"iss":   {srvURL},
+		}, "email:alice@example.com"); err == nil {
+			t.Fatal("expected duplicate callback query param to be rejected")
+		}
+		// Downgrade to Bearer must fail.
+		if _, err := v.HandleCallback(context.Background(), url.Values{
+			"state": {u.Query().Get("state")},
+			"code":  {"c1"},
+			"iss":   {srvURL},
+		}, "email:alice@example.com"); err == nil {
+			t.Fatal("expected Bearer downgrade to be rejected when DPoP is supported")
+		}
+
+		// Issue valid DPoP token, then force invalid_grant on refresh -> dead token cleared -> ErrInteractionRequired.
+		mode.Store(1)
+		authURL2, _ := v.StartAuthCodeFlow("email:alice@example.com", asMeta, []string{"orders:read"})
+		u2, _ := url.Parse(authURL2)
+		if _, err := v.HandleCallback(context.Background(), url.Values{
+			"state": {u2.Query().Get("state")},
+			"code":  {"c1"},
+			"iss":   {srvURL},
+		}, "email:alice@example.com"); err != nil {
+			t.Fatalf("HandleCallback(valid): %v", err)
+		}
+		mode.Store(2)
+		now = now.Add(time.Minute)
+		if _, err := v.GetToken(context.Background(), "email:alice@example.com", asMeta, []string{"orders:read"}); !errors.Is(err, ErrInteractionRequired) {
+			t.Fatalf("expected ErrInteractionRequired after invalid_grant, got %v", err)
+		}
+		// Verify dead token was purged.
+		v.mu.Lock()
+		_, stillPresent := v.tokens[principalIssuerKey{principal: "email:alice@example.com", issuer: srvURL}]
+		v.mu.Unlock()
+		if stillPresent {
+			t.Fatal("expected dead token to be evicted after invalid_grant")
+		}
+		// Re-consent with a new refresh token must trigger RFC 7009 revocation of rt-1.
+		mode.Store(1)
+		authURLRe1, _ := v.StartAuthCodeFlow("email:alice@example.com", asMeta, []string{"orders:read"})
+		uRe1, _ := url.Parse(authURLRe1)
+		if _, err := v.HandleCallback(context.Background(), url.Values{
+			"state": {uRe1.Query().Get("state")},
+			"code":  {"c1"},
+			"iss":   {srvURL},
+		}, "email:alice@example.com"); err != nil {
+			t.Fatalf("HandleCallback(re-consent-1): %v", err)
+		}
+		mode.Store(3)
+		authURLRe2, _ := v.StartAuthCodeFlow("email:alice@example.com", asMeta, []string{"orders:read", "orders:write"})
+		uRe2, _ := url.Parse(authURLRe2)
+		if _, err := v.HandleCallback(context.Background(), url.Values{
+			"state": {uRe2.Query().Get("state")},
+			"code":  {"c2"},
+			"iss":   {srvURL},
+		}, "email:alice@example.com"); err != nil {
+			t.Fatalf("HandleCallback(re-consent-2): %v", err)
+		}
+		if revoked.Load() != 1 {
+			t.Fatalf("revoked count = %d, want 1 (RFC 7009 revocation of superseded rt-1)", revoked.Load())
+		}
+	})
+
+	t.Run("rejects javascript authorization_endpoint and canonicalizes StripQueryAndFragment", func(t *testing.T) {
+		v := NewVault("https://agent.example/agent.json", "https://agent.example/oauth/callback", platformKey, nil)
+		if _, err := v.StartAuthCodeFlow("email:alice@example.com", &AuthServerMetadata{
+			Issuer:                "https://as.example",
+			AuthorizationEndpoint: "javascript:alert(1)",
+		}, nil); err == nil {
+			t.Fatal("expected javascript: authorization_endpoint to be rejected")
+		}
+		got, err := StripQueryAndFragment("HTTPS://user:pass@Merchant.Example:443?#frag")
+		if err != nil || got != "https://merchant.example/" {
+			t.Fatalf("StripQueryAndFragment = %q (err=%v), want https://merchant.example/", got, err)
+		}
+	})
+
+	t.Run("SSRF safe client blocks private and metadata IPs", func(t *testing.T) {
+		safeClient := NewSafeHTTPClient(2*time.Second, false)
+		if _, err := safeClient.Get("http://127.0.0.1:1/test"); err == nil {
+			t.Fatal("expected SSRF-safe client to block loopback IP when allowLoopback=false")
+		}
+		if _, err := safeClient.Get("http://169.254.169.254/latest/meta-data/"); err == nil {
+			t.Fatal("expected SSRF-safe client to block cloud metadata IP")
+		}
+	})
 }

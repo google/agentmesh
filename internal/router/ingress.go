@@ -35,6 +35,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/httpsig"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	gostream "github.com/libp2p/go-libp2p-gostream"
@@ -300,7 +301,54 @@ func (r *Router) effectiveIngressAuthority() string {
 	if err != nil {
 		return ""
 	}
-	return strings.ToLower(u.Host)
+	norm, err := httpsig.NormalizeAuthority(u.Host, u.Scheme)
+	if err != nil {
+		return strings.ToLower(u.Host)
+	}
+	return norm
+}
+
+const (
+	docMissCacheTTL        = 5 * time.Second
+	docMissCacheMaxEntries = 4096
+)
+
+func (r *Router) isDocMissCached(p peer.ID, now time.Time) bool {
+	r.docMissMu.Lock()
+	defer r.docMissMu.Unlock()
+	if exp, ok := r.docMissCache[p]; ok {
+		if now.Before(exp) {
+			return true
+		}
+		delete(r.docMissCache, p)
+	}
+	return false
+}
+
+func (r *Router) recordDocMiss(p peer.ID, now time.Time) {
+	r.docMissMu.Lock()
+	defer r.docMissMu.Unlock()
+	if r.docMissCache == nil {
+		r.docMissCache = make(map[peer.ID]time.Time)
+	}
+	if len(r.docMissCache) >= docMissCacheMaxEntries {
+		for k, exp := range r.docMissCache {
+			if !now.Before(exp) {
+				delete(r.docMissCache, k)
+			}
+		}
+		if len(r.docMissCache) >= docMissCacheMaxEntries {
+			// Clear bounded negative cache if still saturated under attack.
+			clear(r.docMissCache)
+		}
+	}
+	r.docMissCache[p] = now.Add(docMissCacheTTL)
+}
+
+func (r *Router) clearDocMissCache(p peer.ID) {
+	r.docMissMu.Lock()
+	delete(r.docMissCache, p)
+	r.docMissMu.Unlock()
 }
 
 // handleIngressDocument serves read-only signed documents published by
@@ -315,18 +363,36 @@ func (r *Router) handleIngressDocument(w http.ResponseWriter, req *http.Request,
 	}
 	if r.ingressLimiter != nil && !r.ingressLimiter.Allow("unauth:"+clientIP) {
 		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeRateLimited).Inc()
-		logger.Warnf("[Ingress] Rate limit exceeded for document request from %s", clientIP)
+		logger.Warnf("[Ingress] Rate limit exceeded for document request to %s (%q) from %s", targetPeer, docPath, clientIP)
 		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 		return
 	}
 	if err := api.ValidateIngressDocumentPath(docPath); err != nil {
 		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeInvalid).Inc()
-		logger.Debugf("[Ingress] Rejecting invalid document path %q from %s: %v", docPath, clientIP, err)
+		logger.Debugf("[Ingress] Rejecting invalid document path %q for %s from %s: %v", docPath, targetPeer, clientIP, err)
 		http.Error(w, "Invalid document path", http.StatusBadRequest)
 		return
 	}
+	// If this router holds the target peer's live credential, re-check current
+	// mesh policy so policy revocations stop serving immediately.
+	if _, hasCred := r.credentials.Load(targetPeer); hasCred {
+		if err := r.requireIngressDocuments(targetPeer); err != nil {
+			routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeDeny).Inc()
+			logger.Debugf("[Ingress] Refusing document %q for %s: current policy denies ingress documents (%v)", docPath, targetPeer, err)
+			http.Error(w, "Document not found", http.StatusNotFound)
+			return
+		}
+	}
 
-	records, err := r.lookupProviders(req.Context(), "", api.PeerKey(targetPeer), 1)
+	now := time.Now()
+	if r.isDocMissCached(targetPeer, now) {
+		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeNotFound).Inc()
+		logger.Debugf("[Ingress] Negative-cached document miss for %s (%q)", targetPeer, docPath)
+		http.Error(w, "Document not found", http.StatusNotFound)
+		return
+	}
+
+	records, err := r.lookupProvidersWithOpts(req.Context(), "", api.PeerKey(targetPeer), directoryMaxLimit, false)
 	if err != nil {
 		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeBadGateway).Inc()
 		logger.Warnf("[Ingress] Directory lookup failed for peer %s documents: %v", targetPeer, err)
@@ -335,18 +401,25 @@ func (r *Router) handleIngressDocument(w http.ResponseWriter, req *http.Request,
 	}
 	var signedDocs *api.SignedIngressDocuments
 	for _, rec := range records {
-		if recPID, decErr := peer.Decode(rec.GetPeerId()); decErr == nil && recPID == targetPeer && rec.GetDocuments() != nil {
+		recPID, decErr := peer.Decode(rec.GetPeerId())
+		if decErr != nil {
+			logger.Warnf("[Ingress] Ignoring directory record with invalid peer ID %q while serving documents for %s: %v", rec.GetPeerId(), targetPeer, decErr)
+			continue
+		}
+		if recPID == targetPeer && rec.GetDocuments() != nil {
 			signedDocs = rec.GetDocuments()
 			break
 		}
 	}
 	if signedDocs == nil {
+		r.recordDocMiss(targetPeer, now)
 		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeNotFound).Inc()
+		logger.Debugf("[Ingress] No signed ingress documents found for %s (%q)", targetPeer, docPath)
 		http.Error(w, "Document not found", http.StatusNotFound)
 		return
 	}
 
-	bundle, err := api.VerifySignedIngressDocuments(targetPeer, signedDocs, time.Now())
+	bundle, err := api.VerifySignedIngressDocuments(targetPeer, signedDocs, now)
 	if err != nil {
 		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeNotFound).Inc()
 		logger.Warnf("[Ingress] Refusing unverified or expired documents for peer %s: %v", targetPeer, err)
@@ -356,23 +429,39 @@ func (r *Router) handleIngressDocument(w http.ResponseWriter, req *http.Request,
 	doc := api.FindIngressDocument(bundle, docPath)
 	if doc == nil {
 		routerIngressRequestsTotal.WithLabelValues(ingressModeDocument, ingressOutcomeNotFound).Inc()
+		logger.Debugf("[Ingress] Document %q not found in bundle for %s", docPath, targetPeer)
 		http.Error(w, "Document not found", http.StatusNotFound)
 		return
 	}
 
 	// Enforce strict non-executable response headers to protect the router origin.
-	w.Header().Set("Content-Type", doc.GetContentType())
+	w.Header().Set("Content-Type", strings.ToLower(strings.TrimSpace(doc.GetContentType())))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Cache-Control", "public, max-age=300")
 
 	servingAuthority := r.effectiveIngressAuthority()
-	sigAuthority := strings.ToLower(strings.TrimSpace(doc.GetSignatureAuthority()))
+	sigAuthority := ""
+	if rawAuth := strings.TrimSpace(doc.GetSignatureAuthority()); rawAuth != "" {
+		if norm, normErr := httpsig.NormalizeAuthority(rawAuth, "https"); normErr == nil {
+			sigAuthority = norm
+		} else {
+			sigAuthority = strings.ToLower(rawAuth)
+		}
+	}
 	allowSigHeaders := sigAuthority == "" || (servingAuthority != "" && sigAuthority == servingAuthority)
+	if !allowSigHeaders {
+		logger.Debugf("[Ingress] Stripping pre-signed directory headers for %s (%q): signature_authority %q != serving %q", targetPeer, docPath, sigAuthority, servingAuthority)
+	}
 
 	for k, v := range doc.GetHeaders() {
 		lower := strings.ToLower(k)
 		if (lower == "signature" || lower == "signature-input") && !allowSigHeaders {
+			continue
+		}
+		// RFC 9530 §6.3: Content-Digest covers transmitted content (empty on HEAD);
+		// omit Content-Digest on HEAD while preserving Repr-Digest.
+		if req.Method == http.MethodHead && lower == "content-digest" {
 			continue
 		}
 		w.Header().Set(k, v)

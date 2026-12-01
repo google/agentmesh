@@ -27,6 +27,9 @@ export const BASELINE_DATALOG = {
     "allow if ingress($type, $name, $mode), granted_ingress_all($type, $mode)",
     "allow if ingress($type, $name, $mode), granted_ingress_all_types($mode)"
   ],
+  "ingress_document_policies": [
+    "allow if granted_ingress_documents(true)"
+  ],
   "rules": [
     "allow_network_target($fact, $val) <- target_fact($fact, $val), granted_target_exact($fact, $val)",
     "allow_network_target($fact, $val) <- target_fact($fact, $val), granted_target_set($fact, $set), $set.contains($val)",

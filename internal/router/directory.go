@@ -341,18 +341,23 @@ func (r *Router) directoryProvide(ctx context.Context, remote peer.ID, q *api.Di
 	if err != nil {
 		return nil, err
 	}
+	if _, banned := r.bannedPeers.Load(provider); banned {
+		return nil, &directoryDeniedError{service: "directory", err: errors.New("provider is banned")}
+	}
 	addrs, err := recordAddrs(provider, q.GetAddrs())
 	if err != nil {
 		return nil, invalidDirectoryRequest("%w", err)
 	}
+	// Always validate that the key matches the provider/service pair — for both
+	// direct and placed records — so a compromised peer router cannot place a
+	// record under another peer's PeerKey and eclipse it.
+	svcType, svcName, err := api.ServiceOfRecord(provider, q.GetKey(), q.GetService())
+	if err != nil {
+		return nil, invalidDirectoryRequest("%w", err)
+	}
 	if !placed {
-		// The member's own router checks what the record is about and that
-		// the member may serve it; a placed copy was checked by the router
-		// that holds the member.
-		svcType, svcName, err := api.ServiceOfRecord(provider, q.GetKey(), q.GetService())
-		if err != nil {
-			return nil, invalidDirectoryRequest("%w", err)
-		}
+		// The member's own router checks that the member may serve the service;
+		// a placed copy was checked by the router that holds the member.
 		if err := r.requirePublish(provider, svcType, svcName); err != nil {
 			return nil, err
 		}
@@ -372,8 +377,7 @@ func (r *Router) directoryProvide(ctx context.Context, remote peer.ID, q *api.Di
 			}
 		}
 	} else if q.GetIngress() != nil {
-		svcType, svcName, err := api.ServiceOfRecord(provider, q.GetKey(), q.GetService())
-		if err != nil || svcName == "" {
+		if svcName == "" {
 			return nil, invalidDirectoryRequest("placed ingress record must name a valid service")
 		}
 		nameKey, err := api.ServiceKey(svcType, svcName)
@@ -385,7 +389,7 @@ func (r *Router) directoryProvide(ctx context.Context, remote peer.ID, q *api.Di
 		}
 	}
 	now := time.Now()
-	var docSignTime time.Time
+	var docSignTime, docExpireTime time.Time
 	if q.GetDocuments() != nil {
 		if q.GetService() != "" || !bytes.Equal(q.GetKey(), api.PeerKey(provider)) {
 			return nil, invalidDirectoryRequest("ingress documents may only be published under the provider's own peer key")
@@ -398,6 +402,7 @@ func (r *Router) directoryProvide(ctx context.Context, remote peer.ID, q *api.Di
 			return nil, invalidDirectoryRequest("invalid signed ingress documents: %w", err)
 		}
 		docSignTime = bundle.GetSignTime().AsTime()
+		docExpireTime = bundle.GetExpireTime().AsTime()
 		if !placed {
 			if err := r.requireIngressDocuments(provider); err != nil {
 				return nil, err
@@ -407,8 +412,14 @@ func (r *Router) directoryProvide(ctx context.Context, remote peer.ID, q *api.Di
 	if r.records == nil {
 		return nil, errDirectoryNotUp
 	}
-	if !r.records.putRecord(q.GetKey(), provider, addrs, q.GetIngress(), q.GetDocuments(), docSignTime, now) {
-		return nil, invalidDirectoryRequest("stale ingress document sign_time for %s", provider)
+	if err := r.records.putRecord(q.GetKey(), provider, addrs, q.GetIngress(), q.GetDocuments(), docSignTime, docExpireTime, now); err != nil {
+		if errors.Is(err, errDocRollback) {
+			return nil, invalidDirectoryRequest("stale ingress document sign_time for %s", provider)
+		}
+		return nil, fmt.Errorf("store directory record for %s: %w", provider, err)
+	}
+	if q.GetDocuments() != nil {
+		r.clearDocMissCache(provider)
 	}
 	if !placed {
 		r.placeRecord(ctx, provider, &api.DirectoryRequest{Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
@@ -581,6 +592,10 @@ func (r *Router) directoryFindProviders(ctx context.Context, remote peer.ID, q *
 // nothing re-reads the control plane's router list once and asks again:
 // a router that joined since the last pass may hold the record.
 func (r *Router) lookupProviders(ctx context.Context, remote peer.ID, key []byte, limit int) ([]*api.PeerRecord, error) {
+	return r.lookupProvidersWithOpts(ctx, remote, key, limit, true)
+}
+
+func (r *Router) lookupProvidersWithOpts(ctx context.Context, remote peer.ID, key []byte, limit int, allowRefederate bool) ([]*api.PeerRecord, error) {
 	if r.records == nil {
 		return nil, errDirectoryNotUp
 	}
@@ -589,7 +604,7 @@ func (r *Router) lookupProviders(ctx context.Context, remote peer.ID, key []byte
 	}
 	r.ensureFederated(ctx)
 	found := r.findProviders(ctx, key, limit)
-	if len(found) == 0 && r.refederateIfStale() {
+	if len(found) == 0 && allowRefederate && r.refederateIfStale() {
 		found = r.findProviders(ctx, key, limit)
 	}
 	if err := ctx.Err(); err != nil && len(found) == 0 {
@@ -645,6 +660,9 @@ func (r *Router) findProviders(ctx context.Context, key []byte, limit int) []pro
 	}
 	for entries := range answers {
 		for _, entry := range entries {
+			if _, banned := r.bannedPeers.Load(entry.info.ID); banned {
+				continue
+			}
 			i, seen := index[entry.info.ID]
 			if !seen {
 				index[entry.info.ID] = len(merged)
@@ -662,6 +680,7 @@ func (r *Router) findProviders(ctx context.Context, key []byte, limit int) []pro
 			if entry.documents != nil && (merged[i].documents == nil || entry.docSignTime.After(merged[i].docSignTime)) {
 				merged[i].documents = entry.documents
 				merged[i].docSignTime = entry.docSignTime
+				merged[i].docExpireTime = entry.docExpireTime
 			}
 		}
 	}
@@ -695,6 +714,9 @@ func (r *Router) freshRecords(entries []providerEntry, limit int) []*api.PeerRec
 	for _, entry := range entries {
 		if len(records) >= limit {
 			break
+		}
+		if _, banned := r.bannedPeers.Load(entry.info.ID); banned {
+			continue
 		}
 		if r.isPeerAuthenticated(entry.info.ID) && r.Host.Network().Connectedness(entry.info.ID) == network.Connected {
 			if addrs := r.Host.Peerstore().Addrs(entry.info.ID); len(addrs) > 0 {
@@ -786,7 +808,7 @@ func providerEntryOfRecord(rec *api.PeerRecord) (providerEntry, error) {
 		return providerEntry{}, err
 	}
 	var docs *api.SignedIngressDocuments
-	var docSignTime time.Time
+	var docSignTime, docExpireTime time.Time
 	if rec.GetDocuments() != nil {
 		bundle, err := api.VerifySignedIngressDocuments(p, rec.GetDocuments(), time.Now())
 		if err != nil {
@@ -794,13 +816,15 @@ func providerEntryOfRecord(rec *api.PeerRecord) (providerEntry, error) {
 		} else {
 			docs = api.CloneSignedIngressDocuments(rec.GetDocuments())
 			docSignTime = bundle.GetSignTime().AsTime()
+			docExpireTime = bundle.GetExpireTime().AsTime()
 		}
 	}
 	return providerEntry{
-		info:        peer.AddrInfo{ID: p, Addrs: addrs},
-		ingress:     cloneServiceIngress(rec.GetIngress()),
-		documents:   docs,
-		docSignTime: docSignTime,
+		info:          peer.AddrInfo{ID: p, Addrs: addrs},
+		ingress:       cloneServiceIngress(rec.GetIngress()),
+		documents:     docs,
+		docSignTime:   docSignTime,
+		docExpireTime: docExpireTime,
 	}, nil
 }
 
@@ -822,11 +846,26 @@ func (r *Router) directoryFindPeer(ctx context.Context, remote peer.ID, q *api.D
 	if err != nil {
 		return nil, invalidDirectoryRequest("peer_id: %w", err)
 	}
+	if _, banned := r.bannedPeers.Load(p); banned {
+		return &api.DirectoryResponse{}, nil
+	}
 	if r.isPeerAuthenticated(p) && r.Host.Network().Connectedness(p) == network.Connected {
 		if addrs := r.Host.Peerstore().Addrs(p); len(addrs) > 0 {
 			rec := peerRecord(peer.AddrInfo{ID: p, Addrs: addrs})
 			if r.records != nil {
-				rec.Documents = r.records.peerDocuments(p, time.Now())
+				bestDocs, bestSignTime := r.records.peerDocumentsWithMeta(p, time.Now())
+				// In multi-router meshes, the member may have announced or rotated
+				// documents on another router that is closer to PeerKey(p). Merge
+				// with K closest routers so we return the newest signed bundle.
+				if !r.isAuthenticatedPeerRouter(remote) && len(r.closestRouters(api.PeerKey(p))) > 0 {
+					for _, entry := range r.findProviders(ctx, api.PeerKey(p), directoryMaxLimit) {
+						if entry.info.ID == p && entry.documents != nil && (bestDocs == nil || entry.docSignTime.After(bestSignTime)) {
+							bestDocs = api.CloneSignedIngressDocuments(entry.documents)
+							bestSignTime = entry.docSignTime
+						}
+					}
+				}
+				rec.Documents = bestDocs
 			}
 			records := frameRecords([]*api.PeerRecord{rec})
 			if len(records) == 0 {
@@ -835,7 +874,7 @@ func (r *Router) directoryFindPeer(ctx context.Context, remote peer.ID, q *api.D
 			return &api.DirectoryResponse{Peer: records[0]}, nil
 		}
 	}
-	records, err := r.lookupProviders(ctx, remote, api.PeerKey(p), 1)
+	records, err := r.lookupProviders(ctx, remote, api.PeerKey(p), directoryMaxLimit)
 	if err != nil {
 		return nil, err
 	}

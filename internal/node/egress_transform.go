@@ -15,15 +15,23 @@
 package node
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/google/agentmesh/api"
 )
+
+// errEgressTransformBadRequest marks caller payload defects (malformed JSON,
+// duplicate keys, batch arrays, scalar where object expected) so the PEP
+// returns 400 Bad Request rather than 502 proxy_configuration_error.
+var errEgressTransformBadRequest = errors.New("invalid JSON request body for egress transform")
 
 // egressTemplateVars supplies safe, static template substitution values for
 // declarative egress transforms and static ingress document templates.
@@ -36,15 +44,20 @@ type egressTemplateVars struct {
 	PublicJWKS  string
 }
 
-func newUUIDv4() string {
+func newUUIDv4() (string, error) {
 	var b [16]byte
-	_, _ = rand.Read(b[:])
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate UUIDv4: %w", err)
+	}
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
-func expandEgressTransformTemplate(tmpl string, vars egressTemplateVars) string {
+func expandEgressTransformTemplate(tmpl string, vars egressTemplateVars) (string, error) {
+	if strings.Contains(tmpl, "{{ingress_url}}") && vars.IngressURL == "" {
+		return "", errors.New("egress transform template references {{ingress_url}}, but no router ingress_url is active")
+	}
 	out := strings.NewReplacer(
 		"{{ingress_url}}", vars.IngressURL,
 		"{{peer_id}}", vars.PeerID,
@@ -52,20 +65,168 @@ func expandEgressTransformTemplate(tmpl string, vars egressTemplateVars) string 
 		"{{key_id}}", vars.KeyID,
 	).Replace(tmpl)
 	for strings.Contains(out, "{{uuid}}") {
-		out = strings.Replace(out, "{{uuid}}", newUUIDv4(), 1)
+		u, err := newUUIDv4()
+		if err != nil {
+			return "", err
+		}
+		out = strings.Replace(out, "{{uuid}}", u, 1)
 	}
-	return out
+	return out, nil
 }
 
-func expandEgressDocumentTemplate(tmpl string, vars egressTemplateVars) string {
+func jsonEscapeStringContent(s string) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		return "", err
+	}
+	encoded := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	if len(encoded) < 2 || encoded[0] != '"' || encoded[len(encoded)-1] != '"' {
+		return "", errors.New("unexpected JSON string encoding")
+	}
+	return string(encoded[1 : len(encoded)-1]), nil
+}
+
+func expandEgressDocumentTemplate(tmpl, contentType string, vars egressTemplateVars) (string, error) {
+	if strings.Contains(tmpl, "{{ingress_url}}") && vars.IngressURL == "" {
+		return "", errors.New("ingress document template references {{ingress_url}}, but no router ingress_url is active")
+	}
+	ingressURL := vars.IngressURL
+	peerID := vars.PeerID
+	dest := vars.Destination
+	keyID := vars.KeyID
+
+	normCT := strings.ToLower(strings.TrimSpace(contentType))
+	if normCT == "application/json" || strings.HasSuffix(normCT, "+json") {
+		var err error
+		if ingressURL, err = jsonEscapeStringContent(ingressURL); err != nil {
+			return "", err
+		}
+		if peerID, err = jsonEscapeStringContent(peerID); err != nil {
+			return "", err
+		}
+		if dest, err = jsonEscapeStringContent(dest); err != nil {
+			return "", err
+		}
+		if keyID, err = jsonEscapeStringContent(keyID); err != nil {
+			return "", err
+		}
+	}
+	pubJWKS := vars.PublicJWKS
+	if pubJWKS == "" {
+		pubJWKS = "[]"
+	}
 	return strings.NewReplacer(
-		"{{ingress_url}}", vars.IngressURL,
-		"{{peer_id}}", vars.PeerID,
-		"{{destination}}", vars.Destination,
-		"{{key_id}}", vars.KeyID,
+		"{{ingress_url}}", ingressURL,
+		"{{peer_id}}", peerID,
+		"{{destination}}", dest,
+		"{{key_id}}", keyID,
 		"{{public_jwk}}", vars.PublicJWK,
-		"{{public_jwks}}", vars.PublicJWKS,
-	).Replace(tmpl)
+		"{{public_jwks}}", pubJWKS,
+	).Replace(tmpl), nil
+}
+
+// decodeStrictJSONObject parses body as a single RFC 8259 JSON object using
+// json.Number (preserving 64-bit integer precision), rejecting UTF-8 BOMs,
+// non-object payloads (such as JSON-RPC batch arrays), duplicate object keys at
+// any nesting level, and trailing data.
+func decodeStrictJSONObject(body []byte) (map[string]any, error) {
+	if bytes.HasPrefix(body, []byte{0xEF, 0xBB, 0xBF}) {
+		return nil, fmt.Errorf("%w: unexpected UTF-8 BOM", errEgressTransformBadRequest)
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errEgressTransformBadRequest, err)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, fmt.Errorf("%w: top-level JSON value must be an object", errEgressTransformBadRequest)
+	}
+	obj, err := decodeStrictJSONMap(dec, 0)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("%w: trailing tokens after JSON object", errEgressTransformBadRequest)
+	}
+	return obj, nil
+}
+
+const maxStrictJSONDepth = 64
+
+func decodeStrictJSONMap(dec *json.Decoder, depth int) (map[string]any, error) {
+	if depth > maxStrictJSONDepth {
+		return nil, fmt.Errorf("%w: JSON nesting depth exceeds %d", errEgressTransformBadRequest, maxStrictJSONDepth)
+	}
+	m := make(map[string]any)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", errEgressTransformBadRequest, err)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: expected string object key", errEgressTransformBadRequest)
+		}
+		if _, dup := m[key]; dup {
+			return nil, fmt.Errorf("%w: duplicate JSON key %q", errEgressTransformBadRequest, key)
+		}
+		val, err := decodeStrictJSONValue(dec, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		m[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errEgressTransformBadRequest, err)
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return nil, fmt.Errorf("%w: expected closing '}'", errEgressTransformBadRequest)
+	}
+	return m, nil
+}
+
+func decodeStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > maxStrictJSONDepth {
+		return nil, fmt.Errorf("%w: JSON nesting depth exceeds %d", errEgressTransformBadRequest, maxStrictJSONDepth)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errEgressTransformBadRequest, err)
+	}
+	if d, ok := tok.(json.Delim); ok {
+		switch d {
+		case '{':
+			return decodeStrictJSONMap(dec, depth)
+		case '[':
+			var arr []any
+			for dec.More() {
+				elem, err := decodeStrictJSONValue(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, elem)
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", errEgressTransformBadRequest, err)
+			}
+			if ed, ok := endTok.(json.Delim); !ok || ed != ']' {
+				return nil, fmt.Errorf("%w: expected closing ']'", errEgressTransformBadRequest)
+			}
+			if arr == nil {
+				arr = []any{}
+			}
+			return arr, nil
+		default:
+			return nil, fmt.Errorf("%w: unexpected delimiter %q", errEgressTransformBadRequest, d)
+		}
+	}
+	return tok, nil
 }
 
 // applyEgressTransforms runs stateless declarative header and JSON body
@@ -78,46 +239,71 @@ func applyEgressTransforms(req *http.Request, body []byte, transforms []*api.Egr
 	var (
 		jsonParsed bool
 		jsonObj    map[string]any
+		jsonErr    error
 		jsonDirty  bool
 	)
-	parseJSONObj := func() map[string]any {
+	parseJSONObj := func() (map[string]any, error) {
 		if jsonParsed {
-			return jsonObj
+			return jsonObj, jsonErr
 		}
 		jsonParsed = true
 		if len(body) == 0 {
-			return nil
+			return nil, nil
 		}
-		var obj map[string]any
-		if err := json.Unmarshal(body, &obj); err == nil {
-			jsonObj = obj
-		}
-		return jsonObj
+		jsonObj, jsonErr = decodeStrictJSONObject(body)
+		return jsonObj, jsonErr
 	}
 
 	for _, tr := range transforms {
 		if tr == nil {
 			continue
 		}
-		if !egressTransformMatches(req, tr.GetMatch(), parseJSONObj) {
+		if !egressTransformMatchesHTTP(req, tr.GetMatch()) {
 			continue
 		}
+		// Fail closed on malformed/duplicate-key/batch JSON payloads whenever
+		// a matching transform inspects json_equals or mutates set_json.
+		if len(tr.GetMatch().GetJsonEquals()) > 0 || len(tr.GetSetJson()) > 0 {
+			obj, err := parseJSONObj()
+			if err != nil {
+				return nil, err
+			}
+			if len(tr.GetMatch().GetJsonEquals()) > 0 {
+				if obj == nil || !egressTransformMatchesJSON(obj, tr.GetMatch().GetJsonEquals()) {
+					continue
+				}
+			}
+		}
+
 		for k, v := range tr.GetSetHeaders() {
 			if isProtectedTransformHeader(k) {
+				logger.Warnf("[Egress] %s: refusing to set protected header %q in transform", vars.Destination, k)
 				continue
 			}
-			req.Header.Set(k, expandEgressTransformTemplate(v, vars))
+			expanded, err := expandEgressTransformTemplate(v, vars)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set(k, expanded)
 		}
 		for k, v := range tr.GetDefaultHeaders() {
 			if isProtectedTransformHeader(k) {
+				logger.Warnf("[Egress] %s: refusing to set protected default header %q in transform", vars.Destination, k)
 				continue
 			}
-			if req.Header.Get(k) == "" {
-				req.Header.Set(k, expandEgressTransformTemplate(v, vars))
+			if isHeaderBlank(req.Header, k) {
+				expanded, err := expandEgressTransformTemplate(v, vars)
+				if err != nil {
+					return nil, err
+				}
+				req.Header.Set(k, expanded)
 			}
 		}
 		if len(tr.GetSetJson()) > 0 {
-			obj := parseJSONObj()
+			obj, err := parseJSONObj()
+			if err != nil {
+				return nil, err
+			}
 			if obj == nil {
 				continue
 			}
@@ -134,26 +320,46 @@ func applyEgressTransforms(req *http.Request, body []byte, transforms []*api.Egr
 	}
 
 	if jsonDirty {
-		encoded, err := json.Marshal(jsonObj)
-		if err != nil {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(jsonObj); err != nil {
 			return nil, fmt.Errorf("marshal transformed JSON body: %w", err)
 		}
-		return encoded, nil
+		return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 	}
 	return body, nil
+}
+
+func isHeaderBlank(h http.Header, name string) bool {
+	vals := h.Values(name)
+	if len(vals) == 0 {
+		return true
+	}
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func isProtectedTransformHeader(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch lower {
-	case "authorization", "cookie", "host", "signature", "signature-input", "content-digest",
-		"content-length", "transfer-encoding", "connection", "te", "upgrade", "proxy-authorization":
+	case "authorization", "cookie", "host", "content-digest", "repr-digest",
+		"content-length", "content-encoding", "transfer-encoding", "connection",
+		"keep-alive", "proxy-connection", "te", "trailer", "upgrade",
+		"proxy-authorization", "forwarded":
+		return true
+	}
+	if strings.HasPrefix(lower, "signature") {
 		return true
 	}
 	return strings.HasPrefix(lower, "x-mesh-") || strings.HasPrefix(lower, "x-forwarded-") || strings.EqualFold(lower, api.HeaderPeerID)
 }
 
-func egressTransformMatches(req *http.Request, m *api.EgressTransformMatch, parseJSONObj func() map[string]any) bool {
+func egressTransformMatchesHTTP(req *http.Request, m *api.EgressTransformMatch) bool {
 	if m == nil {
 		return true
 	}
@@ -169,16 +375,14 @@ func egressTransformMatches(req *http.Request, m *api.EgressTransformMatch, pars
 			return false
 		}
 	}
-	if len(m.GetJsonEquals()) > 0 {
-		obj := parseJSONObj()
-		if obj == nil {
+	return true
+}
+
+func egressTransformMatchesJSON(obj map[string]any, jsonEquals map[string]string) bool {
+	for dotPath, want := range jsonEquals {
+		got, ok := lookupJSONStringPath(obj, strings.Split(dotPath, "."))
+		if !ok || got != want {
 			return false
-		}
-		for dotPath, want := range m.GetJsonEquals() {
-			got, ok := lookupJSONStringPath(obj, strings.Split(dotPath, "."))
-			if !ok || got != want {
-				return false
-			}
 		}
 	}
 	return true
@@ -217,7 +421,7 @@ func applyEgressJSONMutation(root map[string]any, mut *api.EgressJSONMutation, v
 		}
 		child, ok := next.(map[string]any)
 		if !ok {
-			return false, fmt.Errorf("JSON transform path segment %q is not an object", seg)
+			return false, fmt.Errorf("%w: path segment %q is not an object", errEgressTransformBadRequest, seg)
 		}
 		cur = child
 	}
@@ -231,11 +435,19 @@ func applyEgressJSONMutation(root map[string]any, mut *api.EgressJSONMutation, v
 		}
 	}
 
-	expanded := expandEgressTransformTemplate(mut.GetValue(), vars)
+	expanded, err := expandEgressTransformTemplate(mut.GetValue(), vars)
+	if err != nil {
+		return false, err
+	}
 	if mut.GetRawJson() {
-		var parsed any
-		if err := json.Unmarshal([]byte(expanded), &parsed); err != nil {
+		dec := json.NewDecoder(strings.NewReader(expanded))
+		dec.UseNumber()
+		parsed, err := decodeStrictJSONValue(dec, 0)
+		if err != nil {
 			return false, fmt.Errorf("JSON transform raw_json at %v: %w", path, err)
+		}
+		if _, err := dec.Token(); err != io.EOF {
+			return false, fmt.Errorf("JSON transform raw_json at %v has trailing tokens", path)
 		}
 		cur[leaf] = parsed
 		return true, nil

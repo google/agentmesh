@@ -178,8 +178,9 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 	}
 	if len(inspectors) == 0 {
 		maxBytes = s.maxTransformBodyBytes()
-	} else if s.signer != nil || len(transforms) > 0 {
-		if sm := s.maxTransformBodyBytes(); sm > maxBytes {
+	} else if s.destination.GetSigning().GetMaxBodyBytes() > 0 {
+		sm := int64(s.destination.GetSigning().GetMaxBodyBytes())
+		if !hasExplicitMax || sm < maxBytes {
 			maxBytes = sm
 		}
 	}
@@ -192,26 +193,30 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 		reqBody, err = io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
 		_ = r.Body.Close()
 		if err != nil {
+			logger.Warnf("[Egress] %s: failed to read request body: %v", s.info.Name, err)
 			refuse(w, http.StatusBadRequest, "failed to read request body", proxyStatusDenied)
 			return
 		}
 		if int64(len(reqBody)) > maxBytes {
+			logger.Warnf("[Egress] %s: request body exceeds max_buffered_bytes (%d)", s.info.Name, maxBytes)
 			refuse(w, http.StatusRequestEntityTooLarge, "request body exceeds max_buffered_bytes", proxyStatusDenied)
 			return
 		}
 	}
 
-	if hasModelArmor && len(reqBody) > 0 {
+	if (hasModelArmor || len(transforms) > 0) && len(reqBody) > 0 {
 		if ce := strings.TrimSpace(r.Header.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
 			if strings.EqualFold(ce, "gzip") {
 				gz, gzErr := gzip.NewReader(bytes.NewReader(reqBody))
 				if gzErr != nil {
+					logger.Warnf("[Egress] %s: invalid gzip request body: %v", s.info.Name, gzErr)
 					refuse(w, http.StatusBadRequest, "invalid gzip request body", proxyStatusDenied)
 					return
 				}
 				decompressed, readErr := io.ReadAll(io.LimitReader(gz, maxBytes+1))
 				_ = gz.Close()
 				if readErr != nil || int64(len(decompressed)) > maxBytes {
+					logger.Warnf("[Egress] %s: decompressed gzip request body failed or exceeded %d bytes: %v", s.info.Name, maxBytes, readErr)
 					refuse(w, http.StatusRequestEntityTooLarge, "decompressed request body exceeds max_buffered_bytes", proxyStatusDenied)
 					return
 				}
@@ -219,26 +224,17 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 				r.Header.Del("Content-Encoding")
 				r.Header.Del("Content-Length")
 			} else {
-				refuse(w, http.StatusUnsupportedMediaType, fmt.Sprintf("unsupported Content-Encoding %q with Model Armor inspection", ce), proxyStatusDenied)
+				logger.Warnf("[Egress] %s: refusing unsupported Content-Encoding %q with egress inspection/transforms", s.info.Name, ce)
+				refuse(w, http.StatusUnsupportedMediaType, fmt.Sprintf("unsupported Content-Encoding %q with egress inspection/transforms", ce), proxyStatusDenied)
 				return
 			}
 		}
 	}
 
-	// Strip caller auth, mesh, and spoofable signature headers on a working copy
-	// before any inspector or transform sees them.
-	for name := range r.Header {
-		lower := strings.ToLower(name)
-		if lower == "authorization" || lower == "cookie" || strings.HasPrefix(lower, "x-mesh-") || strings.HasPrefix(lower, "x-forwarded-") || strings.EqualFold(name, api.HeaderPeerID) {
-			delete(r.Header, name)
-		}
-		if s.signer != nil && (lower == "signature" || lower == "signature-input" || lower == "content-digest") {
-			delete(r.Header, name)
-		}
-		if s.managesSignatureAgent() && lower == "signature-agent" {
-			delete(r.Header, name)
-		}
-	}
+	// Strip hop-by-hop headers (including caller-nominated Connection headers),
+	// caller auth, mesh, and spoofable signature headers before any inspector or
+	// transform sees or injects headers.
+	stripHopByHopAndCallerHeaders(r.Header, s.signer != nil)
 
 	// Track active ext_proc streams that also want response headers/body.
 	type activeExtProc struct {
@@ -355,8 +351,13 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 		var err error
 		reqBody, err = applyEgressTransforms(r, reqBody, transforms, s.templateVars())
 		if err != nil {
-			logger.Errorf("[Egress] %s: transform failed: %v", s.info.Name, err)
 			recordEgressDecision(s.info.Name, egressOutcomeTransformFailed)
+			if errors.Is(err, errEgressTransformBadRequest) {
+				logger.Warnf("[Egress] %s: rejecting malformed caller JSON payload for transform: %v", s.info.Name, err)
+				refuse(w, http.StatusBadRequest, "invalid JSON request body", proxyStatusDenied)
+				return
+			}
+			logger.Errorf("[Egress] %s: transform failed: %v", s.info.Name, err)
 			refuse(w, http.StatusBadGateway, "egress request transform failed", proxyStatusConfigurationError)
 			return
 		}
@@ -370,12 +371,22 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Clear Transfer-Encoding and Trailer so a buffered chunked request never
+	// conflicts with Content-Length when ReverseProxy forwards it upstream.
+	r.TransferEncoding = nil
+	r.Trailer = nil
+	r.Header.Del("Transfer-Encoding")
 	if len(reqBody) > 0 {
-		r.Body = io.NopCloser(bytes.NewReader(reqBody))
-		r.ContentLength = int64(len(reqBody))
-		r.Header.Set("Content-Length", strconv.Itoa(len(reqBody)))
+		bodyCopy := reqBody
+		r.Body = io.NopCloser(bytes.NewReader(bodyCopy))
+		r.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(bodyCopy)), nil
+		}
+		r.ContentLength = int64(len(bodyCopy))
+		r.Header.Set("Content-Length", strconv.Itoa(len(bodyCopy)))
 	} else {
 		r.Body = http.NoBody
+		r.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
 		r.ContentLength = 0
 		r.Header.Del("Content-Length")
 	}

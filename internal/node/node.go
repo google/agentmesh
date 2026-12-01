@@ -902,26 +902,41 @@ func (n *AgentMeshNode) triggerReprovide() {
 // because their backend did not answer.
 func (n *AgentMeshNode) announceAll(ctx context.Context) int {
 	withheld := n.services.ReprovideAll(ctx)
-	provideCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	peerID := n.Host.ID()
 	signedDocs, docErr := n.buildSignedIngressDocuments(time.Now())
 	if docErr != nil {
-		logger.Warnf("[Directory] Building signed ingress documents: %v", docErr)
+		logger.Warnf("[Directory] %s: building signed ingress documents failed: %v", peerID, docErr)
 	}
 	if signedDocs != nil {
 		if dp, ok := n.Directory.(documentDirectoryProvider); ok {
-			err := dp.ProvideWithDocuments(provideCtx, api.PeerKey(n.Host.ID()), signedDocs)
+			docCtx, docCancel := context.WithTimeout(ctx, directoryRequestTimeout)
+			err := dp.ProvideWithDocuments(docCtx, api.PeerKey(peerID), signedDocs)
+			docCancel()
 			if err == nil {
 				return withheld
 			}
+			// Only fall back to a plain peer record (Documents: nil) when the
+			// router explicitly denied document publication — never on transient
+			// RPC/network timeouts, which would wipe published documents on a
+			// healthy router!
+			isDenied := strings.Contains(strings.ToLower(err.Error()), "denied") || strings.Contains(strings.ToLower(err.Error()), "does not grant")
 			if ctx.Err() == nil && !errors.Is(err, errNoDirectoryRouter) {
-				logger.Warnf("[Directory] Announcing signed ingress documents refused (falling back to plain peer record): %v", err)
+				if isDenied {
+					logger.Warnf("[Directory] %s: announcing signed ingress documents denied (falling back to plain peer record): %v", peerID, err)
+				} else {
+					logger.Warnf("[Directory] %s: announcing signed ingress documents failed (will retry without clearing published documents): %v", peerID, err)
+				}
+			}
+			if !isDenied {
+				return withheld
 			}
 		}
 	}
-	if err := n.Directory.Provide(provideCtx, api.PeerKey(n.Host.ID()), ""); err != nil && ctx.Err() == nil && !errors.Is(err, errNoDirectoryRouter) {
+	provideCtx, cancel := context.WithTimeout(ctx, directoryRequestTimeout)
+	defer cancel()
+	if err := n.Directory.Provide(provideCtx, api.PeerKey(peerID), ""); err != nil && ctx.Err() == nil && !errors.Is(err, errNoDirectoryRouter) {
 		// With no router attached the directory client has said so already.
-		logger.Warnf("[Directory] Announcing where this node is reached: %v", err)
+		logger.Warnf("[Directory] %s: announcing where this node is reached: %v", peerID, err)
 	}
 	return withheld
 }
@@ -929,6 +944,9 @@ func (n *AgentMeshNode) announceAll(ctx context.Context) int {
 // LookupPeerDocuments fetches and offline-verifies targetPeer's signed ingress
 // documents from the mesh directory via FindPeer.
 func (n *AgentMeshNode) LookupPeerDocuments(ctx context.Context, targetPeer peer.ID) (*api.IngressDocumentBundle, error) {
+	if n.peerIsRevoked(targetPeer) {
+		return nil, fmt.Errorf("peer %s is revoked", targetPeer)
+	}
 	dl, ok := n.Directory.(documentDirectoryLookup)
 	if !ok {
 		return nil, errors.New("directory implementation does not support peer document lookup")
@@ -2644,9 +2662,10 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 			// The path is remote-controlled and the peer is not yet authorized:
 			// it is logged only after VerifyBiscuitToken passes.
 			path := r.URL.Path
-			// Policy is decided on the /{type}/{name} prefix; a ".." segment in
-			// what follows could resolve to a sibling service on a shared backend.
-			if api.HasDotSegment(path) {
+			// Policy is decided on the /{type}/{name} prefix; a ".." or empty "//"
+			// segment in what follows could resolve to a sibling service or bypass
+			// egress path_prefix matching on a shared backend.
+			if api.HasDotSegment(path) || strings.Contains(path, "//") {
 				http.Error(w, "Invalid path", http.StatusBadRequest)
 				return
 			}

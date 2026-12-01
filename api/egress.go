@@ -380,6 +380,9 @@ func validateHTTPMessageSignature(destName string, mode EgressMode, sig *HTTPMes
 		if err := validateEgressTargetURL(u); err != nil {
 			return fmt.Errorf("egress %q: signing.key_directory_url: %w", destName, err)
 		}
+		if strings.ContainsAny(u, "\"\\;,\r\n\x00") {
+			return fmt.Errorf("egress %q: signing.key_directory_url contains forbidden structured-field characters", destName)
+		}
 	}
 	if sig.GetMaxBodyBytes() > MaxEgressSigningMaxBodyBytes {
 		return fmt.Errorf("egress %q: signing.max_body_bytes %d exceeds maximum %d", destName, sig.GetMaxBodyBytes(), MaxEgressSigningMaxBodyBytes)
@@ -390,8 +393,13 @@ func validateHTTPMessageSignature(destName string, mode EgressMode, sig *HTTPMes
 func isProtectedEgressTransformHeader(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch lower {
-	case "authorization", "cookie", "host", "signature", "signature-input", "content-digest",
-		"content-length", "transfer-encoding", "connection", "te", "upgrade", "proxy-authorization":
+	case "authorization", "cookie", "host", "content-digest", "repr-digest",
+		"content-length", "content-encoding", "transfer-encoding", "connection",
+		"keep-alive", "proxy-connection", "te", "trailer", "upgrade",
+		"proxy-authorization", "forwarded":
+		return true
+	}
+	if strings.HasPrefix(lower, "signature") {
 		return true
 	}
 	if strings.HasPrefix(lower, "x-mesh-") || strings.HasPrefix(lower, "x-forwarded-") || strings.EqualFold(lower, HeaderPeerID) {
