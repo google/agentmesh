@@ -251,6 +251,20 @@ func TestRouterSignedIngressDocumentsDHTAndHTTP(t *testing.T) {
 		}
 	})
 
+	t.Run("HEAD omits Content-Digest while preserving Repr-Digest", func(t *testing.T) {
+		headResp, err := http.Head(httpSrv.URL + "/ingress/" + member.ID().String() + "/.well-known/http-message-signatures-directory")
+		if err != nil {
+			t.Fatalf("HEAD directory: %v", err)
+		}
+		_ = headResp.Body.Close()
+		if headResp.StatusCode != http.StatusOK {
+			t.Fatalf("HEAD status = %d, want 200", headResp.StatusCode)
+		}
+		if got := headResp.Header.Get("Content-Digest"); got != "" {
+			t.Errorf("HEAD Content-Digest = %q, want empty (RFC 9530 §6.3)", got)
+		}
+	})
+
 	t.Run("reserved egress prefix still returns 404", func(t *testing.T) {
 		resp, err := http.Get(httpSrv.URL + "/ingress/" + member.ID().String() + "/egress/flowers.ucpsandbox.com")
 		if err != nil {
@@ -259,6 +273,196 @@ func TestRouterSignedIngressDocumentsDHTAndHTTP(t *testing.T) {
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusNotFound {
 			t.Fatalf("egress prefix status = %d, want 404", resp.StatusCode)
+		}
+	})
+}
+
+func TestRouterSignedIngressDocumentsAntiRollbackAndSecurity(t *testing.T) {
+	a := newDirectoryRouter(t)
+	b := newDirectoryRouter(t)
+	a.isReady.Store(true)
+	b.isReady.Store(true)
+	federate(t, a, b)
+
+	member := attachWithDocumentGrant(t, a, true)
+	priv := member.Peerstore().PrivKey(member.ID())
+	now := time.Now().UTC().Truncate(time.Second)
+
+	docV1 := []*api.IngressDocument{{
+		Path:        api.WellKnownJWKSPath,
+		ContentType: "application/json",
+		Body:        []byte(`{"keys":[{"kid":"compromised-k1"}]}`),
+	}}
+	docV2 := []*api.IngressDocument{{
+		Path:        api.WellKnownJWKSPath,
+		ContentType: "application/json",
+		Body:        []byte(`{"keys":[{"kid":"rotated-k2"}]}`),
+	}}
+	signedV1, err := api.SignIngressDocuments(priv, member.ID(), docV1, now.Add(-2*time.Minute), 2*time.Hour)
+	if err != nil {
+		t.Fatalf("SignIngressDocuments(v1): %v", err)
+	}
+	signedV2, err := api.SignIngressDocuments(priv, member.ID(), docV2, now, 2*time.Hour)
+	if err != nil {
+		t.Fatalf("SignIngressDocuments(v2): %v", err)
+	}
+	signedV2Alt, err := api.SignIngressDocuments(priv, member.ID(), docV1, now, 2*time.Hour)
+	if err != nil {
+		t.Fatalf("SignIngressDocuments(v2alt): %v", err)
+	}
+
+	// Publish V2 on router A (places onto B).
+	if resp := ask(t, member, a.Host.ID(), &api.DirectoryRequest{
+		Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
+			Key:       api.PeerKey(member.ID()),
+			Addrs:     []string{member.Addrs()[0].String()},
+			Documents: signedV2,
+		}},
+	}); resp.GetError() != "" {
+		t.Fatalf("publish v2 failed: %s", resp.GetError())
+	}
+
+	t.Run("equal sign_time with different payload is rejected", func(t *testing.T) {
+		resp := ask(t, member, a.Host.ID(), &api.DirectoryRequest{
+			Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
+				Key:       api.PeerKey(member.ID()),
+				Addrs:     []string{member.Addrs()[0].String()},
+				Documents: signedV2Alt,
+			}},
+		})
+		if resp.GetError() == "" {
+			t.Fatal("expected conflicting bundle at equal sign_time to be rejected")
+		}
+	})
+
+	t.Run("null-overwrite cannot clear anti-rollback watermark", func(t *testing.T) {
+		// Null-overwrite with Documents: nil.
+		if resp := ask(t, member, a.Host.ID(), &api.DirectoryRequest{
+			Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
+				Key:   api.PeerKey(member.ID()),
+				Addrs: []string{member.Addrs()[0].String()},
+			}},
+		}); resp.GetError() != "" {
+			t.Fatalf("plain provide failed: %s", resp.GetError())
+		}
+		// Replay of older V1 must still be refused!
+		resp := ask(t, member, a.Host.ID(), &api.DirectoryRequest{
+			Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
+				Key:       api.PeerKey(member.ID()),
+				Addrs:     []string{member.Addrs()[0].String()},
+				Documents: signedV1,
+			}},
+		})
+		if resp.GetError() == "" {
+			t.Fatal("expected rollback after null-overwrite to be rejected")
+		}
+	})
+
+	t.Run("withdrawal cannot clear anti-rollback watermark", func(t *testing.T) {
+		if resp := ask(t, member, a.Host.ID(), &api.DirectoryRequest{
+			Request: &api.DirectoryRequest_Withdraw{Withdraw: &api.DirectoryWithdraw{
+				Key: api.PeerKey(member.ID()),
+			}},
+		}); resp.GetError() != "" {
+			t.Fatalf("withdraw failed: %s", resp.GetError())
+		}
+		resp := ask(t, member, a.Host.ID(), &api.DirectoryRequest{
+			Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
+				Key:       api.PeerKey(member.ID()),
+				Addrs:     []string{member.Addrs()[0].String()},
+				Documents: signedV1,
+			}},
+		})
+		if resp.GetError() == "" {
+			t.Fatal("expected rollback after withdraw to be rejected")
+		}
+	})
+
+	t.Run("record TTL sweep cannot clear watermark before bundle expires", func(t *testing.T) {
+		// Advance past 15m directory record TTL, but before 2h bundle expiry.
+		a.records.sweep(now.Add(30 * time.Minute))
+		resp := ask(t, member, a.Host.ID(), &api.DirectoryRequest{
+			Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
+				Key:       api.PeerKey(member.ID()),
+				Addrs:     []string{member.Addrs()[0].String()},
+				Documents: signedV1,
+			}},
+		})
+		if resp.GetError() == "" {
+			t.Fatal("expected rollback after recordStore.sweep() to be rejected")
+		}
+	})
+
+	t.Run("placed record for banned peer and PeerKey eclipse are rejected", func(t *testing.T) {
+		other := attachWithDocumentGrant(t, a, true)
+		// Compromised router A attempts to place other under member's PeerKey.
+		eclipseResp := ask(t, a.Host, b.Host.ID(), &api.DirectoryRequest{
+			Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
+				Key:      api.PeerKey(member.ID()),
+				Provider: other.ID().String(),
+				Addrs:    []string{other.Addrs()[0].String()},
+			}},
+		})
+		if eclipseResp.GetError() == "" {
+			t.Fatal("expected placed PeerKey eclipse record to be rejected")
+		}
+
+		// Router B bans member; lagging router A tries to place member's record.
+		b.bannedPeers.Store(member.ID(), struct{}{})
+		defer b.bannedPeers.Delete(member.ID())
+		bannedResp := ask(t, a.Host, b.Host.ID(), &api.DirectoryRequest{
+			Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
+				Key:       api.PeerKey(member.ID()),
+				Provider:  member.ID().String(),
+				Addrs:     []string{member.Addrs()[0].String()},
+				Documents: signedV2,
+			}},
+		})
+		if bannedResp.GetError() == "" {
+			t.Fatal("expected placed record for banned peer to be rejected")
+		}
+	})
+
+	t.Run("policy revocation stops serving immediately and sweeps local cache", func(t *testing.T) {
+		// Re-publish V2 on router A.
+		if resp := ask(t, member, a.Host.ID(), &api.DirectoryRequest{
+			Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
+				Key:       api.PeerKey(member.ID()),
+				Addrs:     []string{member.Addrs()[0].String()},
+				Documents: signedV2,
+			}},
+		}); resp.GetError() != "" {
+			t.Fatalf("re-publish v2 failed: %s", resp.GetError())
+		}
+		// Replace member's credential on router A with one lacking AllowIngressDocuments.
+		pub, edPriv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, _, err := identity.MintBiscuitToken(edPriv, jwt.MapClaims{"sub": "member"}, nil, member.ID(), time.Now().Add(time.Hour), []string{"member"}, []*api.PolicyRole{{Name: "member", AllowIngressDocuments: false}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revokedBiscuit, err := biscuit.Unmarshal(tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.credentials.Store(member.ID(), memberCredential{biscuit: revokedBiscuit, key: pub})
+
+		httpSrvA := httptest.NewServer(a.IngressHandler())
+		defer httpSrvA.Close()
+		resp, err := http.Get(httpSrvA.URL + "/ingress/" + member.ID().String() + "/.well-known/jwks.json")
+		if err != nil {
+			t.Fatalf("GET revoked doc: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("revoked member doc status = %d, want 404", resp.StatusCode)
+		}
+
+		a.sweepRevokedIngressDocuments()
+		if got := a.records.peerDocuments(member.ID(), time.Now()); got != nil {
+			t.Fatal("expected sweepRevokedIngressDocuments to clear cached documents")
 		}
 	})
 }

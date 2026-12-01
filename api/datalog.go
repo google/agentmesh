@@ -504,6 +504,8 @@ type DatalogSources struct {
 	PublishPolicies []string `json:"publish_policies"`
 	// IngressPolicies decide whether a member may expose a service on router HTTP ingress (IngressPolicies).
 	IngressPolicies []string `json:"ingress_policies"`
+	// IngressDocumentPolicies decide whether a member may publish signed read-only ingress documents (IngressDocumentPolicies).
+	IngressDocumentPolicies []string `json:"ingress_document_policies"`
 	// Rules derive allow_network_target from target grants (BaselineRules).
 	Rules []string `json:"rules"`
 	// HTTPRules derive service grants from narrowed grants (BaselineHTTPRules).
@@ -592,9 +594,14 @@ func init() {
 		IngressPolicies = append(IngressPolicies, p)
 	}
 
-	if p, err := parser.FromStringPolicy(fmt.Sprintf(`allow if %s(true)`, FactGrantedIngressDocuments)); err != nil {
-		panic(fmt.Sprintf("failed to parse ingress documents policy: %v", err))
-	} else {
+	BaselineSources.IngressDocumentPolicies = []string{
+		fmt.Sprintf(`allow if %s(true)`, FactGrantedIngressDocuments),
+	}
+	for i, pStr := range BaselineSources.IngressDocumentPolicies {
+		p, err := parser.FromStringPolicy(pStr)
+		if err != nil {
+			panic(fmt.Sprintf("failed to parse ingress documents policy %d: %v", i, err))
+		}
 		IngressDocumentPolicies = append(IngressDocumentPolicies, p)
 	}
 

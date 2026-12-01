@@ -40,6 +40,13 @@ var (
 		},
 		[]string{"outcome"},
 	)
+
+	nodeStaticIngressDocuments = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "agentmesh_node_static_ingress_documents",
+			Help: "Number of statically registered read-only ingress documents currently held by this node",
+		},
+	)
 )
 
 const (

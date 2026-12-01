@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,6 +71,10 @@ const (
 	// MaxIngressDocumentClockSkew tolerates modest clock drift between nodes
 	// and routers when checking sign_time.
 	MaxIngressDocumentClockSkew = 5 * time.Minute
+
+	// MaxIngressDocumentCacheMaxAgeSec caps the max-age directive a peer may
+	// advertise in Cache-Control so revoked documents cannot be pinned in CDNs.
+	MaxIngressDocumentCacheMaxAgeSec = 300
 )
 
 var (
@@ -81,6 +86,7 @@ var (
 		"signature":       true,
 		"signature-input": true,
 		"content-digest":  true,
+		"repr-digest":     true,
 		"cache-control":   true,
 	}
 )
@@ -120,13 +126,13 @@ func ValidateIngressDocumentPath(p string) error {
 // type allowlist (application/json, application/*+json, text/plain) to prevent
 // XSS or active content hosting on the router's origin.
 func ValidateIngressDocumentContentType(ct string) error {
-	norm := strings.ToLower(strings.TrimSpace(ct))
-	if norm == "" {
+	if ct == "" {
 		return errors.New("ingress document content_type is required")
 	}
-	if strings.ContainsAny(norm, ";\r\n ") {
-		return fmt.Errorf("ingress document content_type %q must be a bare media type without parameters", ct)
+	if ct != strings.TrimSpace(ct) || strings.ContainsAny(ct, ";\r\n\t\x00 ") {
+		return fmt.Errorf("ingress document content_type %q must be a bare trimmed media type without parameters", ct)
 	}
+	norm := strings.ToLower(ct)
 	if norm == "application/json" || norm == "text/plain" {
 		return nil
 	}
@@ -136,21 +142,65 @@ func ValidateIngressDocumentContentType(ct string) error {
 	return fmt.Errorf("ingress document content_type %q is not in the non-executable allowlist (application/json, application/*+json, text/plain)", ct)
 }
 
+func containsControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateIngressDocCacheControl(v string) error {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return errors.New("cache-control value is empty")
+	}
+	for _, part := range strings.Split(trimmed, ",") {
+		d := strings.ToLower(strings.TrimSpace(part))
+		if d == "" {
+			return fmt.Errorf("cache-control %q contains empty directive", v)
+		}
+		switch d {
+		case "public", "no-cache", "no-store", "must-revalidate":
+			continue
+		}
+		if rest, ok := strings.CutPrefix(d, "max-age="); ok {
+			sec, err := strconv.Atoi(rest)
+			if err != nil || sec < 0 || sec > MaxIngressDocumentCacheMaxAgeSec {
+				return fmt.Errorf("cache-control directive %q exceeds allowed max-age 0..%d", d, MaxIngressDocumentCacheMaxAgeSec)
+			}
+			continue
+		}
+		return fmt.Errorf("cache-control directive %q is not allowed (permitted: public, no-cache, no-store, must-revalidate, max-age<=%d)", d, MaxIngressDocumentCacheMaxAgeSec)
+	}
+	return nil
+}
+
 // ValidateIngressDocumentHeaders checks extra response headers against a
-// strict allowlist so documents cannot inject cookies, redirects, or CORS headers.
+// strict allowlist so documents cannot inject cookies, redirects, CORS headers,
+// case-variant duplicates, or long-lived CDN cache pinning.
 func ValidateIngressDocumentHeaders(headers map[string]string) error {
 	if len(headers) > MaxIngressDocumentHeaders {
 		return fmt.Errorf("ingress document has %d headers, max %d", len(headers), MaxIngressDocumentHeaders)
 	}
 	for k, v := range headers {
-		if !allowedIngressDocHeaders[strings.ToLower(k)] {
-			return fmt.Errorf("ingress document header %q is not allowed (permitted: signature, signature-input, content-digest, cache-control)", k)
+		if k != strings.ToLower(k) {
+			return fmt.Errorf("ingress document header %q must be lowercase", k)
+		}
+		if !allowedIngressDocHeaders[k] {
+			return fmt.Errorf("ingress document header %q is not allowed (permitted: signature, signature-input, content-digest, repr-digest, cache-control)", k)
 		}
 		if len(v) > MaxIngressDocumentHeaderValueLen {
 			return fmt.Errorf("ingress document header %q value exceeds %d bytes", k, MaxIngressDocumentHeaderValueLen)
 		}
-		if strings.ContainsAny(k, "\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
+		if containsControlChars(k) || containsControlChars(v) {
 			return fmt.Errorf("ingress document header %q contains forbidden control characters", k)
+		}
+		if k == "cache-control" {
+			if err := validateIngressDocCacheControl(v); err != nil {
+				return fmt.Errorf("ingress document header %q: %w", k, err)
+			}
 		}
 	}
 	return nil
@@ -207,22 +257,29 @@ func SignIngressDocuments(priv libp2pcrypto.PrivKey, peerID peer.ID, docs []*Ing
 	cloned := make([]*IngressDocument, 0, len(docs))
 	seen := make(map[string]bool, len(docs))
 	for _, d := range docs {
-		if err := ValidateIngressDocument(d); err != nil {
-			return nil, err
+		if d == nil {
+			return nil, errors.New("ingress document is nil")
 		}
-		if seen[d.GetPath()] {
-			return nil, fmt.Errorf("duplicate ingress document path %q", d.GetPath())
-		}
-		seen[d.GetPath()] = true
 		cp := proto.Clone(d).(*IngressDocument)
 		cp.ContentType = strings.ToLower(strings.TrimSpace(cp.ContentType))
 		if len(cp.Headers) > 0 {
 			normHeaders := make(map[string]string, len(cp.Headers))
 			for k, v := range cp.Headers {
-				normHeaders[strings.ToLower(k)] = v
+				lower := strings.ToLower(k)
+				if _, dup := normHeaders[lower]; dup {
+					return nil, fmt.Errorf("ingress document %q has duplicate header %q", cp.GetPath(), lower)
+				}
+				normHeaders[lower] = v
 			}
 			cp.Headers = normHeaders
 		}
+		if err := ValidateIngressDocument(cp); err != nil {
+			return nil, err
+		}
+		if seen[cp.GetPath()] {
+			return nil, fmt.Errorf("duplicate ingress document path %q", cp.GetPath())
+		}
+		seen[cp.GetPath()] = true
 		cloned = append(cloned, cp)
 	}
 	slices.SortFunc(cloned, func(a, b *IngressDocument) int {
@@ -292,8 +349,12 @@ func VerifySignedIngressDocuments(expectedPeer peer.ID, signed *SignedIngressDoc
 	if err := proto.Unmarshal(payload, &bundle); err != nil {
 		return nil, fmt.Errorf("unmarshal ingress document bundle: %w", err)
 	}
-	if bundle.GetPeerId() != expectedPeer.String() {
-		return nil, fmt.Errorf("ingress document bundle peer_id %q does not match %s", bundle.GetPeerId(), expectedPeer)
+	bundlePeer, err := peer.Decode(bundle.GetPeerId())
+	if err != nil {
+		return nil, fmt.Errorf("ingress document bundle invalid peer_id %q: %w", bundle.GetPeerId(), err)
+	}
+	if bundlePeer != expectedPeer {
+		return nil, fmt.Errorf("ingress document bundle peer_id %s does not match %s", bundlePeer, expectedPeer)
 	}
 	if bundle.GetSignTime() == nil || !bundle.GetSignTime().IsValid() {
 		return nil, errors.New("ingress document bundle missing valid sign_time")

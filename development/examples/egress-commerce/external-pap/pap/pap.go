@@ -18,17 +18,25 @@
 // It serves the platform's CIMD (/agent.json), public JWKS (/jwks.json), and
 // browser OAuth callback (/oauth/callback) over Agent Mesh External Ingress,
 // maintains per-(X-Mesh-Principal, company) opaque pairwise User IDs and
-// delegated ES256 session keys (PAP §5.1-§5.2), attaches Poppy-Session and
-// Poppy-Version headers on every outbound request, and automatically bridges
+// per-task delegated ES256 session keys (PAP §5.1-§5.2), attaches Poppy-Session
+// and Poppy-Version headers on every outbound request, and automatically bridges
 // merchant 401 scope challenges into OAuth 2.1 interaction_required responses
 // without exposing any tokens or keys to the calling agent (PAP §10.2).
+//
+// Note on persistence: pairwise sub IDs and tokens are held in memory in this
+// reference adapter. Production deployments MUST persist pairwise (principal,
+// company) -> sub mappings across restarts per PAP §5.1 and configure
+// AuthenticateCallback to bind browser OAuth callbacks to the authenticated
+// human principal (preventing OAuth login CSRF).
 package pap
 
 import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -38,6 +46,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -55,8 +64,15 @@ const (
 
 	delegationTTL    = 12 * time.Hour // PAP §5.2 requires <= 24h
 	delegationRotate = 10 * time.Minute
+	discoveryTTL     = 15 * time.Minute
 	maxBodyBytes     = 4 << 20
+
+	maxDiscoveryEntries = 4096
+	maxPairwiseUsers    = 10000
+	maxSessions         = 20000
 )
+
+var papVersionPattern = regexp.MustCompile(`^1\.[0-9]+$`)
 
 // PoppyDocument is the PAP 1.0 discovery document at /.well-known/poppy.json.
 type PoppyDocument struct {
@@ -78,6 +94,7 @@ type CompanyDiscovery struct {
 	CompanyID string // Issuer when present, else https://<lowercase-domain>
 	PRM       *oauthdpop.ProtectedResourceMetadata
 	AS        *oauthdpop.AuthServerMetadata
+	expiresAt time.Time
 }
 
 // Config configures a PAP 1.0 egress proxy and External Ingress identity host.
@@ -88,11 +105,26 @@ type Config struct {
 	PublicBaseURL string
 	// ClientName is the human-readable name shown on merchant OAuth consent screens.
 	ClientName string
-	// PlatformKey is the operator ES256 key published at /jwks.json. It signs
+	// PlatformKey is the primary operator ES256 key published at /jwks.json. It signs
 	// client assertions, delegations (poppy_dlg), and optional operator RFC 9421 signatures.
 	PlatformKey *httpsig.Key
-	// HopToken, when non-empty, authenticates the loopback hop from agentmesh-node.
+	// AdditionalPublicKeys optionally publishes previous/next public JWKs on
+	// /jwks.json to support zero-downtime key rotation.
+	AdditionalPublicKeys []httpsig.JWK
+	// HopToken authenticates the loopback hop from agentmesh-node. Required
+	// unless AllowInsecureUnauthenticatedHop is explicitly set.
 	HopToken string
+	// AllowInsecureUnauthenticatedHop opts out of HopToken verification (dev/test only).
+	AllowInsecureUnauthenticatedHop bool
+	// AuthenticateCallback authenticates the human browser session hitting
+	// /oauth/callback and returns its mesh principal to defeat OAuth login CSRF.
+	// Required unless AllowUnauthenticatedCallbackForTesting is explicitly set.
+	AuthenticateCallback func(r *http.Request) (principal string, ok bool)
+	// AllowUnauthenticatedCallbackForTesting disables browser-session binding on
+	// /oauth/callback (test-only; vulnerable to OAuth login CSRF if exposed).
+	AllowUnauthenticatedCallbackForTesting bool
+	// AllowInsecureHTTPForTesting permits http:// merchant/AS URLs (test-only).
+	AllowInsecureHTTPForTesting bool
 	// EnableOperatorSignature attaches an RFC 9421 ES256 operator signature
 	// covering poppy-session and authorization (PAP §5.3).
 	EnableOperatorSignature bool
@@ -110,9 +142,15 @@ type userCompanyKey struct {
 	companyID string
 }
 
+type sessionKey struct {
+	principal string
+	companyID string
+	task      string
+}
+
 type sessionState struct {
 	userID        string // Pairwise opaque random ID per (principal, companyID) (PAP §5.1)
-	sessionID     string // Random session ID (PAP §5.2)
+	sessionID     string // Per-(principal, companyID, task) random session ID (PAP §5.2)
 	delegatedKey  *httpsig.Key
 	delegationJWT string
 	delegationExp time.Time
@@ -131,9 +169,10 @@ type Proxy struct {
 	log        *slog.Logger
 	now        func() time.Time
 
-	mu        sync.Mutex
-	discovery map[string]*CompanyDiscovery
-	sessions  map[userCompanyKey]*sessionState
+	mu            sync.Mutex
+	discovery     map[string]*CompanyDiscovery
+	pairwiseUsers map[userCompanyKey]string
+	sessions      map[sessionKey]*sessionState
 }
 
 // NewProxy validates cfg and constructs a PAP 1.0 egress Proxy.
@@ -142,11 +181,18 @@ func NewProxy(cfg Config) (*Proxy, error) {
 	if base == "" {
 		return nil, errors.New("pap: PublicBaseURL is required")
 	}
-	if cfg.PlatformKey == nil || cfg.PlatformKey.Signer == nil {
-		return nil, errors.New("pap: PlatformKey is required")
+	if cfg.PlatformKey == nil || cfg.PlatformKey.Signer == nil || cfg.PlatformKey.KID == "" {
+		return nil, errors.New("pap: PlatformKey with non-empty KID is required")
 	}
-	if _, ok := cfg.PlatformKey.Signer.(*ecdsa.PrivateKey); !ok {
-		return nil, fmt.Errorf("pap: PlatformKey must be ES256, got %T", cfg.PlatformKey.Signer)
+	ecKey, ok := cfg.PlatformKey.Signer.(*ecdsa.PrivateKey)
+	if !ok || ecKey.Curve != elliptic.P256() {
+		return nil, fmt.Errorf("pap: PlatformKey must be ES256 (P-256), got %T", cfg.PlatformKey.Signer)
+	}
+	if cfg.HopToken == "" && !cfg.AllowInsecureUnauthenticatedHop {
+		return nil, errors.New("pap: HopToken is required (or explicitly set AllowInsecureUnauthenticatedHop for local dev)")
+	}
+	if cfg.AuthenticateCallback == nil && !cfg.AllowUnauthenticatedCallbackForTesting {
+		return nil, errors.New("pap: AuthenticateCallback is required to bind /oauth/callback against OAuth login CSRF")
 	}
 	if cfg.ClientName == "" {
 		cfg.ClientName = "Agent Mesh Personal Agent"
@@ -154,13 +200,19 @@ func NewProxy(cfg Config) (*Proxy, error) {
 	clientID := base + "/agent.json"
 	jwksURI := base + "/jwks.json"
 	callback := base + "/oauth/callback"
-	meta, err := oauthdpop.BuildClientMetadata(clientID, cfg.ClientName, jwksURI, callback)
+	discOpts := oauthdpop.DiscoverOptions{AllowInsecureHTTP: cfg.AllowInsecureHTTPForTesting}
+	meta, err := oauthdpop.BuildClientMetadataWithOptions(clientID, cfg.ClientName, jwksURI, callback, discOpts)
 	if err != nil {
 		return nil, fmt.Errorf("pap: build CIMD: %w", err)
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+
+	var client *http.Client
+	if cfg.HTTPClient != nil {
+		cloned := *cfg.HTTPClient
+		cloned.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &cloned
+	} else {
+		client = oauthdpop.NewSafeHTTPClient(30*time.Second, cfg.AllowInsecureHTTPForTesting)
 	}
 	if cfg.UpstreamForHost != nil {
 		baseTransport := client.Transport
@@ -168,7 +220,8 @@ func NewProxy(cfg Config) (*Proxy, error) {
 			baseTransport = http.DefaultTransport
 		}
 		client = &http.Client{
-			Timeout: client.Timeout,
+			Timeout:       client.Timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				cloned := req.Clone(req.Context())
 				logicalHost := cloned.Host
@@ -188,18 +241,21 @@ func NewProxy(cfg Config) (*Proxy, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	vault := oauthdpop.NewVault(clientID, callback, cfg.PlatformKey, client)
+	vault.SetAllowInsecureHTTP(cfg.AllowInsecureHTTPForTesting)
 	return &Proxy{
-		cfg:        cfg,
-		clientID:   clientID,
-		jwksURI:    jwksURI,
-		callback:   callback,
-		metadata:   meta,
-		vault:      oauthdpop.NewVault(clientID, callback, cfg.PlatformKey, client),
-		httpClient: client,
-		log:        logger,
-		now:        time.Now,
-		discovery:  make(map[string]*CompanyDiscovery),
-		sessions:   make(map[userCompanyKey]*sessionState),
+		cfg:           cfg,
+		clientID:      clientID,
+		jwksURI:       jwksURI,
+		callback:      callback,
+		metadata:      meta,
+		vault:         vault,
+		httpClient:    client,
+		log:           logger,
+		now:           time.Now,
+		discovery:     make(map[string]*CompanyDiscovery),
+		pairwiseUsers: make(map[userCompanyKey]string),
+		sessions:      make(map[sessionKey]*sessionState),
 	}, nil
 }
 
@@ -222,6 +278,7 @@ func (p *Proxy) handleCIMD(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
@@ -236,27 +293,60 @@ func (p *Proxy) handleJWKS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	_ = json.NewEncoder(w).Encode(httpsig.JWKS{Keys: []httpsig.JWK{p.cfg.PlatformKey.JWK}})
+	keys := make([]httpsig.JWK, 0, 1+len(p.cfg.AdditionalPublicKeys))
+	keys = append(keys, p.cfg.PlatformKey.JWK)
+	keys = append(keys, p.cfg.AdditionalPublicKeys...)
+	_ = json.NewEncoder(w).Encode(httpsig.JWKS{Keys: keys})
 }
 
 func (p *Proxy) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'")
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	res, err := p.vault.HandleCallback(r.Context(), r.URL.Query())
+	authenticatedPrincipal := ""
+	if p.cfg.AuthenticateCallback != nil {
+		principal, ok := p.cfg.AuthenticateCallback(r)
+		if !ok || strings.TrimSpace(principal) == "" {
+			p.log.Warn("PAP OAuth Callback Rejected: unauthenticated browser session")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":   "authentication_required",
+				"message": "Sign in to your Agent Mesh session before linking merchant accounts.",
+			})
+			return
+		}
+		authenticatedPrincipal = strings.TrimSpace(principal)
+	}
+
+	res, err := p.vault.HandleCallback(r.Context(), r.URL.Query(), authenticatedPrincipal)
 	if err != nil {
 		p.log.Warn("PAP OAuth Callback Failed", "error", err)
 		w.Header().Set("Content-Type", "application/json")
+		if errors.Is(err, oauthdpop.ErrCallbackPrincipalMismatch) {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":   "principal_mismatch",
+				"message": "This authorization flow belongs to a different user session.",
+			})
+			return
+		}
 		w.WriteHeader(http.StatusBadRequest)
+		// Never reflect raw upstream token error bodies in public HTTP responses.
 		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error":             "oauth_callback_failed",
-			"error_description": err.Error(),
+			"error":   "oauth_callback_failed",
+			"message": "OAuth callback failed. Please restart sign-in from your agent.",
 		})
 		return
 	}
@@ -266,33 +356,36 @@ func (p *Proxy) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		"scopes", strings.Join(res.Scopes, " "),
 		"token_type", res.TokenType,
 	)
-	// Never return raw tokens in the callback response (PAP §10.2).
+	// Never return raw tokens or user PII in the callback response (PAP §10.2).
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status":    "linked",
-		"principal": res.Principal,
-		"issuer":    res.Issuer,
-		"scopes":    res.Scopes,
-		"message":   "Account linked. You may close this tab and retry your agent request.",
+		"status":  "linked",
+		"issuer":  res.Issuer,
+		"scopes":  res.Scopes,
+		"message": "Account linked. You may close this tab and retry your agent request.",
 	})
 }
 
 // Discover fetches and validates /.well-known/poppy.json + RFC 9728 + RFC 8414
-// metadata for host (PAP §3.1-§3.2).
+// metadata for host (PAP §3.1-§3.2), caching with bounded size and TTL.
 func (p *Proxy) Discover(ctx context.Context, host string) (*CompanyDiscovery, error) {
-	normHost := strings.ToLower(strings.TrimSpace(host))
-	if normHost == "" {
-		return nil, errors.New("pap: empty merchant host")
+	scheme, dialHost := p.resolveUpstream(strings.ToLower(strings.TrimSpace(host)))
+	normHost, err := httpsig.NormalizeAuthority(strings.TrimSpace(host), scheme)
+	if err != nil {
+		return nil, fmt.Errorf("pap: invalid merchant host %q: %w", host, err)
 	}
+	if dialHost == "" {
+		dialHost = normHost
+	}
+
+	now := p.now()
 	p.mu.Lock()
-	if cached, ok := p.discovery[normHost]; ok {
+	if cached, ok := p.discovery[normHost]; ok && now.Before(cached.expiresAt) {
 		p.mu.Unlock()
 		return cached, nil
 	}
 	p.mu.Unlock()
 
-	scheme, dialHost := p.resolveUpstream(normHost)
 	logicalOrigin := scheme + "://" + normHost
 	dialOrigin := scheme + "://" + dialHost
 
@@ -307,9 +400,12 @@ func (p *Proxy) Discover(ctx context.Context, host string) (*CompanyDiscovery, e
 		return nil, fmt.Errorf("fetch poppy.json for %s: %w", normHost, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(body) > maxBodyBytes {
+		return nil, fmt.Errorf("poppy.json for %s exceeds %d bytes", normHost, maxBodyBytes)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("poppy.json for %s returned HTTP %d", normHost, resp.StatusCode)
@@ -318,20 +414,28 @@ func (p *Proxy) Discover(ctx context.Context, host string) (*CompanyDiscovery, e
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return nil, fmt.Errorf("decode poppy.json for %s: %w", normHost, err)
 	}
-	if !strings.HasPrefix(doc.ProtocolVersion, "1.") {
+	if !papVersionPattern.MatchString(doc.ProtocolVersion) {
 		return nil, fmt.Errorf("unsupported PAP protocol_version %q for %s", doc.ProtocolVersion, normHost)
 	}
-	if !strings.EqualFold(doc.Organization.Domain, normHost) {
+	docDomain, err := httpsig.NormalizeAuthority(strings.TrimSpace(doc.Organization.Domain), scheme)
+	if err != nil || docDomain != normHost {
 		return nil, fmt.Errorf("poppy.json organization.domain %q does not match host %q", doc.Organization.Domain, normHost)
 	}
 
-	preferredIssuer := ""
-	if doc.Auth != nil {
-		preferredIssuer = doc.Auth.Issuer
-	}
-	prm, asMeta, err := oauthdpop.DiscoverAuthServer(ctx, p.httpClient, logicalOrigin, preferredIssuer)
-	if err != nil {
-		return nil, fmt.Errorf("discover OAuth server for %s: %w", normHost, err)
+	var (
+		prm    *oauthdpop.ProtectedResourceMetadata
+		asMeta *oauthdpop.AuthServerMetadata
+	)
+	if doc.Auth == nil || !doc.Auth.Disabled {
+		preferredIssuer := ""
+		if doc.Auth != nil {
+			preferredIssuer = doc.Auth.Issuer
+		}
+		discOpts := oauthdpop.DiscoverOptions{AllowInsecureHTTP: p.cfg.AllowInsecureHTTPForTesting}
+		prm, asMeta, err = oauthdpop.DiscoverAuthServerWithOptions(ctx, p.httpClient, logicalOrigin, preferredIssuer, discOpts)
+		if err != nil {
+			return nil, fmt.Errorf("discover OAuth server for %s: %w", normHost, err)
+		}
 	}
 
 	companyID := logicalOrigin
@@ -343,20 +447,31 @@ func (p *Proxy) Discover(ctx context.Context, host string) (*CompanyDiscovery, e
 		CompanyID: companyID,
 		PRM:       prm,
 		AS:        asMeta,
+		expiresAt: now.Add(discoveryTTL),
 	}
 	p.mu.Lock()
+	if len(p.discovery) >= maxDiscoveryEntries {
+		for k, v := range p.discovery {
+			if !now.Before(v.expiresAt) {
+				delete(p.discovery, k)
+			}
+		}
+		if len(p.discovery) >= maxDiscoveryEntries {
+			clear(p.discovery)
+		}
+	}
 	p.discovery[normHost] = disc
 	p.mu.Unlock()
 	return disc, nil
 }
 
 // BuildSessionJWT constructs a fresh per-request PAP §5.2 poppy-session+jwt
-// signed with the principal's per-company delegated ES256 key.
-func (p *Proxy) BuildSessionJWT(principal, companyID, method, rawURL, accessToken string) (string, error) {
+// signed with the principal's per-(company, task) delegated ES256 key.
+func (p *Proxy) BuildSessionJWT(principal, companyID, task, method, rawURL, accessToken string) (string, error) {
 	if strings.TrimSpace(principal) == "" {
 		return "", errors.New("pap: principal is required for Session JWT")
 	}
-	st, err := p.ensureSessionState(principal, companyID)
+	st, err := p.ensureSessionState(principal, companyID, task)
 	if err != nil {
 		return "", err
 	}
@@ -394,37 +509,40 @@ func (p *Proxy) BuildSessionJWT(principal, companyID, method, rawURL, accessToke
 	return tok.SignedString(ecKey)
 }
 
-func (p *Proxy) ensureSessionState(principal, companyID string) (*sessionState, error) {
-	key := userCompanyKey{principal: principal, companyID: companyID}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (p *Proxy) ensureSessionState(principal, companyID, task string) (*sessionState, error) {
+	sKey := sessionKey{principal: principal, companyID: companyID, task: task}
+	uKey := userCompanyKey{principal: principal, companyID: companyID}
 
 	now := p.now()
-	st := p.sessions[key]
+	p.mu.Lock()
+	st := p.sessions[sKey]
 	if st != nil && now.Add(delegationRotate).Before(st.delegationExp) {
+		p.mu.Unlock()
 		return st, nil
 	}
-
-	userID := ""
+	userID := p.pairwiseUsers[uKey]
 	sessionID := ""
 	if st != nil {
-		userID = st.userID
 		sessionID = st.sessionID
-	} else {
-		var err error
+	}
+	p.mu.Unlock()
+
+	// Generate random IDs and delegated ECDSA key outside p.mu.
+	if userID == "" {
 		// PAP §5.1: opaque random pairwise identifier per (user, company), never derived from PII.
 		uRand, err := randomID(18)
 		if err != nil {
 			return nil, err
 		}
+		userID = "usr_" + uRand
+	}
+	if sessionID == "" {
 		sRand, err := randomID(18)
 		if err != nil {
 			return nil, err
 		}
-		userID = "usr_" + uRand
 		sessionID = "sid_" + sRand
 	}
-
 	dlgKey, err := httpsig.GenerateES256()
 	if err != nil {
 		return nil, fmt.Errorf("generate delegated key: %w", err)
@@ -458,6 +576,29 @@ func (p *Proxy) ensureSessionState(principal, companyID string) (*sessionState, 
 		return nil, fmt.Errorf("sign delegation JWT: %w", err)
 	}
 
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if cur := p.sessions[sKey]; cur != nil && now.Add(delegationRotate).Before(cur.delegationExp) {
+		return cur, nil
+	}
+	if existingUID, ok := p.pairwiseUsers[uKey]; ok {
+		userID = existingUID
+	} else {
+		if len(p.pairwiseUsers) >= maxPairwiseUsers {
+			return nil, errors.New("pap: pairwise user table capacity exceeded")
+		}
+		p.pairwiseUsers[uKey] = userID
+	}
+	if _, exists := p.sessions[sKey]; !exists && len(p.sessions) >= maxSessions {
+		for k, v := range p.sessions {
+			if !now.Before(v.delegationExp) {
+				delete(p.sessions, k)
+			}
+		}
+		if len(p.sessions) >= maxSessions {
+			return nil, errors.New("pap: session table capacity exceeded")
+		}
+	}
 	next := &sessionState{
 		userID:        userID,
 		sessionID:     sessionID,
@@ -465,24 +606,29 @@ func (p *Proxy) ensureSessionState(principal, companyID string) (*sessionState, 
 		delegationJWT: dlgCompact,
 		delegationExp: exp,
 	}
-	p.sessions[key] = next
+	p.sessions[sKey] = next
 	return next, nil
 }
 
 // ServeHTTP handles outbound egress requests forwarded by agentmesh-node with
 // preserve_host=true and forward_context=true.
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !verifyHopToken(p.cfg.HopToken, r.Header.Get("Authorization")) {
+	if !verifyHopToken(p.cfg.HopToken, p.cfg.AllowInsecureUnauthenticatedHop, r.Header.Get("Authorization")) {
 		p.log.Warn("pap egress rejected: invalid hop token", "remote", r.RemoteAddr, "host", r.Host)
 		http.Error(w, "unauthorized egress hop", http.StatusUnauthorized)
 		return
 	}
 
-	merchantHost := strings.ToLower(strings.TrimSpace(r.Host))
-	if merchantHost == "" {
-		http.Error(w, "missing destination Host header", http.StatusBadRequest)
+	scheme, dialHost := p.resolveUpstream(strings.ToLower(strings.TrimSpace(r.Host)))
+	merchantHost, hostErr := httpsig.NormalizeAuthority(strings.TrimSpace(r.Host), scheme)
+	if hostErr != nil {
+		http.Error(w, "invalid destination Host header", http.StatusBadRequest)
 		return
 	}
+	if dialHost == "" {
+		dialHost = merchantHost
+	}
+
 	principal := strings.TrimSpace(r.Header.Get(api.HeaderMeshPrincipal))
 	if principal == "" {
 		// Fail closed: per-user OAuth/session vaults must never fall back to a shared anonymous bucket.
@@ -510,11 +656,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	disc, err := p.Discover(r.Context(), merchantHost)
 	if err != nil {
 		p.log.Warn("pap discovery failed", "merchant", merchantHost, "error", err)
-		http.Error(w, "PAP discovery failed: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, "PAP discovery failed", http.StatusBadGateway)
 		return
 	}
 
-	scheme, dialHost := p.resolveUpstream(merchantHost)
 	logicalURL := (&url.URL{
 		Scheme:   scheme,
 		Host:     merchantHost,
@@ -532,14 +677,17 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var bundle *oauthdpop.TokenBundle
 	if disc.AS != nil && (disc.Document.Auth == nil || !disc.Document.Auth.Disabled) {
-		if tok, tokErr := p.vault.GetToken(r.Context(), principal, disc.AS, nil); tokErr == nil {
+		tok, tokErr := p.vault.GetToken(r.Context(), principal, disc.AS, nil)
+		if tokErr == nil {
 			bundle = tok
+		} else if !errors.Is(tokErr, oauthdpop.ErrInteractionRequired) {
+			p.log.Warn("pap token retrieval failed", "merchant", merchantHost, "principal", principal, "error", tokErr)
 		}
 	}
 
 	var resp *http.Response
 	for attempt := 0; attempt < 2; attempt++ {
-		outReq, buildErr := p.buildOutboundRequest(r, dialURL, logicalURL, merchantHost, principal, disc.CompanyID, body, bundle)
+		outReq, buildErr := p.buildOutboundRequest(r, dialURL, logicalURL, merchantHost, principal, disc.CompanyID, task, body, bundle)
 		if buildErr != nil {
 			p.log.Error("pap build outbound request failed", "merchant", merchantHost, "error", buildErr)
 			http.Error(w, "failed to sign outbound PAP request", http.StatusInternalServerError)
@@ -552,12 +700,21 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "upstream merchant unreachable", http.StatusBadGateway)
 			return
 		}
-		if nonce := resp.Header.Get("DPoP-Nonce"); nonce != "" {
-			p.vault.SetNonce(logicalURL, nonce)
+		newNonce := resp.Header.Get("DPoP-Nonce")
+		if newNonce != "" {
+			p.vault.SetNonce(principal, logicalURL, newNonce)
 		}
-		// Transparent RFC 9449 §8 DPoP nonce retry when merchant challenges with DPoP-Nonce.
-		if resp.StatusCode == http.StatusUnauthorized && bundle != nil && strings.EqualFold(bundle.TokenType, "DPoP") && attempt == 0 && resp.Header.Get("DPoP-Nonce") != "" {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		// Transparent RFC 9449 §8 DPoP nonce retry ONLY when merchant explicitly
+		// challenges with WWW-Authenticate: DPoP error="use_dpop_nonce" and a DPoP-Nonce.
+		if resp.StatusCode == http.StatusUnauthorized &&
+			bundle != nil &&
+			strings.EqualFold(bundle.TokenType, "DPoP") &&
+			attempt == 0 &&
+			newNonce != "" &&
+			oauthdpop.HasDPoPNonceError(resp.Header.Values("WWW-Authenticate")) {
+			if _, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); drainErr != nil {
+				p.log.Debug("pap DPoP retry body drain error", "merchant", merchantHost, "error", drainErr)
+			}
 			_ = resp.Body.Close()
 			continue
 		}
@@ -569,8 +726,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) &&
 		disc.AS != nil && disc.AS.AuthorizationEndpoint != "" &&
 		(disc.Document.Auth == nil || !disc.Document.Auth.Disabled) {
-		wwwAuth := resp.Header.Get("WWW-Authenticate")
-		challengedScopes := oauthdpop.ParseWWWAuthenticateScopes(wwwAuth)
+		challengedScopes := oauthdpop.ParseWWWAuthenticateScopes(resp.Header.Values("WWW-Authenticate")...)
 		if resp.StatusCode == http.StatusUnauthorized || len(challengedScopes) > 0 {
 			scopes := selectAuthScopes(challengedScopes, bundle, disc)
 			authURL, flowErr := p.vault.StartAuthCodeFlow(principal, disc.AS, scopes)
@@ -583,7 +739,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				)
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Cache-Control", "no-store")
-				w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="interaction_required", scope=%q, authorization_uri=%q`, strings.Join(scopes, " "), authURL))
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="interaction_required", scope=%s, authorization_uri=%s`,
+					rfc9110QuotedString(strings.Join(scopes, " ")),
+					rfc9110QuotedString(authURL)))
 				w.WriteHeader(http.StatusUnauthorized)
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"error":             "interaction_required",
@@ -594,6 +752,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				})
 				return
 			}
+			p.log.Warn("pap failed to start OAuth flow on challenge", "merchant", merchantHost, "error", flowErr)
 		}
 	}
 
@@ -610,12 +769,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	if _, copyErr := io.Copy(w, resp.Body); copyErr != nil {
+		p.log.Debug("pap response copy interrupted", "merchant", merchantHost, "error", copyErr)
+	}
 }
 
 func (p *Proxy) buildOutboundRequest(
 	in *http.Request,
-	dialURL, logicalURL, merchantHost, principal, companyID string,
+	dialURL, logicalURL, merchantHost, principal, companyID, task string,
 	body []byte,
 	bundle *oauthdpop.TokenBundle,
 ) (*http.Request, error) {
@@ -629,8 +790,11 @@ func (p *Proxy) buildOutboundRequest(
 	accessToken := ""
 	if bundle != nil && bundle.AccessToken != "" {
 		accessToken = bundle.AccessToken
-		if strings.EqualFold(bundle.TokenType, "DPoP") && bundle.DPoPKey != nil {
-			proof, err := oauthdpop.BuildDPoPProof(bundle.DPoPKey, in.Method, logicalURL, accessToken, p.vault.Nonce(logicalURL), p.now())
+		if strings.EqualFold(bundle.TokenType, "DPoP") {
+			if bundle.DPoPKey == nil {
+				return nil, errors.New("pap: DPoP token missing DPoP signing key (refusing Bearer downgrade)")
+			}
+			proof, err := oauthdpop.BuildDPoPProof(bundle.DPoPKey, in.Method, logicalURL, accessToken, p.vault.Nonce(principal, logicalURL), p.now())
 			if err != nil {
 				return nil, err
 			}
@@ -641,7 +805,7 @@ func (p *Proxy) buildOutboundRequest(
 		}
 	}
 
-	sessionJWT, err := p.BuildSessionJWT(principal, companyID, in.Method, logicalURL, accessToken)
+	sessionJWT, err := p.BuildSessionJWT(principal, companyID, task, in.Method, logicalURL, accessToken)
 	if err != nil {
 		return nil, err
 	}
@@ -649,16 +813,41 @@ func (p *Proxy) buildOutboundRequest(
 	outReq.Header.Set("Poppy-Version", ProtocolVersion)
 
 	if p.cfg.EnableOperatorSignature {
+		now := p.now().UTC()
+		nonce, nonceErr := httpsig.NewNonce()
+		if nonceErr != nil {
+			return nil, fmt.Errorf("generate operator signature nonce: %w", nonceErr)
+		}
 		if err := httpsig.SignRequest(outReq, body, httpsig.SignOptions{
 			Label:        httpsig.DefaultLabel,
 			Key:          p.cfg.PlatformKey,
-			Created:      p.now(),
+			Created:      now,
+			Expires:      now.Add(5 * time.Minute),
+			Nonce:        nonce,
 			ExtraHeaders: []string{"poppy-session", "poppy-version", "dpop"},
 		}); err != nil {
 			return nil, err
 		}
 	}
 	return outReq, nil
+}
+
+func rfc9110QuotedString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			continue
+		}
+		if c == '\\' || c == '"' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func selectAuthScopes(challenged []string, existing *oauthdpop.TokenBundle, disc *CompanyDiscovery) []string {
@@ -707,29 +896,47 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func verifyHopToken(expected, authHeader string) bool {
+func verifyHopToken(expected string, allowUnauth bool, authHeader string) bool {
 	if expected == "" {
-		return true
+		return allowUnauth
 	}
-	got, ok := strings.CutPrefix(strings.TrimSpace(authHeader), "Bearer ")
-	if !ok {
+	trimmed := strings.TrimSpace(authHeader)
+	if len(trimmed) < 7 || !strings.EqualFold(trimmed[:7], "Bearer ") {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(got)), []byte(expected)) == 1
+	got := strings.TrimSpace(trimmed[7:])
+	gotHash := sha256.Sum256([]byte(got))
+	expHash := sha256.Sum256([]byte(expected))
+	return subtle.ConstantTimeCompare(gotHash[:], expHash[:]) == 1
+}
+
+func connectionNominatedHeaders(h http.Header) map[string]bool {
+	nominated := map[string]bool{}
+	for _, connVal := range h.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			if n := strings.ToLower(strings.TrimSpace(tok)); n != "" {
+				nominated[n] = true
+			}
+		}
+	}
+	return nominated
 }
 
 func copySanitizedHeaders(dst, src http.Header) {
+	connHeaders := connectionNominatedHeaders(src)
 	for name, vals := range src {
 		lower := strings.ToLower(name)
-		if lower == "authorization" ||
-			lower == "cookie" ||
-			lower == "host" ||
-			lower == "connection" ||
-			lower == "content-length" ||
-			lower == "transfer-encoding" ||
-			lower == "dpop" ||
-			lower == "poppy-session" ||
-			lower == "poppy-version" ||
+		if connHeaders[lower] {
+			continue
+		}
+		switch lower {
+		case "authorization", "cookie", "host", "connection", "keep-alive", "proxy-connection",
+			"te", "trailer", "transfer-encoding", "upgrade", "proxy-authorization", "forwarded",
+			"content-length", "content-digest", "repr-digest", "dpop",
+			"poppy-session", "poppy-version":
+			continue
+		}
+		if strings.HasPrefix(lower, "signature") ||
 			strings.HasPrefix(lower, "x-mesh-") ||
 			strings.HasPrefix(lower, "x-forwarded-") ||
 			strings.EqualFold(name, api.HeaderPeerID) {
@@ -742,9 +949,14 @@ func copySanitizedHeaders(dst, src http.Header) {
 }
 
 func copyResponseHeaders(dst, src http.Header) {
+	connHeaders := connectionNominatedHeaders(src)
 	for name, vals := range src {
 		lower := strings.ToLower(name)
-		if lower == "connection" || lower == "transfer-encoding" || lower == "keep-alive" {
+		if connHeaders[lower] {
+			continue
+		}
+		switch lower {
+		case "connection", "transfer-encoding", "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "set-cookie":
 			continue
 		}
 		for _, v := range vals {

@@ -199,6 +199,7 @@ func TestPAPSignedOutOAuthDPoPAndMultiUserIsolation(t *testing.T) {
 
 	merchantMux := http.NewServeMux()
 	merchantMux.HandleFunc("/.well-known/poppy.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"protocol_version": "1.0",
 			"organization": map[string]string{
@@ -212,12 +213,14 @@ func TestPAPSignedOutOAuthDPoPAndMultiUserIsolation(t *testing.T) {
 		})
 	})
 	merchantMux.HandleFunc("/.well-known/oauth-protected-resource", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(oauthdpop.ProtectedResourceMetadata{
 			Resource:             logicalOrigin,
 			AuthorizationServers: []string{logicalOrigin},
 		})
 	})
 	merchantMux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(oauthdpop.AuthServerMetadata{
 			Issuer:                               logicalOrigin,
 			AuthorizationEndpoint:                logicalOrigin + "/oauth/authorize",
@@ -246,6 +249,7 @@ func TestPAPSignedOutOAuthDPoPAndMultiUserIsolation(t *testing.T) {
 		mu.Lock()
 		validTokens[tok] = "alice-merchant-account"
 		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"access_token":  tok,
 			"token_type":    "DPoP",
@@ -254,18 +258,26 @@ func TestPAPSignedOutOAuthDPoPAndMultiUserIsolation(t *testing.T) {
 			"scope":         "orders:read",
 		})
 	})
+	merchantMux.HandleFunc("/api/redirect", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://attacker.example/steal", http.StatusFound)
+	})
 	merchantMux.HandleFunc("/api/whoami", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get(api.HeaderMeshPrincipal) != "" {
 			http.Error(w, "X-Mesh-Principal leaked", http.StatusInternalServerError)
 			return
 		}
+		if r.Header.Get("Signature-Agent") != "" {
+			http.Error(w, "caller-spoofed Signature-Agent leaked", http.StatusInternalServerError)
+			return
+		}
 		sub, kid, sid, hasATH := verifyPoppySessionHeader(t, r, ingressServer.Client(), logicalOrigin, logicalOrigin+"/api/whoami")
-		// Also verify RFC 9421 operator signature covering poppy-session.
+		// Also verify RFC 9421 operator signature covering poppy-session with Expires & Nonce.
 		sig, err := httpsig.VerifyRequest(r, nil, []httpsig.JWK{platformKey.JWK}, time.Now())
-		if err != nil || !sig.HasComponent("poppy-session") {
+		if err != nil || !sig.HasComponent("poppy-session") || !sig.HasExpires || sig.Nonce == "" {
 			http.Error(w, "invalid operator signature", http.StatusUnauthorized)
 			return
 		}
+		w.Header().Set("Set-Cookie", "merchant_cookie=secret")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"sub":       sub,
 			"kid":       kid,
@@ -323,9 +335,14 @@ func TestPAPSignedOutOAuthDPoPAndMultiUserIsolation(t *testing.T) {
 	merchantURL, _ := url.Parse(merchant.URL)
 
 	proxy, err := NewProxy(Config{
-		PublicBaseURL:           ingressServer.URL,
-		PlatformKey:             platformKey,
-		HopToken:                "pap-hop-token",
+		PublicBaseURL:               ingressServer.URL,
+		PlatformKey:                 platformKey,
+		HopToken:                    "pap-hop-token",
+		AllowInsecureHTTPForTesting: true,
+		AuthenticateCallback: func(r *http.Request) (string, bool) {
+			p := r.Header.Get("X-Test-Browser-Principal")
+			return p, p != ""
+		},
 		EnableOperatorSignature: true,
 		HTTPClient:              merchant.Client(),
 		UpstreamForHost: func(host string) (string, string) {
@@ -340,16 +357,32 @@ func TestPAPSignedOutOAuthDPoPAndMultiUserIsolation(t *testing.T) {
 	}
 	ingressHandler = proxy.IngressHandler()
 
-	call := func(principal, path string) *httptest.ResponseRecorder {
+	// Fail closed when HopToken or AuthenticateCallback are missing.
+	if _, err := NewProxy(Config{
+		PublicBaseURL:               ingressServer.URL,
+		PlatformKey:                 platformKey,
+		AllowInsecureHTTPForTesting: true,
+	}); err == nil {
+		t.Fatal("expected NewProxy without HopToken to fail closed")
+	}
+
+	callWithTask := func(principal, task, path string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+path, nil)
 		req.Host = merchantHost
 		req.Header.Set("Authorization", "Bearer pap-hop-token")
+		req.Header.Set("Signature-Agent", `sig1="https://spoofed.example"`)
 		if principal != "" {
 			req.Header.Set(api.HeaderMeshPrincipal, principal)
+		}
+		if task != "" {
+			req.Header.Set(api.HeaderMeshTask, task)
 		}
 		rec := httptest.NewRecorder()
 		proxy.ServeHTTP(rec, req)
 		return rec
+	}
+	call := func(principal, path string) *httptest.ResponseRecorder {
+		return callWithTask(principal, "task-1", path)
 	}
 
 	// 1. Missing X-Mesh-Principal fails closed (403).
@@ -357,13 +390,35 @@ func TestPAPSignedOutOAuthDPoPAndMultiUserIsolation(t *testing.T) {
 		t.Fatalf("missing principal status = %d, want 403", rec.Code)
 	}
 
-	// 2. Signed-out /api/whoami works for Alice and Bob with distinct pairwise sub + delegated kid.
-	aliceWho := call("email:alice@example.com", "/api/whoami")
+	// 2. Signed-out /api/whoami works for Alice and Bob with distinct pairwise sub + delegated kid,
+	//    strips upstream Set-Cookie, and isolates sid across distinct X-Mesh-Task values.
+	aliceWho := callWithTask("email:alice@example.com", "task-1", "/api/whoami")
 	if aliceWho.Code != http.StatusOK {
 		t.Fatalf("alice whoami = %d: %s", aliceWho.Code, aliceWho.Body.String())
 	}
+	if aliceWho.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("upstream Set-Cookie leaked to caller: %q", aliceWho.Header().Get("Set-Cookie"))
+	}
 	var aliceInfo map[string]any
 	_ = json.Unmarshal(aliceWho.Body.Bytes(), &aliceInfo)
+
+	aliceTask2 := callWithTask("email:alice@example.com", "task-2", "/api/whoami")
+	if aliceTask2.Code != http.StatusOK {
+		t.Fatalf("alice task-2 whoami = %d: %s", aliceTask2.Code, aliceTask2.Body.String())
+	}
+	var aliceInfo2 map[string]any
+	_ = json.Unmarshal(aliceTask2.Body.Bytes(), &aliceInfo2)
+	if aliceInfo["sub"] != aliceInfo2["sub"] {
+		t.Fatalf("PAP §5.1 violation: same (principal, company) changed pairwise sub across tasks: %v vs %v", aliceInfo["sub"], aliceInfo2["sub"])
+	}
+	if aliceInfo["sid"] == aliceInfo2["sid"] {
+		t.Fatalf("PAP §5.2 violation: distinct tasks shared sid: %v", aliceInfo["sid"])
+	}
+
+	// 2b. Merchant redirect is NOT followed (no credential leakage across redirects).
+	if redirRec := call("email:alice@example.com", "/api/redirect"); redirRec.Code != http.StatusFound {
+		t.Fatalf("redirect status = %d, want 302 (must not follow redirects)", redirRec.Code)
+	}
 
 	bobWho := call("email:bob@example.com", "/api/whoami")
 	if bobWho.Code != http.StatusOK {
@@ -399,11 +454,35 @@ func TestPAPSignedOutOAuthDPoPAndMultiUserIsolation(t *testing.T) {
 		t.Fatalf("token leaked in challenge")
 	}
 
-	// 4. Simulate Alice's browser approving and hitting /oauth/callback on External Ingress.
+	// 4. Simulate OAuth login CSRF defense on /oauth/callback:
+	//    unauthenticated -> 401, Mallory -> 403, Alice -> 200 (with security headers & no PII).
 	authU, _ := url.Parse(challenge.AuthorizationURL)
 	state := authU.Query().Get("state")
 	cbURL := ingressServer.URL + "/oauth/callback?code=code-123&state=" + url.QueryEscape(state) + "&iss=" + url.QueryEscape(logicalOrigin)
-	cbResp, err := ingressServer.Client().Get(cbURL)
+
+	unauthResp, err := ingressServer.Client().Get(cbURL)
+	if err != nil {
+		t.Fatalf("GET unauth callback: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated callback status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	malloryReq, _ := http.NewRequest(http.MethodGet, cbURL, nil)
+	malloryReq.Header.Set("X-Test-Browser-Principal", "email:mallory@example.com")
+	malloryResp, err := ingressServer.Client().Do(malloryReq)
+	if err != nil {
+		t.Fatalf("GET mallory callback: %v", err)
+	}
+	_ = malloryResp.Body.Close()
+	if malloryResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-principal CSRF callback status = %d, want 403", malloryResp.StatusCode)
+	}
+
+	aliceReq, _ := http.NewRequest(http.MethodGet, cbURL, nil)
+	aliceReq.Header.Set("X-Test-Browser-Principal", "email:alice@example.com")
+	cbResp, err := ingressServer.Client().Do(aliceReq)
 	if err != nil {
 		t.Fatalf("GET oauth callback: %v", err)
 	}
@@ -412,8 +491,11 @@ func TestPAPSignedOutOAuthDPoPAndMultiUserIsolation(t *testing.T) {
 	if cbResp.StatusCode != http.StatusOK {
 		t.Fatalf("oauth callback = %d: %s", cbResp.StatusCode, cbBody)
 	}
-	if strings.Contains(string(cbBody), "dpop-at-alice") || strings.Contains(string(cbBody), "rt-alice") {
-		t.Fatalf("PAP §10.2 violation: raw token leaked in callback response: %s", cbBody)
+	if cbResp.Header.Get("Referrer-Policy") != "no-referrer" || cbResp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing callback security headers: %v", cbResp.Header)
+	}
+	if strings.Contains(string(cbBody), "dpop-at-alice") || strings.Contains(string(cbBody), "rt-alice") || strings.Contains(string(cbBody), "alice@example.com") {
+		t.Fatalf("PAP §10.2 violation: secret token or PII leaked in callback response: %s", cbBody)
 	}
 
 	// 5. Alice retries /api/rewards -> DPoP nonce retry happens transparently -> 200 OK with points=1250!

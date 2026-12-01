@@ -343,6 +343,11 @@ type Router struct {
 	// can open those streams.
 	handshakeLimiter *ratelimit.PeerRateLimiter
 
+	// docMissCache briefly negative-caches missing peer IDs on unauthenticated
+	// /ingress/<peer_id>/<doc> lookups to bound DHT fanout amplification.
+	docMissMu    sync.Mutex
+	docMissCache map[peer.ID]time.Time
+
 	// trustedPublicKeys is what the control plane signs with now, the set
 	// every peer credential is verified against; credential is this
 	// router's own. Both are guarded by keysMu.
@@ -1362,10 +1367,31 @@ func (r *Router) syncPolicy() error {
 	before := r.policy.Swap(&meshPolicy{rules: rules, texts: resp.DatalogRules})
 	if before == nil || !slices.Equal(before.texts, resp.DatalogRules) {
 		logger.Infof("Synced mesh policy (%d rules)", len(rules))
+		r.sweepRevokedIngressDocuments()
 	} else {
 		logger.Debugf("Synced mesh policy (%d rules, unchanged)", len(rules))
 	}
 	return nil
+}
+
+// sweepRevokedIngressDocuments clears locally cached ingress documents for any
+// attached peer whose credential no longer satisfies current mesh policy.
+func (r *Router) sweepRevokedIngressDocuments() {
+	if r.records == nil {
+		return
+	}
+	r.credentials.Range(func(key, _ any) bool {
+		pid, ok := key.(peer.ID)
+		if !ok {
+			return true
+		}
+		if err := r.requireIngressDocuments(pid); err != nil {
+			if r.records.clearPeerDocuments(pid) {
+				logger.Infof("[Directory] Cleared cached ingress documents for %s after policy change: %v", pid, err)
+			}
+		}
+		return true
+	})
 }
 
 // meshPolicy is one synced rendering of the mesh policy: the rules the

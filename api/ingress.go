@@ -17,6 +17,7 @@ package api
 import (
 	"fmt"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -236,10 +237,19 @@ func ValidateIngressURL(raw string) (string, error) {
 	if trimmed == "" {
 		return "", nil
 	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return "", fmt.Errorf("ingress_url %q contains control characters", raw)
+		}
+	}
+	if strings.ContainsAny(trimmed, `"\\;,`) {
+		return "", fmt.Errorf("ingress_url %q contains forbidden delimiter characters", raw)
+	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return "", fmt.Errorf("invalid ingress_url %q: %w", raw, err)
 	}
+	u.Scheme = strings.ToLower(u.Scheme)
 	if u.Scheme != "https" && u.Scheme != "http" {
 		return "", fmt.Errorf("ingress_url %q must use http or https scheme", raw)
 	}
@@ -252,6 +262,17 @@ func ValidateIngressURL(raw string) (string, error) {
 	if u.RawQuery != "" || u.Fragment != "" {
 		return "", fmt.Errorf("ingress_url %q must not contain query parameters or fragments", raw)
 	}
+	if HasDotSegment(u.Path) {
+		return "", fmt.Errorf("ingress_url %q must not contain dot segments", raw)
+	}
+	if addr, err := netip.ParseAddr(u.Hostname()); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() ||
+			addr == netip.MustParseAddr("100.100.100.200") || addr == netip.MustParseAddr("fd00:ec2::254") {
+			return "", fmt.Errorf("ingress_url %q uses a forbidden link-local, unspecified, or metadata IP", raw)
+		}
+	}
+	u.Host = strings.ToLower(u.Host)
 	u.Path = strings.TrimRight(u.Path, "/")
 	u.RawPath = ""
 	return u.String(), nil

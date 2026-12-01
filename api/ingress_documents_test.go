@@ -23,6 +23,7 @@ import (
 	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestValidateIngressDocumentPath(t *testing.T) {
@@ -307,6 +308,24 @@ func TestValidateEgressSigningTransformsAndDocuments(t *testing.T) {
 				}}
 			},
 		},
+		{
+			name: "transform protected header Signature-Agent",
+			mutate: func(d *EgressDestination) {
+				d.Transforms = []*EgressTransform{{SetHeaders: map[string]string{"Signature-Agent": `sig1="https://evil.example"`}}}
+			},
+		},
+		{
+			name: "transform protected header Forwarded",
+			mutate: func(d *EgressDestination) {
+				d.Transforms = []*EgressTransform{{SetHeaders: map[string]string{"Forwarded": "for=1.2.3.4"}}}
+			},
+		},
+		{
+			name: "transform protected header Content-Encoding",
+			mutate: func(d *EgressDestination) {
+				d.Transforms = []*EgressTransform{{SetHeaders: map[string]string{"Content-Encoding": "gzip"}}}
+			},
+		},
 	}
 
 	for _, tc := range badCases {
@@ -318,4 +337,95 @@ func TestValidateEgressSigningTransformsAndDocuments(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIngressDocumentSecurityHardening(t *testing.T) {
+	priv, _, err := libp2pcrypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateEd25519Key: %v", err)
+	}
+	pid, err := peer.IDFromPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("IDFromPrivateKey: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("untrimmed content_type rejected on direct validation", func(t *testing.T) {
+		for _, bad := range []string{"\r\napplication/json\r\n", " application/json", "application/json\t"} {
+			if err := ValidateIngressDocumentContentType(bad); err == nil {
+				t.Errorf("ValidateIngressDocumentContentType(%q) = nil, want error", bad)
+			}
+		}
+	})
+
+	t.Run("header hardening rejects uppercase keys, control chars, and long cache-control pinning", func(t *testing.T) {
+		if err := ValidateIngressDocumentHeaders(map[string]string{"Cache-Control": "public, max-age=60"}); err == nil {
+			t.Error("expected uppercase header key to be rejected")
+		}
+		if err := ValidateIngressDocumentHeaders(map[string]string{"cache-control": "public, max-age=31536000, immutable"}); err == nil {
+			t.Error("expected 1-year immutable cache-control pinning to be rejected")
+		}
+		if err := ValidateIngressDocumentHeaders(map[string]string{"cache-control": "public, s-maxage=3600"}); err == nil {
+			t.Error("expected s-maxage directive to be rejected")
+		}
+		if err := ValidateIngressDocumentHeaders(map[string]string{"repr-digest": "sha-256=:AAAA:\x07"}); err == nil {
+			t.Error("expected ASCII control char in header value to be rejected")
+		}
+		if err := ValidateIngressDocumentHeaders(map[string]string{
+			"repr-digest":   "sha-256=:AAAA:",
+			"cache-control": "public, max-age=300, must-revalidate",
+		}); err != nil {
+			t.Errorf("valid repr-digest + bounded cache-control failed: %v", err)
+		}
+	})
+
+	t.Run("invalid peer_id in hand-crafted signed bundle rejected via peer.Decode", func(t *testing.T) {
+		bundle := &IngressDocumentBundle{
+			PeerId: "not-a-valid-peer-id",
+			Documents: []*IngressDocument{{
+				Path:        WellKnownJWKSPath,
+				ContentType: "application/json",
+				Body:        []byte(`{"keys":[]}`),
+			}},
+			SignTime:   timestamppb.New(now),
+			ExpireTime: timestamppb.New(now.Add(time.Hour)),
+		}
+		payload, err := proto.Marshal(bundle)
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		sigInput := append([]byte(IngressDocumentSignatureDomain), payload...)
+		sig, err := priv.Sign(sigInput)
+		if err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		if _, err := VerifySignedIngressDocuments(pid, &SignedIngressDocuments{Payload: payload, PeerSignature: sig}, now); err == nil {
+			t.Fatal("expected invalid bundle peer_id to fail verification")
+		}
+	})
+
+	t.Run("ValidateIngressURL rejects header delimiters, dot segments, and IMDS IPs", func(t *testing.T) {
+		for _, bad := range []string{
+			`https://evil.example/ingress"injected`,
+			`https://evil.example/ingress;param=1`,
+			`https://evil.example/ingress/../secret`,
+			`http://169.254.169.254/latest/meta-data`,
+			`http://[fd00:ec2::254]/latest`,
+			`http://100.100.100.200/latest`,
+		} {
+			if _, err := ValidateIngressURL(bad); err == nil {
+				t.Errorf("ValidateIngressURL(%q) = nil, want error", bad)
+			}
+		}
+		got, err := ValidateIngressURL("HTTPS://HUB.SAM-MESH.DEV/ingress/")
+		if err != nil || got != "https://hub.sam-mesh.dev/ingress" {
+			t.Errorf("ValidateIngressURL valid = %q (err=%v)", got, err)
+		}
+	})
+
+	t.Run("BaselineSources includes IngressDocumentPolicies", func(t *testing.T) {
+		if len(BaselineSources.IngressDocumentPolicies) == 0 {
+			t.Fatal("BaselineSources.IngressDocumentPolicies is empty")
+		}
+	})
 }

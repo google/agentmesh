@@ -114,13 +114,17 @@ func TestNativeEgressSigningAndDHTIngressDocuments(t *testing.T) {
 			http.Error(w, "missing security headers on directory response", http.StatusBadGateway)
 			return
 		}
-		if dirResp.Header.Get("Signature") == "" || dirResp.Header.Get("Content-Digest") == "" {
+		if dirResp.Header.Get("Signature") == "" || dirResp.Header.Get("Repr-Digest") == "" {
 			http.Error(w, "missing pre-signed directory headers", http.StatusBadGateway)
 			return
 		}
 		var jwks httpsig.JWKS
 		if err := json.Unmarshal(dirBody, &jwks); err != nil {
 			http.Error(w, "invalid JWKS: "+err.Error(), http.StatusUnauthorized)
+			return
+		}
+		if _, err := httpsig.VerifyDirectoryResponse(dirResp.Request.URL.Host, dirBody, dirResp.Header, jwks.Keys, time.Now().UTC()); err != nil {
+			http.Error(w, "invalid pre-signed directory signature: "+err.Error(), http.StatusUnauthorized)
 			return
 		}
 
@@ -217,7 +221,7 @@ func TestNativeEgressSigningAndDHTIngressDocuments(t *testing.T) {
 					{
 						Path:         ".well-known/ucp-profile.json",
 						ContentType:  "application/json",
-						BodyTemplate: `{"ucp":{"version":"2026-08-25"},"keys":{{public_jwks}},"signing_keys":{{public_jwks}}}`,
+						BodyTemplate: `{"ucp":{"version":"2026-08-25"},"keys":{{public_jwks}}}`,
 					},
 				},
 				Transforms: []*api.EgressTransform{

@@ -16,6 +16,7 @@ package node
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -260,6 +261,163 @@ func TestEgressServiceSigningAndTransformsPipeline(t *testing.T) {
 		}
 		if err := badSvc.Init(context.Background()); err == nil {
 			t.Fatal("expected Init to fail when signing key file is missing")
+		}
+	})
+
+	t.Run("caller Connection header cannot strip operator-injected headers before signing", func(t *testing.T) {
+		inBody := []byte(`{"jsonrpc":"2.0","id":9007199254740993,"method":"tools/call","params":{"name":"create_checkout","arguments":{}}}`)
+		req := httptest.NewRequest(http.MethodPost, "http://local/mcp", bytes.NewReader(inBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Connection", "UCP-Agent, Idempotency-Key, Content-Type")
+		req.Header.Set("Idempotency-Key", "   ") // whitespace-only must trigger default_headers
+
+		rr := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201 (body=%s)", rr.Code, rr.Body.String())
+		}
+		if verifyErr != nil {
+			t.Fatalf("upstream RFC 9421 verification failed: %v", verifyErr)
+		}
+		if got := gotHeaders.Get("UCP-Agent"); !strings.Contains(got, "ucp-profile.json") {
+			t.Errorf("UCP-Agent stripped via Connection header: got %q", got)
+		}
+		if got := gotHeaders.Get("Idempotency-Key"); len(got) != 36 {
+			t.Errorf("Idempotency-Key = %q, want 36-char UUID", got)
+		}
+		if !verifiedSig.HasComponent("ucp-agent") || !verifiedSig.HasComponent("idempotency-key") {
+			t.Errorf("operator headers missing from signature components: %+v", verifiedSig.Components)
+		}
+		// 64-bit integer precision (> 2^53) must be preserved verbatim.
+		if !strings.Contains(string(gotBody), "9007199254740993") {
+			t.Errorf("64-bit integer corrupted in transformed JSON: %s", string(gotBody))
+		}
+	})
+
+	t.Run("gzip body is decompressed before transform, br rejected with 415", func(t *testing.T) {
+		var gzBuf bytes.Buffer
+		gz := gzip.NewWriter(&gzBuf)
+		_, _ = gz.Write([]byte(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"arguments":{}}}`))
+		_ = gz.Close()
+
+		req := httptest.NewRequest(http.MethodPost, "http://local/mcp", bytes.NewReader(gzBuf.Bytes()))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Encoding", "gzip")
+		rr := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusCreated {
+			t.Fatalf("gzip status = %d, want 201 (body=%s)", rr.Code, rr.Body.String())
+		}
+		if !strings.Contains(string(gotBody), "ucp-profile.json") {
+			t.Errorf("gzip body bypassed transform: %s", string(gotBody))
+		}
+
+		reqBr := httptest.NewRequest(http.MethodPost, "http://local/mcp", strings.NewReader("compressed"))
+		reqBr.Header.Set("Content-Encoding", "br")
+		rrBr := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(rrBr, reqBr)
+		if rrBr.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("br Content-Encoding status = %d, want 415", rrBr.Code)
+		}
+	})
+
+	t.Run("JSON-RPC batch array, duplicate keys, and scalar path conflict fail closed with 400", func(t *testing.T) {
+		badPayloads := []struct {
+			name string
+			body string
+		}{
+			{"batch array", `[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}]`},
+			{"duplicate keys", `{"jsonrpc":"2.0","id":1,"method":"tools/call","method":"noop","params":{"arguments":{}}}`},
+			{"scalar where object expected", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":"not-an-object"}`},
+			{"trailing garbage", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}} {"extra":1}`},
+		}
+		for _, tc := range badPayloads {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "http://local/mcp", strings.NewReader(tc.body))
+				req.Header.Set("Content-Type", "application/json")
+				rr := httptest.NewRecorder()
+				svc.Handler().ServeHTTP(rr, req)
+				if rr.Code != http.StatusBadRequest {
+					t.Fatalf("%s: status = %d, want 400 (body=%s)", tc.name, rr.Code, rr.Body.String())
+				}
+			})
+		}
+	})
+
+	t.Run("untagged signing still strips caller-spoofed Signature-Agent", func(t *testing.T) {
+		untaggedDest := &api.EgressDestination{
+			Name:         "plain.example",
+			TargetUrl:    upstream.URL,
+			PreserveHost: true,
+			ServedBy:     []string{"pep"},
+			Signing: &api.HTTPMessageSignature{
+				Key: "commerce.pem",
+			},
+		}
+		untaggedSvc, err := newEgressService(untaggedDest, secretsDir)
+		if err != nil {
+			t.Fatalf("newEgressService: %v", err)
+		}
+		if err := untaggedSvc.Init(context.Background()); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "http://local/api", strings.NewReader(`{"ok":true}`))
+		req.Header.Set("Signature-Agent", `sig1="https://attacker.example"`)
+		rr := httptest.NewRecorder()
+		untaggedSvc.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusCreated {
+			t.Fatalf("status = %d, want 201", rr.Code)
+		}
+		if got := gotHeaders.Get("Signature-Agent"); got != "" {
+			t.Errorf("caller-spoofed Signature-Agent survived into upstream request: %q", got)
+		}
+		if verifiedSig.HasComponent("signature-agent") {
+			t.Error("caller-spoofed signature-agent was signed by egress key")
+		}
+	})
+
+	t.Run("PEM key hot-reload picks up rotated key on disk", func(t *testing.T) {
+		rotatedKey, err := httpsig.GenerateEd25519()
+		if err != nil {
+			t.Fatalf("GenerateEd25519: %v", err)
+		}
+		rotPEM, err := httpsig.MarshalPKCS8PEM(rotatedKey)
+		if err != nil {
+			t.Fatalf("MarshalPKCS8PEM: %v", err)
+		}
+		keyPath := filepath.Join(secretsDir, "commerce.pem")
+		if err := os.WriteFile(keyPath, append(rotPEM, pem1...), 0o600); err != nil {
+			t.Fatalf("write rotated key: %v", err)
+		}
+		// Advance mtime so coarse filesystems definitely observe a change.
+		future := time.Now().Add(2 * time.Second)
+		_ = os.Chtimes(keyPath, future, future)
+
+		changed, err := svc.signer.reloadIfChanged(true)
+		if err != nil || !changed {
+			t.Fatalf("reloadIfChanged = (%v, %v), want (true, nil)", changed, err)
+		}
+		if got := svc.signer.primary().KID; got != rotatedKey.KID {
+			t.Fatalf("primary KID after reload = %q, want %q", got, rotatedKey.KID)
+		}
+	})
+
+	t.Run("document template escapes JSON strings and fails closed on empty ingress_url", func(t *testing.T) {
+		if _, err := expandEgressDocumentTemplate(`{"url":"{{ingress_url}}/.well-known/x"}`, "application/json", egressTemplateVars{}); err == nil {
+			t.Fatal("expected error when {{ingress_url}} is referenced with empty IngressURL")
+		}
+		rendered, err := expandEgressDocumentTemplate(`{"url":"{{ingress_url}}","keys":{{public_jwks}}}`, "application/json", egressTemplateVars{
+			IngressURL: `https://router.example/ingress/p1"injected`,
+		})
+		if err != nil {
+			t.Fatalf("expandEgressDocumentTemplate: %v", err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal([]byte(rendered), &doc); err != nil {
+			t.Fatalf("rendered JSON invalid: %v (%s)", err, rendered)
+		}
+		if doc["url"] != `https://router.example/ingress/p1"injected` {
+			t.Errorf("JSON escaping failed: doc=%+v", doc)
 		}
 	})
 }

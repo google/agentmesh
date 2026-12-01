@@ -19,9 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/agentmesh/api"
@@ -40,12 +42,21 @@ type errEgressSigning struct {
 func (e *errEgressSigning) Error() string { return e.err.Error() }
 func (e *errEgressSigning) Unwrap() error { return e.err }
 
+const egressSignerReloadCheckInterval = 5 * time.Second
+
 // egressSigner holds the loaded RFC 9421 signing key bundle for one
 // EgressService. The first key signs outbound requests; all keys publish in
-// JWKS for zero-downtime key rotation.
+// JWKS for zero-downtime key rotation. Updating the PEM file on disk reloads
+// keys transparently without restarting the node.
 type egressSigner struct {
 	cfg  *api.HTTPMessageSignature
-	keys []*httpsig.Key
+	path string
+
+	mu        sync.RWMutex
+	keys      []*httpsig.Key
+	modTime   time.Time
+	size      int64
+	lastCheck time.Time
 }
 
 func loadEgressSigner(secretsDir string, cfg *api.HTTPMessageSignature) (*egressSigner, error) {
@@ -56,15 +67,83 @@ func loadEgressSigner(secretsDir string, cfg *api.HTTPMessageSignature) (*egress
 	if keyName == "" || filepath.Base(keyName) != keyName || keyName == "." || keyName == ".." {
 		return nil, fmt.Errorf("signing.key %q must be a file name", keyName)
 	}
-	keys, err := httpsig.LoadPEMBundle(filepath.Join(secretsDir, keyName))
+	fullPath := filepath.Join(secretsDir, keyName)
+	info, err := os.Stat(fullPath)
 	if err != nil {
 		return nil, fmt.Errorf("signing key %q: %w (put the PEM file in %s)", keyName, err, secretsDir)
 	}
-	return &egressSigner{cfg: cfg, keys: keys}, nil
+	keys, err := httpsig.LoadPEMBundle(fullPath)
+	if err != nil {
+		return nil, fmt.Errorf("signing key %q: %w (put the PEM file in %s)", keyName, err, secretsDir)
+	}
+	return &egressSigner{
+		cfg:       cfg,
+		path:      fullPath,
+		keys:      keys,
+		modTime:   info.ModTime(),
+		size:      info.Size(),
+		lastCheck: time.Now(),
+	}, nil
+}
+
+// reloadIfChanged checks whether the PEM file on disk was modified and reloads
+// the signing key bundle if so. Returns true when key KIDs changed.
+func (es *egressSigner) reloadIfChanged(force bool) (bool, error) {
+	if es == nil || es.path == "" {
+		return false, nil
+	}
+	now := time.Now()
+	es.mu.RLock()
+	if !force && now.Sub(es.lastCheck) < egressSignerReloadCheckInterval {
+		es.mu.RUnlock()
+		return false, nil
+	}
+	prevMod := es.modTime
+	prevSize := es.size
+	es.mu.RUnlock()
+
+	info, err := os.Stat(es.path)
+	if err != nil {
+		return false, err
+	}
+
+	es.mu.Lock()
+	es.lastCheck = now
+	if info.ModTime().Equal(prevMod) && info.Size() == prevSize {
+		es.mu.Unlock()
+		return false, nil
+	}
+	es.mu.Unlock()
+
+	newKeys, err := httpsig.LoadPEMBundle(es.path)
+	if err != nil {
+		return false, err
+	}
+
+	es.mu.Lock()
+	defer es.mu.Unlock()
+	changed := len(newKeys) != len(es.keys)
+	if !changed {
+		for i := range newKeys {
+			if newKeys[i].KID != es.keys[i].KID {
+				changed = true
+				break
+			}
+		}
+	}
+	es.keys = newKeys
+	es.modTime = info.ModTime()
+	es.size = info.Size()
+	return changed, nil
 }
 
 func (es *egressSigner) primary() *httpsig.Key {
-	if es == nil || len(es.keys) == 0 {
+	if es == nil {
+		return nil
+	}
+	es.mu.RLock()
+	defer es.mu.RUnlock()
+	if len(es.keys) == 0 {
 		return nil
 	}
 	return es.keys[0]
@@ -77,37 +156,43 @@ func (es *egressSigner) label() string {
 	return es.cfg.GetLabel()
 }
 
-func (es *egressSigner) publicJWKs() []httpsig.JWK {
+func (es *egressSigner) snapshotKeys() []*httpsig.Key {
 	if es == nil {
 		return nil
 	}
-	out := make([]httpsig.JWK, len(es.keys))
-	for i, k := range es.keys {
+	es.mu.RLock()
+	defer es.mu.RUnlock()
+	return slices.Clone(es.keys)
+}
+
+func (es *egressSigner) publicJWKs() []httpsig.JWK {
+	keys := es.snapshotKeys()
+	if len(keys) == 0 {
+		return nil
+	}
+	out := make([]httpsig.JWK, len(keys))
+	for i, k := range keys {
 		out[i] = k.JWK
 	}
 	return out
 }
 
-func (s *EgressService) managesSignatureAgent() bool {
+func (s *EgressService) signatureAgentURL() (string, error) {
 	if s.signer == nil {
-		return false
-	}
-	return s.signer.cfg.GetTag() == httpsig.TagWebBotAuth || s.signer.cfg.GetKeyDirectoryUrl() != ""
-}
-
-func (s *EgressService) signatureAgentURL() string {
-	if s.signer == nil {
-		return ""
+		return "", nil
 	}
 	if explicit := strings.TrimSpace(s.signer.cfg.GetKeyDirectoryUrl()); explicit != "" {
-		return explicit
+		return explicit, nil
 	}
-	if s.signer.cfg.GetTag() == httpsig.TagWebBotAuth && s.signer.cfg.GetPublishPublicKey() && s.node != nil {
-		if base := s.node.PublicIngressBaseURL(); base != "" {
-			return base + "/" + api.WellKnownHTTPSigDirPath
+	if s.signer.cfg.GetTag() == httpsig.TagWebBotAuth && s.signer.cfg.GetPublishPublicKey() {
+		if s.node != nil {
+			if base := s.node.PublicIngressBaseURL(); base != "" {
+				return base + "/" + api.WellKnownHTTPSigDirPath, nil
+			}
 		}
+		return "", errors.New("web-bot-auth publish_public_key requires an active router ingress_url or signing.key_directory_url")
 	}
-	return ""
+	return "", nil
 }
 
 func (s *EgressService) maxTransformBodyBytes() int64 {
@@ -120,10 +205,13 @@ func (s *EgressService) maxTransformBodyBytes() int64 {
 func (s *EgressService) templateVars() egressTemplateVars {
 	vars := egressTemplateVars{
 		Destination: s.info.Name,
+		PublicJWKS:  "[]",
 	}
 	if s.node != nil {
 		if pid, err := s.node.localPeerID(); err == nil {
 			vars.PeerID = pid.String()
+		} else {
+			logger.Warnf("[Egress] %s: failed to resolve local peer ID for template vars: %v", s.info.Name, err)
 		}
 		vars.IngressURL = s.node.PublicIngressBaseURL()
 	}
@@ -132,11 +220,15 @@ func (s *EgressService) templateVars() egressTemplateVars {
 			vars.KeyID = pk.KID
 			if b, err := json.Marshal(pk.JWK); err == nil {
 				vars.PublicJWK = string(b)
+			} else {
+				logger.Warnf("[Egress] %s: failed to marshal primary public JWK: %v", s.info.Name, err)
 			}
 		}
 		if jwks := s.signer.publicJWKs(); len(jwks) > 0 {
 			if b, err := json.Marshal(jwks); err == nil {
 				vars.PublicJWKS = string(b)
+			} else {
+				logger.Warnf("[Egress] %s: failed to marshal public JWKS: %v", s.info.Name, err)
 			}
 		}
 	}
@@ -154,9 +246,19 @@ func (rt *egressSigningRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 	if rt.svc.signer == nil {
 		return rt.base.RoundTrip(req)
 	}
+	if changed, err := rt.svc.signer.reloadIfChanged(false); err != nil {
+		logger.Warnf("[Egress] %s: failed to reload signing key bundle on disk (continuing with loaded keys): %v", rt.svc.info.Name, err)
+	} else if changed {
+		logger.Infof("[Egress] %s: reloaded rotated signing key bundle from disk", rt.svc.info.Name)
+		if rt.svc.node != nil {
+			rt.svc.node.triggerReprovide()
+		}
+	}
+
 	key := rt.svc.signer.primary()
 	if key == nil {
 		recordEgressDecision(rt.svc.info.Name, egressOutcomeSigningFailed)
+		logger.Warnf("[Egress] %s: egress signing key unavailable", rt.svc.info.Name)
 		return nil, &errEgressSigning{err: errors.New("egress signing key unavailable")}
 	}
 
@@ -167,8 +269,20 @@ func (rt *egressSigningRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 	}
 
 	label := rt.svc.signer.label()
-	if agentURL := rt.svc.signatureAgentURL(); agentURL != "" {
-		outReq.Header.Set("Signature-Agent", fmt.Sprintf("%s=%q", label, agentURL))
+	agentURL, err := rt.svc.signatureAgentURL()
+	if err != nil {
+		recordEgressDecision(rt.svc.info.Name, egressOutcomeSigningFailed)
+		logger.Warnf("[Egress] %s: %v", rt.svc.info.Name, err)
+		return nil, &errEgressSigning{err: err}
+	}
+	if agentURL != "" {
+		quotedURL, sfErr := httpsig.FormatSFString(agentURL)
+		if sfErr != nil {
+			recordEgressDecision(rt.svc.info.Name, egressOutcomeSigningFailed)
+			logger.Errorf("[Egress] %s: invalid Signature-Agent URL %q: %v", rt.svc.info.Name, agentURL, sfErr)
+			return nil, &errEgressSigning{err: sfErr}
+		}
+		outReq.Header.Set("Signature-Agent", label+"="+quotedURL)
 	}
 
 	now := time.Now().UTC()
@@ -220,6 +334,7 @@ func (n *AgentMeshNode) RegisterIngressDocument(doc *api.IngressDocument) error 
 		n.staticIngressDocs = make(map[string]*api.IngressDocument)
 	}
 	n.staticIngressDocs[doc.GetPath()] = proto.Clone(doc).(*api.IngressDocument)
+	nodeStaticIngressDocuments.Set(float64(len(n.staticIngressDocs)))
 	n.mu.Unlock()
 	n.triggerReprovide()
 	return nil
@@ -230,6 +345,7 @@ func (n *AgentMeshNode) RegisterIngressDocument(doc *api.IngressDocument) error 
 func (n *AgentMeshNode) UnregisterIngressDocument(path string) {
 	n.mu.Lock()
 	delete(n.staticIngressDocs, path)
+	nodeStaticIngressDocuments.Set(float64(len(n.staticIngressDocs)))
 	n.mu.Unlock()
 	n.triggerReprovide()
 }
@@ -240,6 +356,7 @@ func (n *AgentMeshNode) UnregisterIngressDocument(path string) {
 // EgressDestination.ingress_documents, and statically registered documents.
 func (n *AgentMeshNode) collectIngressDocuments(now time.Time, ttl time.Duration) []*api.IngressDocument {
 	docsByPath := make(map[string]*api.IngressDocument)
+	ownerByPath := make(map[string]string)
 
 	var (
 		pubJWKs    []httpsig.JWK
@@ -261,8 +378,13 @@ func (n *AgentMeshNode) collectIngressDocuments(now time.Time, ttl time.Duration
 			if !ok {
 				continue
 			}
+			if es.signer != nil {
+				if _, err := es.signer.reloadIfChanged(true); err != nil {
+					logger.Warnf("[Egress] %s: failed to check signing key reload during document collection: %v", es.info.Name, err)
+				}
+			}
 			if es.signer != nil && es.signer.cfg.GetPublishPublicKey() {
-				for _, k := range es.signer.keys {
+				for _, k := range es.signer.snapshotKeys() {
 					if primaryKey == nil {
 						primaryKey = k
 					}
@@ -279,25 +401,36 @@ func (n *AgentMeshNode) collectIngressDocuments(now time.Time, ttl time.Duration
 					if ct == "" {
 						ct = "application/json"
 					}
-					body := []byte(expandEgressDocumentTemplate(tmplDoc.GetBodyTemplate(), vars))
+					rendered, renderErr := expandEgressDocumentTemplate(tmplDoc.GetBodyTemplate(), ct, vars)
+					if renderErr != nil {
+						logger.Warnf("[Egress] Skipping ingress_document %q for %s: %v", tmplDoc.GetPath(), es.info.Name, renderErr)
+						continue
+					}
 					doc := &api.IngressDocument{
 						Path:        tmplDoc.GetPath(),
 						ContentType: ct,
-						Body:        body,
+						Body:        []byte(rendered),
 						Headers:     tmplDoc.GetHeaders(),
 					}
 					if err := api.ValidateIngressDocument(doc); err != nil {
 						logger.Warnf("[Egress] Skipping invalid rendered ingress_document %q for %s: %v", tmplDoc.GetPath(), es.info.Name, err)
 						continue
 					}
+					if prevOwner, exists := ownerByPath[doc.GetPath()]; exists {
+						logger.Warnf("[Egress] Ingress document path %q from destination %s overwrites earlier document from %s", doc.GetPath(), es.info.Name, prevOwner)
+					}
 					docsByPath[doc.GetPath()] = doc
+					ownerByPath[doc.GetPath()] = es.info.Name
 				}
 			}
 		}
 	}
 
 	if len(pubJWKs) > 0 {
-		if jwksBody, err := json.Marshal(httpsig.JWKS{Keys: pubJWKs}); err == nil {
+		jwksBody, err := json.Marshal(httpsig.JWKS{Keys: pubJWKs})
+		if err != nil {
+			logger.Warnf("[Directory] Failed to marshal published JWKS: %v", err)
+		} else {
 			if _, exists := docsByPath[api.WellKnownJWKSPath]; !exists {
 				docsByPath[api.WellKnownJWKSPath] = &api.IngressDocument{
 					Path:        api.WellKnownJWKSPath,
@@ -311,13 +444,16 @@ func (n *AgentMeshNode) collectIngressDocuments(now time.Time, ttl time.Duration
 					ContentType: httpsig.ContentTypeHTTPSigDirectory,
 					Body:        jwksBody,
 				}
-				if authority := n.ingressAuthority(); authority != "" && primaryKey != nil {
-					if sigInput, sig, digest, err := httpsig.SignDirectoryResponse(authority, jwksBody, primaryKey, now, ttl); err == nil {
+				authority := n.ingressAuthority()
+				if authority == "" {
+					logger.Debugf("[Egress] Skipping HTTP message signatures directory pre-signing: no active router ingress authority")
+				} else if primaryKey != nil {
+					if sigInput, sig, reprDigest, err := httpsig.SignDirectoryResponse(authority, jwksBody, primaryKey, now, ttl); err == nil {
 						dirDoc.SignatureAuthority = authority
 						dirDoc.Headers = map[string]string{
 							"signature-input": sigInput,
 							"signature":       sig,
-							"content-digest":  digest,
+							"repr-digest":     reprDigest,
 						}
 					} else {
 						logger.Warnf("[Egress] Failed to pre-sign HTTP message signatures directory for %s: %v", authority, err)
@@ -345,7 +481,20 @@ func (n *AgentMeshNode) collectIngressDocuments(now time.Time, ttl time.Duration
 		return strings.Compare(a.GetPath(), b.GetPath())
 	})
 	if len(out) > api.MaxIngressDocumentsPerPeer {
-		logger.Warnf("[Directory] Truncating ingress documents from %d to max %d", len(out), api.MaxIngressDocumentsPerPeer)
+		dropped := make([]string, 0, len(out)-api.MaxIngressDocumentsPerPeer)
+		for _, d := range out[api.MaxIngressDocumentsPerPeer:] {
+			dropped = append(dropped, d.GetPath())
+		}
+		peerIDStr := ""
+		if n.Host != nil {
+			peerIDStr = n.Host.ID().String()
+		}
+		logger.Warnw("[Directory] Truncating ingress documents to maximum",
+			"peer_id", peerIDStr,
+			"total", len(out),
+			"max", api.MaxIngressDocumentsPerPeer,
+			"dropped_paths", dropped,
+		)
 		out = out[:api.MaxIngressDocumentsPerPeer]
 	}
 	return out
