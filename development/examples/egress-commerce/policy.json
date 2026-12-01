@@ -19,6 +19,7 @@
         "key": "commerce-operator.pem",
         "tag": "web-bot-auth",
         "publish_public_key": true,
+        "key_directory_url": "{{ingress_url}}/.well-known/http-message-signatures-directory",
         "extra_headers": ["ucp-agent", "idempotency-key"]
       },
       "ingress_documents": [

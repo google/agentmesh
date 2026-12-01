@@ -161,7 +161,7 @@ func TestEgressServiceSigningAndTransformsPipeline(t *testing.T) {
 		ServedBy:     []string{"pep"},
 		Signing: &api.HTTPMessageSignature{
 			Key:             "commerce.pem",
-			Tag:             httpsig.TagWebBotAuth,
+			Tag:             "web-bot-auth",
 			KeyDirectoryUrl: keyDirURL,
 			ExtraHeaders:    []string{"ucp-agent", "idempotency-key"},
 			MaxBodyBytes:    1024,
@@ -226,8 +226,8 @@ func TestEgressServiceSigningAndTransformsPipeline(t *testing.T) {
 		if got := gotHeaders.Get("Signature-Agent"); got != `sig1="`+keyDirURL+`"` {
 			t.Errorf("Signature-Agent = %q, want sig1=%q", got, keyDirURL)
 		}
-		if verifiedSig.KeyID != primaryKey.KID || verifiedSig.Tag != httpsig.TagWebBotAuth {
-			t.Errorf("verifiedSig = %+v, want kid=%s tag=%s", verifiedSig, primaryKey.KID, httpsig.TagWebBotAuth)
+		if verifiedSig.KeyID != primaryKey.KID || verifiedSig.Tag != "web-bot-auth" {
+			t.Errorf("verifiedSig = %+v, want kid=%s tag=web-bot-auth", verifiedSig, primaryKey.KID)
 		}
 		for _, comp := range []string{"@method", "@authority", "@path", "@query", "authorization", "content-digest", "signature-agent", "ucp-agent", "idempotency-key"} {
 			if !verifiedSig.HasComponent(comp) {
@@ -373,6 +373,31 @@ func TestEgressServiceSigningAndTransformsPipeline(t *testing.T) {
 		}
 		if verifiedSig.HasComponent("signature-agent") {
 			t.Error("caller-spoofed signature-agent was signed by egress key")
+		}
+		if verifiedSig.Nonce == "" {
+			t.Error("expected untagged RFC 9421 request to include a random nonce")
+		}
+	})
+
+	t.Run("key_directory_url with {{ingress_url}} fails closed when no router ingress_url is active", func(t *testing.T) {
+		tmplDest := &api.EgressDestination{
+			Name:      "tmpl.example",
+			TargetUrl: upstream.URL,
+			ServedBy:  []string{"pep"},
+			Signing: &api.HTTPMessageSignature{
+				Key:             "commerce.pem",
+				KeyDirectoryUrl: "{{ingress_url}}/.well-known/http-message-signatures-directory",
+			},
+		}
+		tmplSvc, err := newEgressService(tmplDest, secretsDir)
+		if err != nil {
+			t.Fatalf("newEgressService: %v", err)
+		}
+		if err := tmplSvc.Init(context.Background()); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		if _, err := tmplSvc.signatureAgentURL(); err == nil {
+			t.Fatal("expected signatureAgentURL to fail closed when {{ingress_url}} is unavailable")
 		}
 	})
 

@@ -52,11 +52,9 @@ const (
 	HTTPAlgEd25519 = "ed25519"
 	// DefaultLabel is the default RFC 9421 signature label.
 	DefaultLabel = "sig1"
-	// TagWebBotAuth is the Web Bot Auth RFC 9421 signature tag.
-	TagWebBotAuth = "web-bot-auth"
 	// TagHTTPSigDirectory is the HTTP Message Signatures Directory response tag.
 	TagHTTPSigDirectory = "http-message-signatures-directory"
-	// ContentTypeHTTPSigDirectory is the media type for WBA key directories.
+	// ContentTypeHTTPSigDirectory is the media type for HTTP Message Signatures key directories.
 	ContentTypeHTTPSigDirectory = "application/http-message-signatures-directory+json"
 
 	maxCreatedFutureSkewSec = 60
@@ -315,7 +313,7 @@ func ComputeContentDigest(body []byte) string {
 	return "sha-256=:" + base64.StdEncoding.EncodeToString(sum[:]) + ":"
 }
 
-// NewNonce generates a 64-byte random base64url nonce per Web Bot Auth §4.2.2.
+// NewNonce generates a 64-byte random base64url RFC 9421 §2.3 signature nonce.
 func NewNonce() (string, error) {
 	var b [64]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -925,12 +923,22 @@ func (v *VerifiedSignature) hasExactComponent(want Component) bool {
 }
 
 // VerifyOptions configures optional verification policy checks for
-// VerifyRequestWithOptions beyond RFC 9421 and profile MUST requirements.
+// VerifyRequestWithOptions beyond core RFC 9421 and RFC 9530 validation.
 type VerifyOptions struct {
-	// MaxWBALifetime caps expires - created for tag="web-bot-auth" signatures
-	// when positive (draft-ietf-webbotauth-httpsig-protocol-01 RECOMMENDS <= 24h).
-	// Zero disables the lifetime cap so only draft MUST checks apply.
-	MaxWBALifetime time.Duration
+	// RequireTimestamps requires both created and expires signature parameters.
+	RequireTimestamps bool
+	// MaxLifetime caps expires - created when positive (and requires both
+	// created and expires parameters).
+	MaxLifetime time.Duration
+	// RequireAnyComponent requires at least one of these component names
+	// (e.g. "@authority", "@target-uri") to be covered by the signature.
+	RequireAnyComponent []string
+	// RequireCoveredIfPresent requires each named HTTP header to be covered
+	// whenever that header is present on the request.
+	RequireCoveredIfPresent []string
+	// RequireThumbprintKID requires keyid to equal the JWK's RFC 7638 SHA-256
+	// thumbprint and rejects conflicting JWK kid values.
+	RequireThumbprintKID bool
 }
 
 // VerifyRequest verifies the RFC 9421 Signature-Input and Signature headers on
@@ -942,7 +950,7 @@ func VerifyRequest(req *http.Request, body []byte, keys []JWK, now time.Time) (*
 // VerifyRequestWithOptions verifies the RFC 9421 Signature-Input and Signature
 // headers on req against keys, including multi-signature headers, strict
 // RFC 8941 parsing, RFC 9530 Content-Digest verification when covered,
-// algorithm binding, and profile requirements when a known tag is present.
+// algorithm binding, and any caller-supplied VerifyOptions policy checks.
 func VerifyRequestWithOptions(req *http.Request, body []byte, keys []JWK, now time.Time, opts VerifyOptions) (*VerifiedSignature, error) {
 	if req == nil {
 		return nil, errors.New("request is nil")
@@ -970,7 +978,7 @@ func VerifyRequestWithOptions(req *http.Request, body []byte, keys []JWK, now ti
 			}
 			continue
 		}
-		pubKey, err := findJWKByKID(keys, parsed.KeyID, parsed.Tag == TagWebBotAuth)
+		pubKey, err := findJWKByKID(keys, parsed.KeyID, opts.RequireThumbprintKID)
 		if err != nil {
 			lastErr = err
 			// In multi-signature requests, another label may be signed by our key.
@@ -982,10 +990,8 @@ func VerifyRequestWithOptions(req *http.Request, body []byte, keys []JWK, now ti
 		if err := validateSignatureAlg(parsed, pubKey); err != nil {
 			return nil, err
 		}
-		if parsed.Tag == TagWebBotAuth {
-			if err := validateWebBotAuthRequirements(req, parsed, pubKey, opts); err != nil {
-				return nil, err
-			}
+		if err := validateVerifyOptions(req, parsed, pubKey, opts); err != nil {
+			return nil, err
 		}
 		if parsed.HasComponent("content-digest") {
 			if err := verifyDigestHeader(req.Header, "Content-Digest", body); err != nil {
@@ -1167,31 +1173,44 @@ func validateSignatureAlg(parsed *VerifiedSignature, pubKey JWK) error {
 	return nil
 }
 
-func validateWebBotAuthRequirements(req *http.Request, parsed *VerifiedSignature, pubKey JWK, opts VerifyOptions) error {
-	if !parsed.HasCreated || !parsed.HasExpires {
-		return errors.New("web-bot-auth signature requires both created and expires parameters")
+func validateVerifyOptions(req *http.Request, parsed *VerifiedSignature, pubKey JWK, opts VerifyOptions) error {
+	if (opts.RequireTimestamps || opts.MaxLifetime > 0) && (!parsed.HasCreated || !parsed.HasExpires) {
+		return errors.New("signature requires both created and expires parameters")
 	}
-	if opts.MaxWBALifetime > 0 {
-		maxSec := int64(opts.MaxWBALifetime / time.Second)
+	if opts.MaxLifetime > 0 {
+		maxSec := int64(opts.MaxLifetime / time.Second)
 		if maxSec <= 0 {
 			maxSec = 1
 		}
 		if parsed.Expires-parsed.Created > maxSec {
-			return fmt.Errorf("web-bot-auth signature lifetime %ds exceeds maximum %ds", parsed.Expires-parsed.Created, maxSec)
+			return fmt.Errorf("signature lifetime %ds exceeds maximum %ds", parsed.Expires-parsed.Created, maxSec)
 		}
 	}
-	if !parsed.HasComponent("@authority") && !parsed.HasComponent("@target-uri") {
-		return errors.New(`web-bot-auth signature must cover "@authority" or "@target-uri"`)
+	if len(opts.RequireAnyComponent) > 0 {
+		matched := false
+		for _, comp := range opts.RequireAnyComponent {
+			if parsed.HasComponent(comp) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("signature must cover at least one of %v", opts.RequireAnyComponent)
+		}
 	}
-	if len(req.Header.Values("Signature-Agent")) > 0 && !parsed.HasComponent("signature-agent") {
-		return errors.New(`web-bot-auth signature must cover "signature-agent" when Signature-Agent header is present`)
+	for _, hdrName := range opts.RequireCoveredIfPresent {
+		if len(req.Header.Values(hdrName)) > 0 && !parsed.HasComponent(hdrName) {
+			return fmt.Errorf("signature must cover %q when header is present", strings.ToLower(hdrName))
+		}
 	}
-	thumb, err := Thumbprint(pubKey)
-	if err != nil || thumb != parsed.KeyID {
-		return errors.New("web-bot-auth keyid does not match RFC 7638 thumbprint")
-	}
-	if pubKey.KID != "" && pubKey.KID != thumb {
-		return errors.New("web-bot-auth JWK kid conflicts with RFC 7638 thumbprint")
+	if opts.RequireThumbprintKID {
+		thumb, err := Thumbprint(pubKey)
+		if err != nil || thumb != parsed.KeyID {
+			return errors.New("signature keyid does not match RFC 7638 thumbprint")
+		}
+		if pubKey.KID != "" && pubKey.KID != thumb {
+			return errors.New("JWK kid conflicts with RFC 7638 thumbprint")
+		}
 	}
 	return nil
 }

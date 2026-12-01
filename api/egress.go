@@ -377,11 +377,22 @@ func validateHTTPMessageSignature(destName string, mode EgressMode, sig *HTTPMes
 		}
 	}
 	if u := sig.GetKeyDirectoryUrl(); u != "" {
-		if err := validateEgressTargetURL(u); err != nil {
-			return fmt.Errorf("egress %q: signing.key_directory_url: %w", destName, err)
-		}
 		if strings.ContainsAny(u, "\"\\;,\r\n\x00") {
 			return fmt.Errorf("egress %q: signing.key_directory_url contains forbidden structured-field characters", destName)
+		}
+		checkURL := u
+		if strings.HasPrefix(u, "{{ingress_url}}") {
+			rest := strings.TrimPrefix(u, "{{ingress_url}}")
+			if rest != "" && !strings.HasPrefix(rest, "/") {
+				return fmt.Errorf("egress %q: signing.key_directory_url {{ingress_url}} prefix must be followed by '/' or end of string", destName)
+			}
+			checkURL = "https://ingress.invalid" + rest
+		}
+		if strings.Contains(checkURL, "{{") || strings.Contains(checkURL, "}}") {
+			return fmt.Errorf("egress %q: signing.key_directory_url only supports the {{ingress_url}} template prefix", destName)
+		}
+		if err := validateEgressTargetURL(checkURL); err != nil {
+			return fmt.Errorf("egress %q: signing.key_directory_url: %w", destName, err)
 		}
 	}
 	if sig.GetMaxBodyBytes() > MaxEgressSigningMaxBodyBytes {

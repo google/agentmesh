@@ -44,7 +44,7 @@ sequenceDiagram
 
 Three native Agent Mesh primitives make this work without an external proxy:
 
-1. **Outbound RFC 9421 signing (`egress[].signing`):** Loads an `ES256` (P-256) or `Ed25519` PEM bundle from `--secrets-dir` (first key signs; all keys publish for zero-downtime rotation), computes `Content-Digest: sha-256=:...:`, injects `Signature-Agent` when `tag: "web-bot-auth"`, and signs after content inspection and credential brokering.
+1. **Outbound RFC 9421 signing (`egress[].signing`):** Loads an `ES256` (P-256) or `Ed25519` PEM bundle from `--secrets-dir` (first key signs; all keys publish for zero-downtime rotation), computes `Content-Digest: sha-256=:...:`, passes `tag` verbatim, emits `Signature-Agent` from `key_directory_url`, and signs after content inspection and credential brokering.
 2. **Signed read-only Kademlia DHT documents (`publish_public_key` + `ingress_documents`):** The PEP signs `.well-known/jwks.json`, pre-signed `.well-known/http-message-signatures-directory`, and any templated JSON/text documents (such as `.well-known/ucp-profile.json` using `{{public_jwks}}`) with its Ed25519 libp2p identity key. Routers replicate the signed bundle via Kademlia and serve `GET/HEAD /ingress/<peer_id>/<path>` directly with **zero inbound stream opened to the PEP node**.
 3. **Stateless declarative transforms (`egress[].transforms`):** Sets protocol headers (`UCP-Agent`, default `Idempotency-Key: {{uuid}}`) and injects JSON fields (`params.arguments.meta["ucp-agent"].profile` on MCP `tools/call`) before `Content-Digest` and RFC 9421 signing. Protected headers (`Authorization`, `Cookie`, `Host`, `Signature*`, `X-Mesh-*`) cannot be modified.
 
@@ -62,6 +62,7 @@ One `EgressDestination` in [`development/examples/egress-commerce/policy.json`](
     "key": "commerce-operator.pem",
     "tag": "web-bot-auth",
     "publish_public_key": true,
+    "key_directory_url": "{{ingress_url}}/.well-known/http-message-signatures-directory",
     "extra_headers": ["ucp-agent", "idempotency-key"]
   },
   "ingress_documents": [

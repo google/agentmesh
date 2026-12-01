@@ -71,7 +71,7 @@ func TestSignAndVerifyES256AndEd25519(t *testing.T) {
 				Created:      now,
 				Expires:      now.Add(5 * time.Minute),
 				Nonce:        nonce,
-				Tag:          TagWebBotAuth,
+				Tag:          "web-bot-auth",
 				ExtraHeaders: []string{"ucp-agent", "idempotency-key"},
 			})
 			if err != nil {
@@ -332,6 +332,14 @@ func TestSignAndVerifyDirectoryResponse(t *testing.T) {
 }
 
 func TestWebBotAuthDraft01VectorsAndOpenProfiles(t *testing.T) {
+	// Generic VerifyOptions profile matching draft-ietf-webbotauth-httpsig-protocol-01 MUST checks.
+	wbaDraft01Opts := VerifyOptions{
+		RequireTimestamps:       true,
+		RequireAnyComponent:     []string{"@authority", "@target-uri"},
+		RequireCoveredIfPresent: []string{"signature-agent"},
+		RequireThumbprintKID:    true,
+	}
+
 	t.Run("draft-ietf-webbotauth-httpsig-protocol-01 Ed25519 dictionary vector", func(t *testing.T) {
 		draftKey := JWK{
 			Kty: "OKP",
@@ -351,17 +359,22 @@ func TestWebBotAuthDraft01VectorsAndOpenProfiles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("VerifyRequest(draft-01 vector): %v", err)
 		}
-		if verified.Label != "sig2" || verified.KeyID != "poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U" || verified.Tag != TagWebBotAuth {
+		if verified.Label != "sig2" || verified.KeyID != "poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U" || verified.Tag != "web-bot-auth" {
 			t.Fatalf("verified = %+v", verified)
 		}
+		if _, err := VerifyRequestWithOptions(req, nil, []JWK{draftKey}, now, wbaDraft01Opts); err != nil {
+			t.Fatalf("VerifyRequestWithOptions(draft-01 MUST opts): %v", err)
+		}
 
-		// Opt-in 24h RECOMMENDED lifetime cap rejects the century-long draft vector.
-		if _, err := VerifyRequestWithOptions(req, nil, []JWK{draftKey}, now, VerifyOptions{MaxWBALifetime: 24 * time.Hour}); err == nil {
-			t.Fatal("expected VerifyRequestWithOptions(MaxWBALifetime=24h) to reject long-lived vector")
+		// Opt-in 24h lifetime cap rejects the century-long draft vector.
+		cappedOpts := wbaDraft01Opts
+		cappedOpts.MaxLifetime = 24 * time.Hour
+		if _, err := VerifyRequestWithOptions(req, nil, []JWK{draftKey}, now, cappedOpts); err == nil {
+			t.Fatal("expected VerifyRequestWithOptions(MaxLifetime=24h) to reject long-lived vector")
 		}
 	})
 
-	t.Run("WBA signature covering @target-uri instead of @authority verifies", func(t *testing.T) {
+	t.Run("signature covering @target-uri instead of @authority verifies", func(t *testing.T) {
 		k, err := GenerateEd25519()
 		if err != nil {
 			t.Fatalf("GenerateEd25519: %v", err)
@@ -381,9 +394,9 @@ func TestWebBotAuthDraft01VectorsAndOpenProfiles(t *testing.T) {
 		req.Header.Set("Signature-Input", "sig1="+params)
 		req.Header.Set("Signature", "sig1=:"+base64.StdEncoding.EncodeToString(rawSig)+":")
 
-		verified, err := VerifyRequest(req, nil, []JWK{k.JWK}, now.Add(time.Second))
+		verified, err := VerifyRequestWithOptions(req, nil, []JWK{k.JWK}, now.Add(time.Second), wbaDraft01Opts)
 		if err != nil {
-			t.Fatalf("VerifyRequest(@target-uri): %v", err)
+			t.Fatalf("VerifyRequestWithOptions(@target-uri): %v", err)
 		}
 		if !verified.HasComponent("@target-uri") || verified.HasComponent("@authority") {
 			t.Errorf("unexpected components: %+v", verified.Components)
@@ -394,12 +407,54 @@ func TestWebBotAuthDraft01VectorsAndOpenProfiles(t *testing.T) {
 		srvReq.Host = "merchant.example"
 		srvReq.URL.Scheme = "https"
 		srvReq.Header = req.Header.Clone()
-		if _, err := VerifyRequest(srvReq, nil, []JWK{k.JWK}, now.Add(time.Second)); err != nil {
-			t.Fatalf("VerifyRequest(server relative @target-uri): %v", err)
+		if _, err := VerifyRequestWithOptions(srvReq, nil, []JWK{k.JWK}, now.Add(time.Second), wbaDraft01Opts); err != nil {
+			t.Fatalf("VerifyRequestWithOptions(server relative @target-uri): %v", err)
 		}
 	})
 
-	t.Run("non-WBA custom RFC 9421 profile is not restricted by WBA rules", func(t *testing.T) {
+	t.Run("VerifyOptions enforces generic caller policy checks", func(t *testing.T) {
+		k, err := GenerateEd25519()
+		if err != nil {
+			t.Fatalf("GenerateEd25519: %v", err)
+		}
+		now := time.Unix(1700000000, 0).UTC()
+		signMethod := func(params string) *http.Request {
+			req, _ := http.NewRequest(http.MethodGet, "https://merchant.example/x", nil)
+			base := `"@method": GET` + "\n" + `"@signature-params": ` + params
+			raw, err := signBytes(k.Signer, []byte(base))
+			if err != nil {
+				t.Fatalf("signBytes: %v", err)
+			}
+			req.Header.Set("Signature-Input", "sig1="+params)
+			req.Header.Set("Signature", "sig1=:"+base64.StdEncoding.EncodeToString(raw)+":")
+			return req
+		}
+
+		// Missing timestamps rejected when RequireTimestamps is true.
+		reqNoTS := signMethod(`("@method");keyid="` + k.KID + `"`)
+		if _, err := VerifyRequestWithOptions(reqNoTS, nil, []JWK{k.JWK}, now, VerifyOptions{RequireTimestamps: true}); err == nil {
+			t.Fatal("expected missing timestamps to be rejected")
+		}
+		// Missing @authority/@target-uri rejected when RequireAnyComponent is set.
+		reqMethodOnly := signMethod(`("@method");created=1700000000;expires=1700000300;keyid="` + k.KID + `"`)
+		if _, err := VerifyRequestWithOptions(reqMethodOnly, nil, []JWK{k.JWK}, now, VerifyOptions{RequireAnyComponent: []string{"@authority", "@target-uri"}}); err == nil {
+			t.Fatal("expected missing required component to be rejected")
+		}
+		// Uncovered header rejected when RequireCoveredIfPresent is set.
+		reqMethodOnly.Header.Set("Signature-Agent", `sig1="https://agent.example"`)
+		if _, err := VerifyRequestWithOptions(reqMethodOnly, nil, []JWK{k.JWK}, now, VerifyOptions{RequireCoveredIfPresent: []string{"signature-agent"}}); err == nil {
+			t.Fatal("expected uncovered Signature-Agent header to be rejected")
+		}
+		// Conflicting non-thumbprint kid rejected when RequireThumbprintKID is true.
+		badKID := k.JWK
+		badKID.KID = "opaque-kid"
+		reqBadKID := signMethod(`("@method");created=1700000000;expires=1700000300;keyid="opaque-kid"`)
+		if _, err := VerifyRequestWithOptions(reqBadKID, nil, []JWK{badKID}, now, VerifyOptions{RequireThumbprintKID: true}); err == nil {
+			t.Fatal("expected non-thumbprint kid to be rejected when RequireThumbprintKID is true")
+		}
+	})
+
+	t.Run("custom RFC 9421 profile is completely open without tag-specific rules", func(t *testing.T) {
 		k, err := GenerateES256()
 		if err != nil {
 			t.Fatalf("GenerateES256: %v", err)
@@ -407,7 +462,6 @@ func TestWebBotAuthDraft01VectorsAndOpenProfiles(t *testing.T) {
 		customJWK := k.JWK
 		customJWK.KID = "merchant-key-2026"
 		now := time.Unix(1735689600, 0).UTC()
-		// Non-WBA tag with opaque keyid, no expires, and custom covered header.
 		params := `("@method" "x-custom-id");keyid="merchant-key-2026";tag="custom-commerce-v1"`
 		base := "\"@method\": POST\n\"x-custom-id\": order-42\n\"@signature-params\": " + params
 		rawSig, err := signBytes(k.Signer, []byte(base))
@@ -421,7 +475,7 @@ func TestWebBotAuthDraft01VectorsAndOpenProfiles(t *testing.T) {
 
 		verified, err := VerifyRequest(req, nil, []JWK{customJWK}, now)
 		if err != nil {
-			t.Fatalf("VerifyRequest(custom non-WBA tag): %v", err)
+			t.Fatalf("VerifyRequest(custom tag): %v", err)
 		}
 		if verified.Tag != "custom-commerce-v1" || verified.KeyID != "merchant-key-2026" {
 			t.Errorf("verified = %+v", verified)
@@ -552,8 +606,6 @@ func TestSecurityNegativeCases(t *testing.T) {
 			{"expires<=created", `("@authority");created=1700000000;expires=1700000000;keyid="` + k.KID + `"`, []JWK{k.JWK}},
 			{"Signature-Input alg mismatch", `("@authority");created=1700000000;expires=1700000300;alg="ecdsa-p256-sha256";keyid="` + k.KID + `"`, []JWK{k.JWK}},
 			{"JWK alg mismatch", `("@authority");created=1700000000;expires=1700000300;keyid="` + k.KID + `"`, []JWK{{KID: k.KID, Kty: "OKP", Crv: "Ed25519", X: k.JWK.X, Alg: "RS256"}}},
-			{"WBA missing timestamps", `("@authority");keyid="` + k.KID + `";tag="web-bot-auth"`, []JWK{k.JWK}},
-			{"WBA missing @authority", `("@method");created=1700000000;expires=1700000300;keyid="` + k.KID + `";tag="web-bot-auth"`, []JWK{k.JWK}},
 		}
 		for _, tc := range badCases {
 			t.Run(tc.name, func(t *testing.T) {

@@ -210,6 +210,7 @@ func TestValidateEgressSigningTransformsAndDocuments(t *testing.T) {
 			Label:            "sig1",
 			Tag:              "web-bot-auth",
 			PublishPublicKey: true,
+			KeyDirectoryUrl:  "{{ingress_url}}/.well-known/http-message-signatures-directory",
 			ExtraHeaders:     []string{"ucp-agent", "idempotency-key"},
 		},
 		IngressDocuments: []*EgressIngressDocument{
@@ -275,6 +276,18 @@ func TestValidateEgressSigningTransformsAndDocuments(t *testing.T) {
 		{
 			name:   "signing extra header uppercase",
 			mutate: func(d *EgressDestination) { d.Signing.ExtraHeaders = []string{"UCP-Agent"} },
+		},
+		{
+			name:   "signing key_directory_url invalid ingress_url suffix",
+			mutate: func(d *EgressDestination) { d.Signing.KeyDirectoryUrl = "{{ingress_url}}.evil.example/dir" },
+		},
+		{
+			name:   "signing key_directory_url unknown template",
+			mutate: func(d *EgressDestination) { d.Signing.KeyDirectoryUrl = "https://keys.example/{{peer_id}}" },
+		},
+		{
+			name:   "signing key_directory_url forbidden quote",
+			mutate: func(d *EgressDestination) { d.Signing.KeyDirectoryUrl = `https://keys.example/"quoted` },
 		},
 		{
 			name: "transform protected header Authorization",
