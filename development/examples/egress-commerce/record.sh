@@ -283,7 +283,7 @@ pause 1.5
 caption "Act 2 (Signed DHT Ingress Documents): External verifiers fetch public keys over HTTPS directly from the router's Kademlia directory — zero inbound stream opened to the PEP node."
 expect "$ADMIN" "PEER_ID=\$(curl -fsS -H \"Authorization: Bearer \$API_TOKEN\" \$NODE_URL/debug/mesh-info | jq -r '.peer_id // .PeerID') && echo \"PEP=\$PEER_ID\"" 'PEP=12D3KooW' 20
 
-expect "$ADMIN" "curl -fsS -D - \"\$PUBLIC_URL/ingress/\$PEER_ID/.well-known/http-message-signatures-directory\" | grep -iE '^(HTTP/|content-type:|x-content-type-options:|content-security-policy:|signature:|content-digest:|\\{\"keys\")'" 'http-message-signatures-directory\+json' 30
+expect "$ADMIN" "curl -fsS -D - \"\$PUBLIC_URL/ingress/\$PEER_ID/.well-known/http-message-signatures-directory\" | grep -iE '^(HTTP/|content-type:|x-content-type-options:|content-security-policy:|signature:|signature-input:|content-digest:|\\{\"keys\")'" 'http-message-signatures-directory\+json' 30
 pause 2.2
 
 expect "$ADMIN" "curl -fsS \"\$PUBLIC_URL/ingress/\$PEER_ID/.well-known/ucp-profile.json\" | jq '{ucp: .ucp.version, keys: (.keys|length), kid: .keys[0].kid}'" '"2026-08-25"' 20
