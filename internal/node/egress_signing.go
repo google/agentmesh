@@ -359,9 +359,9 @@ func (n *AgentMeshNode) collectIngressDocuments(now time.Time, ttl time.Duration
 	ownerByPath := make(map[string]string)
 
 	var (
-		pubJWKs    []httpsig.JWK
-		seenKIDs   = make(map[string]bool)
-		primaryKey *httpsig.Key
+		pubJWKs  []httpsig.JWK
+		pubKeys  []*httpsig.Key
+		seenKIDs = make(map[string]bool)
 	)
 
 	if n.services != nil {
@@ -385,12 +385,10 @@ func (n *AgentMeshNode) collectIngressDocuments(now time.Time, ttl time.Duration
 			}
 			if es.signer != nil && es.signer.cfg.GetPublishPublicKey() {
 				for _, k := range es.signer.snapshotKeys() {
-					if primaryKey == nil {
-						primaryKey = k
-					}
 					if !seenKIDs[k.KID] {
 						seenKIDs[k.KID] = true
 						pubJWKs = append(pubJWKs, k.JWK)
+						pubKeys = append(pubKeys, k)
 					}
 				}
 			}
@@ -447,13 +445,13 @@ func (n *AgentMeshNode) collectIngressDocuments(now time.Time, ttl time.Duration
 				authority := n.ingressAuthority()
 				if authority == "" {
 					logger.Debugf("[Egress] Skipping HTTP message signatures directory pre-signing: no active router ingress authority")
-				} else if primaryKey != nil {
-					if sigInput, sig, reprDigest, err := httpsig.SignDirectoryResponse(authority, jwksBody, primaryKey, now, ttl); err == nil {
+				} else if len(pubKeys) > 0 {
+					if sigInput, sig, contentDigest, err := signDirectoryWithinLimit(authority, jwksBody, pubKeys, now, ttl); err == nil {
 						dirDoc.SignatureAuthority = authority
 						dirDoc.Headers = map[string]string{
 							"signature-input": sigInput,
 							"signature":       sig,
-							"repr-digest":     reprDigest,
+							"content-digest":  contentDigest,
 						}
 					} else {
 						logger.Warnf("[Egress] Failed to pre-sign HTTP message signatures directory for %s: %v", authority, err)
@@ -498,6 +496,22 @@ func (n *AgentMeshNode) collectIngressDocuments(now time.Time, ttl time.Duration
 		out = out[:api.MaxIngressDocumentsPerPeer]
 	}
 	return out
+}
+
+func signDirectoryWithinLimit(authority string, body []byte, keys []*httpsig.Key, now time.Time, ttl time.Duration) (sigInput, sig, contentDigest string, err error) {
+	for count := len(keys); count >= 1; count-- {
+		sigInput, sig, contentDigest, err = httpsig.SignDirectoryResponseKeys(authority, body, keys[:count], now, ttl)
+		if err != nil {
+			return "", "", "", err
+		}
+		if len(sigInput) <= api.MaxIngressDocumentHeaderValueLen && len(sig) <= api.MaxIngressDocumentHeaderValueLen {
+			if count < len(keys) {
+				logger.Warnf("[Egress] Truncating HTTP message signatures directory signatures from %d to %d keys to stay within %d-byte header limit", len(keys), count, api.MaxIngressDocumentHeaderValueLen)
+			}
+			return sigInput, sig, contentDigest, nil
+		}
+	}
+	return "", "", "", fmt.Errorf("directory signature header exceeds %d-byte limit", api.MaxIngressDocumentHeaderValueLen)
 }
 
 // buildSignedIngressDocuments builds and signs the peer's read-only ingress

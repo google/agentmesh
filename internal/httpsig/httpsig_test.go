@@ -245,21 +245,25 @@ func TestLoadPEMBundleRotation(t *testing.T) {
 }
 
 func TestSignAndVerifyDirectoryResponse(t *testing.T) {
-	k, err := GenerateEd25519()
+	k1, err := GenerateEd25519()
 	if err != nil {
 		t.Fatalf("GenerateEd25519: %v", err)
 	}
+	k2, err := GenerateES256()
+	if err != nil {
+		t.Fatalf("GenerateES256: %v", err)
+	}
 	body := []byte(`{"keys":[]}`)
 	now := time.Now().UTC().Truncate(time.Second)
-	sigInput, sig, reprDigest, err := SignDirectoryResponse("HUB.SAM-MESH.DEV:443", body, k, now, time.Hour)
+	sigInput, sig, contentDigest, err := SignDirectoryResponse("HUB.SAM-MESH.DEV:443", body, k1, now, time.Hour)
 	if err != nil {
 		t.Fatalf("SignDirectoryResponse: %v", err)
 	}
 	if !strings.Contains(sigInput, `"@authority";req`) {
 		t.Errorf("Signature-Input = %q, missing @authority;req", sigInput)
 	}
-	if !strings.Contains(sigInput, `"repr-digest"`) {
-		t.Errorf("Signature-Input = %q, missing repr-digest", sigInput)
+	if !strings.Contains(sigInput, `"content-digest"`) {
+		t.Errorf("Signature-Input = %q, missing content-digest", sigInput)
 	}
 	if !strings.Contains(sigInput, `alg="ed25519"`) {
 		t.Errorf("Signature-Input = %q, missing alg=\"ed25519\"", sigInput)
@@ -267,34 +271,162 @@ func TestSignAndVerifyDirectoryResponse(t *testing.T) {
 	if !strings.Contains(sigInput, `tag="http-message-signatures-directory"`) {
 		t.Errorf("Signature-Input = %q, missing directory tag", sigInput)
 	}
-	if reprDigest != ComputeContentDigest(body) {
-		t.Errorf("reprDigest = %q, want %q", reprDigest, ComputeContentDigest(body))
+	if contentDigest != ComputeContentDigest(body) {
+		t.Errorf("contentDigest = %q, want %q", contentDigest, ComputeContentDigest(body))
 	}
 
 	hdr := http.Header{
 		"Signature-Input": {sigInput},
 		"Signature":       {sig},
-		"Repr-Digest":     {reprDigest},
+		"Content-Digest":  {contentDigest},
 	}
-	verified, err := VerifyDirectoryResponse("hub.sam-mesh.dev", body, hdr, []JWK{k.JWK}, now.Add(time.Minute))
+	verified, err := VerifyDirectoryResponse("hub.sam-mesh.dev", body, hdr, []JWK{k1.JWK}, now.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("VerifyDirectoryResponse: %v", err)
 	}
-	if verified.KeyID != k.KID || verified.Alg != HTTPAlgEd25519 {
+	if verified.KeyID != k1.KID || verified.Alg != HTTPAlgEd25519 {
 		t.Errorf("verified = %+v", verified)
 	}
 	// Wrong authority must fail.
-	if _, err := VerifyDirectoryResponse("evil.example", body, hdr, []JWK{k.JWK}, now.Add(time.Minute)); err == nil {
+	if _, err := VerifyDirectoryResponse("evil.example", body, hdr, []JWK{k1.JWK}, now.Add(time.Minute)); err == nil {
 		t.Fatal("expected VerifyDirectoryResponse to reject mismatched authority")
 	}
-	// Tampered body must fail Repr-Digest check.
-	if _, err := VerifyDirectoryResponse("hub.sam-mesh.dev", []byte(`{"keys":[{}]}`), hdr, []JWK{k.JWK}, now.Add(time.Minute)); err == nil {
+	// Tampered body must fail Content-Digest check.
+	if _, err := VerifyDirectoryResponse("hub.sam-mesh.dev", []byte(`{"keys":[{}]}`), hdr, []JWK{k1.JWK}, now.Add(time.Minute)); err == nil {
 		t.Fatal("expected VerifyDirectoryResponse to reject tampered body")
 	}
+	// Missing Content-Digest header must fail.
+	noDigestHdr := http.Header{
+		"Signature-Input": {sigInput},
+		"Signature":       {sig},
+	}
+	if _, err := VerifyDirectoryResponse("hub.sam-mesh.dev", body, noDigestHdr, []JWK{k1.JWK}, now.Add(time.Minute)); err == nil {
+		t.Fatal("expected VerifyDirectoryResponse to reject missing Content-Digest")
+	}
 	// Non-positive TTL must fail closed.
-	if _, _, _, err := SignDirectoryResponse("hub.sam-mesh.dev", body, k, now, 0); err == nil {
+	if _, _, _, err := SignDirectoryResponse("hub.sam-mesh.dev", body, k1, now, 0); err == nil {
 		t.Fatal("expected SignDirectoryResponse to reject ttl=0")
 	}
+
+	// Multi-key rotation: every published key gets proof of possession (sig1, sig2).
+	rotInput, rotSig, rotDigest, err := SignDirectoryResponseKeys("hub.sam-mesh.dev", body, []*Key{k1, k2, k1}, now, time.Hour)
+	if err != nil {
+		t.Fatalf("SignDirectoryResponseKeys: %v", err)
+	}
+	if !strings.Contains(rotInput, "sig1=") || !strings.Contains(rotInput, "sig2=") || strings.Contains(rotInput, "sig3=") {
+		t.Fatalf("unexpected rotation Signature-Input labels: %s", rotInput)
+	}
+	rotHdr := http.Header{
+		"Signature-Input": {rotInput},
+		"Signature":       {rotSig},
+		"Content-Digest":  {rotDigest},
+	}
+	v1, err := VerifyDirectoryResponse("hub.sam-mesh.dev", body, rotHdr, []JWK{k1.JWK}, now.Add(time.Minute))
+	if err != nil || v1.Label != "sig1" || v1.KeyID != k1.KID {
+		t.Fatalf("VerifyDirectoryResponse(k1): v=%+v err=%v", v1, err)
+	}
+	v2, err := VerifyDirectoryResponse("hub.sam-mesh.dev", body, rotHdr, []JWK{k2.JWK}, now.Add(time.Minute))
+	if err != nil || v2.Label != "sig2" || v2.KeyID != k2.KID {
+		t.Fatalf("VerifyDirectoryResponse(k2): v=%+v err=%v", v2, err)
+	}
+}
+
+func TestWebBotAuthDraft01VectorsAndOpenProfiles(t *testing.T) {
+	t.Run("draft-ietf-webbotauth-httpsig-protocol-01 Ed25519 dictionary vector", func(t *testing.T) {
+		draftKey := JWK{
+			Kty: "OKP",
+			Crv: "Ed25519",
+			X:   "JrQLj5P_89iXES9-vFgrIy29clF9CC_oPPsw3c5D0bs",
+		}
+		req, err := http.NewRequest(http.MethodGet, "https://example.com/", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Signature-Agent", `sig2="https://signature-agent.test/.well-known/http-message-signatures-directory"`)
+		req.Header.Set("Signature-Input", `sig2=("@authority" "signature-agent";key="sig2");created=1735689600;keyid="poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U";alg="ed25519";expires=4889289600;nonce="n9p433xm+NJ3ph3upfBIGmsuwHw387YV7Q/F+6BSpGCVjYCqQw6rznNA8PVVLySrAWsv0hQtFioQb6E1YsauiA==";tag="web-bot-auth"`)
+		req.Header.Set("Signature", `sig2=:K/yVRxeBAr93LLpXNu+7VJysBLJzHbx5ei/qkTDFY2qm0ogzJaAWn0p8j/7NoG3VpFpBehIHOGDkczVCm2epDw==:`)
+
+		now := time.Unix(1735689600, 0).UTC()
+		verified, err := VerifyRequest(req, nil, []JWK{draftKey}, now)
+		if err != nil {
+			t.Fatalf("VerifyRequest(draft-01 vector): %v", err)
+		}
+		if verified.Label != "sig2" || verified.KeyID != "poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U" || verified.Tag != TagWebBotAuth {
+			t.Fatalf("verified = %+v", verified)
+		}
+
+		// Opt-in 24h RECOMMENDED lifetime cap rejects the century-long draft vector.
+		if _, err := VerifyRequestWithOptions(req, nil, []JWK{draftKey}, now, VerifyOptions{MaxWBALifetime: 24 * time.Hour}); err == nil {
+			t.Fatal("expected VerifyRequestWithOptions(MaxWBALifetime=24h) to reject long-lived vector")
+		}
+	})
+
+	t.Run("WBA signature covering @target-uri instead of @authority verifies", func(t *testing.T) {
+		k, err := GenerateEd25519()
+		if err != nil {
+			t.Fatalf("GenerateEd25519: %v", err)
+		}
+		now := time.Unix(1735689600, 0).UTC()
+		params := `("@target-uri");created=1735689600;expires=1735690200;alg="ed25519";keyid="` + k.KID + `";tag="web-bot-auth"`
+		base := "\"@target-uri\": https://merchant.example/items?page=2\n\"@signature-params\": " + params
+		rawSig, err := signBytes(k.Signer, []byte(base))
+		if err != nil {
+			t.Fatalf("signBytes: %v", err)
+		}
+
+		req, err := http.NewRequest(http.MethodGet, "https://merchant.example/items?page=2", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Signature-Input", "sig1="+params)
+		req.Header.Set("Signature", "sig1=:"+base64.StdEncoding.EncodeToString(rawSig)+":")
+
+		verified, err := VerifyRequest(req, nil, []JWK{k.JWK}, now.Add(time.Second))
+		if err != nil {
+			t.Fatalf("VerifyRequest(@target-uri): %v", err)
+		}
+		if !verified.HasComponent("@target-uri") || verified.HasComponent("@authority") {
+			t.Errorf("unexpected components: %+v", verified.Components)
+		}
+
+		// Also verify relative server-side request reconstructed via Host + scheme.
+		srvReq, _ := http.NewRequest(http.MethodGet, "/items?page=2", nil)
+		srvReq.Host = "merchant.example"
+		srvReq.URL.Scheme = "https"
+		srvReq.Header = req.Header.Clone()
+		if _, err := VerifyRequest(srvReq, nil, []JWK{k.JWK}, now.Add(time.Second)); err != nil {
+			t.Fatalf("VerifyRequest(server relative @target-uri): %v", err)
+		}
+	})
+
+	t.Run("non-WBA custom RFC 9421 profile is not restricted by WBA rules", func(t *testing.T) {
+		k, err := GenerateES256()
+		if err != nil {
+			t.Fatalf("GenerateES256: %v", err)
+		}
+		customJWK := k.JWK
+		customJWK.KID = "merchant-key-2026"
+		now := time.Unix(1735689600, 0).UTC()
+		// Non-WBA tag with opaque keyid, no expires, and custom covered header.
+		params := `("@method" "x-custom-id");keyid="merchant-key-2026";tag="custom-commerce-v1"`
+		base := "\"@method\": POST\n\"x-custom-id\": order-42\n\"@signature-params\": " + params
+		rawSig, err := signBytes(k.Signer, []byte(base))
+		if err != nil {
+			t.Fatalf("signBytes: %v", err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, "https://merchant.example/orders", nil)
+		req.Header.Set("X-Custom-Id", "order-42")
+		req.Header.Set("Signature-Input", "sig1="+params)
+		req.Header.Set("Signature", "sig1=:"+base64.StdEncoding.EncodeToString(rawSig)+":")
+
+		verified, err := VerifyRequest(req, nil, []JWK{customJWK}, now)
+		if err != nil {
+			t.Fatalf("VerifyRequest(custom non-WBA tag): %v", err)
+		}
+		if verified.Tag != "custom-commerce-v1" || verified.KeyID != "merchant-key-2026" {
+			t.Errorf("verified = %+v", verified)
+		}
+	})
 }
 
 func TestSecurityNegativeCases(t *testing.T) {

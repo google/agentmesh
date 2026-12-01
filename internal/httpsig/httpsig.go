@@ -60,7 +60,6 @@ const (
 	ContentTypeHTTPSigDirectory = "application/http-message-signatures-directory+json"
 
 	maxCreatedFutureSkewSec = 60
-	maxWBALifetimeSec       = 24 * 60 * 60
 )
 
 var p256HalfN = new(big.Int).Rsh(elliptic.P256().Params().N, 1)
@@ -458,14 +457,23 @@ func appendSignatureHeader(hdr http.Header, name, label, entry string) error {
 	return nil
 }
 
-// SignDirectoryResponse pre-signs a WBA HTTP Message Signatures Directory
-// response for authority using key, covering ("@authority";req "repr-digest")
-// per RFC 9421 §2.4, RFC 9530 §3, and draft-meunier-http-message-signatures-directory.
-// The returned digest is the Repr-Digest header value (valid for both GET and HEAD).
-func SignDirectoryResponse(authority string, body []byte, key *Key, now time.Time, ttl time.Duration) (sigInput, sig, reprDigest string, err error) {
+// SignDirectoryResponse pre-signs an HTTP Message Signatures Directory
+// response for authority using key, covering ("@authority";req "content-digest")
+// per RFC 9421 §2.4, RFC 9530, and draft-ietf-webbotauth-httpsig-protocol-01
+// Appendix B.
+func SignDirectoryResponse(authority string, body []byte, key *Key, now time.Time, ttl time.Duration) (sigInput, sig, contentDigest string, err error) {
 	if key == nil || key.Signer == nil {
 		return "", "", "", errors.New("signing key is required")
 	}
+	return SignDirectoryResponseKeys(authority, body, []*Key{key}, now, ttl)
+}
+
+// SignDirectoryResponseKeys pre-signs an HTTP Message Signatures Directory
+// response for authority with every unique key in keys (sig1, sig2, ...) so
+// each published key provides proof of possession during rotation, covering
+// ("@authority";req "content-digest") per draft-ietf-webbotauth-httpsig-protocol-01
+// Appendix B.
+func SignDirectoryResponseKeys(authority string, body []byte, keys []*Key, now time.Time, ttl time.Duration) (sigInput, sig, contentDigest string, err error) {
 	if ttl <= 0 {
 		return "", "", "", fmt.Errorf("directory signature TTL must be positive, got %s", ttl)
 	}
@@ -473,36 +481,55 @@ func SignDirectoryResponse(authority string, body []byte, key *Key, now time.Tim
 	if err != nil {
 		return "", "", "", fmt.Errorf("directory authority: %w", err)
 	}
-	reprDigest = ComputeContentDigest(body)
+	validKeys := make([]*Key, 0, len(keys))
+	seenKIDs := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		if k == nil || k.Signer == nil || seenKIDs[k.KID] {
+			continue
+		}
+		seenKIDs[k.KID] = true
+		validKeys = append(validKeys, k)
+	}
+	if len(validKeys) == 0 {
+		return "", "", "", errors.New("signing key is required")
+	}
+
+	contentDigest = ComputeContentDigest(body)
 	components := []Component{
 		{Name: "@authority", Req: true},
-		{Name: "repr-digest"},
+		{Name: "content-digest"},
 	}
-	params, err := formatSignatureParams(components, key.HTTPAlg(), key.KID, now.UTC(), now.UTC().Add(ttl), "", TagHTTPSigDirectory)
-	if err != nil {
-		return "", "", "", err
-	}
-	var base strings.Builder
-	base.WriteString(`"@authority";req: `)
-	base.WriteString(normAuth)
-	base.WriteByte('\n')
-	base.WriteString(`"repr-digest": `)
-	base.WriteString(reprDigest)
-	base.WriteByte('\n')
-	base.WriteString(`"@signature-params": `)
-	base.WriteString(params)
+	sigInputs := make([]string, 0, len(validKeys))
+	sigs := make([]string, 0, len(validKeys))
+	for i, k := range validKeys {
+		label := fmt.Sprintf("sig%d", i+1)
+		params, err := formatSignatureParams(components, k.HTTPAlg(), k.KID, now.UTC(), now.UTC().Add(ttl), "", TagHTTPSigDirectory)
+		if err != nil {
+			return "", "", "", err
+		}
+		var base strings.Builder
+		base.WriteString(`"@authority";req: `)
+		base.WriteString(normAuth)
+		base.WriteByte('\n')
+		base.WriteString(`"content-digest": `)
+		base.WriteString(contentDigest)
+		base.WriteByte('\n')
+		base.WriteString(`"@signature-params": `)
+		base.WriteString(params)
 
-	rawSig, err := signBytes(key.Signer, []byte(base.String()))
-	if err != nil {
-		return "", "", "", err
+		rawSig, err := signBytes(k.Signer, []byte(base.String()))
+		if err != nil {
+			return "", "", "", err
+		}
+		sigInputs = append(sigInputs, label+"="+params)
+		sigs = append(sigs, label+"=:"+base64.StdEncoding.EncodeToString(rawSig)+":")
 	}
-	sigInput = DefaultLabel + "=" + params
-	sig = DefaultLabel + "=:" + base64.StdEncoding.EncodeToString(rawSig) + ":"
-	return sigInput, sig, reprDigest, nil
+	return strings.Join(sigInputs, ", "), strings.Join(sigs, ", "), contentDigest, nil
 }
 
-// VerifyDirectoryResponse verifies a signed WBA HTTP Message Signatures Directory
-// response for authority against keys.
+// VerifyDirectoryResponse verifies a signed HTTP Message Signatures Directory
+// response for authority against keys per draft-ietf-webbotauth-httpsig-protocol-01
+// Appendix B (requiring "@authority";req and "content-digest").
 func VerifyDirectoryResponse(authority string, body []byte, hdr http.Header, keys []JWK, now time.Time) (*VerifiedSignature, error) {
 	if hdr == nil {
 		return nil, errors.New("response headers are nil")
@@ -539,17 +566,13 @@ func VerifyDirectoryResponse(authority string, body []byte, hdr http.Header, key
 			lastErr = errors.New(`directory signature must cover "@authority";req`)
 			continue
 		}
-		if parsed.HasComponent("repr-digest") && body != nil {
-			if err := verifyDigestHeader(hdr, "Repr-Digest", body); err != nil {
-				lastErr = err
-				continue
-			}
+		if !parsed.hasExactComponent(Component{Name: "content-digest"}) {
+			lastErr = errors.New(`directory signature must cover "content-digest"`)
+			continue
 		}
-		if parsed.HasComponent("content-digest") && body != nil {
-			if err := verifyDigestHeader(hdr, "Content-Digest", body); err != nil {
-				lastErr = err
-				continue
-			}
+		if err := verifyDigestHeader(hdr, "Content-Digest", body); err != nil {
+			lastErr = err
+			continue
 		}
 		pubKey, err := findJWKByKID(keys, parsed.KeyID, false)
 		if err != nil {
@@ -766,10 +789,25 @@ func resolveComponentValue(req *http.Request, c Component) (string, error) {
 			}
 			return "?" + req.URL.RawQuery, nil
 		case "@target-uri":
-			if req.URL == nil || !req.URL.IsAbs() {
+			if req.URL == nil {
+				return "", errors.New("request has no target URI")
+			}
+			if req.URL.Scheme != "" && req.URL.Host != "" {
+				return req.URL.String(), nil
+			}
+			auth := req.Host
+			if auth == "" {
+				auth = req.URL.Host
+			}
+			if auth == "" {
 				return "", errors.New("request has no absolute target URI")
 			}
-			return req.URL.String(), nil
+			scheme := requestScheme(req)
+			normAuth, err := NormalizeAuthority(auth, scheme)
+			if err != nil {
+				return "", err
+			}
+			return scheme + "://" + normAuth + req.URL.RequestURI(), nil
 		default:
 			return "", fmt.Errorf("unsupported derived component %q", c.Name)
 		}
@@ -886,11 +924,26 @@ func (v *VerifiedSignature) hasExactComponent(want Component) bool {
 	return false
 }
 
+// VerifyOptions configures optional verification policy checks for
+// VerifyRequestWithOptions beyond RFC 9421 and profile MUST requirements.
+type VerifyOptions struct {
+	// MaxWBALifetime caps expires - created for tag="web-bot-auth" signatures
+	// when positive (draft-ietf-webbotauth-httpsig-protocol-01 RECOMMENDS <= 24h).
+	// Zero disables the lifetime cap so only draft MUST checks apply.
+	MaxWBALifetime time.Duration
+}
+
 // VerifyRequest verifies the RFC 9421 Signature-Input and Signature headers on
-// req against keys, including multi-signature headers, strict RFC 8941 parsing,
-// RFC 9530 Content-Digest verification when covered, algorithm binding, and
-// Web Bot Auth profile requirements.
+// req against keys using default verification options.
 func VerifyRequest(req *http.Request, body []byte, keys []JWK, now time.Time) (*VerifiedSignature, error) {
+	return VerifyRequestWithOptions(req, body, keys, now, VerifyOptions{})
+}
+
+// VerifyRequestWithOptions verifies the RFC 9421 Signature-Input and Signature
+// headers on req against keys, including multi-signature headers, strict
+// RFC 8941 parsing, RFC 9530 Content-Digest verification when covered,
+// algorithm binding, and profile requirements when a known tag is present.
+func VerifyRequestWithOptions(req *http.Request, body []byte, keys []JWK, now time.Time, opts VerifyOptions) (*VerifiedSignature, error) {
 	if req == nil {
 		return nil, errors.New("request is nil")
 	}
@@ -930,7 +983,7 @@ func VerifyRequest(req *http.Request, body []byte, keys []JWK, now time.Time) (*
 			return nil, err
 		}
 		if parsed.Tag == TagWebBotAuth {
-			if err := validateWebBotAuthRequirements(req, parsed, pubKey); err != nil {
+			if err := validateWebBotAuthRequirements(req, parsed, pubKey, opts); err != nil {
 				return nil, err
 			}
 		}
@@ -1114,15 +1167,21 @@ func validateSignatureAlg(parsed *VerifiedSignature, pubKey JWK) error {
 	return nil
 }
 
-func validateWebBotAuthRequirements(req *http.Request, parsed *VerifiedSignature, pubKey JWK) error {
+func validateWebBotAuthRequirements(req *http.Request, parsed *VerifiedSignature, pubKey JWK, opts VerifyOptions) error {
 	if !parsed.HasCreated || !parsed.HasExpires {
 		return errors.New("web-bot-auth signature requires both created and expires parameters")
 	}
-	if parsed.Expires-parsed.Created > maxWBALifetimeSec {
-		return fmt.Errorf("web-bot-auth signature lifetime %ds exceeds maximum %ds", parsed.Expires-parsed.Created, maxWBALifetimeSec)
+	if opts.MaxWBALifetime > 0 {
+		maxSec := int64(opts.MaxWBALifetime / time.Second)
+		if maxSec <= 0 {
+			maxSec = 1
+		}
+		if parsed.Expires-parsed.Created > maxSec {
+			return fmt.Errorf("web-bot-auth signature lifetime %ds exceeds maximum %ds", parsed.Expires-parsed.Created, maxSec)
+		}
 	}
-	if !parsed.HasComponent("@authority") {
-		return errors.New(`web-bot-auth signature must cover "@authority"`)
+	if !parsed.HasComponent("@authority") && !parsed.HasComponent("@target-uri") {
+		return errors.New(`web-bot-auth signature must cover "@authority" or "@target-uri"`)
 	}
 	if len(req.Header.Values("Signature-Agent")) > 0 && !parsed.HasComponent("signature-agent") {
 		return errors.New(`web-bot-auth signature must cover "signature-agent" when Signature-Agent header is present`)

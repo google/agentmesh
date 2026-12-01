@@ -116,6 +116,9 @@ func TestRouterSignedIngressDocumentsDHTAndHTTP(t *testing.T) {
 			Path:        ".well-known/ucp-profile.json",
 			ContentType: "application/json",
 			Body:        []byte(`{"ucp":{"version":"2026-08-25"}}`),
+			Headers: map[string]string{
+				"repr-digest": `sha-256=:DDDD:`,
+			},
 		},
 	}
 	signedV2, err := api.SignIngressDocuments(priv, member.ID(), docs, now, time.Hour)
@@ -251,7 +254,7 @@ func TestRouterSignedIngressDocumentsDHTAndHTTP(t *testing.T) {
 		}
 	})
 
-	t.Run("HEAD omits Content-Digest while preserving Repr-Digest", func(t *testing.T) {
+	t.Run("HEAD omits Content-Digest and paired Signature headers while preserving Repr-Digest", func(t *testing.T) {
 		headResp, err := http.Head(httpSrv.URL + "/ingress/" + member.ID().String() + "/.well-known/http-message-signatures-directory")
 		if err != nil {
 			t.Fatalf("HEAD directory: %v", err)
@@ -262,6 +265,24 @@ func TestRouterSignedIngressDocumentsDHTAndHTTP(t *testing.T) {
 		}
 		if got := headResp.Header.Get("Content-Digest"); got != "" {
 			t.Errorf("HEAD Content-Digest = %q, want empty (RFC 9530 §6.3)", got)
+		}
+		if got := headResp.Header.Get("Signature"); got != "" {
+			t.Errorf("HEAD Signature = %q, want empty when Content-Digest is stripped", got)
+		}
+		if got := headResp.Header.Get("Signature-Input"); got != "" {
+			t.Errorf("HEAD Signature-Input = %q, want empty when Content-Digest is stripped", got)
+		}
+
+		headProf, err := http.Head(httpSrv.URL + "/ingress/" + member.ID().String() + "/.well-known/ucp-profile.json")
+		if err != nil {
+			t.Fatalf("HEAD ucp-profile: %v", err)
+		}
+		_ = headProf.Body.Close()
+		if headProf.StatusCode != http.StatusOK {
+			t.Fatalf("HEAD ucp-profile status = %d, want 200", headProf.StatusCode)
+		}
+		if got := headProf.Header.Get("Repr-Digest"); got != "sha-256=:DDDD:" {
+			t.Errorf("HEAD Repr-Digest = %q, want sha-256=:DDDD:", got)
 		}
 	})
 
