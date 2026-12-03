@@ -15,6 +15,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +23,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/agentmesh/internal/node"
 )
 
 func TestWithoutDaemonizeFlag(t *testing.T) {
@@ -176,5 +179,28 @@ func TestTailFile(t *testing.T) {
 	}
 	if got := tailFile(filepath.Join(t.TempDir(), "missing.log"), 8192, 10); got != "" {
 		t.Errorf("a missing log must not fail the report, got %q", got)
+	}
+}
+
+// A running node holds the store; run --daemonize learns that at once
+// instead of after NewStore's wait for the lock.
+func TestStoredEnrollmentHeldStoreAnswersAtOnce(t *testing.T) {
+	dir := t.TempDir()
+	store, err := node.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	start := time.Now()
+	_, _, err = storedEnrollment(dir)
+	if !errors.Is(err, node.ErrStoreLocked) {
+		t.Fatalf("storedEnrollment(held store) error = %v; want ErrStoreLocked", err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("storedEnrollment(held store) took %v; want no wait", d)
 	}
 }
