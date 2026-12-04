@@ -1,0 +1,725 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package node
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/agentmesh/api"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+)
+
+func unixHTTPClient(socketPath string) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", socketPath)
+			},
+		},
+		Timeout: 10 * time.Second,
+	}
+}
+
+func doProtoJSON(t *testing.T, client *http.Client, method, url string, reqMsg, respMsg proto.Message) (int, []byte) {
+	t.Helper()
+	var body io.Reader
+	if reqMsg != nil {
+		b, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(reqMsg)
+		if err != nil {
+			t.Fatalf("marshal protojson: %v", err)
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), method, url, body)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	if reqMsg != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if respMsg != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if err := (protojson.UnmarshalOptions{DiscardUnknown: false}).Unmarshal(raw, respMsg); err != nil {
+			t.Fatalf("unmarshal protojson %s: %v (body=%s)", url, err, string(raw))
+		}
+	}
+	return resp.StatusCode, raw
+}
+
+func newTestPublicOpenAIUpstream(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer upstream-pub-key" {
+			http.Error(w, "bad upstream auth: "+got, http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get(api.HeaderMeshAuthentication) != "" || r.Header.Get(api.HeaderMeshBiscuit) != "" {
+			http.Error(w, "mesh auth header leaked", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      "chatcmpl-test-1",
+			"object":  "chat.completion",
+			"created": 1700000000,
+			"model":   "gpt-4.1-mini",
+			"choices": []map[string]any{
+				{
+					"index":         0,
+					"finish_reason": "stop",
+					"message":       map[string]any{"role": "assistant", "content": "hello from mock public"},
+				},
+			},
+			"usage": map[string]any{
+				"prompt_tokens":     25,
+				"completion_tokens": 10,
+				"total_tokens":      35,
+			},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func startTestGatewayServer(t *testing.T, opts GatewayRuntimeOptions) (*GatewayRuntime, *http.Client, string, string) {
+	t.Helper()
+	// Keep temp socket path short so macOS/Linux 103-byte sun_path limit never trips.
+	dir, err := os.MkdirTemp("", "amgw-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	if opts.DataDir == "" {
+		opts.DataDir = dir
+	}
+	if opts.HomeDir == "" {
+		opts.HomeDir = dir
+	}
+	rt, err := NewGatewayRuntime(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("NewGatewayRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+
+	agentSock := filepath.Join(dir, DefaultSocketName)
+	opSock := filepath.Join(dir, DefaultOperatorSocketName)
+	staticTok := "static-sidecar-secret-token"
+
+	agentSrv, opSrv, err := StartGatewaySidecarServer(rt, "127.0.0.1:0", agentSock, opSock, staticTok, "", "", "")
+	if err != nil {
+		t.Fatalf("StartGatewaySidecarServer: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = agentSrv.Shutdown(ctx)
+		if opSrv != nil {
+			_ = opSrv.Shutdown(ctx)
+		}
+	})
+	return rt, unixHTTPClient(opSock), "http://" + rt.BoundHTTPAddr, staticTok
+}
+
+func TestGatewayRuntimeUnenrolledToHotAttachAndDetach(t *testing.T) {
+	t.Setenv("TEST_PUB_KEY", "upstream-pub-key")
+	upstream := newTestPublicOpenAIUpstream(t)
+
+	cfg := &NodeConfigComplete{
+		Gateway: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{
+				{
+					Name:         "openai",
+					Protocol:     api.GatewayProtocolOpenAIChat,
+					TrustZone:    api.TrustZonePublic,
+					BaseURL:      upstream.URL + "/v1",
+					APIKeyEnv:    "TEST_PUB_KEY",
+					DefaultModel: "gpt-4.1-mini",
+					Models:       []string{"gpt-4.1-mini", "claude-sonnet-4-6"},
+				},
+			},
+		},
+	}
+
+	var attachedNode *AgentMeshNode
+	rt, opClient, httpBase, _ := startTestGatewayServer(t, GatewayRuntimeOptions{
+		NodeConfig: cfg,
+		AttachFn: func(ctx context.Context, req *api.GatewayMeshAttachRequest) (*AgentMeshNode, error) {
+			n := &AgentMeshNode{
+				gatewayPolicy: &api.GatewayPolicy{
+					ForbidMeshDetach: false,
+				},
+			}
+			attachedNode = n
+			return n, nil
+		},
+	})
+
+	// 1. /readyz must return 200 in unenrolled public mode.
+	resp, err := http.Get(httpBase + "/readyz")
+	if err != nil {
+		t.Fatalf("GET /readyz: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /readyz status = %d, want 200", resp.StatusCode)
+	}
+
+	// 2. DNS-rebinding Host header guard on TCP must reject non-loopback Host.
+	rebindReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, httpBase+"/healthz", nil)
+	rebindReq.Host = "evil.example.com"
+	rebindResp, err := http.DefaultClient.Do(rebindReq)
+	if err != nil {
+		t.Fatalf("rebind request: %v", err)
+	}
+	_ = rebindResp.Body.Close()
+	if rebindResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-loopback Host status = %d, want 403", rebindResp.StatusCode)
+	}
+
+	// 3. Mint a wrap session over operator.sock and send an Anthropic /v1/messages call.
+	var sessResp api.CreateWrapSessionResponse
+	code, _ := doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/sessions", &api.CreateWrapSessionRequest{
+		Client: "claude",
+		Cwd:    "/tmp/personal",
+	}, &sessResp)
+	if code != http.StatusOK || !strings.HasPrefix(sessResp.GetLlmToken(), wrapTokenPrefixLLM) {
+		t.Fatalf("CreateWrapSession failed: code=%d resp=%v", code, &sessResp)
+	}
+
+	msgBody := `{"model":"claude-sonnet-4-6","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`
+	msgReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, httpBase+"/v1/messages", strings.NewReader(msgBody))
+	msgReq.Header.Set("Content-Type", "application/json")
+	msgReq.Header.Set("Authorization", "Bearer "+sessResp.GetLlmToken())
+	msgResp, err := http.DefaultClient.Do(msgReq)
+	if err != nil {
+		t.Fatalf("POST /v1/messages: %v", err)
+	}
+	rawMsg, _ := io.ReadAll(msgResp.Body)
+	_ = msgResp.Body.Close()
+	if msgResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/messages status = %d, want 200 (body=%s)", msgResp.StatusCode, string(rawMsg))
+	}
+	if !strings.Contains(string(rawMsg), "hello from mock public") {
+		t.Fatalf("unexpected Anthropic response body: %s", string(rawMsg))
+	}
+
+	// 4. Stats over operator.sock must immediately reflect the recorded call (no sleep needed!).
+	var stats api.GatewayStatsResponse
+	code, _ = doProtoJSON(t, opClient, http.MethodGet, "http://localhost/gateway/stats?session="+sessResp.GetSessionId(), nil, &stats)
+	if code != http.StatusOK {
+		t.Fatalf("GET /gateway/stats status = %d", code)
+	}
+	if stats.GetTotals().GetRequests() != 1 || stats.GetTotals().GetInputTokens() != 25 || stats.GetTotals().GetOutputTokens() != 10 {
+		t.Fatalf("unexpected stats: reqs=%d in=%d out=%d", stats.GetTotals().GetRequests(), stats.GetTotals().GetInputTokens(), stats.GetTotals().GetOutputTokens())
+	}
+
+	// 5. Hot-attach mesh via operator.sock -> default mode switches to enterprise!
+	var status api.GatewayStatusResponse
+	code, _ = doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/mesh/attach", &api.GatewayMeshAttachRequest{
+		ControlPlaneUrl: "https://cp.example.com",
+	}, &status)
+	if code != http.StatusOK {
+		t.Fatalf("POST /gateway/mesh/attach status = %d", code)
+	}
+	if !status.GetMeshAttached() || status.GetMode() != api.GatewayMode_GATEWAY_MODE_ENTERPRISE {
+		t.Fatalf("after attach: attached=%v mode=%v, want attached=true mode=ENTERPRISE", status.GetMeshAttached(), status.GetMode())
+	}
+	if attachedNode == nil {
+		t.Fatalf("expected AttachFn to run")
+	}
+
+	// Unwrapped unqualified call in enterprise mode must NOT fail over to public (returns 503).
+	unqualReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, httpBase+"/v1/messages", strings.NewReader(msgBody))
+	unqualReq.Header.Set("Content-Type", "application/json")
+	unqualReq.Header.Set("Authorization", "Bearer static-sidecar-secret-token")
+	unqualResp, err := http.DefaultClient.Do(unqualReq)
+	if err != nil {
+		t.Fatalf("enterprise unqualified request: %v", err)
+	}
+	_ = unqualResp.Body.Close()
+	if unqualResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("enterprise mode unqualified public-only model status = %d, want 503", unqualResp.StatusCode)
+	}
+
+	// Explicit public provider prefix in enterprise mode MUST be refused with 403 Forbidden.
+	explicitPubBody := `{"model":"openai:gpt-4.1-mini","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`
+	blockedReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, httpBase+"/v1/messages", strings.NewReader(explicitPubBody))
+	blockedReq.Header.Set("Content-Type", "application/json")
+	blockedReq.Header.Set("Authorization", "Bearer static-sidecar-secret-token")
+	blockedResp, err := http.DefaultClient.Do(blockedReq)
+	if err != nil {
+		t.Fatalf("enterprise blocked request: %v", err)
+	}
+	_ = blockedResp.Body.Close()
+	if blockedResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("enterprise mode explicit public call status = %d, want 403", blockedResp.StatusCode)
+	}
+
+	// 6. Test forbid_mesh_detach refuses detach, then allow detach.
+	rt.managedPolicy = &api.ManagedPolicy{ForbidMeshDetach: true}
+	code, _ = doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/mesh/detach", nil, nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("detach with forbid_mesh_detach status = %d, want 403", code)
+	}
+	rt.managedPolicy = nil
+	var detached api.GatewayStatusResponse
+	code, _ = doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/mesh/detach", nil, &detached)
+	if code != http.StatusOK || detached.GetMeshAttached() {
+		t.Fatalf("detach failed: code=%d attached=%v", code, detached.GetMeshAttached())
+	}
+}
+
+func TestGatewayCapabilityTokenIsolationAndProxyAuth(t *testing.T) {
+	cfg := &NodeConfigComplete{
+		Gateway: api.GatewayConfig{
+			Mode: "public",
+			EgressProxy: api.GatewayEgressProxyConfig{
+				Enabled:    true,
+				AllowHosts: []string{"allowed.example.com:443"},
+			},
+		},
+	}
+	rt, opClient, httpBase, _ := startTestGatewayServer(t, GatewayRuntimeOptions{NodeConfig: cfg})
+
+	var sess api.CreateWrapSessionResponse
+	code, _ := doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/sessions", &api.CreateWrapSessionRequest{
+		Client:      "claude",
+		EnableProxy: true,
+	}, &sess)
+	if code != http.StatusOK {
+		t.Fatalf("CreateWrapSession status = %d", code)
+	}
+	if !strings.HasPrefix(sess.GetLlmToken(), wrapTokenPrefixLLM) || !strings.HasPrefix(sess.GetProxyToken(), wrapTokenPrefixProxy) {
+		t.Fatalf("unexpected token prefixes: llm=%q proxy=%q", sess.GetLlmToken(), sess.GetProxyToken())
+	}
+
+	// 1. Proxy token MUST be rejected (403) on LLM and MCP endpoints.
+	for _, path := range []string{"/v1/models", "/v1/messages", "/mcp"} {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, httpBase+path, nil)
+		req.Header.Set("Authorization", "Bearer "+sess.GetProxyToken())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s with proxy token: %v", path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("GET %s with proxy token status = %d, want 403", path, resp.StatusCode)
+		}
+	}
+
+	// 2. LLM token MUST be rejected (407) on CONNECT and forward HTTP proxy.
+	sendRawProxy := func(rawReq string) string {
+		conn, err := net.DialTimeout("tcp", rt.BoundHTTPAddr, 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.WriteString(conn, rawReq); err != nil {
+			t.Fatalf("write raw proxy req: %v", err)
+		}
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil {
+			t.Fatalf("read proxy status: %v", err)
+		}
+		return strings.TrimSpace(line)
+	}
+
+	llmBasic := base64.StdEncoding.EncodeToString([]byte("agentmesh:" + sess.GetLlmToken()))
+	gotLine := sendRawProxy(fmt.Sprintf("CONNECT denied.example.com:443 HTTP/1.1\r\nHost: denied.example.com:443\r\nProxy-Authorization: Basic %s\r\n\r\n", llmBasic))
+	if !strings.Contains(gotLine, "407") {
+		t.Fatalf("CONNECT with amw_llm_ got %q, want 407", gotLine)
+	}
+
+	gotLine = sendRawProxy(fmt.Sprintf("GET http://denied.example.com/test HTTP/1.1\r\nHost: denied.example.com\r\nProxy-Authorization: Basic %s\r\n\r\n", llmBasic))
+	if !strings.Contains(gotLine, "407") {
+		t.Fatalf("forward HTTP with amw_llm_ got %q, want 407", gotLine)
+	}
+
+	// 3. Proxy token via Proxy-Authorization: Basic passes auth and hits egress allowlist (403 denied host, not 407!).
+	proxyBasic := base64.StdEncoding.EncodeToString([]byte("agentmesh:" + sess.GetProxyToken()))
+	gotLine = sendRawProxy(fmt.Sprintf("CONNECT denied.example.com:443 HTTP/1.1\r\nHost: denied.example.com:443\r\nProxy-Authorization: Basic %s\r\n\r\n", proxyBasic))
+	if !strings.Contains(gotLine, "403") {
+		t.Fatalf("CONNECT with amw_proxy_ to non-allowlisted host got %q, want 403", gotLine)
+	}
+
+	gotLine = sendRawProxy(fmt.Sprintf("GET http://denied.example.com/test HTTP/1.1\r\nHost: denied.example.com\r\nProxy-Authorization: Basic %s\r\n\r\n", proxyBasic))
+	if !strings.Contains(gotLine, "403") {
+		t.Fatalf("forward HTTP with amw_proxy_ to non-allowlisted host got %q, want 403", gotLine)
+	}
+}
+
+func TestGatewayOperatorSocketPeerPIDRejection(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("peer PID inspection only supported on linux/darwin")
+	}
+	rt, opClient, _, _ := startTestGatewayServer(t, GatewayRuntimeOptions{})
+
+	// Register a wrap session whose PID is our own process (simulating a wrapped coding agent).
+	var sess api.CreateWrapSessionResponse
+	code, _ := doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/sessions", &api.CreateWrapSessionRequest{
+		Client: "claude",
+		Pid:    int32(os.Getpid()),
+	}, &sess)
+	if code != http.StatusOK {
+		t.Fatalf("CreateWrapSession status = %d", code)
+	}
+
+	// Subsequent calls over operator.sock from this PID (or any child) must be rejected with 403!
+	// Use a fresh transport so the server evaluates ConnContext/SO_PEERCRED cleanly on the request.
+	opClient.CloseIdleConnections()
+	code, body := doProtoJSON(t, opClient, http.MethodGet, "http://localhost/gateway/status", nil, nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("wrapped PID accessing operator.sock status = %d, want 403 (body=%s)", code, string(body))
+	}
+
+	// Once revoked, operator.sock permits access again.
+	rt.RevokeWrapSession(sess.GetSessionId())
+	opClient.CloseIdleConnections()
+	var st api.GatewayStatusResponse
+	code, _ = doProtoJSON(t, opClient, http.MethodGet, "http://localhost/gateway/status", nil, &st)
+	if code != http.StatusOK {
+		t.Fatalf("after revoke operator.sock status = %d, want 200", code)
+	}
+}
+
+func TestGatewayWrapSessionControlPipeCrashRevocation(t *testing.T) {
+	_, opClient, httpBase, _ := startTestGatewayServer(t, GatewayRuntimeOptions{})
+
+	var sess api.CreateWrapSessionResponse
+	code, _ := doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/sessions", &api.CreateWrapSessionRequest{
+		Client: "codex",
+	}, &sess)
+	if code != http.StatusOK {
+		t.Fatalf("CreateWrapSession status = %d", code)
+	}
+
+	// Open the crash-proof hold stream.
+	holdCtx, holdCancel := context.WithCancel(t.Context())
+	holdReq, _ := http.NewRequestWithContext(holdCtx, http.MethodGet, "http://localhost/gateway/sessions/"+sess.GetSessionId()+"/hold", nil)
+	holdResp, err := opClient.Do(holdReq)
+	if err != nil {
+		holdCancel()
+		t.Fatalf("GET /hold: %v", err)
+	}
+	if holdResp.StatusCode != http.StatusOK {
+		holdCancel()
+		t.Fatalf("GET /hold status = %d, want 200", holdResp.StatusCode)
+	}
+	line, err := bufio.NewReader(holdResp.Body).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "held" {
+		holdCancel()
+		t.Fatalf("GET /hold line = %q, err = %v", line, err)
+	}
+
+	// Token works while control pipe is open.
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, httpBase+"/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+sess.GetLlmToken())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		holdCancel()
+		t.Fatalf("GET /v1/models: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		holdCancel()
+		t.Fatalf("GET /v1/models status = %d, want 200", resp.StatusCode)
+	}
+
+	// Simulate SIGKILL: drop the hold stream immediately.
+	holdCancel()
+	_ = holdResp.Body.Close()
+
+	// Token must become 401 deterministically as soon as the server observes disconnect.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		checkReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, httpBase+"/v1/models", nil)
+		checkReq.Header.Set("Authorization", "Bearer "+sess.GetLlmToken())
+		checkResp, err := http.DefaultClient.Do(checkReq)
+		if err == nil {
+			_ = checkResp.Body.Close()
+			if checkResp.StatusCode == http.StatusUnauthorized {
+				return
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("wrap session token was not revoked after control pipe closed")
+}
+
+func TestGatewayUICookieAndCSRFProtection(t *testing.T) {
+	_, opClient, httpBase, _ := startTestGatewayServer(t, GatewayRuntimeOptions{})
+
+	// Unauthenticated UI access rejected.
+	resp, err := http.Get(httpBase + "/ui")
+	if err != nil {
+		t.Fatalf("GET /ui: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /ui status = %d, want 401", resp.StatusCode)
+	}
+
+	// Mint UI session via operator.sock.
+	var uiSess api.GatewayUISessionResponse
+	code, _ := doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/ui-session", nil, &uiSess)
+	if code != http.StatusOK || uiSess.GetToken() == "" || !strings.Contains(uiSess.GetUrl(), "?op_token=") {
+		t.Fatalf("POST /gateway/ui-session failed: code=%d resp=%v", code, &uiSess)
+	}
+
+	// Exchange ?op_token= into HttpOnly SameSite=Strict cookie without following redirect.
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	handoffResp, err := noRedirect.Get(uiSess.GetUrl())
+	if err != nil {
+		t.Fatalf("GET ui handoff: %v", err)
+	}
+	_ = handoffResp.Body.Close()
+	if handoffResp.StatusCode != http.StatusFound {
+		t.Fatalf("handoff status = %d, want 302", handoffResp.StatusCode)
+	}
+	var opCookie *http.Cookie
+	for _, c := range handoffResp.Cookies() {
+		if c.Name == uiSessionCookieName {
+			opCookie = c
+		}
+	}
+	if opCookie == nil || !opCookie.HttpOnly || opCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected HttpOnly SameSite=Strict cookie, got %+v", opCookie)
+	}
+
+	// Authenticated GET /ui serves HTML with X-Frame-Options: DENY.
+	uiReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, httpBase+"/ui", nil)
+	uiReq.AddCookie(opCookie)
+	uiResp, err := http.DefaultClient.Do(uiReq)
+	if err != nil {
+		t.Fatalf("GET /ui with cookie: %v", err)
+	}
+	uiHTML, _ := io.ReadAll(uiResp.Body)
+	_ = uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK || uiResp.Header.Get("X-Frame-Options") != "DENY" || !strings.Contains(string(uiHTML), "Agent Mesh Gateway") {
+		t.Fatalf("unexpected /ui response: status=%d xfo=%q", uiResp.StatusCode, uiResp.Header.Get("X-Frame-Options"))
+	}
+
+	// Cross-origin POST /ui/api/route MUST be rejected with 403.
+	csrfReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, httpBase+"/ui/api/route", strings.NewReader(`{"mode":"GATEWAY_MODE_OFFLINE"}`))
+	csrfReq.AddCookie(opCookie)
+	csrfReq.Header.Set("Origin", "https://evil.example.com")
+	csrfResp, err := http.DefaultClient.Do(csrfReq)
+	if err != nil {
+		t.Fatalf("cross-origin POST: %v", err)
+	}
+	_ = csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin POST /ui/api/route status = %d, want 403", csrfResp.StatusCode)
+	}
+
+	// Cross-site Sec-Fetch-Site MUST be rejected with 403.
+	sfsReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, httpBase+"/ui/api/route", strings.NewReader(`{"mode":"GATEWAY_MODE_OFFLINE"}`))
+	sfsReq.AddCookie(opCookie)
+	sfsReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	sfsResp, err := http.DefaultClient.Do(sfsReq)
+	if err != nil {
+		t.Fatalf("cross-site POST: %v", err)
+	}
+	_ = sfsResp.Body.Close()
+	if sfsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site POST /ui/api/route status = %d, want 403", sfsResp.StatusCode)
+	}
+
+	// Same-origin POST /ui/api/route succeeds and switches mode.
+	okReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, httpBase+"/ui/api/route", strings.NewReader(`{"mode":"GATEWAY_MODE_OFFLINE"}`))
+	okReq.AddCookie(opCookie)
+	okReq.Header.Set("Origin", httpBase)
+	okReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	okResp, err := http.DefaultClient.Do(okReq)
+	if err != nil {
+		t.Fatalf("same-origin POST: %v", err)
+	}
+	rawOK, _ := io.ReadAll(okResp.Body)
+	_ = okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("same-origin POST /ui/api/route status = %d (body=%s)", okResp.StatusCode, string(rawOK))
+	}
+	var updated api.GatewayStatusResponse
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: false}).Unmarshal(rawOK, &updated); err != nil {
+		t.Fatalf("unmarshal updated status: %v", err)
+	}
+	if updated.GetMode() != api.GatewayMode_GATEWAY_MODE_OFFLINE {
+		t.Fatalf("mode = %v, want OFFLINE", updated.GetMode())
+	}
+}
+
+func TestGatewayZoneScopedMCP(t *testing.T) {
+	_, opClient, httpBase, _ := startTestGatewayServer(t, GatewayRuntimeOptions{})
+
+	var sess api.CreateWrapSessionResponse
+	code, _ := doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/sessions", &api.CreateWrapSessionRequest{
+		Client: "claude",
+		Mode:   api.GatewayMode_GATEWAY_MODE_PUBLIC,
+	}, &sess)
+	if code != http.StatusOK {
+		t.Fatalf("CreateWrapSession status = %d", code)
+	}
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-agent", Version: "1.0"}, nil)
+	httpClient := &http.Client{
+		Transport: &authHeaderTransport{
+			base:  http.DefaultTransport,
+			token: sess.GetLlmToken(),
+		},
+	}
+	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint:   httpBase + "/mcp",
+		HTTPClient: httpClient,
+	}, nil)
+	if err != nil {
+		t.Fatalf("MCP connect: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	toolsResp, err := session.ListTools(t.Context(), &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	names := map[string]bool{}
+	for _, tl := range toolsResp.Tools {
+		names[tl.Name] = true
+	}
+	for _, want := range []string{"get_gateway_status", "list_inference_providers", "get_usage_stats"} {
+		if !names[want] {
+			t.Errorf("missing expected read-only MCP tool %q (got %v)", want, names)
+		}
+	}
+	for _, forbidden := range []string{"set_mode", "switch_provider", "call_remote_tool", "discover_remote_services"} {
+		if names[forbidden] {
+			t.Errorf("forbidden tool %q exposed in public MCP session", forbidden)
+		}
+	}
+
+	// Call get_gateway_status and verify topology is scrubbed.
+	callRes, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_gateway_status"})
+	if err != nil {
+		t.Fatalf("CallTool get_gateway_status: %v", err)
+	}
+	if len(callRes.Content) == 0 {
+		t.Fatalf("empty get_gateway_status content")
+	}
+	txt := callRes.Content[0].(*mcp.TextContent).Text
+	if strings.Contains(txt, "peer_id") || strings.Contains(txt, "control_plane_url") {
+		t.Fatalf("enterprise topology leaked to public MCP session: %s", txt)
+	}
+}
+
+type authHeaderTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (a *authHeaderTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	cloned := r.Clone(r.Context())
+	cloned.Header.Set("Authorization", "Bearer "+a.token)
+	return a.base.RoundTrip(cloned)
+}
+
+func TestGatewayWorkspaceEnterpriseGuardrail(t *testing.T) {
+	home := t.TempDir()
+	cfg := &NodeConfigComplete{
+		Workspaces: []api.WorkspaceRule{
+			{Path: "~/work/**", Mode: "enterprise"},
+			{Path: "~/oss/**", Mode: "public"},
+		},
+	}
+	rt, err := NewGatewayRuntime(t.Context(), GatewayRuntimeOptions{
+		DataDir:    t.TempDir(),
+		HomeDir:    home,
+		NodeConfig: cfg,
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+
+	// Default mode inside ~/work/myrepo resolves to enterprise.
+	resp, err := rt.CreateWrapSession(&api.CreateWrapSessionRequest{
+		Client: "claude",
+		Cwd:    filepath.Join(home, "work", "myrepo"),
+	})
+	if err != nil {
+		t.Fatalf("CreateWrapSession work: %v", err)
+	}
+	if resp.GetEffectiveMode() != api.GatewayMode_GATEWAY_MODE_ENTERPRISE {
+		t.Fatalf("work repo mode = %v, want ENTERPRISE", resp.GetEffectiveMode())
+	}
+
+	// Explicit public override inside ~/work/myrepo without AllowPublicOverride MUST fail.
+	if _, err := rt.CreateWrapSession(&api.CreateWrapSessionRequest{
+		Client: "claude",
+		Cwd:    filepath.Join(home, "work", "myrepo"),
+		Mode:   api.GatewayMode_GATEWAY_MODE_PUBLIC,
+	}); err == nil {
+		t.Fatalf("expected guardrail error overriding enterprise workspace to public without force")
+	}
+
+	// Explicit AllowPublicOverride succeeds when no org lock is active.
+	forced, err := rt.CreateWrapSession(&api.CreateWrapSessionRequest{
+		Client:              "claude",
+		Cwd:                 filepath.Join(home, "work", "myrepo"),
+		Mode:                api.GatewayMode_GATEWAY_MODE_PUBLIC,
+		AllowPublicOverride: true,
+	})
+	if err != nil || forced.GetEffectiveMode() != api.GatewayMode_GATEWAY_MODE_PUBLIC {
+		t.Fatalf("forced override failed: resp=%v err=%v", forced, err)
+	}
+
+	// Managed OS lock to enterprise blocks even AllowPublicOverride.
+	rt.managedPolicy = &api.ManagedPolicy{LockedMode: "enterprise"}
+	if _, err := rt.CreateWrapSession(&api.CreateWrapSessionRequest{
+		Client:              "claude",
+		Cwd:                 filepath.Join(home, "oss", "repo"),
+		Mode:                api.GatewayMode_GATEWAY_MODE_PUBLIC,
+		AllowPublicOverride: true,
+	}); err == nil {
+		t.Fatalf("expected enterprise managed lock to block public session even with force")
+	}
+}

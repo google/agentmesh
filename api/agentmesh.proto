@@ -771,6 +771,8 @@ message PolicyConfig {
   // even when not referenced in any PolicyBinding.claims, for node-local
   // attenuation, audit provenance, or outbound STS border JWT propagation.
   repeated string attested_claims = 4;
+  // Optional enterprise gateway guardrails pushed to enrolled nodes.
+  GatewayPolicy gateway_policy = 5;
 }
 
 message PolicyConfigGetRequest {}
@@ -781,6 +783,11 @@ message PolicyConfigGetRequest {}
 message PolicyConfigGetResponse {
   // One rule per entry, rendered by the control plane with api.BuildPolicyRules.
   repeated string datalog_rules = 1;
+  // Keep 2 and 3 reserved so pre-datalog control plane responses carrying
+  // PolicyConfig.bindings (field 2) stay unknown and trigger the upgrade error.
+  reserved 2, 3;
+  // Optional enterprise gateway guardrails when configured in PolicyConfig.
+  GatewayPolicy gateway_policy = 4;
 }
 
 message PolicyConfigUpdateResponse {
@@ -1234,5 +1241,194 @@ message STSTokenResponse {
 message RevocationsResponse {
   repeated string revocation_ids = 1;
   repeated string banned_peer_ids = 2;
+}
+
+// ============================================================================
+// Local-First Multi-Protocol Gateway & Operator Plane
+// ============================================================================
+
+// GatewayMode names the active data trust boundary for an agentmesh-node
+// gateway session or default route.
+enum GatewayMode {
+  GATEWAY_MODE_UNSPECIFIED = 0;
+  // Direct cloud providers (API key or OAuth passthrough) and on-device models.
+  GATEWAY_MODE_PUBLIC = 1;
+  // Attested Agent Mesh peers and control-plane-approved enterprise backends only.
+  GATEWAY_MODE_ENTERPRISE = 2;
+  // Enterprise Mesh and Public providers active concurrently with strict
+  // trust-zone isolation and no silent enterprise-to-public failover.
+  GATEWAY_MODE_BOTH = 3;
+  // Loopback on-device models only; zero external network or mesh egress.
+  GATEWAY_MODE_OFFLINE = 4;
+}
+
+// RoutePreference controls provider ordering when GatewayMode is BOTH.
+enum RoutePreference {
+  ROUTE_PREFERENCE_UNSPECIFIED = 0;
+  ROUTE_PREFERENCE_ENTERPRISE_FIRST = 1;
+  ROUTE_PREFERENCE_PUBLIC_FIRST = 2;
+}
+
+// GatewayPolicy carries optional enterprise guardrails pushed from the control
+// plane in PolicyConfigGetResponse. All constraints only tighten local rules.
+message GatewayPolicy {
+  // When set, nodes may not switch to a looser mode (for example ENTERPRISE
+  // forbids PUBLIC and BOTH).
+  GatewayMode locked_mode = 1;
+  // Hard egress label floor AND-merged with any local egress.require_labels.
+  map<string, string> mandatory_egress_floor = 2;
+  // Prevents operators or scripts from detaching the node from the mesh.
+  bool forbid_mesh_detach = 3;
+  // Rejects direct static API keys on enterprise laptops; requires OIDC/mesh.
+  bool forbid_static_local_api_keys = 4;
+  // Forces enterprise inference through attested mesh inference/egress peers.
+  bool require_inspected_inference = 5;
+  // Upper bound on ephemeral wrap session token lifetimes.
+  google.protobuf.Duration max_session_ttl = 6;
+}
+
+message GatewayProviderStatus {
+  string name = 1;
+  // Wire dialect: openai-chat, openai-responses, anthropic, gemini.
+  string protocol = 2;
+  // Transport/auth backend: direct, vertex, bedrock, azure, mesh.
+  string backend = 3;
+  // Trust zone: enterprise, public, on-device.
+  string trust_zone = 4;
+  bool healthy = 5;
+  repeated string models = 6;
+  map<string, string> labels = 7;
+}
+
+message GatewayWrapSessionInfo {
+  string session_id = 1;
+  string client = 2;
+  string cwd = 3;
+  GatewayMode mode = 4;
+  string pinned_provider = 5;
+  string pinned_model = 6;
+  google.protobuf.Timestamp create_time = 7;
+  google.protobuf.Timestamp expire_time = 8;
+}
+
+message GatewayStatusResponse {
+  GatewayMode mode = 1;
+  RoutePreference preference = 2;
+  bool org_locked = 3;
+  GatewayPolicy effective_policy = 4;
+  bool mesh_attached = 5;
+  bool mesh_connected = 6;
+  string peer_id = 7;
+  string control_plane_url = 8;
+  string active_provider = 9;
+  string active_model = 10;
+  string last_served_backend = 11;
+  string last_served_model = 12;
+  bool last_remapped = 13;
+  bool last_translated = 14;
+  repeated GatewayProviderStatus providers = 15;
+  int32 mesh_model_count = 16;
+  repeated GatewayWrapSessionInfo sessions = 17;
+  string ui_url = 18;
+}
+
+message SetGatewayRouteRequest {
+  GatewayMode mode = 1;
+  RoutePreference preference = 2;
+  // Empty updates the node default; non-empty updates one active wrap session.
+  string session_id = 3;
+  string active_provider = 4;
+  string active_model = 5;
+  bool clear_override = 6;
+}
+
+message GatewayMeshAttachRequest {
+  string control_plane_url = 1;
+  string jwt = 2;
+  string bootstrap_token = 3;
+  // Defaults to GATEWAY_MODE_ENTERPRISE (fail-closed) when unspecified.
+  GatewayMode initial_mode = 4;
+  OIDCSession oidc_session = 5;
+}
+
+message GatewayUsageBucket {
+  string key = 1;
+  string trust_zone = 2;
+  int64 requests = 3;
+  int64 errors = 4;
+  int64 blocked = 5;
+  int64 failovers = 6;
+  int64 translations = 7;
+  int64 input_tokens = 8;
+  int64 output_tokens = 9;
+  int64 cache_read_tokens = 10;
+  int64 cache_creation_tokens = 11;
+  int64 reasoning_tokens = 12;
+  double estimated_cost_usd = 13;
+  double estimated_saved_usd = 14;
+  double avg_ttft_ms = 15;
+  double avg_duration_ms = 16;
+}
+
+message GatewayStatsResponse {
+  google.protobuf.Timestamp start_time = 1;
+  google.protobuf.Timestamp end_time = 2;
+  GatewayUsageBucket totals = 3;
+  string group_by = 4;
+  repeated GatewayUsageBucket buckets = 5;
+  map<string, GatewayUsageBucket> by_trust_zone = 6;
+}
+
+message CreateWrapSessionRequest {
+  string client = 1;
+  string cwd = 2;
+  int32 pid = 3;
+  GatewayMode mode = 4;
+  string pinned_provider = 5;
+  string pinned_model = 6;
+  bool enable_proxy = 7;
+  bool allow_public_override = 8;
+}
+
+message CreateWrapSessionResponse {
+  string session_id = 1;
+  string llm_token = 2;
+  string proxy_token = 3;
+  GatewayMode effective_mode = 4;
+  google.protobuf.Timestamp expire_time = 5;
+}
+
+message GatewayRecentEvent {
+  google.protobuf.Timestamp event_time = 1;
+  string request_id = 2;
+  string session_id = 3;
+  string client = 4;
+  string trust_zone = 5;
+  string provider = 6;
+  string requested_model = 7;
+  string served_model = 8;
+  string ingress_protocol = 9;
+  string upstream_protocol = 10;
+  bool translated = 11;
+  int64 input_tokens = 12;
+  int64 output_tokens = 13;
+  int64 cache_read_tokens = 14;
+  double estimated_cost_usd = 15;
+  double estimated_saved_usd = 16;
+  int64 ttft_ms = 17;
+  int64 duration_ms = 18;
+  int32 http_status = 19;
+  string decision = 20;
+  string error_code = 21;
+}
+
+message GatewayRecentEventsResponse {
+  repeated GatewayRecentEvent events = 1;
+}
+
+message GatewayUISessionResponse {
+  string token = 1;
+  string url = 2;
+  google.protobuf.Timestamp expire_time = 3;
 }
 

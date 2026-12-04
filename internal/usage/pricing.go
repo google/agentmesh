@@ -1,0 +1,165 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package usage
+
+import (
+	"strings"
+
+	"github.com/google/agentmesh/api"
+)
+
+// Pricer computes estimated USD spend and avoided cloud spend from token usage.
+type Pricer struct {
+	rates map[string]api.GatewayModelPricing
+}
+
+// defaultModelRates provides approximate per-1M-token USD reference rates for
+// common public models so developers get immediate cost and savings estimates
+// without writing YAML. Operators can override any model in gateway.usage.pricing.
+var defaultModelRates = map[string]api.GatewayModelPricing{
+	// Anthropic Claude
+	"claude-opus-4":     {InputPerMillion: 15.0, OutputPerMillion: 75.0, CacheReadPerMillion: 1.5, CacheWritePerMillion: 18.75},
+	"claude-sonnet-4":   {InputPerMillion: 3.0, OutputPerMillion: 15.0, CacheReadPerMillion: 0.30, CacheWritePerMillion: 3.75},
+	"claude-3-7-sonnet": {InputPerMillion: 3.0, OutputPerMillion: 15.0, CacheReadPerMillion: 0.30, CacheWritePerMillion: 3.75},
+	"claude-3-5-sonnet": {InputPerMillion: 3.0, OutputPerMillion: 15.0, CacheReadPerMillion: 0.30, CacheWritePerMillion: 3.75},
+	"claude-haiku-4":    {InputPerMillion: 0.80, OutputPerMillion: 4.0, CacheReadPerMillion: 0.08, CacheWritePerMillion: 1.0},
+	"claude-3-5-haiku":  {InputPerMillion: 0.80, OutputPerMillion: 4.0, CacheReadPerMillion: 0.08, CacheWritePerMillion: 1.0},
+
+	// OpenAI GPT / o-series / Codex
+	"gpt-5":        {InputPerMillion: 1.25, OutputPerMillion: 10.0, CacheReadPerMillion: 0.125},
+	"gpt-5-mini":   {InputPerMillion: 0.25, OutputPerMillion: 2.0, CacheReadPerMillion: 0.025},
+	"gpt-4.1":      {InputPerMillion: 2.0, OutputPerMillion: 8.0, CacheReadPerMillion: 0.50},
+	"gpt-4.1-mini": {InputPerMillion: 0.40, OutputPerMillion: 1.60, CacheReadPerMillion: 0.10},
+	"gpt-4o":       {InputPerMillion: 2.50, OutputPerMillion: 10.0, CacheReadPerMillion: 1.25},
+	"gpt-4o-mini":  {InputPerMillion: 0.15, OutputPerMillion: 0.60, CacheReadPerMillion: 0.075},
+	"o3":           {InputPerMillion: 2.0, OutputPerMillion: 8.0, CacheReadPerMillion: 0.50},
+	"o4-mini":      {InputPerMillion: 1.10, OutputPerMillion: 4.40, CacheReadPerMillion: 0.275},
+	"codex-mini":   {InputPerMillion: 1.50, OutputPerMillion: 6.0, CacheReadPerMillion: 0.375},
+
+	// Google Gemini
+	"gemini-2.5-pro":   {InputPerMillion: 1.25, OutputPerMillion: 10.0, CacheReadPerMillion: 0.31},
+	"gemini-2.5-flash": {InputPerMillion: 0.15, OutputPerMillion: 0.60, CacheReadPerMillion: 0.0375},
+	"gemini-2.0-flash": {InputPerMillion: 0.10, OutputPerMillion: 0.40, CacheReadPerMillion: 0.025},
+}
+
+// referenceCloudRate is used to estimate avoided public-cloud spend when a
+// prompt runs on an on-device model or private mesh GPU peer whose own model
+// ID has no public cloud rate (comparable to mid-tier coding model pricing).
+var referenceCloudRate = api.GatewayModelPricing{
+	InputPerMillion:     1.50,
+	OutputPerMillion:    6.00,
+	CacheReadPerMillion: 0.30,
+}
+
+// NewPricer creates a Pricer merging built-in defaults with operator overrides.
+func NewPricer(overrides map[string]api.GatewayModelPricing) *Pricer {
+	rates := make(map[string]api.GatewayModelPricing, len(defaultModelRates)+len(overrides))
+	for k, v := range defaultModelRates {
+		rates[strings.ToLower(k)] = v
+	}
+	for k, v := range overrides {
+		rates[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+	return &Pricer{rates: rates}
+}
+
+// Lookup finds the most specific rate matching model (exact match first, then
+// longest prefix after stripping any provider prefix or "models/" prefix).
+func (p *Pricer) Lookup(model string) (api.GatewayModelPricing, bool) {
+	if p == nil || model == "" {
+		return api.GatewayModelPricing{}, false
+	}
+	norm := normalizeModelKey(model)
+	if rate, ok := p.rates[norm]; ok {
+		return rate, true
+	}
+	bestLen := 0
+	var best api.GatewayModelPricing
+	for prefix, rate := range p.rates {
+		if strings.HasPrefix(norm, prefix) && len(prefix) > bestLen {
+			bestLen = len(prefix)
+			best = rate
+		}
+	}
+	if bestLen > 0 {
+		return best, true
+	}
+	return api.GatewayModelPricing{}, false
+}
+
+// Estimate computes USD cost for u under model's rate.
+func (p *Pricer) Estimate(model string, u TokenUsage) (float64, bool) {
+	rate, ok := p.Lookup(model)
+	if !ok {
+		return 0, false
+	}
+	return computeUSD(rate, u), true
+}
+
+// Apply populates EstimatedCostUSD and EstimatedSavedUSD on rec.
+// On-device and mesh-peer calls report $0 direct public spend and compute
+// EstimatedSavedUSD against the requested model's cloud rate (or reference rate).
+func (p *Pricer) Apply(rec *Record) {
+	if rec == nil || rec.Usage.Total() == 0 {
+		return
+	}
+	if rec.TrustZone == api.TrustZoneOnDevice || rec.RouteKind == "mesh-peer" {
+		rec.EstimatedCostUSD = 0
+		if saved, ok := p.Estimate(rec.RequestedModel, rec.Usage); ok {
+			rec.EstimatedSavedUSD = saved
+			return
+		}
+		if saved, ok := p.Estimate(rec.ServedModel, rec.Usage); ok {
+			rec.EstimatedSavedUSD = saved
+			return
+		}
+		rec.EstimatedSavedUSD = computeUSD(referenceCloudRate, rec.Usage)
+		return
+	}
+	if cost, ok := p.Estimate(rec.ServedModel, rec.Usage); ok {
+		rec.EstimatedCostUSD = cost
+		return
+	}
+	if cost, ok := p.Estimate(rec.RequestedModel, rec.Usage); ok {
+		rec.EstimatedCostUSD = cost
+	}
+}
+
+func computeUSD(rate api.GatewayModelPricing, u TokenUsage) float64 {
+	const perMillion = 1_000_000.0
+	cost := float64(u.InputTokens)*rate.InputPerMillion/perMillion +
+		float64(u.OutputTokens+u.ReasoningTokens)*rate.OutputPerMillion/perMillion +
+		float64(u.CacheReadTokens)*rate.CacheReadPerMillion/perMillion +
+		float64(u.CacheCreationTokens)*rate.CacheWritePerMillion/perMillion
+	return cost
+}
+
+func normalizeModelKey(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	m = strings.TrimPrefix(m, "models/")
+	if _, rest, ok := strings.Cut(m, ":"); ok && rest != "" {
+		// Keep Ollama tag like "qwen3:32b" intact if prefix isn't a known route,
+		// only strip gateway prefixes like "mesh:", "anthropic:", "openai:", "gemini:".
+		prefix := strings.TrimSuffix(m, ":"+rest)
+		switch prefix {
+		case "mesh", "anthropic", "openai", "gemini", "vertex", "bedrock", "azure", "openrouter":
+			m = rest
+		}
+	}
+	if idx := strings.LastIndex(m, "/"); idx >= 0 && idx < len(m)-1 {
+		m = m[idx+1:]
+	}
+	return m
+}

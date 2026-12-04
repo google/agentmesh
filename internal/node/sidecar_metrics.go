@@ -73,10 +73,17 @@ func classifyRoute(path string) string {
 		return "service-registry"
 	case strings.HasPrefix(path, "/mesh/"):
 		return "egress"
-	case path == "/v1/models":
+	case path == "/v1/models", path == "/v1beta/models":
 		return "models"
-	case path == "/v1/chat/completions", path == "/v1/completions":
+	case path == "/v1/chat/completions", path == "/v1/completions",
+		path == "/v1/responses", path == "/responses",
+		path == "/v1/messages", path == "/v1/messages/count_tokens",
+		strings.HasPrefix(path, "/v1beta/models/"):
 		return "completions"
+	case strings.HasPrefix(path, "/gateway/"):
+		return "gateway-control"
+	case path == "/ui", strings.HasPrefix(path, "/ui/"):
+		return "gateway-ui"
 	default:
 		return "mcp"
 	}

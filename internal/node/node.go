@@ -253,6 +253,7 @@ type AgentMeshNode struct {
 	keysMu          sync.RWMutex
 	MeshPolicyRules []biscuit.Rule
 	meshPolicyTexts []string
+	gatewayPolicy   *api.GatewayPolicy
 	MeshPolicyMu    sync.RWMutex
 	// pendingEgress holds assignments that arrived before Start created the
 	// service registry (SyncControlPlane runs first); Start applies them.
@@ -2984,11 +2985,20 @@ func (n *AgentMeshNode) syncMeshPolicy(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("mesh policy carries an unparseable rule: %w", err)
 	}
+	if err := api.ValidateGatewayPolicy(policyResp.GetGatewayPolicy()); err != nil {
+		return fmt.Errorf("mesh policy carries an invalid gateway_policy: %w", err)
+	}
+
+	var gpClone *api.GatewayPolicy
+	if gp := policyResp.GetGatewayPolicy(); gp != nil {
+		gpClone = proto.Clone(gp).(*api.GatewayPolicy)
+	}
 
 	n.MeshPolicyMu.Lock()
 	changed := n.meshPolicyTexts != nil && !slices.Equal(n.meshPolicyTexts, policyResp.DatalogRules)
 	n.MeshPolicyRules = rules
 	n.meshPolicyTexts = policyResp.DatalogRules
+	n.gatewayPolicy = gpClone
 	n.MeshPolicyMu.Unlock()
 
 	logger.Infof("Successfully synchronized mesh policy (%d rules)", len(rules))
@@ -2999,6 +3009,21 @@ func (n *AgentMeshNode) syncMeshPolicy(ctx context.Context) error {
 		n.triggerReprovide()
 	}
 	return nil
+}
+
+// GatewayPolicy returns a copy of the control-plane-synced GatewayPolicy, or
+// nil when none is set.
+func (n *AgentMeshNode) GatewayPolicy() *api.GatewayPolicy {
+	if n == nil {
+		return nil
+	}
+	n.MeshPolicyMu.RLock()
+	gp := n.gatewayPolicy
+	n.MeshPolicyMu.RUnlock()
+	if gp == nil {
+		return nil
+	}
+	return proto.Clone(gp).(*api.GatewayPolicy)
 }
 
 // reportNodeCatalog self-reports this node's local service list to the

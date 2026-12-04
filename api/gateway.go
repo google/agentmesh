@@ -1,0 +1,430 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package api
+
+import (
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// Trust-zone constants partition inference, MCP, egress, and telemetry boundaries.
+const (
+	TrustZoneEnterprise = "enterprise"
+	TrustZonePublic     = "public"
+	TrustZoneOnDevice   = "on-device"
+)
+
+// Supported LLM gateway wire protocols.
+const (
+	GatewayProtocolOpenAIChat      = "openai-chat"
+	GatewayProtocolOpenAIResponses = "openai-responses"
+	GatewayProtocolAnthropic       = "anthropic"
+	GatewayProtocolGemini          = "gemini"
+)
+
+// Supported LLM gateway upstream transport/auth backends.
+const (
+	GatewayBackendDirect  = "direct"
+	GatewayBackendVertex  = "vertex"
+	GatewayBackendBedrock = "bedrock"
+	GatewayBackendAzure   = "azure"
+	GatewayBackendMesh    = "mesh"
+)
+
+// Supported LLM gateway provider auth modes.
+const (
+	GatewayAuthAPIKey      = "api_key"
+	GatewayAuthPassthrough = "passthrough"
+	GatewayAuthADC         = "adc"
+	GatewayAuthAWSDefault  = "aws_default"
+	GatewayAuthBorderJWT   = "border_jwt"
+	GatewayAuthNone        = "none"
+)
+
+// ParseGatewayMode parses a CLI/config mode string (including user-friendly aliases)
+// into a GatewayMode enum value.
+func ParseGatewayMode(raw string) (GatewayMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "unspecified":
+		return GatewayMode_GATEWAY_MODE_UNSPECIFIED, nil
+	case "public", "personal", "cloud":
+		return GatewayMode_GATEWAY_MODE_PUBLIC, nil
+	case "enterprise", "mesh", "work":
+		return GatewayMode_GATEWAY_MODE_ENTERPRISE, nil
+	case "both", "hybrid":
+		return GatewayMode_GATEWAY_MODE_BOTH, nil
+	case "offline", "on-device", "airgap", "local":
+		return GatewayMode_GATEWAY_MODE_OFFLINE, nil
+	default:
+		return GatewayMode_GATEWAY_MODE_UNSPECIFIED, fmt.Errorf("invalid gateway mode %q (want enterprise, public, both, or offline)", raw)
+	}
+}
+
+// GatewayModeString returns the canonical CLI/config name for a GatewayMode.
+func GatewayModeString(m GatewayMode) string {
+	switch m {
+	case GatewayMode_GATEWAY_MODE_PUBLIC:
+		return "public"
+	case GatewayMode_GATEWAY_MODE_ENTERPRISE:
+		return "enterprise"
+	case GatewayMode_GATEWAY_MODE_BOTH:
+		return "both"
+	case GatewayMode_GATEWAY_MODE_OFFLINE:
+		return "offline"
+	default:
+		return "unspecified"
+	}
+}
+
+// ParseRoutePreference parses a routing preference for BOTH mode.
+func ParseRoutePreference(raw string) (RoutePreference, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "unspecified":
+		return RoutePreference_ROUTE_PREFERENCE_UNSPECIFIED, nil
+	case "enterprise-first", "mesh-first":
+		return RoutePreference_ROUTE_PREFERENCE_ENTERPRISE_FIRST, nil
+	case "public-first", "local-first":
+		return RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST, nil
+	default:
+		return RoutePreference_ROUTE_PREFERENCE_UNSPECIFIED, fmt.Errorf("invalid route preference %q (want enterprise-first or public-first)", raw)
+	}
+}
+
+// RoutePreferenceString returns the canonical name for a RoutePreference.
+func RoutePreferenceString(p RoutePreference) string {
+	switch p {
+	case RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST:
+		return "public-first"
+	case RoutePreference_ROUTE_PREFERENCE_ENTERPRISE_FIRST:
+		return "enterprise-first"
+	default:
+		return "enterprise-first"
+	}
+}
+
+// ModeAllowedByLock reports whether requested is permitted under an enterprise
+// locked_mode ceiling. A lock can only restrict:
+//   - OFFLINE permits OFFLINE only.
+//   - ENTERPRISE permits ENTERPRISE and OFFLINE (forbids PUBLIC and BOTH).
+//   - BOTH permits ENTERPRISE, BOTH, and OFFLINE (forbids pure PUBLIC bypass if desired? No: BOTH allows any).
+//   - PUBLIC/UNSPECIFIED impose no lock.
+func ModeAllowedByLock(requested, locked GatewayMode) bool {
+	if locked == GatewayMode_GATEWAY_MODE_UNSPECIFIED || locked == GatewayMode_GATEWAY_MODE_PUBLIC {
+		return true
+	}
+	if requested == GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+		return true
+	}
+	switch locked {
+	case GatewayMode_GATEWAY_MODE_OFFLINE:
+		return requested == GatewayMode_GATEWAY_MODE_OFFLINE
+	case GatewayMode_GATEWAY_MODE_ENTERPRISE:
+		return requested == GatewayMode_GATEWAY_MODE_ENTERPRISE || requested == GatewayMode_GATEWAY_MODE_OFFLINE
+	case GatewayMode_GATEWAY_MODE_BOTH:
+		return requested == GatewayMode_GATEWAY_MODE_BOTH ||
+			requested == GatewayMode_GATEWAY_MODE_ENTERPRISE ||
+			requested == GatewayMode_GATEWAY_MODE_OFFLINE
+	default:
+		return false
+	}
+}
+
+// ModeAllowsTrustZone reports whether a session running in mode may send
+// inference or tool traffic to a target in trustZone.
+func ModeAllowsTrustZone(mode GatewayMode, trustZone string) bool {
+	switch mode {
+	case GatewayMode_GATEWAY_MODE_OFFLINE:
+		return trustZone == TrustZoneOnDevice
+	case GatewayMode_GATEWAY_MODE_ENTERPRISE:
+		return trustZone == TrustZoneEnterprise
+	case GatewayMode_GATEWAY_MODE_PUBLIC:
+		return trustZone == TrustZonePublic || trustZone == TrustZoneOnDevice
+	case GatewayMode_GATEWAY_MODE_BOTH:
+		return trustZone == TrustZoneEnterprise || trustZone == TrustZonePublic || trustZone == TrustZoneOnDevice
+	default:
+		return false
+	}
+}
+
+// ValidateGatewayPolicy validates a control-plane GatewayPolicy before storage
+// or enforcement.
+func ValidateGatewayPolicy(p *GatewayPolicy) error {
+	if p == nil {
+		return nil
+	}
+	if p.GetLockedMode() != GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+		switch p.GetLockedMode() {
+		case GatewayMode_GATEWAY_MODE_PUBLIC,
+			GatewayMode_GATEWAY_MODE_ENTERPRISE,
+			GatewayMode_GATEWAY_MODE_BOTH,
+			GatewayMode_GATEWAY_MODE_OFFLINE:
+		default:
+			return fmt.Errorf("gateway_policy: invalid locked_mode %v", p.GetLockedMode())
+		}
+	}
+	if len(p.GetMandatoryEgressFloor()) > 0 {
+		if err := ValidateLabels(p.GetMandatoryEgressFloor()); err != nil {
+			return fmt.Errorf("gateway_policy.mandatory_egress_floor: %w", err)
+		}
+	}
+	if p.GetMaxSessionTtl() != nil && p.GetMaxSessionTtl().AsDuration() <= 0 {
+		return fmt.Errorf("gateway_policy.max_session_ttl must be positive")
+	}
+	return nil
+}
+
+// ValidateGatewayProviderConfig validates one configured gateway provider,
+// rejecting unknown dialects/backends and inline credentials.
+func ValidateGatewayProviderConfig(p GatewayProviderConfig) error {
+	name := strings.TrimSpace(p.Name)
+	if name == "" {
+		return fmt.Errorf("provider name is required")
+	}
+	if strings.ContainsAny(name, "/: \t\r\n") {
+		return fmt.Errorf("provider name %q must not contain '/', ':', or whitespace", name)
+	}
+	if name == "mesh" || name == "auto" {
+		return fmt.Errorf("provider name %q is reserved", name)
+	}
+
+	switch p.Protocol {
+	case GatewayProtocolOpenAIChat, GatewayProtocolOpenAIResponses, GatewayProtocolAnthropic, GatewayProtocolGemini:
+	default:
+		return fmt.Errorf("provider %q: unsupported protocol %q", name, p.Protocol)
+	}
+
+	backend := p.Backend
+	if backend == "" {
+		backend = GatewayBackendDirect
+	}
+	switch backend {
+	case GatewayBackendDirect:
+		if p.BaseURL == "" {
+			return fmt.Errorf("provider %q: direct backend requires base_url", name)
+		}
+	case GatewayBackendVertex:
+		if p.Protocol != GatewayProtocolGemini && p.Protocol != GatewayProtocolAnthropic {
+			return fmt.Errorf("provider %q: vertex backend supports gemini or anthropic protocol only", name)
+		}
+	case GatewayBackendBedrock:
+		if p.Protocol != GatewayProtocolAnthropic {
+			return fmt.Errorf("provider %q: bedrock backend supports anthropic protocol only", name)
+		}
+	case GatewayBackendAzure:
+		if p.Protocol != GatewayProtocolOpenAIChat && p.Protocol != GatewayProtocolOpenAIResponses {
+			return fmt.Errorf("provider %q: azure backend supports openai-chat or openai-responses protocol only", name)
+		}
+		if p.BaseURL == "" {
+			return fmt.Errorf("provider %q: azure backend requires base_url", name)
+		}
+	default:
+		return fmt.Errorf("provider %q: unsupported backend %q", name, backend)
+	}
+
+	if p.BaseURL != "" {
+		u, err := url.Parse(p.BaseURL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("provider %q: invalid base_url", name)
+		}
+		if u.User != nil {
+			return fmt.Errorf("provider %q: base_url must not carry inline credentials; use api_key_path or api_key_env", name)
+		}
+	}
+
+	if p.TrustZone != "" {
+		switch p.TrustZone {
+		case TrustZoneEnterprise, TrustZonePublic, TrustZoneOnDevice:
+		default:
+			return fmt.Errorf("provider %q: invalid trust_zone %q (want enterprise, public, or on-device)", name, p.TrustZone)
+		}
+	}
+
+	if p.Auth != "" {
+		switch p.Auth {
+		case GatewayAuthAPIKey, GatewayAuthPassthrough, GatewayAuthADC, GatewayAuthAWSDefault, GatewayAuthBorderJWT, GatewayAuthNone:
+		default:
+			return fmt.Errorf("provider %q: invalid auth mode %q", name, p.Auth)
+		}
+		if p.Auth == GatewayAuthPassthrough && p.TrustZone == TrustZoneEnterprise {
+			return fmt.Errorf("provider %q: passthrough auth is permitted in public mode only", name)
+		}
+	}
+
+	if len(p.Labels) > 0 {
+		if err := ValidateLabels(p.Labels); err != nil {
+			return fmt.Errorf("provider %q: invalid labels: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// InferProviderTrustZone returns the configured trust zone or derives a safe
+// default from backend and base URL (loopback -> on-device, vertex/bedrock/azure
+// -> enterprise, otherwise public).
+func InferProviderTrustZone(p GatewayProviderConfig) string {
+	if p.TrustZone != "" {
+		return p.TrustZone
+	}
+	switch p.Backend {
+	case GatewayBackendVertex, GatewayBackendBedrock, GatewayBackendAzure, GatewayBackendMesh:
+		return TrustZoneEnterprise
+	}
+	if IsLoopbackURL(p.BaseURL) {
+		return TrustZoneOnDevice
+	}
+	return TrustZonePublic
+}
+
+// IsLoopbackURL reports whether rawURL targets localhost, 127.0.0.0/8, or ::1.
+func IsLoopbackURL(rawURL string) bool {
+	if rawURL == "" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1" || strings.HasPrefix(h, "127.")
+}
+
+// MatchWorkspaceRule evaluates workspace rules against cwd (normalized against
+// homeDir for leading "~") and returns the most specific matching rule.
+func MatchWorkspaceRule(cwd, homeDir string, rules []WorkspaceRule) (WorkspaceRule, bool) {
+	if cwd == "" || len(rules) == 0 {
+		return WorkspaceRule{}, false
+	}
+	cleanCWD := filepath.Clean(cwd)
+	bestLen := -1
+	var best WorkspaceRule
+	for _, r := range rules {
+		pat := strings.TrimSpace(r.Path)
+		if pat == "" {
+			continue
+		}
+		if strings.HasPrefix(pat, "~/") && homeDir != "" {
+			pat = filepath.Join(homeDir, pat[2:])
+		} else if pat == "~" && homeDir != "" {
+			pat = homeDir
+		}
+		if matchDirPattern(cleanCWD, pat) {
+			specificity := len(strings.TrimRight(pat, "/*"))
+			if specificity > bestLen {
+				bestLen = specificity
+				best = r
+			}
+		}
+	}
+	if bestLen < 0 {
+		return WorkspaceRule{}, false
+	}
+	return best, true
+}
+
+func matchDirPattern(cwd, pattern string) bool {
+	if strings.HasSuffix(pattern, "/**") {
+		prefix := filepath.Clean(strings.TrimSuffix(pattern, "/**"))
+		return cwd == prefix || strings.HasPrefix(cwd, prefix+string(filepath.Separator))
+	}
+	cleanPat := filepath.Clean(pattern)
+	if cwd == cleanPat {
+		return true
+	}
+	matched, err := filepath.Match(cleanPat, cwd)
+	return err == nil && matched
+}
+
+// EffectiveGatewayPolicy merges a root-owned OS ManagedPolicy and a synced
+// control-plane GatewayPolicy using strictest-wins (logical AND) semantics.
+func EffectiveGatewayPolicy(managed *ManagedPolicy, cp *GatewayPolicy) *GatewayPolicy {
+	if managed == nil && cp == nil {
+		return nil
+	}
+	out := &GatewayPolicy{}
+	var locked GatewayMode
+	if cp != nil {
+		locked = cp.GetLockedMode()
+		out.ForbidMeshDetach = cp.GetForbidMeshDetach()
+		out.ForbidStaticLocalApiKeys = cp.GetForbidStaticLocalApiKeys()
+		out.RequireInspectedInference = cp.GetRequireInspectedInference()
+		out.MaxSessionTtl = cp.GetMaxSessionTtl()
+		if len(cp.GetMandatoryEgressFloor()) > 0 {
+			out.MandatoryEgressFloor = make(map[string]string, len(cp.GetMandatoryEgressFloor()))
+			for k, v := range cp.GetMandatoryEgressFloor() {
+				out.MandatoryEgressFloor[k] = v
+			}
+		}
+	}
+	if managed != nil {
+		if managed.LockedMode != "" {
+			if m, err := ParseGatewayMode(managed.LockedMode); err == nil {
+				locked = strictestLockedMode(locked, m)
+			}
+		}
+		if len(managed.AllowedModes) > 0 {
+			// If allowed_modes omits public and both, tighten lock to enterprise/offline.
+			hasPublic := slices.ContainsFunc(managed.AllowedModes, func(s string) bool {
+				m, _ := ParseGatewayMode(s)
+				return m == GatewayMode_GATEWAY_MODE_PUBLIC || m == GatewayMode_GATEWAY_MODE_BOTH
+			})
+			hasEnterprise := slices.ContainsFunc(managed.AllowedModes, func(s string) bool {
+				m, _ := ParseGatewayMode(s)
+				return m == GatewayMode_GATEWAY_MODE_ENTERPRISE
+			})
+			if !hasPublic && hasEnterprise {
+				locked = strictestLockedMode(locked, GatewayMode_GATEWAY_MODE_ENTERPRISE)
+			} else if !hasPublic && !hasEnterprise {
+				locked = strictestLockedMode(locked, GatewayMode_GATEWAY_MODE_OFFLINE)
+			}
+		}
+		out.ForbidMeshDetach = out.ForbidMeshDetach || managed.ForbidMeshDetach
+		out.ForbidStaticLocalApiKeys = out.ForbidStaticLocalApiKeys || managed.ForbidStaticLocalAPIKeys
+		out.RequireInspectedInference = out.RequireInspectedInference || managed.RequireInspectedInference
+		if len(managed.MandatoryEgressFloor) > 0 {
+			if out.MandatoryEgressFloor == nil {
+				out.MandatoryEgressFloor = make(map[string]string, len(managed.MandatoryEgressFloor))
+			}
+			for k, v := range managed.MandatoryEgressFloor {
+				out.MandatoryEgressFloor[k] = v
+			}
+		}
+	}
+	out.LockedMode = locked
+	return out
+}
+
+func strictestLockedMode(a, b GatewayMode) GatewayMode {
+	rank := func(m GatewayMode) int {
+		switch m {
+		case GatewayMode_GATEWAY_MODE_OFFLINE:
+			return 4
+		case GatewayMode_GATEWAY_MODE_ENTERPRISE:
+			return 3
+		case GatewayMode_GATEWAY_MODE_BOTH:
+			return 2
+		case GatewayMode_GATEWAY_MODE_PUBLIC:
+			return 1
+		default:
+			return 0
+		}
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
+}

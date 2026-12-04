@@ -54,6 +54,15 @@ func daemonizeRun(socketPath string) error {
 		return nil
 	}
 
+	wantLocalGateway := gatewayFlag || gatewayModeFlag != ""
+	if !wantLocalGateway && configFile != "" {
+		if cfg, cfgErr := node.LoadNodeConfig(configFile); cfgErr == nil && cfg != nil {
+			if cfg.Gateway.Mode != "" || len(cfg.Gateway.Providers) > 0 {
+				wantLocalGateway = true
+			}
+		}
+	}
+
 	enrolled, controlPlane, err := storedEnrollment(dataDir)
 	if errors.Is(err, node.ErrStoreLocked) {
 		fmt.Printf("agentmesh-node is already running%s: %s is in use.\n", runningPIDSuffix(dataDir), dataDir)
@@ -62,7 +71,7 @@ func daemonizeRun(socketPath string) error {
 	if err != nil {
 		return err
 	}
-	if !enrolled && bootstrapTokenFlag == "" && bootstrapTokenPathFlag == "" && jwtFlag == "" && jwtPathFlag == "" {
+	if !wantLocalGateway && !enrolled && bootstrapTokenFlag == "" && bootstrapTokenPathFlag == "" && jwtFlag == "" && jwtPathFlag == "" {
 		target := controlPlane
 		if target == "" {
 			target = "<control-plane-url>"

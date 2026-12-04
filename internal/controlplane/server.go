@@ -1811,7 +1811,16 @@ func (s *Server) HandlePolicies(w http.ResponseWriter, r *http.Request) {
 		// The nodes that serve a destination are granted it, so the serving
 		// node authorizes local requests with its own credential.
 		policyRules = append(policyRules, api.BuildEgressServingRules(egress)...)
-		respData, _ := proto.Marshal(&api.PolicyConfigGetResponse{DatalogRules: api.PolicyRuleTexts(policyRules)})
+		gatewayPolicy, err := s.store.GetGatewayPolicy(r.Context())
+		if err != nil && err != storage.ErrNotFound {
+			logger.Errorf("Failed to load gateway policy: %v", err)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
+		respData, _ := proto.Marshal(&api.PolicyConfigGetResponse{
+			DatalogRules:  api.PolicyRuleTexts(policyRules),
+			GatewayPolicy: gatewayPolicy,
+		})
 		w.Header().Set("Content-Type", "application/x-protobuf")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(respData)
@@ -3543,11 +3552,16 @@ func (s *Server) loadPolicyConfig(ctx context.Context) (*api.PolicyConfig, error
 	if err != nil && err != storage.ErrNotFound {
 		return nil, err
 	}
+	gatewayPolicy, err := s.store.GetGatewayPolicy(ctx)
+	if err != nil && err != storage.ErrNotFound {
+		return nil, err
+	}
 	return &api.PolicyConfig{
 		Roles:          roles,
 		Bindings:       bindings,
 		Egress:         egress,
 		AttestedClaims: attestedClaims,
+		GatewayPolicy:  gatewayPolicy,
 	}, nil
 }
 
@@ -4071,6 +4085,9 @@ func validatePolicyConfig(req *api.PolicyConfig) error {
 			return fmt.Errorf("duplicate egress destination: %s", d.Name)
 		}
 		egressNames[d.Name] = true
+	}
+	if err := api.ValidateGatewayPolicy(req.GatewayPolicy); err != nil {
+		return err
 	}
 	return nil
 }

@@ -13,11 +13,19 @@ ENROLLMENT_STATUS_APPROVED: EnrollmentStatus
 ENROLLMENT_STATUS_PENDING: EnrollmentStatus
 ENROLLMENT_STATUS_REJECTED: EnrollmentStatus
 ENROLLMENT_STATUS_UNSPECIFIED: EnrollmentStatus
+GATEWAY_MODE_BOTH: GatewayMode
+GATEWAY_MODE_ENTERPRISE: GatewayMode
+GATEWAY_MODE_OFFLINE: GatewayMode
+GATEWAY_MODE_PUBLIC: GatewayMode
+GATEWAY_MODE_UNSPECIFIED: GatewayMode
 INGRESS_AUTH_MODE_EDGE: IngressAuthMode
 INGRESS_AUTH_MODE_PASSTHROUGH: IngressAuthMode
 INGRESS_AUTH_MODE_UNSPECIFIED: IngressAuthMode
 RESPONSE_INSPECTION_BUFFERED: ResponseInspection
 RESPONSE_INSPECTION_REQUEST_ONLY: ResponseInspection
+ROUTE_PREFERENCE_ENTERPRISE_FIRST: RoutePreference
+ROUTE_PREFERENCE_PUBLIC_FIRST: RoutePreference
+ROUTE_PREFERENCE_UNSPECIFIED: RoutePreference
 SERVICE_TYPE_A2A: ServiceType
 SERVICE_TYPE_EGRESS: ServiceType
 SERVICE_TYPE_INFERENCE: ServiceType
@@ -214,6 +222,40 @@ class ControlPlaneInfoResponse(_message.Message):
     router_addresses: _containers.RepeatedScalarFieldContainer[str]
     routers: _containers.RepeatedCompositeFieldContainer[RouterInfo]
     def __init__(self, oidc_issuer: _Optional[str] = ..., client_id: _Optional[str] = ..., audience: _Optional[str] = ..., router_addresses: _Optional[_Iterable[str]] = ..., banned_peer_ids: _Optional[_Iterable[str]] = ..., routers: _Optional[_Iterable[_Union[RouterInfo, _Mapping]]] = ..., directory: _Optional[_Union[DirectoryParameters, _Mapping]] = ...) -> None: ...
+
+class CreateWrapSessionRequest(_message.Message):
+    __slots__ = ["allow_public_override", "client", "cwd", "enable_proxy", "mode", "pid", "pinned_model", "pinned_provider"]
+    ALLOW_PUBLIC_OVERRIDE_FIELD_NUMBER: _ClassVar[int]
+    CLIENT_FIELD_NUMBER: _ClassVar[int]
+    CWD_FIELD_NUMBER: _ClassVar[int]
+    ENABLE_PROXY_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    PID_FIELD_NUMBER: _ClassVar[int]
+    PINNED_MODEL_FIELD_NUMBER: _ClassVar[int]
+    PINNED_PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    allow_public_override: bool
+    client: str
+    cwd: str
+    enable_proxy: bool
+    mode: GatewayMode
+    pid: int
+    pinned_model: str
+    pinned_provider: str
+    def __init__(self, client: _Optional[str] = ..., cwd: _Optional[str] = ..., pid: _Optional[int] = ..., mode: _Optional[_Union[GatewayMode, str]] = ..., pinned_provider: _Optional[str] = ..., pinned_model: _Optional[str] = ..., enable_proxy: bool = ..., allow_public_override: bool = ...) -> None: ...
+
+class CreateWrapSessionResponse(_message.Message):
+    __slots__ = ["effective_mode", "expire_time", "llm_token", "proxy_token", "session_id"]
+    EFFECTIVE_MODE_FIELD_NUMBER: _ClassVar[int]
+    EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    LLM_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    PROXY_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    effective_mode: GatewayMode
+    expire_time: _timestamp_pb2.Timestamp
+    llm_token: str
+    proxy_token: str
+    session_id: str
+    def __init__(self, session_id: _Optional[str] = ..., llm_token: _Optional[str] = ..., proxy_token: _Optional[str] = ..., effective_mode: _Optional[_Union[GatewayMode, str]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class CredentialBroker(_message.Message):
     __slots__ = ["aws_assume_role", "oidc_federation", "platform_identity", "static_secret"]
@@ -576,6 +618,249 @@ class ExtProcProcessingMode(_message.Message):
     response_trailer_mode: ExtProcProcessingMode.HeaderMode
     def __init__(self, request_header_mode: _Optional[_Union[ExtProcProcessingMode.HeaderMode, str]] = ..., response_header_mode: _Optional[_Union[ExtProcProcessingMode.HeaderMode, str]] = ..., request_body_mode: _Optional[_Union[ExtProcProcessingMode.BodyMode, str]] = ..., response_body_mode: _Optional[_Union[ExtProcProcessingMode.BodyMode, str]] = ..., request_trailer_mode: _Optional[_Union[ExtProcProcessingMode.HeaderMode, str]] = ..., response_trailer_mode: _Optional[_Union[ExtProcProcessingMode.HeaderMode, str]] = ...) -> None: ...
 
+class GatewayMeshAttachRequest(_message.Message):
+    __slots__ = ["bootstrap_token", "control_plane_url", "initial_mode", "jwt", "oidc_session"]
+    BOOTSTRAP_TOKEN_FIELD_NUMBER: _ClassVar[int]
+    CONTROL_PLANE_URL_FIELD_NUMBER: _ClassVar[int]
+    INITIAL_MODE_FIELD_NUMBER: _ClassVar[int]
+    JWT_FIELD_NUMBER: _ClassVar[int]
+    OIDC_SESSION_FIELD_NUMBER: _ClassVar[int]
+    bootstrap_token: str
+    control_plane_url: str
+    initial_mode: GatewayMode
+    jwt: str
+    oidc_session: OIDCSession
+    def __init__(self, control_plane_url: _Optional[str] = ..., jwt: _Optional[str] = ..., bootstrap_token: _Optional[str] = ..., initial_mode: _Optional[_Union[GatewayMode, str]] = ..., oidc_session: _Optional[_Union[OIDCSession, _Mapping]] = ...) -> None: ...
+
+class GatewayPolicy(_message.Message):
+    __slots__ = ["forbid_mesh_detach", "forbid_static_local_api_keys", "locked_mode", "mandatory_egress_floor", "max_session_ttl", "require_inspected_inference"]
+    class MandatoryEgressFloorEntry(_message.Message):
+        __slots__ = ["key", "value"]
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    FORBID_MESH_DETACH_FIELD_NUMBER: _ClassVar[int]
+    FORBID_STATIC_LOCAL_API_KEYS_FIELD_NUMBER: _ClassVar[int]
+    LOCKED_MODE_FIELD_NUMBER: _ClassVar[int]
+    MANDATORY_EGRESS_FLOOR_FIELD_NUMBER: _ClassVar[int]
+    MAX_SESSION_TTL_FIELD_NUMBER: _ClassVar[int]
+    REQUIRE_INSPECTED_INFERENCE_FIELD_NUMBER: _ClassVar[int]
+    forbid_mesh_detach: bool
+    forbid_static_local_api_keys: bool
+    locked_mode: GatewayMode
+    mandatory_egress_floor: _containers.ScalarMap[str, str]
+    max_session_ttl: _duration_pb2.Duration
+    require_inspected_inference: bool
+    def __init__(self, locked_mode: _Optional[_Union[GatewayMode, str]] = ..., mandatory_egress_floor: _Optional[_Mapping[str, str]] = ..., forbid_mesh_detach: bool = ..., forbid_static_local_api_keys: bool = ..., require_inspected_inference: bool = ..., max_session_ttl: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+
+class GatewayProviderStatus(_message.Message):
+    __slots__ = ["backend", "healthy", "labels", "models", "name", "protocol", "trust_zone"]
+    class LabelsEntry(_message.Message):
+        __slots__ = ["key", "value"]
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    BACKEND_FIELD_NUMBER: _ClassVar[int]
+    HEALTHY_FIELD_NUMBER: _ClassVar[int]
+    LABELS_FIELD_NUMBER: _ClassVar[int]
+    MODELS_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    PROTOCOL_FIELD_NUMBER: _ClassVar[int]
+    TRUST_ZONE_FIELD_NUMBER: _ClassVar[int]
+    backend: str
+    healthy: bool
+    labels: _containers.ScalarMap[str, str]
+    models: _containers.RepeatedScalarFieldContainer[str]
+    name: str
+    protocol: str
+    trust_zone: str
+    def __init__(self, name: _Optional[str] = ..., protocol: _Optional[str] = ..., backend: _Optional[str] = ..., trust_zone: _Optional[str] = ..., healthy: bool = ..., models: _Optional[_Iterable[str]] = ..., labels: _Optional[_Mapping[str, str]] = ...) -> None: ...
+
+class GatewayRecentEvent(_message.Message):
+    __slots__ = ["cache_read_tokens", "client", "decision", "duration_ms", "error_code", "estimated_cost_usd", "estimated_saved_usd", "event_time", "http_status", "ingress_protocol", "input_tokens", "output_tokens", "provider", "request_id", "requested_model", "served_model", "session_id", "translated", "trust_zone", "ttft_ms", "upstream_protocol"]
+    CACHE_READ_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    CLIENT_FIELD_NUMBER: _ClassVar[int]
+    DECISION_FIELD_NUMBER: _ClassVar[int]
+    DURATION_MS_FIELD_NUMBER: _ClassVar[int]
+    ERROR_CODE_FIELD_NUMBER: _ClassVar[int]
+    ESTIMATED_COST_USD_FIELD_NUMBER: _ClassVar[int]
+    ESTIMATED_SAVED_USD_FIELD_NUMBER: _ClassVar[int]
+    EVENT_TIME_FIELD_NUMBER: _ClassVar[int]
+    HTTP_STATUS_FIELD_NUMBER: _ClassVar[int]
+    INGRESS_PROTOCOL_FIELD_NUMBER: _ClassVar[int]
+    INPUT_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    OUTPUT_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    REQUESTED_MODEL_FIELD_NUMBER: _ClassVar[int]
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    SERVED_MODEL_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    TRANSLATED_FIELD_NUMBER: _ClassVar[int]
+    TRUST_ZONE_FIELD_NUMBER: _ClassVar[int]
+    TTFT_MS_FIELD_NUMBER: _ClassVar[int]
+    UPSTREAM_PROTOCOL_FIELD_NUMBER: _ClassVar[int]
+    cache_read_tokens: int
+    client: str
+    decision: str
+    duration_ms: int
+    error_code: str
+    estimated_cost_usd: float
+    estimated_saved_usd: float
+    event_time: _timestamp_pb2.Timestamp
+    http_status: int
+    ingress_protocol: str
+    input_tokens: int
+    output_tokens: int
+    provider: str
+    request_id: str
+    requested_model: str
+    served_model: str
+    session_id: str
+    translated: bool
+    trust_zone: str
+    ttft_ms: int
+    upstream_protocol: str
+    def __init__(self, event_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., request_id: _Optional[str] = ..., session_id: _Optional[str] = ..., client: _Optional[str] = ..., trust_zone: _Optional[str] = ..., provider: _Optional[str] = ..., requested_model: _Optional[str] = ..., served_model: _Optional[str] = ..., ingress_protocol: _Optional[str] = ..., upstream_protocol: _Optional[str] = ..., translated: bool = ..., input_tokens: _Optional[int] = ..., output_tokens: _Optional[int] = ..., cache_read_tokens: _Optional[int] = ..., estimated_cost_usd: _Optional[float] = ..., estimated_saved_usd: _Optional[float] = ..., ttft_ms: _Optional[int] = ..., duration_ms: _Optional[int] = ..., http_status: _Optional[int] = ..., decision: _Optional[str] = ..., error_code: _Optional[str] = ...) -> None: ...
+
+class GatewayRecentEventsResponse(_message.Message):
+    __slots__ = ["events"]
+    EVENTS_FIELD_NUMBER: _ClassVar[int]
+    events: _containers.RepeatedCompositeFieldContainer[GatewayRecentEvent]
+    def __init__(self, events: _Optional[_Iterable[_Union[GatewayRecentEvent, _Mapping]]] = ...) -> None: ...
+
+class GatewayStatsResponse(_message.Message):
+    __slots__ = ["buckets", "by_trust_zone", "end_time", "group_by", "start_time", "totals"]
+    class ByTrustZoneEntry(_message.Message):
+        __slots__ = ["key", "value"]
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: GatewayUsageBucket
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[_Union[GatewayUsageBucket, _Mapping]] = ...) -> None: ...
+    BUCKETS_FIELD_NUMBER: _ClassVar[int]
+    BY_TRUST_ZONE_FIELD_NUMBER: _ClassVar[int]
+    END_TIME_FIELD_NUMBER: _ClassVar[int]
+    GROUP_BY_FIELD_NUMBER: _ClassVar[int]
+    START_TIME_FIELD_NUMBER: _ClassVar[int]
+    TOTALS_FIELD_NUMBER: _ClassVar[int]
+    buckets: _containers.RepeatedCompositeFieldContainer[GatewayUsageBucket]
+    by_trust_zone: _containers.MessageMap[str, GatewayUsageBucket]
+    end_time: _timestamp_pb2.Timestamp
+    group_by: str
+    start_time: _timestamp_pb2.Timestamp
+    totals: GatewayUsageBucket
+    def __init__(self, start_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., end_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., totals: _Optional[_Union[GatewayUsageBucket, _Mapping]] = ..., group_by: _Optional[str] = ..., buckets: _Optional[_Iterable[_Union[GatewayUsageBucket, _Mapping]]] = ..., by_trust_zone: _Optional[_Mapping[str, GatewayUsageBucket]] = ...) -> None: ...
+
+class GatewayStatusResponse(_message.Message):
+    __slots__ = ["active_model", "active_provider", "control_plane_url", "effective_policy", "last_remapped", "last_served_backend", "last_served_model", "last_translated", "mesh_attached", "mesh_connected", "mesh_model_count", "mode", "org_locked", "peer_id", "preference", "providers", "sessions", "ui_url"]
+    ACTIVE_MODEL_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    CONTROL_PLANE_URL_FIELD_NUMBER: _ClassVar[int]
+    EFFECTIVE_POLICY_FIELD_NUMBER: _ClassVar[int]
+    LAST_REMAPPED_FIELD_NUMBER: _ClassVar[int]
+    LAST_SERVED_BACKEND_FIELD_NUMBER: _ClassVar[int]
+    LAST_SERVED_MODEL_FIELD_NUMBER: _ClassVar[int]
+    LAST_TRANSLATED_FIELD_NUMBER: _ClassVar[int]
+    MESH_ATTACHED_FIELD_NUMBER: _ClassVar[int]
+    MESH_CONNECTED_FIELD_NUMBER: _ClassVar[int]
+    MESH_MODEL_COUNT_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    ORG_LOCKED_FIELD_NUMBER: _ClassVar[int]
+    PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    PREFERENCE_FIELD_NUMBER: _ClassVar[int]
+    PROVIDERS_FIELD_NUMBER: _ClassVar[int]
+    SESSIONS_FIELD_NUMBER: _ClassVar[int]
+    UI_URL_FIELD_NUMBER: _ClassVar[int]
+    active_model: str
+    active_provider: str
+    control_plane_url: str
+    effective_policy: GatewayPolicy
+    last_remapped: bool
+    last_served_backend: str
+    last_served_model: str
+    last_translated: bool
+    mesh_attached: bool
+    mesh_connected: bool
+    mesh_model_count: int
+    mode: GatewayMode
+    org_locked: bool
+    peer_id: str
+    preference: RoutePreference
+    providers: _containers.RepeatedCompositeFieldContainer[GatewayProviderStatus]
+    sessions: _containers.RepeatedCompositeFieldContainer[GatewayWrapSessionInfo]
+    ui_url: str
+    def __init__(self, mode: _Optional[_Union[GatewayMode, str]] = ..., preference: _Optional[_Union[RoutePreference, str]] = ..., org_locked: bool = ..., effective_policy: _Optional[_Union[GatewayPolicy, _Mapping]] = ..., mesh_attached: bool = ..., mesh_connected: bool = ..., peer_id: _Optional[str] = ..., control_plane_url: _Optional[str] = ..., active_provider: _Optional[str] = ..., active_model: _Optional[str] = ..., last_served_backend: _Optional[str] = ..., last_served_model: _Optional[str] = ..., last_remapped: bool = ..., last_translated: bool = ..., providers: _Optional[_Iterable[_Union[GatewayProviderStatus, _Mapping]]] = ..., mesh_model_count: _Optional[int] = ..., sessions: _Optional[_Iterable[_Union[GatewayWrapSessionInfo, _Mapping]]] = ..., ui_url: _Optional[str] = ...) -> None: ...
+
+class GatewayUISessionResponse(_message.Message):
+    __slots__ = ["expire_time", "token", "url"]
+    EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    TOKEN_FIELD_NUMBER: _ClassVar[int]
+    URL_FIELD_NUMBER: _ClassVar[int]
+    expire_time: _timestamp_pb2.Timestamp
+    token: str
+    url: str
+    def __init__(self, token: _Optional[str] = ..., url: _Optional[str] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class GatewayUsageBucket(_message.Message):
+    __slots__ = ["avg_duration_ms", "avg_ttft_ms", "blocked", "cache_creation_tokens", "cache_read_tokens", "errors", "estimated_cost_usd", "estimated_saved_usd", "failovers", "input_tokens", "key", "output_tokens", "reasoning_tokens", "requests", "translations", "trust_zone"]
+    AVG_DURATION_MS_FIELD_NUMBER: _ClassVar[int]
+    AVG_TTFT_MS_FIELD_NUMBER: _ClassVar[int]
+    BLOCKED_FIELD_NUMBER: _ClassVar[int]
+    CACHE_CREATION_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    CACHE_READ_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    ERRORS_FIELD_NUMBER: _ClassVar[int]
+    ESTIMATED_COST_USD_FIELD_NUMBER: _ClassVar[int]
+    ESTIMATED_SAVED_USD_FIELD_NUMBER: _ClassVar[int]
+    FAILOVERS_FIELD_NUMBER: _ClassVar[int]
+    INPUT_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    OUTPUT_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    REASONING_TOKENS_FIELD_NUMBER: _ClassVar[int]
+    REQUESTS_FIELD_NUMBER: _ClassVar[int]
+    TRANSLATIONS_FIELD_NUMBER: _ClassVar[int]
+    TRUST_ZONE_FIELD_NUMBER: _ClassVar[int]
+    avg_duration_ms: float
+    avg_ttft_ms: float
+    blocked: int
+    cache_creation_tokens: int
+    cache_read_tokens: int
+    errors: int
+    estimated_cost_usd: float
+    estimated_saved_usd: float
+    failovers: int
+    input_tokens: int
+    key: str
+    output_tokens: int
+    reasoning_tokens: int
+    requests: int
+    translations: int
+    trust_zone: str
+    def __init__(self, key: _Optional[str] = ..., trust_zone: _Optional[str] = ..., requests: _Optional[int] = ..., errors: _Optional[int] = ..., blocked: _Optional[int] = ..., failovers: _Optional[int] = ..., translations: _Optional[int] = ..., input_tokens: _Optional[int] = ..., output_tokens: _Optional[int] = ..., cache_read_tokens: _Optional[int] = ..., cache_creation_tokens: _Optional[int] = ..., reasoning_tokens: _Optional[int] = ..., estimated_cost_usd: _Optional[float] = ..., estimated_saved_usd: _Optional[float] = ..., avg_ttft_ms: _Optional[float] = ..., avg_duration_ms: _Optional[float] = ...) -> None: ...
+
+class GatewayWrapSessionInfo(_message.Message):
+    __slots__ = ["client", "create_time", "cwd", "expire_time", "mode", "pinned_model", "pinned_provider", "session_id"]
+    CLIENT_FIELD_NUMBER: _ClassVar[int]
+    CREATE_TIME_FIELD_NUMBER: _ClassVar[int]
+    CWD_FIELD_NUMBER: _ClassVar[int]
+    EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    PINNED_MODEL_FIELD_NUMBER: _ClassVar[int]
+    PINNED_PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    client: str
+    create_time: _timestamp_pb2.Timestamp
+    cwd: str
+    expire_time: _timestamp_pb2.Timestamp
+    mode: GatewayMode
+    pinned_model: str
+    pinned_provider: str
+    session_id: str
+    def __init__(self, session_id: _Optional[str] = ..., client: _Optional[str] = ..., cwd: _Optional[str] = ..., mode: _Optional[_Union[GatewayMode, str]] = ..., pinned_provider: _Optional[str] = ..., pinned_model: _Optional[str] = ..., create_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
 class HTTPGrant(_message.Message):
     __slots__ = ["methods", "paths", "service"]
     METHODS_FIELD_NUMBER: _ClassVar[int]
@@ -845,26 +1130,30 @@ class PolicyBinding(_message.Message):
     def __init__(self, role: _Optional[str] = ..., members: _Optional[_Iterable[str]] = ..., claims: _Optional[_Mapping[str, str]] = ...) -> None: ...
 
 class PolicyConfig(_message.Message):
-    __slots__ = ["attested_claims", "bindings", "egress", "roles"]
+    __slots__ = ["attested_claims", "bindings", "egress", "gateway_policy", "roles"]
     ATTESTED_CLAIMS_FIELD_NUMBER: _ClassVar[int]
     BINDINGS_FIELD_NUMBER: _ClassVar[int]
     EGRESS_FIELD_NUMBER: _ClassVar[int]
+    GATEWAY_POLICY_FIELD_NUMBER: _ClassVar[int]
     ROLES_FIELD_NUMBER: _ClassVar[int]
     attested_claims: _containers.RepeatedScalarFieldContainer[str]
     bindings: _containers.RepeatedCompositeFieldContainer[PolicyBinding]
     egress: _containers.RepeatedCompositeFieldContainer[EgressDestination]
+    gateway_policy: GatewayPolicy
     roles: _containers.RepeatedCompositeFieldContainer[PolicyRole]
-    def __init__(self, roles: _Optional[_Iterable[_Union[PolicyRole, _Mapping]]] = ..., bindings: _Optional[_Iterable[_Union[PolicyBinding, _Mapping]]] = ..., egress: _Optional[_Iterable[_Union[EgressDestination, _Mapping]]] = ..., attested_claims: _Optional[_Iterable[str]] = ...) -> None: ...
+    def __init__(self, roles: _Optional[_Iterable[_Union[PolicyRole, _Mapping]]] = ..., bindings: _Optional[_Iterable[_Union[PolicyBinding, _Mapping]]] = ..., egress: _Optional[_Iterable[_Union[EgressDestination, _Mapping]]] = ..., attested_claims: _Optional[_Iterable[str]] = ..., gateway_policy: _Optional[_Union[GatewayPolicy, _Mapping]] = ...) -> None: ...
 
 class PolicyConfigGetRequest(_message.Message):
     __slots__ = []
     def __init__(self) -> None: ...
 
 class PolicyConfigGetResponse(_message.Message):
-    __slots__ = ["datalog_rules"]
+    __slots__ = ["datalog_rules", "gateway_policy"]
     DATALOG_RULES_FIELD_NUMBER: _ClassVar[int]
+    GATEWAY_POLICY_FIELD_NUMBER: _ClassVar[int]
     datalog_rules: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, datalog_rules: _Optional[_Iterable[str]] = ...) -> None: ...
+    gateway_policy: GatewayPolicy
+    def __init__(self, datalog_rules: _Optional[_Iterable[str]] = ..., gateway_policy: _Optional[_Union[GatewayPolicy, _Mapping]] = ...) -> None: ...
 
 class PolicyConfigUpdateResponse(_message.Message):
     __slots__ = ["error", "success"]
@@ -1052,6 +1341,22 @@ class ServiceIngress(_message.Message):
     auth_mode: IngressAuthMode
     def __init__(self, auth_mode: _Optional[_Union[IngressAuthMode, str]] = ..., allow: _Optional[_Iterable[str]] = ...) -> None: ...
 
+class SetGatewayRouteRequest(_message.Message):
+    __slots__ = ["active_model", "active_provider", "clear_override", "mode", "preference", "session_id"]
+    ACTIVE_MODEL_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    CLEAR_OVERRIDE_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    PREFERENCE_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    active_model: str
+    active_provider: str
+    clear_override: bool
+    mode: GatewayMode
+    preference: RoutePreference
+    session_id: str
+    def __init__(self, mode: _Optional[_Union[GatewayMode, str]] = ..., preference: _Optional[_Union[RoutePreference, str]] = ..., session_id: _Optional[str] = ..., active_provider: _Optional[str] = ..., active_model: _Optional[str] = ..., clear_override: bool = ...) -> None: ...
+
 class SignedIngressDocuments(_message.Message):
     __slots__ = ["payload", "peer_signature"]
     PAYLOAD_FIELD_NUMBER: _ClassVar[int]
@@ -1207,4 +1512,10 @@ class EgressMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = []
 
 class ResponseInspection(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = []
+
+class GatewayMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = []
+
+class RoutePreference(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = []

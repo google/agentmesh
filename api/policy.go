@@ -44,7 +44,8 @@ type ServiceConfig struct {
 	Ingress        *IngressConfig    `yaml:"ingress,omitempty"`
 }
 
-// NodeConfig defines the optional attenuation rules and static services for a specific Agent Mesh Node.
+// NodeConfig defines the optional attenuation rules, static services, gateway
+// proxy configuration, and workspace routing rules for an Agent Mesh Node.
 type NodeConfig struct {
 	Version     string          `yaml:"version"`
 	Attenuation Attenuation     `yaml:"attenuation"`
@@ -52,8 +53,106 @@ type NodeConfig struct {
 	// Labels is what this node is, attested at enrollment; Egress is what it
 	// demands of the peers it talks to. Adjacent because they are read
 	// together and mean opposite directions.
-	Labels map[string]string `yaml:"labels,omitempty"`
-	Egress Egress            `yaml:"egress"`
+	Labels     map[string]string `yaml:"labels,omitempty"`
+	Egress     Egress            `yaml:"egress"`
+	Gateway    GatewayConfig     `yaml:"gateway,omitempty"`
+	Workspaces []WorkspaceRule   `yaml:"workspaces,omitempty"`
+}
+
+// WorkspaceRule binds a directory path glob (for example "~/work/**") to a
+// default trust-zone mode and optional routing preference. Workspace rules live
+// in the operator's config or OS managed policy, never inside untrusted repos.
+type WorkspaceRule struct {
+	Path       string `yaml:"path"`
+	Mode       string `yaml:"mode"`                 // enterprise | public | both | offline
+	Preference string `yaml:"preference,omitempty"` // enterprise-first | public-first
+	Mesh       string `yaml:"mesh,omitempty"`       // optional expected control plane host
+}
+
+// GatewayConfig configures the local-first multi-protocol LLM and egress proxy.
+type GatewayConfig struct {
+	Enabled         bool                     `yaml:"enabled,omitempty"`
+	Mode            string                   `yaml:"mode,omitempty"`       // public | enterprise | both | offline
+	Preference      string                   `yaml:"preference,omitempty"` // enterprise-first | public-first
+	DefaultProvider string                   `yaml:"default_provider,omitempty"`
+	MaxBodyMiB      int                      `yaml:"max_body_mib,omitempty"`
+	Providers       []GatewayProviderConfig  `yaml:"providers,omitempty"`
+	Usage           GatewayUsageConfig       `yaml:"usage,omitempty"`
+	EgressProxy     GatewayEgressProxyConfig `yaml:"egress_proxy,omitempty"`
+}
+
+// GatewayProviderConfig configures one outbound LLM provider for the local
+// gateway. Credentials are referenced by file path or env var name only, never
+// stored inline in YAML.
+type GatewayProviderConfig struct {
+	Name                string            `yaml:"name"`
+	Protocol            string            `yaml:"protocol"`             // openai-chat | openai-responses | anthropic | gemini
+	Backend             string            `yaml:"backend,omitempty"`    // direct (default) | vertex | bedrock | azure
+	TrustZone           string            `yaml:"trust_zone,omitempty"` // enterprise | public | on-device
+	BaseURL             string            `yaml:"base_url,omitempty"`
+	Auth                string            `yaml:"auth,omitempty"` // api_key | passthrough | adc | aws_default | border_jwt | none
+	APIKeyPath          string            `yaml:"api_key_path,omitempty"`
+	APIKeyEnv           string            `yaml:"api_key_env,omitempty"`
+	Project             string            `yaml:"project,omitempty"`           // GCP Vertex project
+	Location            string            `yaml:"location,omitempty"`          // GCP Vertex region (e.g. us-central1)
+	AWSRegion           string            `yaml:"aws_region,omitempty"`        // AWS Bedrock region
+	AWSProfile          string            `yaml:"aws_profile,omitempty"`       // AWS shared config profile
+	AzureAPIVersion     string            `yaml:"azure_api_version,omitempty"` // Azure OpenAI api-version
+	Models              []string          `yaml:"models,omitempty"`
+	ModelAliases        map[string]string `yaml:"model_aliases,omitempty"`
+	DefaultModel        string            `yaml:"default_model,omitempty"`
+	DiscoverModels      bool              `yaml:"discover_models,omitempty"`
+	AllowPublicFallback bool              `yaml:"allow_public_fallback,omitempty"`
+	Labels              map[string]string `yaml:"labels,omitempty"`
+}
+
+// GatewayUsageConfig controls local SQLite metering, pricing, and enterprise OTLP export.
+type GatewayUsageConfig struct {
+	Disabled      bool                           `yaml:"disabled,omitempty"`
+	RetentionDays int                            `yaml:"retention_days,omitempty"`
+	Pricing       map[string]GatewayModelPricing `yaml:"pricing,omitempty"`
+	OTLP          GatewayOTLPConfig              `yaml:"otlp,omitempty"`
+}
+
+// GatewayModelPricing holds per-1M-token USD rates for one model ID or prefix.
+type GatewayModelPricing struct {
+	InputPerMillion      float64 `yaml:"input_per_million"`
+	OutputPerMillion     float64 `yaml:"output_per_million"`
+	CacheReadPerMillion  float64 `yaml:"cache_read_per_million,omitempty"`
+	CacheWritePerMillion float64 `yaml:"cache_write_per_million,omitempty"`
+}
+
+// GatewayOTLPConfig configures push-based OpenTelemetry export for enterprise usage.
+// The exporter strictly filters trust_zone == "enterprise" so personal usage
+// never leaves the workstation.
+type GatewayOTLPConfig struct {
+	Endpoint    string            `yaml:"endpoint,omitempty"`
+	HeadersPath string            `yaml:"headers_path,omitempty"`
+	Headers     map[string]string `yaml:"headers,omitempty"`
+}
+
+// GatewayEgressProxyConfig controls cooperative HTTP(S)_PROXY forwarding for
+// non-LLM traffic in public and both modes. In enterprise mode, control-plane
+// egress:// policy governs exclusively.
+type GatewayEgressProxyConfig struct {
+	Enabled    bool     `yaml:"enabled,omitempty"`
+	AllowHosts []string `yaml:"allow_hosts,omitempty"`
+	AuditOnly  bool     `yaml:"audit_only,omitempty"`
+}
+
+// ManagedPolicy is an optional root-owned OS policy file
+// (/etc/agentmesh/managed-policy.yaml) that enterprises can deploy via MDM to
+// set hard ceilings above user-writable node configuration.
+type ManagedPolicy struct {
+	Version                   string            `yaml:"version,omitempty"`
+	ControlPlaneURL           string            `yaml:"control_plane_url,omitempty"`
+	LockedMode                string            `yaml:"locked_mode,omitempty"`
+	AllowedModes              []string          `yaml:"allowed_modes,omitempty"`
+	ForbidStaticLocalAPIKeys  bool              `yaml:"forbid_static_local_api_keys,omitempty"`
+	ForbidMeshDetach          bool              `yaml:"forbid_mesh_detach,omitempty"`
+	RequireInspectedInference bool              `yaml:"require_inspected_inference,omitempty"`
+	MandatoryEgressFloor      map[string]string `yaml:"mandatory_egress_floor,omitempty"`
+	Workspaces                []WorkspaceRule   `yaml:"workspaces,omitempty"`
 }
 
 // NodeConfigVersionV1Alpha1 is the only node config schema this build understands.

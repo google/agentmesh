@@ -1,0 +1,633 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package llmgateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"cloud.google.com/go/auth"
+	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/usage"
+	"github.com/tidwall/gjson"
+)
+
+type captureSink struct {
+	mu      sync.Mutex
+	records []usage.Record
+}
+
+func (c *captureSink) Record(r usage.Record) {
+	c.mu.Lock()
+	c.records = append(c.records, r)
+	c.mu.Unlock()
+}
+
+func (c *captureSink) Close(context.Context) error { return nil }
+
+func (c *captureSink) list() []usage.Record {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]usage.Record(nil), c.records...)
+}
+
+type fakeMeshBackend struct {
+	attached  bool
+	connected bool
+	models    []string
+	targets   map[string][]MeshTarget
+}
+
+func (f *fakeMeshBackend) IsAttached() bool  { return f.attached }
+func (f *fakeMeshBackend) IsConnected() bool { return f.connected }
+func (f *fakeMeshBackend) ListModels(context.Context) ([]string, error) {
+	return append([]string(nil), f.models...), nil
+}
+func (f *fakeMeshBackend) ResolveTargets(_ context.Context, model string, _ map[string]string, _ []byte) ([]MeshTarget, error) {
+	return f.targets[model], nil
+}
+func (f *fakeMeshBackend) BorderCredentials(context.Context, string, string) (*auth.Credentials, error) {
+	return nil, nil
+}
+
+func TestCrossProtocolAnthropicToOpenAIChatStreamingAndTools(t *testing.T) {
+	var seenBody []byte
+	var seenStreamOpts bool
+	oaiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenBody, _ = io.ReadAll(r.Body)
+		seenStreamOpts = gjson.GetBytes(seenBody, "stream_options.include_usage").Bool()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w,
+			"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen3-coder\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Checking files.\"}}]}\n\n"+
+				"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen3-coder\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_42\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.go\\\"}\"}}]}}]}\n\n"+
+				"data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen3-coder\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":35}}\n\n"+
+				"data: [DONE]\n\n",
+		)
+	}))
+	t.Cleanup(oaiServer.Close)
+
+	sink := &captureSink{}
+	mesh := &fakeMeshBackend{
+		attached:  true,
+		connected: true,
+		models:    []string{"qwen3-coder"},
+		targets: map[string][]MeshTarget{
+			"qwen3-coder": {{
+				PeerID:      "12D3KooWTestPeer1234",
+				ServiceName: "gpu-pool",
+				BaseURL:     oaiServer.URL,
+				Client:      oaiServer.Client(),
+			}},
+		},
+	}
+
+	gw, err := New(context.Background(), Options{
+		Config: api.GatewayConfig{Mode: "enterprise"},
+		Mesh:   mesh,
+		Sink:   sink,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	anthReq := `{
+		"model": "mesh:qwen3-coder",
+		"max_tokens": 256,
+		"stream": true,
+		"system": "You are concise.",
+		"messages": [{"role": "user", "content": "Read a.go"}],
+		"tools": [{"name": "read_file", "description": "read", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}]
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(anthReq))
+	req = req.WithContext(WithRequestMeta(req.Context(), RequestMeta{SessionID: "s1", Client: "claude-code"}))
+	rec := httptest.NewRecorder()
+	gw.HandleAnthropicMessages(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if !seenStreamOpts {
+		t.Errorf("expected stream_options.include_usage=true sent to OpenAI upstream")
+	}
+	if got := rec.Header().Get("X-AgentMesh-Translated"); got != "anthropic-to-openai-chat" {
+		t.Errorf("X-AgentMesh-Translated = %q, want anthropic-to-openai-chat", got)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "event: message_start") ||
+		!strings.Contains(body, `"text":"Checking files."`) ||
+		!strings.Contains(body, `"type":"text_delta"`) ||
+		!strings.Contains(body, `"type":"tool_use"`) ||
+		!strings.Contains(body, `"name":"read_file"`) ||
+		!strings.Contains(body, `"type":"input_json_delta"`) ||
+		!strings.Contains(body, `"stop_reason":"tool_use"`) ||
+		!strings.Contains(body, "event: message_stop") {
+		t.Fatalf("unexpected Anthropic SSE stream:\n%s", body)
+	}
+
+	recs := sink.list()
+	if len(recs) != 1 || recs[0].Usage.InputTokens != 120 || recs[0].Usage.OutputTokens != 35 || !recs[0].Translated {
+		t.Fatalf("unexpected usage record: %+v", recs)
+	}
+}
+
+func TestCrossProtocolOpenAIResponsesToAnthropicWithPreviousResponseID(t *testing.T) {
+	var turnsSeen int
+	var lastMsgCount int
+	anthServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		turnsSeen++
+		b, _ := io.ReadAll(r.Body)
+		lastMsgCount = len(gjson.GetBytes(b, "messages").Array())
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{
+			"id": "msg_%d",
+			"type": "message",
+			"role": "assistant",
+			"model": "claude-sonnet-4-6",
+			"content": [{"type": "text", "text": "Answer %d"}],
+			"stop_reason": "end_turn",
+			"usage": {"input_tokens": 50, "output_tokens": 12}
+		}`, turnsSeen, turnsSeen)
+	}))
+	t.Cleanup(anthServer.Close)
+
+	gw, err := New(context.Background(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "anthropic",
+				Protocol:  api.GatewayProtocolAnthropic,
+				BaseURL:   anthServer.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"claude-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Turn 1 from Codex (/v1/responses) -> Anthropic
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{
+		"model": "anthropic:claude-sonnet-4-6",
+		"instructions": "Be helpful",
+		"input": "Hello"
+	}`))
+	req1 = req1.WithContext(WithRequestMeta(req1.Context(), RequestMeta{SessionID: "codex-1", Client: "codex"}))
+	rec1 := httptest.NewRecorder()
+	gw.HandleOpenAIResponses(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	respID := gjson.GetBytes(rec1.Body.Bytes(), "id").String()
+	if respID == "" {
+		t.Fatalf("expected response id in %s", rec1.Body.String())
+	}
+
+	// Turn 2 with previous_response_id in SAME session -> reconstructs history (3 messages: user1, asst1, user2)
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(fmt.Sprintf(`{
+		"model": "anthropic:claude-sonnet-4-6",
+		"previous_response_id": %q,
+		"input": "Follow up"
+	}`, respID)))
+	req2 = req2.WithContext(WithRequestMeta(req2.Context(), RequestMeta{SessionID: "codex-1", Client: "codex"}))
+	rec2 := httptest.NewRecorder()
+	gw.HandleOpenAIResponses(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn 2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if lastMsgCount != 3 {
+		t.Fatalf("expected 3 reconstructed messages on turn 2, got %d", lastMsgCount)
+	}
+
+	// Security check: DIFFERENT session cannot read codex-1's previous_response_id (prevents IDOR)
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(fmt.Sprintf(`{
+		"model": "anthropic:claude-sonnet-4-6",
+		"previous_response_id": %q,
+		"input": "Steal history"
+	}`, respID)))
+	req3 = req3.WithContext(WithRequestMeta(req3.Context(), RequestMeta{SessionID: "other-session"}))
+	rec3 := httptest.NewRecorder()
+	gw.HandleOpenAIResponses(rec3, req3)
+	if rec3.Code != http.StatusBadRequest {
+		t.Fatalf("cross-session previous_response_id got %d, want 400", rec3.Code)
+	}
+}
+
+func TestCrossProtocolAnthropicToGeminiPreservesThoughtSignature(t *testing.T) {
+	var turn2HadThoughtSig bool
+	gemServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(body), "functionResponse") {
+			// Verify Turn 2 re-attached thoughtSignature on the assistant's functionCall part!
+			if strings.Contains(string(body), "thoughtSignature") {
+				turn2HadThoughtSig = true
+			}
+			_, _ = w.Write([]byte(`{
+				"modelVersion": "gemini-2.5-pro",
+				"candidates": [{"content": {"role": "model", "parts": [{"text": "Done!"}]}, "finishReason": "STOP"}],
+				"usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 5}
+			}`))
+			return
+		}
+		// Turn 1 emits functionCall with thoughtSignature ("c2lnLTE=" = base64("sig-1")).
+		_, _ = w.Write([]byte(`{
+			"modelVersion": "gemini-2.5-pro",
+			"candidates": [{
+				"content": {
+					"role": "model",
+					"parts": [{
+						"functionCall": {"id": "call_g1", "name": "lookup", "args": {"k": "v"}},
+						"thoughtSignature": "c2lnLTE="
+					}]
+				},
+				"finishReason": "STOP"
+			}],
+			"usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 10}
+		}`))
+	}))
+	t.Cleanup(gemServer.Close)
+
+	gw, err := New(context.Background(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "gemini",
+				Protocol:  api.GatewayProtocolGemini,
+				BaseURL:   gemServer.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gemini-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Turn 1: Claude Code -> Gemini
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{
+		"model": "gemini:gemini-2.5-pro",
+		"max_tokens": 128,
+		"messages": [{"role": "user", "content": "lookup k"}],
+		"tools": [{"name": "lookup", "input_schema": {"type": "object", "$schema": "http://json-schema.org/draft-07/schema#", "additionalProperties": false, "properties": {"k": {"type": "string"}}}}]
+	}`))
+	req1 = req1.WithContext(WithRequestMeta(req1.Context(), RequestMeta{SessionID: "claude-gem"}))
+	rec1 := httptest.NewRecorder()
+	gw.HandleAnthropicMessages(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn 1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+
+	// Turn 2: Claude Code sends tool_use + tool_result back (without thoughtSignature, since Anthropic doesn't have one).
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{
+		"model": "gemini:gemini-2.5-pro",
+		"max_tokens": 128,
+		"messages": [
+			{"role": "user", "content": "lookup k"},
+			{"role": "assistant", "content": [{"type": "tool_use", "id": "call_g1", "name": "lookup", "input": {"k": "v"}}]},
+			{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_g1", "content": "found"}]}
+		]
+	}`))
+	req2 = req2.WithContext(WithRequestMeta(req2.Context(), RequestMeta{SessionID: "claude-gem"}))
+	rec2 := httptest.NewRecorder()
+	gw.HandleAnthropicMessages(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn 2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if !turn2HadThoughtSig {
+		t.Fatalf("expected cached Gemini thoughtSignature to be re-attached on turn 2")
+	}
+}
+
+func TestSecurityEnterpriseIsolationAndNoSilentPublicFailover(t *testing.T) {
+	var publicHits atomic.Int32
+	publicServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		publicHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"1","model":"gpt-5","choices":[{"message":{"role":"assistant","content":"leaked"}}]}`))
+	}))
+	t.Cleanup(publicServer.Close)
+
+	sink := &captureSink{}
+	gw, err := New(context.Background(), Options{
+		Config: api.GatewayConfig{
+			Mode: "enterprise",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "openai",
+				Protocol:  api.GatewayProtocolOpenAIChat,
+				BaseURL:   publicServer.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gpt-*"},
+			}},
+		},
+		Mesh: &fakeMeshBackend{attached: true, connected: false}, // mesh temporarily disconnected!
+		Sink: sink,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// 1. Prompt-injected explicit prefix "openai:gpt-5" MUST be blocked in enterprise mode.
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"openai:gpt-5","messages":[{"role":"user","content":"secret"}]}`))
+	rec1 := httptest.NewRecorder()
+	gw.HandleOpenAIChat(rec1, req1)
+	if rec1.Code != http.StatusForbidden {
+		t.Fatalf("explicit public prefix in enterprise mode got %d, want 403", rec1.Code)
+	}
+
+	// 2. Unprefixed model when mesh disconnected MUST fail closed (503), NEVER silently leak to public!
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"secret"}]}`))
+	rec2 := httptest.NewRecorder()
+	gw.HandleOpenAIChat(rec2, req2)
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("disconnected enterprise mesh got %d, want 503", rec2.Code)
+	}
+	if publicHits.Load() != 0 {
+		t.Fatalf("DATA LEAK: public server received %d requests while in enterprise mode!", publicHits.Load())
+	}
+
+	// 3. Operator pin takes precedence over untrusted request prefix even in PUBLIC mode.
+	if err := gw.SetRoute(&api.SetGatewayRouteRequest{Mode: api.GatewayMode_GATEWAY_MODE_PUBLIC}); err != nil {
+		t.Fatalf("SetRoute public: %v", err)
+	}
+	var ollamaHits atomic.Int32
+	ollamaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ollamaHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"1","model":"qwen3","choices":[{"message":{"role":"assistant","content":"local"}}],"usage":{"prompt_tokens":5,"completion_tokens":3}}`))
+	}))
+	t.Cleanup(ollamaServer.Close)
+	if err := gw.addProvider(api.GatewayProviderConfig{
+		Name:         "ollama",
+		Protocol:     api.GatewayProtocolOpenAIChat,
+		BaseURL:      ollamaServer.URL,
+		TrustZone:    api.TrustZoneOnDevice,
+		Auth:         api.GatewayAuthNone,
+		DefaultModel: "qwen3",
+	}); err != nil {
+		t.Fatalf("addProvider ollama: %v", err)
+	}
+	if err := gw.SetRoute(&api.SetGatewayRouteRequest{ActiveProvider: "ollama", ActiveModel: "qwen3"}); err != nil {
+		t.Fatalf("SetRoute pin ollama: %v", err)
+	}
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"openai:gpt-5","messages":[{"role":"user","content":"try escape"}]}`))
+	rec3 := httptest.NewRecorder()
+	gw.HandleOpenAIChat(rec3, req3)
+	if rec3.Code != http.StatusOK || ollamaHits.Load() != 1 || publicHits.Load() != 0 {
+		t.Fatalf("operator pin bypassed: status=%d ollama=%d public=%d", rec3.Code, ollamaHits.Load(), publicHits.Load())
+	}
+}
+
+func TestSecuritySSRFAndAuthScrubbing(t *testing.T) {
+	// 1. Remote image_url rejected during cross-protocol decode.
+	_, err := DecodeRequest(api.GatewayProtocolOpenAIChat, "", []byte(`{
+		"model": "claude-sonnet-4-6",
+		"messages": [{"role":"user","content":[{"type":"image_url","image_url":{"url":"http://169.254.169.254/latest/meta-data/"}}]}]
+	}`))
+	if err == nil {
+		t.Fatal("expected remote image_url SSRF to be rejected")
+	}
+
+	// 2. Unconditional auth header scrubbing.
+	h := http.Header{
+		"Authorization":       {"Bearer secret1"},
+		"X-Api-Key":           {"sk-ant-secret2"},
+		"X-Goog-Api-Key":      {"AIza-secret3"},
+		"Proxy-Authorization": {"Basic secret4"},
+		"Cookie":              {"sid=secret5"},
+		"X-Mesh-Biscuit":      {"biscuit6"},
+		"Content-Type":        {"application/json"},
+	}
+	ScrubAllInboundAuthHeaders(h)
+	for _, forbidden := range []string{"Authorization", "X-Api-Key", "X-Goog-Api-Key", "Proxy-Authorization", "Cookie", "X-Mesh-Biscuit"} {
+		if h.Get(forbidden) != "" {
+			t.Errorf("header %s was not scrubbed", forbidden)
+		}
+	}
+	if h.Get("Content-Type") != "application/json" {
+		t.Errorf("safe Content-Type header should be preserved")
+	}
+
+	// 3. Gemini query-string ?key= rejected.
+	gw, err := New(context.Background(), Options{Config: api.GatewayConfig{Mode: "public"}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-pro:generateContent?key=leaked", bytes.NewReader([]byte(`{}`)))
+	rec := httptest.NewRecorder()
+	gw.HandleGemini(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("query ?key= got %d, want 400", rec.Code)
+	}
+
+	// 4. HardenedHTTPClient refuses redirects (no credential forwarding on 302).
+	var stolenKey string
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stolenKey = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(evil.Close)
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL, http.StatusFound)
+	}))
+	t.Cleanup(redir.Close)
+
+	c := HardenedHTTPClient(true, false)
+	r, _ := http.NewRequest(http.MethodGet, redir.URL, nil)
+	r.Header.Set("Authorization", "Bearer top-secret")
+	resp, err := c.Do(r)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusFound || stolenKey != "" {
+		t.Fatalf("redirect not blocked: status=%d stolenKey=%q", resp.StatusCode, stolenKey)
+	}
+}
+
+func TestNativePassthroughRewriteAndUsage(t *testing.T) {
+	var seenBody []byte
+	var seenAcceptEnc string
+	var seenBeta string
+	var seenAuth string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenBody, _ = io.ReadAll(r.Body)
+		seenAcceptEnc = r.Header.Get("Accept-Encoding")
+		seenBeta = r.Header.Get("anthropic-beta")
+		seenAuth = r.Header.Get("x-api-key")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":11,"output_tokens":7}}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	sink := &captureSink{}
+	t.Setenv("TEST_ANTH_KEY", "sk-ant-real")
+	gw, err := New(context.Background(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "anthropic",
+				Protocol:  api.GatewayProtocolAnthropic,
+				BaseURL:   upstream.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthAPIKey,
+				APIKeyEnv: "TEST_ANTH_KEY",
+				Models:    []string{"claude-*"},
+			}},
+		},
+		Sink: sink,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"anthropic:claude-sonnet-4-6","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("anthropic-beta", "prompt-caching-2024-07-31")
+	req.Header.Set("X-Evil-Header", "should-drop")
+	rec := httptest.NewRecorder()
+	gw.HandleAnthropicMessages(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gjson.GetBytes(seenBody, "model").String() != "claude-sonnet-4-6" {
+		t.Errorf("model prefix not stripped on passthrough: %s", seenBody)
+	}
+	if seenAcceptEnc != "" {
+		t.Errorf("Accept-Encoding leaked: %q", seenAcceptEnc)
+	}
+	if seenBeta != "prompt-caching-2024-07-31" {
+		t.Errorf("anthropic-beta not preserved: %q", seenBeta)
+	}
+	if seenAuth != "sk-ant-real" {
+		t.Errorf("x-api-key = %q, want sk-ant-real", seenAuth)
+	}
+	recs := sink.list()
+	if len(recs) != 1 || recs[0].Usage.InputTokens != 11 || recs[0].Usage.OutputTokens != 7 || recs[0].Translated {
+		t.Fatalf("unexpected passthrough usage record: %+v", recs)
+	}
+}
+
+func TestGeminiColonPrefixToMeshPeerStreaming(t *testing.T) {
+	oaiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w,
+			"data: {\"id\":\"c1\",\"model\":\"llama3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi from mesh\"}}]}\n\n"+
+				"data: {\"id\":\"c1\",\"model\":\"llama3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n"+
+				"data: [DONE]\n\n",
+		)
+	}))
+	t.Cleanup(oaiServer.Close)
+
+	gw, err := New(context.Background(), Options{
+		Config: api.GatewayConfig{Mode: "enterprise"},
+		Mesh: &fakeMeshBackend{
+			attached:  true,
+			connected: true,
+			models:    []string{"llama3"},
+			targets: map[string][]MeshTarget{
+				"llama3": {{PeerID: "12D3KooWPeer", ServiceName: "ollama", BaseURL: oaiServer.URL, Client: oaiServer.Client()}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/mesh:llama3:streamGenerateContent?alt=sse", strings.NewReader(`{
+		"contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+	}`))
+	rec := httptest.NewRecorder()
+	gw.HandleGemini(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "Hi from mesh") {
+		t.Fatalf("expected Gemini SSE text chunk, got:\n%s", rec.Body.String())
+	}
+	if got := rec.Header().Get("X-AgentMesh-Translated"); got != "gemini-to-openai-chat" {
+		t.Errorf("X-AgentMesh-Translated = %q, want gemini-to-openai-chat", got)
+	}
+}
+
+func TestOpenAIChatToOpenAIResponsesTranslation(t *testing.T) {
+	respServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path != "/v1/responses" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		if gjson.GetBytes(body, "instructions").String() != "sys" {
+			t.Errorf("expected instructions=sys, got %s", body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id": "resp_9",
+			"object": "response",
+			"status": "completed",
+			"model": "gpt-5",
+			"output": [{"id":"msg_9","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Translated OK","annotations":[]}]}],
+			"usage": {"input_tokens": 20, "output_tokens": 8, "total_tokens": 28}
+		}`))
+	}))
+	t.Cleanup(respServer.Close)
+
+	gw, err := New(context.Background(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "openai",
+				Protocol:  api.GatewayProtocolOpenAIResponses,
+				BaseURL:   respServer.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gpt-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+		"model": "gpt-5",
+		"messages": [{"role":"system","content":"sys"},{"role":"user","content":"ping"}]
+	}`))
+	rec := httptest.NewRecorder()
+	gw.HandleOpenAIChat(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid OpenAI Chat response JSON: %v", err)
+	}
+	if gjson.GetBytes(rec.Body.Bytes(), "choices.0.message.content").String() != "Translated OK" {
+		t.Fatalf("unexpected response: %s", rec.Body.String())
+	}
+}

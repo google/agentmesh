@@ -15,9 +15,7 @@
 package node
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -30,8 +28,8 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/usage"
 	"github.com/libp2p/go-libp2p/core/peer"
-	"github.com/openai/openai-go"
 )
 
 // backendProbeTTL bounds backend capability probes (models, tools): the
@@ -236,7 +234,32 @@ func (t *inferenceTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if resp.StatusCode == http.StatusOK {
 		peerID := getPeerID(req)
 		isSSE := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
-		resp.Body = newInterceptingReader(resp.Body, peerID, t.service, isSSE)
+		start := time.Now()
+		var ttftMs int64
+		resp.Body = usage.NewStreamTap(
+			resp.Body,
+			api.GatewayProtocolOpenAIChat,
+			isSSE,
+			func() { ttftMs = time.Since(start).Milliseconds() },
+			func(model string, u usage.TokenUsage) {
+				prompt := int(u.InputTokens + u.CacheReadTokens)
+				completion := int(u.OutputTokens + u.ReasoningTokens)
+				if prompt > 0 || completion > 0 {
+					recordTokens(peerID, t.service, model, prompt, completion)
+					logger.Infow("Inference Token Accounting",
+						"peer_id", peerID,
+						"service", t.service,
+						"model", model,
+						"input_tokens", u.InputTokens,
+						"output_tokens", u.OutputTokens,
+						"cache_read_tokens", u.CacheReadTokens,
+						"reasoning_tokens", u.ReasoningTokens,
+						"ttft_ms", ttftMs,
+						"duration_ms", time.Since(start).Milliseconds(),
+					)
+				}
+			},
+		)
 	}
 
 	return resp, nil
@@ -282,104 +305,4 @@ func getPeerID(r *http.Request) string {
 		}
 	}
 	return "unknown"
-}
-
-type interceptingReader struct {
-	body io.ReadCloser
-	pw   *io.PipeWriter
-	done chan struct{}
-}
-
-func newInterceptingReader(body io.ReadCloser, peerID, service string, isSSE bool) io.ReadCloser {
-	pr, pw := io.Pipe()
-	ir := &interceptingReader{
-		body: body,
-		pw:   pw,
-		done: make(chan struct{}),
-	}
-
-	go func() {
-		defer func() { _ = pr.Close() }()
-		defer close(ir.done)
-		parseResponseStream(pr, peerID, service, isSSE)
-	}()
-
-	return ir
-}
-
-func (ir *interceptingReader) Read(p []byte) (n int, err error) {
-	n, err = ir.body.Read(p)
-	if n > 0 {
-		_, _ = ir.pw.Write(p[:n])
-	}
-	if err != nil {
-		_ = ir.pw.CloseWithError(err)
-	}
-	return n, err
-}
-
-func (ir *interceptingReader) Close() error {
-	_ = ir.pw.CloseWithError(io.EOF)
-	<-ir.done
-	return ir.body.Close()
-}
-
-func parseResponseStream(r io.Reader, peerID, service string, isSSE bool) {
-	if isSSE {
-		parseSSEResponse(r, peerID, service)
-	} else {
-		parseJSONResponse(r, peerID, service)
-	}
-}
-
-func parseJSONResponse(r io.Reader, peerID, service string) {
-	var resp openai.ChatCompletion
-	if err := json.NewDecoder(io.LimitReader(r, maxInferenceBodyBytes)).Decode(&resp); err != nil {
-		return
-	}
-	if resp.JSON.Usage.Valid() && (resp.Usage.PromptTokens > 0 || resp.Usage.CompletionTokens > 0) {
-		recordTokens(peerID, service, resp.Model, int(resp.Usage.PromptTokens), int(resp.Usage.CompletionTokens))
-	}
-}
-
-func parseSSEResponse(r io.Reader, peerID, service string) {
-	reader := bufio.NewReader(io.LimitReader(r, maxInferenceBodyBytes*4))
-	var model string
-	for {
-		line, err := reader.ReadString('\n')
-		if err != nil && err != io.EOF {
-			return
-		}
-		line = strings.TrimSpace(line)
-		if line == "" {
-			if err == io.EOF {
-				break
-			}
-			continue
-		}
-		if !strings.HasPrefix(line, "data:") {
-			if err == io.EOF {
-				break
-			}
-			continue
-		}
-		dataContent := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if dataContent == "[DONE]" {
-			break
-		}
-
-		var chunk openai.ChatCompletionChunk
-		if err := json.Unmarshal([]byte(dataContent), &chunk); err == nil {
-			if chunk.Model != "" {
-				model = chunk.Model
-			}
-			if chunk.JSON.Usage.Valid() && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0) {
-				recordTokens(peerID, service, model, int(chunk.Usage.PromptTokens), int(chunk.Usage.CompletionTokens))
-				break
-			}
-		}
-		if err == io.EOF {
-			break
-		}
-	}
 }
