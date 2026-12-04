@@ -7,8 +7,9 @@ aliases:
   - /docs/integrations/
 ---
 
-Step-by-step pages for common tasks: publish a service, connect an agent
-client, enroll machines that cannot log in, use Keycloak as the identity
+Step-by-step pages for common tasks: run `agentmesh-node` as a local-first
+multi-protocol LLM gateway for coding agents, publish a service, connect an
+agent client, enroll machines that cannot log in, use Keycloak as the identity
 provider, put agentgateway, kgateway, or Google Cloud Agent Gateway in front of
 the mesh, enforce IdP-attested device posture and workload isolation, put an
 agent in an OpenShell sandbox, a Substrate actor, a Wasmtime sandbox, or

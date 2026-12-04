@@ -21,11 +21,15 @@ served on the same listeners.
 
 The bearer `<token>` accepted by `agentmesh-node` can be:
 
-1. **The node's static API token** (`--api-token-path` or `AGENTMESH_API_TOKEN`),
+1. **An ephemeral wrap session token** (`amw_llm_*` for LLM and MCP routes;
+   `amw_proxy_*` for HTTP/HTTPS `CONNECT` proxy routes only), minted by
+   `agentmesh-node wrap` over `operator.sock` and revoked automatically on
+   process exit. Proxy tokens are strictly rejected on LLM, MCP, and UI routes.
+2. **The node's static API token** (`--api-token-path` or `AGENTMESH_API_TOKEN`),
    which exercises the node's own enrolled credential.
-2. **An Agent Mesh Biscuit** (a Member Biscuit, a Delegated Session Biscuit, or a
+3. **An Agent Mesh Biscuit** (a Member Biscuit, a Delegated Session Biscuit, or a
    task-attenuated Biscuit with `tar_block` blocks), base64-encoded.
-3. **An external platform JWT** (an OIDC ID token, Kubernetes projected service
+4. **An external platform JWT** (an OIDC ID token, Kubernetes projected service
    account token, or SPIFFE JWT-SVID). On `/mcp`, `/v1/*`, `/mesh/*` (via
    `X-Mesh-Authentication`), and `/egress/*`, `agentmesh-node` exchanges the JWT via
    the control plane's stateless `POST /token/exchange` endpoint (cached until
@@ -53,8 +57,12 @@ Authorization Server.
 | `POST /oauth/revoke` | token, or none when the Biscuit verifies | RFC 7009 Token Revocation: revokes a task Biscuit in this node's local revocation cache. |
 | `GET /metrics` | token | Prometheus metrics (`agentmesh_node_*`). |
 | `POST /mcp` | token | The MCP server (Streamable HTTP, sessionless: no `Mcp-Session-Id`, `GET` answers `405`). |
-| `GET /v1/models` | token | Models served by every reachable inference provider. |
-| `POST /v1/chat/completions`, `POST /v1/completions` | token | OpenAI-compatible inference, routed to a provider of the requested model. |
+| `GET /v1/models` | token | Models visible in the caller's active trust zone across mesh and configured gateway providers. |
+| `POST /v1/chat/completions`, `POST /v1/completions` | token | OpenAI Chat Completions inference (native passthrough or cross-dialect translation). |
+| `POST /v1/responses`, `POST /responses` | token | OpenAI Responses API inference (Codex CLI and Responses SDKs). |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | token | Anthropic Messages API inference and token counting (Claude Code and Anthropic SDKs). |
+| `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent` | token | Google Gemini API inference (Gemini CLI and Google GenAI SDKs). |
+| `GET /ui`, `POST /ui/api/*` | operator cookie + CSRF | Local embedded gateway dashboard. Authenticated only via an `HttpOnly; SameSite=Strict` cookie minted over `operator.sock` (`agentmesh-node ui`). Rejects non-loopback `Host` headers on loopback listeners. |
 | `GET /mesh/service/discover` | token | Discover services on the mesh. |
 | `ANY /mesh/{peer-id}/{type}/{name}[/{path}]` | token | Reverse proxy to one service on one peer. |
 | `ANY /egress/{destination}[/{path}]` | token | HTTP proxy to an external destination assigned to this node. See [Egress](#egress). |
@@ -258,6 +266,22 @@ mesh stream so the provider enforces the caller's roles and `tar_block` tool
 restrictions. A policy denial comes back as a tool error that the caller can
 read, not as a transport failure.
 
+### Read-only gateway MCP tools
+
+In gateway mode, `/mcp` always exposes three read-only, trust-zone-scoped
+observability tools (and hides the six remote mesh tools above whenever the
+caller's session is in `public` or `offline` mode):
+
+- **`get_gateway_status`**: returns `GatewayStatusResponse` (active trust-zone
+  mode, pinned provider/model, last served backend, and visible providers;
+  enterprise peer IDs and control-plane URL are stripped in `public`/`offline`
+  modes).
+- **`list_inference_providers`**: returns model IDs reachable in the caller's
+  trust zone.
+- **`get_usage_stats`**: accepts optional `since` (default `"24h"`) and
+  `group_by` (`provider`, `model`, `zone`, `daily`, `blocks`) and returns
+  `GatewayStatsResponse` scoped to the caller's session and trust zone.
+
 ### When the node has no credential
 
 A node that starts without a credential and without a way to enroll serves
@@ -438,6 +462,31 @@ credential verified under), `roles`, `labels`, `expire_time`,
 `revocation_ids` and `check_time`. Both refuse plain TCP. They are reachable
 only over the Unix socket or over an mTLS-verified connection, because this
 material is meant for the node's owner and for auditors, not for agents.
+
+## Operator socket (`operator.sock`)
+
+Mutating gateway controls are served exclusively on the operator-only Unix
+domain socket (`--operator-socket-path`, default `<data-dir>/operator.sock`,
+mode `0600`) and are never mounted on TCP. Every connection is verified against
+the daemon owner's UID and process ancestry tree (`SO_PEERCRED` on Linux,
+`LOCAL_PEERPID` on macOS) so wrapped coding agents and their child processes
+are rejected with `403`. All request and response payloads use strict protojson
+of the messages in `api/agentmesh.proto`.
+
+| Route | Request / Response | Purpose |
+|---|---|---|
+| `GET /gateway/status` | `GatewayStatusResponse` | Active mode, effective policy, mesh status, providers, and active wrap sessions. |
+| `POST /gateway/route` | `SetGatewayRouteRequest` → `GatewayStatusResponse` | Switch mode, `both` preference, or provider/model pin (globally or per `session_id`). |
+| `GET /gateway/stats` | `GatewayStatsResponse` | Query local usage ledger (`?since=&group_by=&zone=&session=`). |
+| `GET /gateway/events` | `GatewayRecentEventsResponse` | Recent metered gateway request events (`?limit=&zone=`). |
+| `POST /gateway/usage/reset` | `204 No Content` | Clear local SQLite usage history. |
+| `POST /gateway/mesh/attach` | `GatewayMeshAttachRequest` → `GatewayStatusResponse` | Hot-attach a live mesh session into the running gateway daemon. |
+| `POST /gateway/mesh/detach` | `GatewayStatusResponse` | Detach the mesh session while keeping local/public routing running. |
+| `POST /gateway/sessions` | `CreateWrapSessionRequest` → `CreateWrapSessionResponse` | Mint ephemeral `amw_llm_*` (and optional `amw_proxy_*`) wrap session tokens. |
+| `POST /gateway/sessions/{id}/pid` | `CreateWrapSessionRequest` (`pid`) | Register wrapped child PID for operator-socket ancestry blocking. |
+| `GET /gateway/sessions/{id}/hold` | streaming `text/plain` | Crash-proof control pipe: closing this connection immediately revokes the session. |
+| `DELETE /gateway/sessions/{id}` | `204 No Content` | Revoke a wrap session immediately. |
+| `POST /gateway/ui-session` | `GatewayUISessionResponse` | Mint a short-lived operator token and `/ui` URL. |
 
 ## Debug
 

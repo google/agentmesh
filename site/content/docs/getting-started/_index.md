@@ -14,6 +14,12 @@ connect to the routers.
 To connect an agent or machine to a mesh, you need **a running control plane
 and its URL** (`https://...`).
 
+> **Want to start locally first?** You can also run `agentmesh-node` standalone
+> as a [local-first multi-protocol LLM gateway](../guides/llm-gateway/)
+> (`agentmesh-node init && agentmesh-node wrap -- claude`) with your own API
+> keys or Ollama, then hot-attach it to a control plane later with
+> `agentmesh-node join <url>` and zero agent restarts.
+
 ## How to get a control plane and its URL
 
 Pick the option that matches what you want to do:
@@ -29,9 +35,14 @@ Pick the option that matches what you want to do:
 
 ## Walkthroughs
 
-1. **[Quick start](quickstart/)**: Join the public `bananas.sam-mesh.dev`
-   testnet, discover remote MCP tools and inference models, and give your AI
-   agent the Agent Mesh skill.
-2. **[Your own mesh](your-own-mesh/)**: Start `agentmesh-one` in one command, grab
+1. **[Quick start](quickstart/)**: Install `agentmesh-node`, optionally start
+   the local LLM gateway, join the public `bananas.sam-mesh.dev` testnet,
+   discover remote MCP tools and inference models, and give your AI agent the
+   Agent Mesh skill.
+2. **[Local-first LLM gateway](../guides/llm-gateway/)**: Wrap Claude Code,
+   Codex CLI, or Gemini CLI through `agentmesh-node` with `public` /
+   `enterprise` / `both` / `offline` modes, usage telemetry, and live mesh
+   hot-attach.
+3. **[Your own mesh](your-own-mesh/)**: Start `agentmesh-one` in one command, grab
    the Control Plane URL from the startup banner, publish a local Ollama model,
    and call it from another node.
