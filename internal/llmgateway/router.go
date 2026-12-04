@@ -44,12 +44,25 @@ type MeshTarget struct {
 	Labels      map[string]string
 }
 
+// MeshModel describes one inference model advertised on the mesh together with
+// its hosting peer ID (or "local" for a local mesh inference service).
+type MeshModel struct {
+	ID      string
+	OwnedBy string
+}
+
+// VisibleModel describes a model exposed on /v1/models or /v1beta/models.
+type VisibleModel struct {
+	ID      string
+	OwnedBy string
+}
+
 // MeshBackend decouples internal/llmgateway from internal/node while keeping
 // all mesh Biscuit, tar_block, and attested-label enforcement inside internal/node.
 type MeshBackend interface {
 	IsAttached() bool
 	IsConnected() bool
-	ListModels(ctx context.Context) ([]string, error)
+	ListModels(ctx context.Context) ([]MeshModel, error)
 	// ResolveTargets returns verified, label-checked mesh providers for model,
 	// ranked in failover order.
 	ResolveTargets(ctx context.Context, model string, requiredLabels map[string]string, callerBiscuit []byte) ([]MeshTarget, error)
@@ -360,7 +373,19 @@ func (g *Gateway) providerKeyHealthy(cp *configuredProvider) bool {
 // ListVisibleModels returns model IDs reachable under mode (filtered strictly
 // to the caller's trust zone so public sessions never see enterprise topology).
 func (g *Gateway) ListVisibleModels(ctx context.Context, mode api.GatewayMode) []string {
+	entries := g.ListVisibleModelEntries(ctx, mode)
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.ID
+	}
+	return out
+}
+
+// ListVisibleModelEntries returns sorted models visible under sessionMode,
+// preserving the hosting mesh peer ID (or provider name) in OwnedBy.
+func (g *Gateway) ListVisibleModelEntries(ctx context.Context, sessionMode api.GatewayMode) []VisibleModel {
 	g.mu.RLock()
+	mode := sessionMode
 	if mode == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
 		mode = g.mode
 	}
@@ -369,11 +394,26 @@ func (g *Gateway) ListVisibleModels(ctx context.Context, mode api.GatewayMode) [
 	g.mu.RUnlock()
 
 	seen := map[string]bool{}
-	var out []string
-	add := func(id string) {
+	var out []VisibleModel
+	add := func(id, owner string) {
 		if id != "" && !seen[id] {
 			seen[id] = true
-			out = append(out, id)
+			if owner == "" {
+				owner = "agentmesh"
+			}
+			out = append(out, VisibleModel{ID: id, OwnedBy: owner})
+		}
+	}
+	if api.ModeAllowsTrustZone(mode, api.TrustZoneEnterprise) && mesh != nil && mesh.IsConnected() {
+		if mModels, err := mesh.ListModels(ctx); err == nil {
+			for _, m := range mModels {
+				owner := m.OwnedBy
+				if owner == "" {
+					owner = "mesh"
+				}
+				add(m.ID, owner)
+				add("mesh:"+m.ID, owner)
+			}
 		}
 	}
 	for _, cp := range provs {
@@ -384,19 +424,11 @@ func (g *Gateway) ListVisibleModels(ctx context.Context, mode api.GatewayMode) [
 			if strings.Contains(m, "*") {
 				continue
 			}
-			add(m)
-			add(cp.cfg.Name + ":" + m)
+			add(m, cp.cfg.Name)
+			add(cp.cfg.Name+":"+m, cp.cfg.Name)
 		}
 	}
-	if api.ModeAllowsTrustZone(mode, api.TrustZoneEnterprise) && mesh != nil && mesh.IsConnected() {
-		if mModels, err := mesh.ListModels(ctx); err == nil {
-			for _, m := range mModels {
-				add(m)
-				add("mesh:" + m)
-			}
-		}
-	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
