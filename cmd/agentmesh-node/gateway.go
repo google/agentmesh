@@ -730,7 +730,7 @@ func newInitCmd() *cobra.Command {
 
 			// 1. Detect installed coding agent CLIs.
 			var foundCLIs []string
-			for _, bin := range []string{"claude", "codex", "gemini"} {
+			for _, bin := range []string{"agy", "gemini", "claude", "codex"} {
 				if _, err := exec.LookPath(bin); err == nil {
 					foundCLIs = append(foundCLIs, bin)
 				}
@@ -738,7 +738,7 @@ func newInitCmd() *cobra.Command {
 			if len(foundCLIs) > 0 {
 				ew.printf("Detected CLIs:        %s\n", strings.Join(foundCLIs, ", "))
 			} else {
-				ew.println("Detected CLIs:        none on PATH (claude, codex, gemini)")
+				ew.println("Detected CLIs:        none on PATH (agy, gemini, claude, codex)")
 			}
 
 			// 2. Detect available provider env keys by presence only (never echo values!).
@@ -792,13 +792,14 @@ func newInitCmd() *cobra.Command {
 			}
 
 			ew.println("\nNext steps:")
+			ew.println("  agentmesh-node wrap -- agy              # Launch Google Antigravity through the gateway")
 			ew.println("  agentmesh-node wrap -- claude           # Launch Claude Code through the gateway")
 			ew.println("  agentmesh-node wrap -- codex            # Launch Codex CLI through the gateway")
 			ew.println("  agentmesh-node mode public|enterprise   # Switch trust-zone routing mode")
 			ew.println("  agentmesh-node usage                    # View tokens, spend, and avoided spend")
 			ew.println("  agentmesh-node ui                       # Open local dashboard")
 			ew.println("  agentmesh-node join <control-plane-url> # Hot-attach to an enterprise Agent Mesh")
-			ew.println("  eval \"$(agentmesh-node shell-init)\"     # Optional: auto-wrap claude/codex/gemini")
+			ew.println("  eval \"$(agentmesh-node shell-init)\"     # Optional: auto-wrap agy/gemini/claude/codex")
 			return ew.err
 		},
 	}
@@ -853,12 +854,12 @@ func newShellInitCmd() *cobra.Command {
 	var aliasFlag bool
 	cmd := &cobra.Command{
 		Use:          "shell-init",
-		Short:        "Print bash/zsh wrapper functions for claude, codex, and gemini",
+		Short:        "Print bash/zsh wrapper functions for agy, gemini, claude, and codex",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ew := &errWriter{w: cmd.OutOrStdout()}
 			ew.println("# Agent Mesh Gateway shell wrappers — eval \"$(agentmesh-node shell-init)\"")
-			for _, bin := range []string{"claude", "codex", "gemini"} {
+			for _, bin := range []string{"agy", "gemini", "claude", "codex"} {
 				ew.printf("%s() { agentmesh-node wrap -- command %s \"$@\"; }\n", bin, bin)
 			}
 			if aliasFlag {

@@ -105,6 +105,6 @@ cd - > /dev/null
 rm -rf "$TMP_DIR"
 
 echo "Successfully installed Agent Mesh (${VERSION}) to ${INSTALL_DIR}"
-echo "Quick start (local LLM gateway):  agentmesh-node init && agentmesh-node wrap -- claude"
+echo "Quick start (local LLM gateway):  agentmesh-node init && agentmesh-node wrap -- agy"
 echo "Quick start (join a mesh):        agentmesh-node join https://bananas.sam-mesh.dev"
 echo "Run 'agentmesh-node --help' for all commands."

@@ -24,6 +24,8 @@ import (
 	"strings"
 
 	"cloud.google.com/go/auth"
+	"cloud.google.com/go/auth/credentials"
+	"cloud.google.com/go/auth/httptransport"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/usage"
 	"google.golang.org/genai"
@@ -42,8 +44,29 @@ func buildGeminiClient(ctx context.Context, cfg api.GatewayProviderConfig, apiKe
 		if cc.Location == "" {
 			cc.Location = "us-central1"
 		}
-		if gcpCreds != nil {
-			cc.Credentials = gcpCreds
+		creds := gcpCreds
+		if creds == nil {
+			var err error
+			creds, err = credentials.DetectDefault(&credentials.DetectOptions{
+				Scopes: []string{"https://www.googleapis.com/auth/cloud-platform"},
+			})
+			if err != nil {
+				return nil, fmt.Errorf("vertex credentials: %w", err)
+			}
+		}
+		cc.Credentials = creds
+		if httpClient != nil {
+			// google.golang.org/genai delegates OAuth2 auth to a caller-supplied
+			// HTTPClient on Vertex AI. Clone first so we never stack middleware
+			// on the provider's shared hardened client.
+			cloned := *httpClient
+			if err := httptransport.AddAuthorizationMiddleware(&cloned, creds); err != nil {
+				return nil, fmt.Errorf("vertex auth middleware: %w", err)
+			}
+			cc.HTTPClient = &cloned
+		}
+		if cfg.BaseURL != "" {
+			cc.HTTPOptions = genai.HTTPOptions{BaseURL: strings.TrimRight(cfg.BaseURL, "/")}
 		}
 	} else {
 		cc.Backend = genai.BackendGeminiAPI
@@ -51,8 +74,13 @@ func buildGeminiClient(ctx context.Context, cfg api.GatewayProviderConfig, apiKe
 		if cc.APIKey == "" {
 			cc.APIKey = "agentmesh-no-key"
 		}
+		// Use v1beta on the Gemini Developer API so latest/preview models,
+		// systemInstruction, tools, and thinkingConfig match native passthrough.
+		cc.HTTPOptions = genai.HTTPOptions{
+			APIVersion: "v1beta",
+		}
 		if cfg.BaseURL != "" {
-			cc.HTTPOptions = genai.HTTPOptions{BaseURL: strings.TrimRight(cfg.BaseURL, "/")}
+			cc.HTTPOptions.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
 		}
 	}
 	return genai.NewClient(ctx, cc)

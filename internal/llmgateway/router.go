@@ -655,10 +655,29 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 		return matched
 	}
 
+	matchBlockedProvider := func(zones ...string) *configuredProvider {
+		for _, cp := range provs {
+			if !slices.Contains(zones, cp.trustZone) {
+				continue
+			}
+			if cp.matchesModel(ctx, bareModel, g.homeDir) {
+				return cp
+			}
+		}
+		return nil
+	}
+
 	switch effMode {
 	case api.GatewayMode_GATEWAY_MODE_OFFLINE:
 		if local := matchDirect(api.TrustZoneOnDevice); len(local) > 0 {
 			return local, effMode, nil
+		}
+		if blocked := matchBlockedProvider(api.TrustZonePublic, api.TrustZoneEnterprise); blocked != nil {
+			return nil, effMode, &CanonicalError{
+				StatusCode: http.StatusForbidden,
+				Code:       "trust_zone_blocked",
+				Message:    fmt.Sprintf("model %q is served by %s provider %q, which is blocked in offline mode", bareModel, blocked.trustZone, blocked.cfg.Name),
+			}
 		}
 		return nil, effMode, &CanonicalError{
 			StatusCode: http.StatusNotFound,
@@ -686,6 +705,13 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 		}
 		if ce, ok := meshErr.(*CanonicalError); ok && ce != nil && ce.StatusCode != http.StatusNotFound {
 			return nil, effMode, ce
+		}
+		if blocked := matchBlockedProvider(api.TrustZonePublic); blocked != nil {
+			return nil, effMode, &CanonicalError{
+				StatusCode: http.StatusForbidden,
+				Code:       "trust_zone_blocked",
+				Message:    fmt.Sprintf("model %q is served by public provider %q, which is blocked in enterprise mode", bareModel, blocked.cfg.Name),
+			}
 		}
 		return nil, effMode, &CanonicalError{
 			StatusCode: http.StatusNotFound,

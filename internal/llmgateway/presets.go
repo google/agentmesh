@@ -83,7 +83,7 @@ func BuiltinPresets(ctx context.Context, includeOllamaProbe bool) []api.GatewayP
 		BaseURL:   "https://generativelanguage.googleapis.com",
 		Auth:      geminiAuth,
 		APIKeyEnv: geminiEnv,
-		Models:    []string{"gemini-*"},
+		Models:    []string{"gemini-*", "gemma-*"},
 	})
 
 	if strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")) != "" {

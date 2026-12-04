@@ -5,11 +5,11 @@ weight: 3
 ---
 
 `agentmesh-node` can run as a local-first, multi-protocol LLM gateway for coding
-agents (**Claude Code**, **Codex CLI**, **Gemini CLI**, **Antigravity**, and any
-OpenAI, Anthropic, or Gemini client). Start locally with your own provider API
-keys or Ollama in 30 seconds—no control plane or mesh enrollment required—then
-hot-attach to an enterprise Agent Mesh later with a single command and zero
-agent restarts.
+agents (**Google Antigravity**, **Claude Code**, **Codex CLI**, **Gemini CLI**,
+and any OpenAI, Anthropic, or Gemini client). Start locally with your own
+provider API keys or Ollama in 30 seconds—no control plane or mesh enrollment
+required—then hot-attach to an enterprise Agent Mesh later with a single command
+and zero agent restarts.
 
 <video controls playsinline preload="metadata" style="width:100%; border-radius:8px; box-shadow:0 4px 20px rgba(0,0,0,0.4); margin-bottom: 1.5rem;">
   <source src="../../../demo-llm-gateway.mp4" type="video/mp4">
@@ -24,7 +24,7 @@ curl -sL https://google.github.io/agentmesh/install.sh | bash
 agentmesh-node init
 ```
 
-`agentmesh-node init` detects installed coding CLIs (`claude`, `codex`,
+`agentmesh-node init` detects installed coding CLIs (`agy`, `claude`, `codex`,
 `gemini`), checks for provider environment keys or local Ollama, installs the
 Agent Mesh skill across `~/.claude/skills/`, `~/.gemini/config/skills/`, and
 `~/.codex/skills/`, configures the Claude Code status line without touching
@@ -33,13 +33,14 @@ existing settings, and starts the local gateway daemon in the background.
 Launch any coding agent through the gateway with `wrap`:
 
 ```bash
+agentmesh-node wrap -- agy             # Google Antigravity (GenAI or OpenAI wire)
 agentmesh-node wrap -- claude          # Claude Code (Anthropic Messages ingress)
 agentmesh-node wrap -- codex           # Codex CLI (OpenAI Responses ingress)
 agentmesh-node wrap -- gemini          # Gemini CLI (Gemini ingress)
 ```
 
-Optional shell wrappers make `claude`, `codex`, and `gemini` route through the
-gateway automatically and add the short `am` alias:
+Optional shell wrappers make `agy`, `claude`, `codex`, and `gemini` route
+through the gateway automatically and add the short `am` alias:
 
 ```bash
 eval "$(agentmesh-node shell-init)"    # add to ~/.bashrc or ~/.zshrc
@@ -75,10 +76,10 @@ agentmesh-node mode offline                   # air-gap to loopback on-device mo
 Override the mode for a single agent session with short flags:
 
 ```bash
-agentmesh-node wrap -e -- claude              # enterprise-only session
-agentmesh-node wrap -p -- codex               # public session
+agentmesh-node wrap -e -- agy                 # enterprise-only session
+agentmesh-node wrap -p -- agy                 # public session
 agentmesh-node wrap -b -- claude              # both zones active
-agentmesh-node wrap -o -- claude              # offline on-device session
+agentmesh-node wrap -o -- codex               # offline on-device session
 ```
 
 ## Multi-protocol ingress and translation
@@ -93,7 +94,7 @@ upstream dialects match):
 | `POST /v1/chat/completions`, `POST /v1/completions` | OpenAI Chat Completions | OpenAI SDKs, Antigravity, custom tools |
 | `POST /v1/responses`, `POST /responses` | OpenAI Responses API | Codex CLI, newer OpenAI SDKs |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | Anthropic Messages API | Claude Code, Anthropic SDKs |
-| `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent` | Google Gemini API | Gemini CLI, Google GenAI SDKs |
+| `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent` | Google Gemini API | Google Antigravity (`agy`), Gemini CLI, Google GenAI SDKs |
 | `GET /v1/models` | OpenAI model listing (filtered by active trust zone) | All clients |
 
 ### Selecting providers and models
@@ -131,9 +132,9 @@ process exits (even on `SIGKILL` via a kernel-monitored `/hold` control pipe):
   `OPENAI_API_KEY`, and `AGENTMESH_SESSION_TOKEN` targeting `/v1/responses`.
 - **Gemini CLI (`gemini`)**: sets `GOOGLE_GEMINI_BASE_URL` and
   `GEMINI_API_KEY`, and unsets `GOOGLE_API_KEY`.
-- **Antigravity / Jetski**: configure a custom gateway pointing at
-  `http://127.0.0.1:8080/v1` (OpenAI dialect) or `http://127.0.0.1:8080`
-  (Gemini dialect), or wrap with `agentmesh-node wrap -- agy`.
+- **Google Antigravity (`agy`)**: `wrap` sets `AGY_LLM_GATEWAY_URL`,
+  `AGY_LLM_GATEWAY_WIRE_PROTOCOL`, and `AGY_LLM_GATEWAY_API_KEY` automatically
+  so `agentmesh-node wrap -- agy` routes straight through the local gateway.
 - **Corporate `HTTP_PROXY` safety**: `wrap` always preserves existing `NO_PROXY`
   entries and adds `127.0.0.1,localhost,::1` so ambient proxies never hijack
   loopback gateway traffic.

@@ -47,13 +47,13 @@ func newWrapCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "wrap [flags] -- <command> [args...]",
-		Short: "Launch a coding agent (claude, codex, gemini, ...) routed through the gateway",
+		Short: "Launch a coding agent (agy, gemini, claude, codex, ...) routed through the gateway",
 		Long: "Launch a coding agent with ephemeral capability-scoped gateway tokens.\n" +
 			"Examples:\n" +
-			"  agentmesh-node wrap -- claude\n" +
-			"  agentmesh-node wrap -e -- codex\n" +
-			"  agentmesh-node wrap -p --provider gemini:gemini-2.5-pro -- claude\n" +
-			"  agentmesh-node wrap --proxy-all -- claude",
+			"  agentmesh-node wrap -- agy\n" +
+			"  agentmesh-node wrap -e -- agy\n" +
+			"  agentmesh-node wrap -p --provider gemini:gemini-2.5-flash -- claude\n" +
+			"  agentmesh-node wrap --proxy-all -- codex",
 		Args:         cobra.MinimumNArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -243,7 +243,7 @@ func detectClientName(bin string) string {
 		return "codex"
 	case strings.Contains(base, "gemini"):
 		return "gemini"
-	case strings.Contains(base, "agy") || strings.Contains(base, "antigravity") || strings.Contains(base, "jetski"):
+	case strings.Contains(base, "agy") || strings.Contains(base, "antigravity"):
 		return "antigravity"
 	case base == "":
 		return "unknown"
@@ -260,6 +260,12 @@ func buildWrapEnv(baseEnv []string, client, gwURL, sessionID, llmTok, proxyTok s
 	}
 
 	switch client {
+	case "antigravity":
+		set["AGY_LLM_GATEWAY_URL"] = gwURL
+		set["AGY_LLM_GATEWAY_API_KEY"] = llmTok
+		if envLookup(baseEnv, "AGY_LLM_GATEWAY_WIRE_PROTOCOL") == "" {
+			set["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = "genai"
+		}
 	case "claude":
 		set["ANTHROPIC_BASE_URL"] = gwURL
 		remove["ANTHROPIC_API_KEY"] = true
