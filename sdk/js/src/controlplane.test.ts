@@ -25,7 +25,6 @@ import {
   egressChallenge,
   enrollChallenge,
   enrollStatusChallenge,
-  nodesCatalogChallenge,
   policiesChallenge,
   refreshChallenge,
   registerChallenge,
@@ -264,7 +263,6 @@ test("policyRules presents the biscuit and signs the policies challenge", async 
   assert.equal(dec.decode(policiesChallenge("peer1", 42)), "mesh:policies:peer1:42");
   assert.equal(dec.decode(egressChallenge("peer1", 42)), "mesh:egress:peer1:42");
   assert.equal(dec.decode(revocationsChallenge("peer1", 42)), "mesh:revocations:peer1:42");
-  assert.equal(dec.decode(nodesCatalogChallenge("peer1", 42)), "mesh:nodes-catalog:peer1:42");
 });
 
 test("clock skew: +10 min client clock retries once using response Date header; other 401s are not retried", async () => {

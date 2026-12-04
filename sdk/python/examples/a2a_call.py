@@ -3,7 +3,10 @@ httpx transport; the A2A client fetches the agent card and sends messages as
 it would to any A2A server, and every request travels to the peer through a
 router with this member's credential.
 
-    python a2a_call.py 12D3KooW... "hello"
+    python a2a_call.py 12D3KooW... a2a://agent "hello"
+
+The second argument names the service the agent is published under on that
+peer.
 
 AGENTMESH_CONTROL_PLANE_URL names the mesh. The first run enrolls with the file
 AGENTMESH_BOOTSTRAP_TOKEN_PATH (a token the mesh operator gave you) or AGENTMESH_JWT_PATH
@@ -22,10 +25,11 @@ from a2a.helpers import get_message_text, new_text_message
 from a2a.types import Role, SendMessageRequest
 from agent_mesh import AgentMesh, MeshSession, MeshTransport
 
-if len(sys.argv) < 2:
-    raise SystemExit("usage: a2a_call.py <peer-id> [text]")
+if len(sys.argv) < 3:
+    raise SystemExit("usage: a2a_call.py <peer-id> <service> [text]")
 peer_id = sys.argv[1]
-text = sys.argv[2] if len(sys.argv) > 2 else "hello"
+service = sys.argv[2]
+text = sys.argv[3] if len(sys.argv) > 3 else "hello"
 
 mesh = AgentMesh.enroll(
     os.environ.get("AGENTMESH_CONTROL_PLANE_URL", "https://mesh.example.com"),
@@ -42,7 +46,7 @@ async def main() -> None:
         print(f"on the mesh as {session.peer_id}")
 
         # The agent's URL on the mesh, and an httpx client that carries requests to it.
-        agent_url = MeshSession.mesh_url(peer_id, "a2a://agent")
+        agent_url = MeshSession.mesh_url(peer_id, service)
         async with httpx.AsyncClient(transport=MeshTransport(session), timeout=60) as http:
             card = await A2ACardResolver(http, agent_url).get_agent_card()
             print(f"agent: {card.name}, {card.description}")

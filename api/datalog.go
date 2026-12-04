@@ -490,8 +490,8 @@ var (
 	IngressDocumentPolicies []biscuit.Policy
 
 	// BaselineSources is the Datalog text every variable above is parsed from.
-	// The SDKs embed this text (see hack/gen-sdk-datalog) so that a provider
-	// written in another language evaluates the same authorizer as agentmesh-node.
+	// The SDKs embed its publish policies (see hack/gen-sdk-datalog) so that a
+	// caller written in another language checks a provider as agentmesh-node does.
 	BaselineSources DatalogSources
 )
 
@@ -499,27 +499,27 @@ var (
 // item, in the form every Biscuit implementation parses.
 type DatalogSources struct {
 	// Policies are the service allow policies (BaselinePolicies).
-	Policies []string `json:"policies"`
+	Policies []string
 	// PublishPolicies decide whether a member may serve a service (PublishPolicies).
-	PublishPolicies []string `json:"publish_policies"`
+	PublishPolicies []string
 	// IngressPolicies decide whether a member may expose a service on router HTTP ingress (IngressPolicies).
-	IngressPolicies []string `json:"ingress_policies"`
+	IngressPolicies []string
 	// IngressDocumentPolicies decide whether a member may publish signed read-only ingress documents (IngressDocumentPolicies).
-	IngressDocumentPolicies []string `json:"ingress_document_policies"`
+	IngressDocumentPolicies []string
 	// Rules derive allow_network_target from target grants (BaselineRules).
-	Rules []string `json:"rules"`
+	Rules []string
 	// HTTPRules derive service grants from narrowed grants (BaselineHTTPRules).
-	HTTPRules []string `json:"http_rules"`
+	HTTPRules []string
 	// TargetFactRules map identity facts to target_fact (TargetFactRules).
-	TargetFactRules []string `json:"target_fact_rules"`
+	TargetFactRules []string
 	// ReplayCheck is BaselineReplayCheck.
-	ReplayCheck string `json:"replay_check"`
+	ReplayCheck string
 	// TargetCheck is BaselineTargetCheck.
-	TargetCheck string `json:"target_check"`
+	TargetCheck string
 	// TimeCheck is ControlPlaneStaticTimeCheck.
-	TimeCheck string `json:"time_check"`
+	TimeCheck string
 	// AllowIfTrue is AllowIfTruePolicy.
-	AllowIfTrue string `json:"allow_if_true"`
+	AllowIfTrue string
 }
 
 func init() {

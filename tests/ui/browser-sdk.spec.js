@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The JS SDK in a browser page (sdk/js/examples/browser) as a member of a
-// agentmesh-one mesh: the page enrolls with the join token from an origin of its
-// own, joins the router over WebSocket and Noise, answers A2A requests from
-// a Node member, calls a Node agent, and after a reload resumes the saved
-// enrollment without a token. Once against agentmesh-one directly and once behind
-// a TLS-terminating edge reached by name, the topology `agentmesh-one --tunnel`
+// The JS SDK in a browser page (sdk/js/examples/browser) as a caller in an
+// agentmesh-one mesh: the page enrolls with the join token from an origin of
+// its own, joins the router over WebSocket and Noise, calls the A2A agent an
+// agentmesh-node serves, and after a reload resumes the saved enrollment
+// without a token. Once against agentmesh-one directly and once behind a
+// TLS-terminating edge reached by name, the topology `agentmesh-one --tunnel`
 // leaves the page in, where the router is advertised as wss. A last test adds
 // a router that the page reaches by IP over WebTransport.
 
@@ -34,7 +34,7 @@ const topologies = [
 ];
 
 for (const topology of topologies) {
-  test(`a browser page is a member of a agentmesh-one mesh (${topology.name})`, async ({ page }) => {
+  test(`a browser page calls an agent in an agentmesh-one mesh (${topology.name})`, async ({ page }) => {
     const why = stack.missing();
     test.skip(why !== '', why);
 
@@ -57,6 +57,8 @@ for (const topology of topologies) {
         samOne = await stack.startSamOne();
         stops.push(() => samOne.stop());
       }
+      const agent = await stack.startNodeAgent({ publicUrl: samOne.publicUrl, joinToken: samOne.joinToken, caFile });
+      stops.push(() => agent.stop());
       const site = await stack.serveStatic(stack.PAGE_DIR);
       stops.push(() => site.stop());
 
@@ -64,32 +66,22 @@ for (const topology of topologies) {
       const query = new URLSearchParams({ controlPlaneUrl: samOne.publicUrl, bootstrapToken: samOne.joinToken, allowInsecure: 'true' });
       await page.goto(`${site.url}/?${query}`);
       await page.getByRole('button', { name: 'Join' }).click();
-      await expect(page.locator('#status')).toContainText('accepting a2a://agent', { timeout: 30_000 });
+      await expect(page.locator('#status')).toHaveText('on the mesh', { timeout: 30_000 });
       const browserPeer = (await page.locator('#peer-id').textContent()).trim();
       expect(browserPeer).toMatch(/^12D3Koo/);
 
-      // A Node member calls the page's agent through the router.
-      const nodeEnv = stack.exampleEnv({ publicUrl: samOne.publicUrl, joinToken: samOne.joinToken, caFile }, 'caller');
-      const callOut = await stack.runExample('a2a-call', nodeEnv, [browserPeer, 'hello from node']);
-      const nodePeer = /on the mesh as (\S+)/.exec(callOut)?.[1];
-      expect(nodePeer, callOut).toBeTruthy();
-      expect(callOut).toContain('agent: Echo agent (browser)');
-      expect(callOut).toContain(`${nodePeer} said: hello from node`);
-      await expect(page.locator('#log')).toContainText(`message from ${nodePeer}: hello from node`);
-
-      // The page calls a Node agent.
-      const agent = await stack.startExampleAgent('a2a-agent', stack.exampleEnv({ publicUrl: samOne.publicUrl, joinToken: samOne.joinToken, caFile }, 'agent'));
-      stops.push(() => agent.stop());
+      // The page calls the node's agent through the router; the agent names the caller the node verified.
       await page.locator('#target-peer').fill(agent.peerId);
+      await page.locator('#target-service').fill('a2a://agent');
       await page.locator('#message').fill('hello from a browser');
       await page.getByRole('button', { name: 'Call' }).click();
-      await expect(page.locator('#answer')).toContainText(`Echo agent: ${browserPeer} said: hello from a browser`, { timeout: 30_000 });
+      await expect(page.locator('#answer')).toHaveText(`Echo agent: ${browserPeer} said: hello from a browser`, { timeout: 30_000 });
 
       // A reload resumes the saved enrollment: same peer, no token.
       const resume = new URLSearchParams({ controlPlaneUrl: samOne.publicUrl, allowInsecure: 'true' });
       await page.goto(`${site.url}/?${resume}`);
       await page.getByRole('button', { name: 'Join' }).click();
-      await expect(page.locator('#status')).toContainText('accepting a2a://agent', { timeout: 30_000 });
+      await expect(page.locator('#status')).toHaveText('on the mesh', { timeout: 30_000 });
       expect((await page.locator('#peer-id').textContent()).trim()).toBe(browserPeer);
     } finally {
       for (const stop of stops.reverse()) {
@@ -120,7 +112,7 @@ test('a browser page reaches a router by IP over WebTransport', async ({ page })
     const query = new URLSearchParams({ controlPlaneUrl: samOne.publicUrl, bootstrapToken: samOne.joinToken, allowInsecure: 'true' });
     await page.goto(`${site.url}/?${query}`);
     await page.getByRole('button', { name: 'Join' }).click();
-    await expect(page.locator('#status')).toContainText('accepting a2a://agent', { timeout: 30_000 });
+    await expect(page.locator('#status')).toHaveText('on the mesh', { timeout: 30_000 });
 
     // The page's open connections to the router, then "admitted" once the
     // router passed the mesh handshake.

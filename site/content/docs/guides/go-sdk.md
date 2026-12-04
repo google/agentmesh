@@ -18,7 +18,7 @@ Unix socket for progressive-discovery MCP and zero-secret `/v1` inference.
 | Integration | Best fit | Directory announcement |
 | :--- | :--- | :--- |
 | **`sdk/meshnet` (Go)** | Single-binary Go agents, CLIs, and orchestrators | Announces `a2a://<name>` (plus optional external HTTP ingress) to the router directory unless `NoAnnounce: true`, and answers `system://mesh.catalog` |
-| **[Native SDKs](../native-sdks/) (`sdk/js`, `sdk/python`)** | Node.js, browser, and Python agents | Answers `a2a://<name>` by Peer ID without publishing directory records |
+| **[Native SDKs](../native-sdks/) (`sdk/js`, `sdk/python`)** | Node.js, browser, and Python agents | None: a client only, it publishes nothing and accepts no calls |
 | **`agentmesh-node` sidecar** | Language-agnostic sidecar/gateway wrapping unmodified servers (`mcp://`, `inference://`, `a2a://`), `egress://` `CloudTokenExchanger`, and Envoy / `agentgateway` PEPs | Publishes configured services from `agentmesh-node.yaml` |
 
 Both runnable programs on this page live in

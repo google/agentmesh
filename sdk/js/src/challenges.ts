@@ -60,8 +60,3 @@ export function revocationsChallenge(peerId: string, ts: number): Uint8Array {
   return challenge("revocations", peerId, ts);
 }
 
-/** Signed at POST /nodes/catalog. */
-export function nodesCatalogChallenge(peerId: string, ts: number): Uint8Array {
-  return challenge("nodes-catalog", peerId, ts);
-}
-

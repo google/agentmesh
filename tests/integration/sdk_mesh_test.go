@@ -51,18 +51,22 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	circuitpb "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/pb"
 	circuitproto "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/proto"
 	circuitutil "github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/util"
+	"github.com/libp2p/go-libp2p/p2p/protocol/identify"
+	"github.com/libp2p/go-libp2p/p2p/protocol/ping"
 	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
 	"github.com/libp2p/go-msgio"
-	"github.com/multiformats/go-multiaddr"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
 // sdkMesh is the real mesh the SDK tests run against: a control plane
-// publishing gossip events, a agentmesh-router, and a agentmesh-node serving the MCP
-// service "calc" from a backend the test runs.
+// publishing gossip events, two agentmesh-routers, and a agentmesh-node serving the
+// MCP service "calc" and the A2A agent sdkMeshAgentName from backends the test
+// runs.
 type sdkMesh struct {
 	root       string
 	store      *storage.SQLStore
@@ -88,10 +92,10 @@ type sdkMesh struct {
 	mintToken func(map[string]interface{}) string
 }
 
-// sdkMeshLabels is what every provider in the mesh attests, the node and the
-// SDK members alike: the inputs of the "one pair of two wrong fails" case of
-// internal/node/labels_gate_test.go, so the caller-side check can be run
-// against a real credential from every implementation.
+// sdkMeshLabels is what the node and every SDK member attest: the inputs of
+// the "one pair of two wrong fails" case of
+// internal/node/labels_gate_test.go, so each SDK's caller-side check runs
+// against a real credential.
 var sdkMeshLabels = map[string]string{"region": "na-us", "team": "platform"}
 
 // The egress destination the agentmesh-node serves, assigned to it by label, and
@@ -119,7 +123,9 @@ var sdkMeshLabelRequirements = []struct {
 
 const sdkMeshAdminToken = "test-admin-token"
 
-func startSDKMesh(t *testing.T) *sdkMesh {
+// startSDKMesh starts the mesh; services are served by the agentmesh-node next
+// to the ones every test gets.
+func startSDKMesh(t *testing.T, services ...svcDecl) *sdkMesh {
 	t.Helper()
 	root := repoRoot(t)
 	oidcURL, mintToken := startCustomMockOIDC(t)
@@ -200,8 +206,7 @@ egress:
 	injectPolicyYAML(t, cpPort, sdkMeshAdminToken, policyFile)
 
 	// Two routers, as the testnets run several: a member authenticates with
-	// every one and reserves a relay slot on the first the control plane
-	// lists for it, a different one from member to member.
+	// every one the control plane lists for it.
 	dirA, dirB := t.TempDir(), t.TempDir()
 	var routerA, routerB, nodeBin string
 	var rwg sync.WaitGroup
@@ -260,9 +265,10 @@ egress:
 		"--allow-loopback",
 		"--api-token-path", tokenPath(t, "node-token"),
 		"--discovery-interval", "100ms",
-		"--config", writeNodeConfig(t, nodeHome, sdkMeshLabels,
-			svcDecl{Type: "mcp", Name: "calc", TargetURL: backend.URL},
-			svcDecl{Type: "a2a", Name: sdkMeshAgentName, TargetURL: agentCard.URL}),
+		"--config", writeNodeConfig(t, nodeHome, sdkMeshLabels, append([]svcDecl{
+			{Type: "mcp", Name: "calc", TargetURL: backend.URL},
+			{Type: "a2a", Name: sdkMeshAgentName, TargetURL: agentCard.URL},
+		}, services...)...),
 		"--secrets-dir", secrets,
 		"--log-level", "debug",
 	)
@@ -320,9 +326,7 @@ type sdkJoinReport struct {
 		Addr   string   `json:"addr"`
 		Roles  []string `json:"roles"`
 	} `json:"routers"`
-	RelayAddresses  []string `json:"relay_addresses"`
-	DirectAddresses []string `json:"direct_addresses"`
-	Biscuit         string   `json:"biscuit"`
+	Biscuit string `json:"biscuit"`
 }
 
 // sdkAuthResult answers an {"cmd":"auth"} command.
@@ -367,39 +371,36 @@ var sdkMemberLaunchers = []sdkRunner{
 	},
 }
 
-// TestNativeSDKsMesh runs one mesh: a control plane, a agentmesh-router, a
-// agentmesh-node serving an MCP service, and one member per SDK, all real. It
-// then walks the connectivity matrix. Every member authenticates with the
-// router and gets a relay reservation, which the router grants only to
-// admitted peers. Each SDK member reaches the agentmesh-node directly and the
-// other SDK member both directly and through the router, and on every path
-// both ends verify each other's credential with the /mesh/auth/1.0.0
-// handshake. The agentmesh-node reaches each SDK member through the router. A Go
-// peer that is itself admitted does the same and also checks that a forged
-// credential gets no answer. Then each SDK member discovers the agentmesh-node's
-// service in the DHT, lists and calls its tools over /mesh/mcp/1.0.0 through
-// the router, reads the node's own catalog, and is refused a service the
-// node does not have. Every member and the agentmesh-node attest the same labels,
-// and the caller-side label requirement is run as one matrix from each SDK
-// against the node and from the node against each SDK agent, so the three
-// implementations agree on what a requirement of several pairs means. Then
-// each SDK member accepts A2A requests for its
-// agent: the agentmesh-node reaches it by peer ID through its egress proxy
-// (/mesh/<peer>/a2a/agent/...), the other SDK member does the same over the
-// mesh, the agent is in no discovery table, the member speaks no
-// /mesh/mcp/1.0.0, and a Go peer holding a role the policy grants nothing is
-// refused with 403. Any SDK whose toolchain is missing is skipped, and the
-// matrix shrinks to the members present.
+// TestNativeSDKsMesh runs one mesh: a control plane, two agentmesh-routers, a
+// agentmesh-node serving an MCP service and an A2A agent, and one member per
+// SDK, all real. It then walks what a member does as a client. Every member
+// authenticates with every router. Each SDK member reaches the agentmesh-node
+// directly, and both ends verify each other's credential with the
+// /mesh/auth/1.0.0 handshake. A member listens nowhere, so it dials a Go
+// peer that is itself admitted, and on that connection the member refuses
+// /mesh/auth/1.0.0, every service protocol, a relay STOP, ping and identify
+// push, while the connection stays up for identify. Then each SDK member
+// discovers the agentmesh-node's service in the DHT, lists and calls its tools
+// over /mesh/mcp/1.0.0 through the router, reads the node's own catalog, is
+// refused a service the node does not have, and fetches the node's agent card
+// over /libp2p-http. Every member and the agentmesh-node attest the same
+// labels, and the caller-side label requirement is run as one matrix from
+// each SDK against the node, so the SDKs agree on what a requirement of
+// several pairs means. A member that narrows its credential with task rules
+// is refused by the node outside them. A member whose egress floor nobody
+// attests sends nothing, a dial through a relay that delivers nothing ends at the dial
+// timeout, a ban reaches every member as a gossip event, and a key rotation
+// reaches it with its next pull. Any SDK whose toolchain is missing is
+// skipped, and the matrix shrinks to the members present.
 func TestNativeSDKsMesh(t *testing.T) {
 	mesh := startSDKMesh(t)
 	root, baseURL, adminToken, cpPort := mesh.root, mesh.baseURL, mesh.adminToken, mesh.cpPort
 	routerAddr, cpPriv, cpPub := mesh.routerAddr, mesh.cpPriv, mesh.cpPub
-	store, publisher, samNode, nodeAPI := mesh.store, mesh.publisher, mesh.samNode, mesh.nodeAPI
+	store, publisher, samNode := mesh.store, mesh.publisher, mesh.samNode
 	const serviceName = "calc"
 	ctx := context.Background()
 
-	// One member per SDK, each listening directly on loopback too so both
-	// the direct and the relayed path can be walked.
+	// One member per SDK.
 	type memberSlot struct {
 		launcher sdkRunner
 		cmd      *exec.Cmd
@@ -435,6 +436,7 @@ func TestNativeSDKsMesh(t *testing.T) {
 	}
 
 	goPeer := newAdmittedGoPeer(t, ctx, cpPriv, mesh.routerAddrs)
+	goPeerAddr := goPeer.Addrs()[0].String() + "/p2p/" + goPeer.ID().String()
 
 	for _, m := range members {
 		m := m
@@ -449,43 +451,37 @@ func TestNativeSDKsMesh(t *testing.T) {
 				t.Errorf("agentmesh-node log does not record admitting %s", m.report.PeerID)
 			}
 
-			// agentmesh-node -> SDK, through the router: the node reaches the member
-			// on its relayed address, which the router only serves for
-			// authenticated peers on both ends.
-			connectPeerWithToken(t, nodeAPI, "node-token", m.report.RelayAddresses[0])
-
-			// SDK -> every other SDK, directly and through the router.
-			for _, other := range members {
-				if other == m {
-					continue
-				}
-				for _, addr := range []string{pickDirectAddr(t, other.report.DirectAddresses, other.report.PeerID), other.report.RelayAddresses[0]} {
-					cred := m.auth(t, addr)
-					if cred.PeerID != other.report.PeerID || !contains(cred.Roles, api.RoleNode) {
-						t.Fatalf("%s verified %s at %s as %+v", m.name, other.name, addr, cred)
-					}
-				}
+			// SDK -> Go peer, directly: the Go peer verifies the member's
+			// biscuit and answers with its own.
+			if cred := m.auth(t, goPeerAddr); cred.PeerID != goPeer.ID().String() || !contains(cred.Roles, api.RoleNode) {
+				t.Fatalf("%s verified the Go peer at %s as %+v", m.name, goPeerAddr, cred)
 			}
-
-			// Go peer -> SDK, through the router, both ways of the handshake.
-			target := multiaddr.StringCast(m.report.RelayAddresses[0])
-			sdkPeer, _ := peer.Decode(m.report.PeerID)
+			sdkPeer, err := peer.Decode(m.report.PeerID)
+			if err != nil {
+				t.Fatal(err)
+			}
 			dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
-			if err := goPeer.Connect(dialCtx, peer.AddrInfo{ID: sdkPeer, Addrs: []multiaddr.Multiaddr{target}}); err != nil {
-				t.Fatalf("go peer could not reach %s at %s: %v", m.name, target, err)
+
+			// An SDK member serves nothing: the auth handshake, a service
+			// protocol, a relay STOP, ping or identify push is refused at the
+			// protocol negotiation, on a connection that stays up and still carries identify.
+			for _, protocolID := range []protocol.ID{api.AuthProtocolID, api.MCPProtocolID, api.ACPProtocolID, libp2phttp.DefaultP2PProtocol, circuitproto.ProtoIDv2Stop, ping.ID, identify.IDPush} {
+				s, err := goPeer.NewStream(dialCtx, sdkPeer, protocolID)
+				if err == nil {
+					_ = s.Close()
+					t.Fatalf("%s accepted a %s stream; an SDK member serves nothing", m.name, protocolID)
+				}
 			}
-			memberBiscuit := authHandshake(t, ctx, goPeer, sdkPeer, goHostBiscuit(t, cpPriv, goPeer.ID()))
-			if _, err := identity.VerifyBiscuitAndGetExpiry(memberBiscuit, sdkPeer, []ed25519.PublicKey{cpPub}, 5*time.Second); err != nil {
-				t.Fatalf("%s answered with a credential that does not verify: %v", m.name, err)
+			s, err := goPeer.NewStream(dialCtx, sdkPeer, identify.ID)
+			if err != nil {
+				t.Fatalf("%s dropped the connection instead of refusing the streams: %v", m.name, err)
 			}
-			if err := identity.VerifyBiscuitRole(memberBiscuit, cpPub, api.RoleNode, 5*time.Second); err != nil {
-				t.Fatalf("%s credential lacks the node role: %v", m.name, err)
+			_ = s.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if _, err := s.Read(make([]byte, 1)); err != nil {
+				t.Fatalf("%s answered no identify after refusing the streams: %v", m.name, err)
 			}
-			if want, _ := base64.StdEncoding.DecodeString(m.report.Biscuit); !bytes.Equal(want, memberBiscuit) {
-				t.Fatal("member answered with a different biscuit than it reported holding")
-			}
-			refuseForgedFrame(t, ctx, goPeer, sdkPeer)
+			_ = s.Close()
 
 			// A peer that is not on the mesh cannot be reached: the address
 			// names an unknown peer behind the router.
@@ -556,11 +552,10 @@ func TestNativeSDKsMesh(t *testing.T) {
 
 	// The caller-side label requirement means the same thing in every
 	// implementation: a requirement of several pairs is met only when every
-	// one of them is attested, and a value is matched whole. The node and
-	// every SDK member attest the same labels, so the matrix below runs each
-	// requirement from each caller against a credential each provider minted:
-	// SDK -> node over /mesh/mcp/1.0.0, and node -> SDK through the egress
-	// proxy's X-Mesh-Required-Labels, which runs checkPeerLabels.
+	// one of them is attested, and a value is matched whole. The matrix below
+	// runs each
+	// requirement from each SDK against the node's credential, over
+	// /mesh/mcp/1.0.0.
 	t.Run("required-labels", func(t *testing.T) {
 		for _, m := range members {
 			if got := m.auth(t, samNode.p2pAddr).Labels; got["region"] != sdkMeshLabels["region"] || got["team"] != sdkMeshLabels["team"] {
@@ -583,9 +578,83 @@ func TestNativeSDKsMesh(t *testing.T) {
 		}
 	})
 
+	// A member narrows its own credential before a call, and the node
+	// enforces what the member appended: a request outside any appended rule
+	// is refused with 403, sealed or not, and stacked rules allow only what
+	// every one of them allows. The same requests without a rule are served,
+	// so each refusal comes from the rule. Each SDK sends them from a member
+	// of its own: the node resets the streams of a peer past its rate limit,
+	// and the members above have spent part of theirs.
+	t.Run("task-rules", func(t *testing.T) {
+		service := "egress://" + sdkMeshEgressHost
+		repos := &api.TaskAuthorizationRule{Name: "repos", Rules: []*api.TaskRule{{
+			AllowedServices: []string{service},
+			Operation:       &api.TaskOperation{AllowedMethods: []string{http.MethodGet}, AllowedPaths: []string{"/repos/acme/*"}},
+		}}}
+		reposReadWrite := &api.TaskAuthorizationRule{Name: "repos-read-write", Rules: []*api.TaskRule{{
+			AllowedServices: []string{service},
+			Operation:       &api.TaskOperation{AllowedMethods: []string{http.MethodGet, http.MethodPost}, AllowedPaths: []string{"/repos/acme/*"}},
+		}}}
+		public := &api.TaskAuthorizationRule{Name: "public", Rules: []*api.TaskRule{{
+			AllowedServices: []string{service},
+			Operation:       &api.TaskOperation{AllowedMethods: []string{http.MethodGet}, AllowedPaths: []string{"/repos/acme/public/*"}},
+		}}}
+		type request struct {
+			method, path string
+			want         int
+		}
+		cases := []struct {
+			name     string
+			rules    []*api.TaskAuthorizationRule
+			seal     bool
+			requests []request
+		}{
+			{"no rule", nil, false, []request{
+				{http.MethodGet, "/repos/acme/a", http.StatusNoContent},
+				{http.MethodGet, "/orgs/acme", http.StatusNoContent},
+				{http.MethodPost, "/repos/acme/a", http.StatusNoContent},
+				{http.MethodGet, "/repos/acme/private", http.StatusNoContent},
+				{http.MethodPost, "/repos/acme/public/a", http.StatusNoContent},
+			}},
+			{"one rule", []*api.TaskAuthorizationRule{repos}, false, []request{
+				{http.MethodGet, "/repos/acme/a", http.StatusNoContent},
+				{http.MethodGet, "/orgs/acme", http.StatusForbidden},
+				{http.MethodPost, "/repos/acme/a", http.StatusForbidden},
+			}},
+			{"one rule, sealed", []*api.TaskAuthorizationRule{repos}, true, []request{
+				{http.MethodGet, "/repos/acme/a", http.StatusNoContent},
+				{http.MethodGet, "/orgs/acme", http.StatusForbidden},
+				{http.MethodPost, "/repos/acme/a", http.StatusForbidden},
+			}},
+			// The second and third requests are allowed by the first rule alone.
+			{"two rules", []*api.TaskAuthorizationRule{reposReadWrite, public}, false, []request{
+				{http.MethodGet, "/repos/acme/public/a", http.StatusNoContent},
+				{http.MethodGet, "/repos/acme/private", http.StatusForbidden},
+				{http.MethodPost, "/repos/acme/public/a", http.StatusForbidden},
+			}},
+		}
+		for _, m := range members {
+			m := m
+			t.Run(m.name, func(t *testing.T) {
+				t.Parallel()
+				cmd := exec.Command(m.cmd.Path, m.cmd.Args[1:]...)
+				caller := launchSDKMember(t, m.name+"-task-rules", cmd, root, baseURL, adminToken)
+				for _, tc := range cases {
+					for _, r := range tc.requests {
+						res := caller.httpAttenuated(t, samNode.peerID.String(), service, r.method, r.path, tc.rules, tc.seal)
+						if !res.OK || res.Status != r.want {
+							t.Errorf("%s, %s %s%s: got %+v, want status %d", tc.name, r.method, service, r.path, res, r.want)
+						}
+					}
+				}
+				caller.quit(t)
+			})
+		}
+	})
+
 	// A member whose egress floor nobody attests is refused before anything is
 	// sent, MCP and HTTP alike; the members above carry a floor the mesh does
-	// satisfy (launchSDKMember). MCP to an SDK member fails before the floor: no /mesh/mcp.
+	// satisfy (launchSDKMember).
 	t.Run("egress-floor", func(t *testing.T) {
 		for _, m := range members {
 			m := m
@@ -602,15 +671,6 @@ func TestNativeSDKsMesh(t *testing.T) {
 				byFloor("tools", "the node", floored.toolsRequiring(t, nodeRelayAddr, "mcp://"+serviceName, nil).Error)
 				byFloor("call", "the node", floored.callRaw(t, nodeRelayAddr, "mcp://"+serviceName, "add", nil).Error)
 				byFloor("http", "the node", floored.httpRaw(t, nodeRelayAddr, "egress://"+sdkMeshEgressHost, "/").Error)
-				for _, m := range members {
-					byFloor("http", m.name, floored.httpRaw(t, m.report.PeerID, "a2a://agent", "/card").Error)
-					if res := floored.toolsRequiring(t, m.report.PeerID, "mcp://"+serviceName, nil); res.OK {
-						t.Errorf("%s listed tools of %s, an SDK member: %v", floored.name, m.name, res.Tools)
-					}
-					if res := floored.callRaw(t, m.report.PeerID, "mcp://"+serviceName, "add", nil); res.OK {
-						t.Errorf("%s called a tool of %s, an SDK member: %+v", floored.name, m.name, res)
-					}
-				}
 				floored.quit(t)
 			})
 		}
@@ -646,113 +706,15 @@ func TestNativeSDKsMesh(t *testing.T) {
 		}
 	})
 
-	// Every SDK member is an agent: it accepts A2A requests for a2a://agent,
-	// answered in the runner's process, reachable by peer ID through the
-	// router. It publishes nothing; the policy rules it evaluates are the
-	// ones the control plane renders.
-	for _, m := range members {
-		m.accept(t, "agent")
-	}
-	guest := newGuestGoPeer(t, ctx, cpPriv, mesh.routerAddrs)
-	for _, m := range members {
-		m := m
-		t.Run(m.name+"-accepts", func(t *testing.T) {
-			sdkPeer, _ := peer.Decode(m.report.PeerID)
-
-			// agentmesh-node -> SDK agent, through the egress proxy: the node
-			// verifies the member's credential, then the member authorizes
-			// the node's and answers with who called.
-			status, body := egressGet(t, nodeAPI, "node-token", "/mesh/"+m.report.PeerID+"/a2a/agent/card")
-			if status != 200 {
-				t.Fatalf("agentmesh-node egress to %s agent: status %d, body %s", m.name, status, body)
-			}
-			var seen struct {
-				SDK  string `json:"sdk"`
-				Peer string `json:"peer"`
-				Path string `json:"path"`
-			}
-			if json.Unmarshal([]byte(body), &seen) != nil || seen.SDK != m.name || seen.Peer != samNode.peerID.String() || seen.Path != "/card" {
-				t.Fatalf("agentmesh-node egress to %s agent answered %s", m.name, body)
-			}
-
-			// The node's caller-side requirement against the member's
-			// credential, the same matrix the members ran against the node's.
-			for _, tc := range sdkMeshLabelRequirements {
-				want := http.StatusForbidden
-				if tc.allowed {
-					want = http.StatusOK
-				}
-				status, body := egressGetRequiring(t, nodeAPI, "node-token", "/mesh/"+m.report.PeerID+"/a2a/agent/card", tc.required)
-				if status != want {
-					t.Errorf("agentmesh-node requiring %v of %s (%s): status %d %s, want %d", tc.required, m.name, tc.name, status, strings.TrimSpace(body), want)
-				}
-			}
-
-			// The agent is not in the discovery table: nothing was announced.
-			if providers := m.discoverOnce(t, "a2a", "agent"); len(providers) != 0 {
-				t.Fatalf("%s discovered %+v for a2a://agent, want nothing: an agent is not published", m.name, providers)
-			}
-
-			// SDK -> SDK: the other member reaches the agent by peer ID
-			// through the router, with no lookup.
-			for _, other := range members {
-				if other == m {
-					continue
-				}
-				res := other.http(t, m.report.PeerID, "a2a://agent", "/card")
-				if res.Status != 200 || !strings.Contains(res.Body, other.report.PeerID) {
-					t.Fatalf("%s calling a2a://agent on %s: %+v", other.name, m.name, res)
-				}
-				// Another agent name the policy grants: authorized, then 404.
-				if r := other.http(t, m.report.PeerID, "a2a://other", "/card"); r.Status != 404 {
-					t.Fatalf("%s calling an agent name %s does not answer: %+v", other.name, m.name, r)
-				}
-			}
-
-			// An SDK member serves no MCP: the stream is refused at the
-			// protocol negotiation, before any frame is read.
-			if err := tryMCPStream(ctx, guest, sdkPeer, multiaddr.StringCast(m.report.RelayAddresses[0])); err == nil {
-				t.Fatalf("%s accepted a /mesh/mcp/1.0.0 stream; an SDK member serves no MCP", m.name)
-			}
-
-			// A peer the control plane vouches for, but whose role the policy
-			// grants nothing, is refused with 403 on the HTTP path.
-			dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			if err := guest.Connect(dialCtx, peer.AddrInfo{ID: sdkPeer, Addrs: []multiaddr.Multiaddr{multiaddr.StringCast(m.report.RelayAddresses[0])}}); err != nil {
-				t.Fatalf("guest peer could not reach %s: %v", m.name, err)
-			}
-			if status, _ := libp2pHTTPGet(t, ctx, guest, sdkPeer, guestHostBiscuit(t, cpPriv, guest.ID()), "/a2a/agent/card"); status != 403 {
-				t.Fatalf("%s answered a guest's HTTP request with %d, want 403", m.name, status)
-			}
-			// The same peer with a node-role token is answered: the refusal was the policy, not the peer.
-			if status, body := libp2pHTTPGet(t, ctx, guest, sdkPeer, goHostBiscuit(t, cpPriv, guest.ID()), "/a2a/agent/card"); status != 200 || !strings.Contains(body, guest.ID().String()) {
-				t.Fatalf("%s answered a node-role HTTP request with %d %s", m.name, status, body)
-			}
-		})
-	}
-
-	// Everyone who ran the handshake against a member is in its admitted set.
-	for _, m := range members {
-		peers := m.peers(t)
-		if !contains(peers, goPeer.ID().String()) {
-			t.Errorf("%s admitted peers %v lack the Go peer %s", m.name, peers, goPeer.ID())
-		}
-		for _, other := range members {
-			if other != m && !contains(peers, other.report.PeerID) {
-				t.Errorf("%s admitted peers %v lack %s (%s)", m.name, peers, other.name, other.report.PeerID)
-			}
-		}
-	}
-
 	// Control plane state reaches the members while they run. A ban travels
 	// as a gossip event through the router and is enforced without a pull;
 	// a key rotation lands with the next pull, and a credential that
 	// predates it is refreshed under the new key.
 	t.Run("ban-and-rotation", func(t *testing.T) {
-		// An enrolled peer the control plane can ban: a node record, admitted
-		// by every member over the router.
+		// An enrolled peer the control plane can ban: a node record, which
+		// every member dials and authenticates before the ban.
 		outcast := newAdmittedGoPeer(t, ctx, cpPriv, mesh.routerAddrs)
+		outcastAddr := outcast.Addrs()[0].String() + "/p2p/" + outcast.ID().String()
 		outcastBiscuit := goHostBiscuit(t, cpPriv, outcast.ID())
 		outcastPub, err := crypto.MarshalPublicKey(outcast.Peerstore().PubKey(outcast.ID()))
 		if err != nil {
@@ -770,16 +732,15 @@ func TestNativeSDKsMesh(t *testing.T) {
 			t.Fatalf("failed to enroll the outcast: %v", err)
 		}
 		for _, m := range members {
-			sdkPeer, _ := peer.Decode(m.report.PeerID)
-			dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			if err := outcast.Connect(dialCtx, peer.AddrInfo{ID: sdkPeer, Addrs: []multiaddr.Multiaddr{multiaddr.StringCast(m.report.RelayAddresses[0])}}); err != nil {
-				cancel()
-				t.Fatalf("outcast could not reach %s: %v", m.name, err)
+			sdkPeer, err := peer.Decode(m.report.PeerID)
+			if err != nil {
+				t.Fatal(err)
 			}
-			cancel()
-			authHandshake(t, ctx, outcast, sdkPeer, outcastBiscuit)
-			if !contains(m.peers(t), outcast.ID().String()) {
-				t.Fatalf("%s did not admit the outcast before the ban", m.name)
+			if cred := m.auth(t, outcastAddr); cred.PeerID != outcast.ID().String() {
+				t.Fatalf("%s verified the outcast as %+v before the ban", m.name, cred)
+			}
+			if got := outcast.Network().Connectedness(sdkPeer); got != network.Connected {
+				t.Fatalf("%s connection to the outcast before the ban: got %v, want %v", m.name, got, network.Connected)
 			}
 		}
 
@@ -797,14 +758,22 @@ func TestNativeSDKsMesh(t *testing.T) {
 			t.Fatalf("POST /admin/revoke: %s", resp.Status)
 		}
 		for _, m := range members {
-			state := m.bannedUntil(t, outcast.ID().String(), 10*time.Second)
-			if contains(state.AuthenticatedPeers, outcast.ID().String()) {
-				t.Errorf("%s kept the outcast admitted after the ban", m.name)
+			m.bannedUntil(t, outcast.ID().String(), 10*time.Second)
+			// The member hangs up on it, and its credential, which still
+			// verifies, does not get it dialed again.
+			sdkPeer, err := peer.Decode(m.report.PeerID)
+			if err != nil {
+				t.Fatal(err)
 			}
-			// Its credential still verifies; it is refused all the same.
-			sdkPeer, _ := peer.Decode(m.report.PeerID)
-			if err := tryAuthHandshake(ctx, outcast, sdkPeer, multiaddr.StringCast(m.report.RelayAddresses[0]), outcastBiscuit); err == nil {
-				t.Errorf("%s admitted the banned outcast again", m.name)
+			deadline := time.Now().Add(5 * time.Second)
+			for outcast.Network().Connectedness(sdkPeer) == network.Connected && time.Now().Before(deadline) {
+				time.Sleep(50 * time.Millisecond)
+			}
+			if got := outcast.Network().Connectedness(sdkPeer); got == network.Connected {
+				t.Errorf("%s connection to the banned outcast: got %v, want closed", m.name, got)
+			}
+			if res := m.authRaw(t, outcastAddr); res.OK || !strings.Contains(res.Error, "banned") {
+				t.Errorf("%s dialing the banned outcast: got %+v, want a refusal that names the ban", m.name, res)
 			}
 			// A pull agrees with the event and does not lift the ban.
 			if res := m.sync(t); !contains(res.Banned, outcast.ID().String()) {
@@ -868,109 +837,84 @@ func TestNativeSDKsMesh(t *testing.T) {
 	}
 }
 
-// TestNativeSDKsAcrossRouters is the datapath between two members that joined
-// through different routers: one member per SDK on router A and one on router
-// B, none with an address of its own, so the relayed path is the only one.
-// Every member on one router calls the agent of every member on the other by
-// peer ID, over /libp2p-http, and authenticates with it. Which router a peer
-// happened to reserve on must not decide whether it can be reached; the
-// caller finds the peer through the routers and is admitted by the one that
-// relays for it on the way.
+// TestNativeSDKsAcrossRouters is the datapath between a member and a provider
+// that hold different routers: one member per SDK joins through one router
+// of the fixture only, and an agentmesh-node serving an MCP service attaches to
+// a third router only. Each member finds the service by name, lists and
+// calls its tools by the node's peer ID, and authenticates with the node.
+// Which router a provider attached to must not decide whether it can be
+// reached; the node has no address the SDKs can dial, so every call crosses
+// a router.
 func TestNativeSDKsAcrossRouters(t *testing.T) {
+	const serviceName = "far-calc"
 	mesh := startSDKMesh(t)
-	if len(mesh.routerAddrs) < 2 {
-		t.Fatalf("the fixture runs %d router(s), want two", len(mesh.routerAddrs))
+	routerJWT := mesh.mintToken(map[string]interface{}{
+		"sub":    "router-far",
+		"groups": []string{"routers"},
+		"roles":  []string{api.RoleRouter},
+	})
+	farRouter := startLabelledRouter(t, buildBinary(t, "./cmd/agentmesh-router"), t.TempDir(), "router-far", mesh.cpPort, routerJWT, "zone=far")
+	waitForActiveRouters(t, mesh.cpPort, 3, 10*time.Second)
+
+	// The provider attaches to the far router alone. It attests the label of
+	// the members' egress floor (launchSDKMember).
+	backend := httptest.NewServer(newBoundaryMCPHandler(t))
+	t.Cleanup(backend.Close)
+	nodeHome := t.TempDir()
+	farNode := launchNode(t, buildBinary(t, "./cmd/agentmesh-node"),
+		append(os.Environ(), "HOME="+nodeHome, "XDG_CONFIG_HOME="+filepath.Join(nodeHome, ".config")),
+		nodeHome, "run",
+		"--control-plane", mesh.baseURL,
+		"--jwt", mesh.mintToken(map[string]interface{}{"sub": "mock-user", "roles": []string{api.RoleNode}}),
+		"--allow-loopback",
+		// Neither SDK dials QUIC, so the members reach the provider only through its router.
+		"--listen", "/ip4/127.0.0.1/udp/0/quic-v1",
+		"--api-token-path", tokenPath(t, "far-node-token"),
+		"--discovery-interval", "100ms",
+		"--router-selector", "zone=far",
+		"--config", writeNodeConfig(t, nodeHome, map[string]string{"region": sdkMeshLabels["region"]},
+			svcDecl{Type: "mcp", Name: serviceName, TargetURL: backend.URL}),
+		"--log-level", "debug",
+	)
+	farNode.waitForAPI(t)
+	if got := waitForPeerOnRouter(t, mesh.cpPort, mesh.adminToken, farNode.peerID.String(), 5*time.Second).GetPeerId(); got != farRouter.peerID.String() {
+		t.Fatalf("the provider attached to router %s, want the far router %s only", got, farRouter.peerID)
 	}
 
-	type placed struct {
-		*sdkMember
-		router     string
-		routerAddr string
-	}
-	type launchSpec struct {
-		launcher   sdkRunner
-		cmd        *exec.Cmd
-		router     string
-		routerAddr string
-	}
-	var specs []launchSpec
+	nearRouter := extractPeerID(mesh.routerAddr)
+	var members []*sdkMember
 	for _, launcher := range sdkMemberLaunchers {
-		for _, routerAddr := range mesh.routerAddrs {
-			cmd, skip := launcher.cmd(mesh.root)
-			if skip != "" {
-				t.Logf("%s SDK skipped: %s", launcher.name, skip)
-				break
-			}
-			specs = append(specs, launchSpec{
-				launcher:   launcher,
-				cmd:        cmd,
-				router:     extractPeerID(routerAddr),
-				routerAddr: routerAddr,
-			})
+		cmd, skip := launcher.cmd(mesh.root)
+		if skip != "" {
+			t.Logf("%s SDK skipped: %s", launcher.name, skip)
+			continue
 		}
+		m := launchSDKMember(t, launcher.name, cmd, mesh.root, mesh.baseURL, mesh.adminToken, "AGENTMESH_SDK_ROUTERS="+nearRouter)
+		if got := routerIDs(m.report); !reflect.DeepEqual(got, []string{nearRouter}) {
+			t.Fatalf("%s joined through %v, want %s only", m.name, got, nearRouter)
+		}
+		members = append(members, m)
 	}
-	if len(specs) == 0 {
+	if len(members) == 0 {
 		t.Skip("no SDK toolchain available; see sdk/README.md")
 	}
-	members := make([]placed, len(specs))
-	var wg sync.WaitGroup
-	for i, sp := range specs {
-		i, sp := i, sp
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			m := launchSDKMember(t, sp.launcher.name+"@"+sp.router[len(sp.router)-6:], sp.cmd, mesh.root, mesh.baseURL, mesh.adminToken, "AGENTMESH_SDK_ROUTERS="+sp.router)
-			m.accept(t, "agent")
-			members[i] = placed{m, sp.router, sp.routerAddr}
-		}()
-	}
-	wg.Wait()
+
 	for _, m := range members {
-		if got := routerIDs(m.report); !reflect.DeepEqual(got, []string{m.router}) {
-			t.Fatalf("%s joined through %v, want %s only", m.name, got, m.router)
-		}
-		for _, a := range m.report.RelayAddresses {
-			if !strings.HasPrefix(a, m.routerAddr) {
-				t.Fatalf("%s reserved on %s, want %s", m.name, a, m.routerAddr)
+		t.Run(m.name+"-reaches-the-provider", func(t *testing.T) {
+			provider := farNode.peerID.String()
+			if providers := m.discoverUntil(t, "mcp", serviceName, provider, 20*time.Second); len(providers) != 1 {
+				t.Fatalf("%s discovered %+v for %s, want only the provider %s", m.name, providers, serviceName, provider)
 			}
-		}
-		if len(m.report.DirectAddresses) != 0 {
-			t.Fatalf("%s listens on %v, want the relayed path to be the only one", m.name, m.report.DirectAddresses)
-		}
-		waitForPeerOnRouter(t, mesh.cpPort, mesh.adminToken, m.report.PeerID, 5*time.Second)
-	}
-
-	// A pair that talked once stays connected, so only the first contact
-	// between two members has to find its way through the other router.
-	connected := map[[2]string]bool{}
-	for _, caller := range members {
-		for _, agent := range members {
-			if caller.router == agent.router {
-				continue
+			if tools := m.tools(t, provider, "mcp://"+serviceName); !contains(tools, "add") {
+				t.Fatalf("%s listed %v on mcp://%s, want add", m.name, tools, serviceName)
 			}
-			t.Run(caller.name+"-reaches-"+agent.name, func(t *testing.T) {
-				pair := [2]string{caller.report.PeerID, agent.report.PeerID}
-				if pair[0] > pair[1] {
-					pair[0], pair[1] = pair[1], pair[0]
-				}
-				firstContact := !connected[pair]
-				connected[pair] = true
-
-				// The agent names the verified caller in its answer.
-				res := caller.http(t, agent.report.PeerID, "a2a://agent", "/hello")
-				if res.Status != 200 || !strings.Contains(res.Body, caller.report.PeerID) {
-					t.Fatalf("%s -> %s: %d %s", caller.name, agent.name, res.Status, res.Body)
-				}
-				verified := caller.auth(t, agent.report.PeerID)
-				if verified.PeerID != agent.report.PeerID {
-					t.Fatalf("%s authenticated %s, want %s", caller.name, verified.PeerID, agent.report.PeerID)
-				}
-				// The agent's router admitted the caller on the way and stays admitted.
-				if got := caller.routers(t); firstContact && !contains(got, agent.router) {
-					t.Fatalf("%s admitted routers %v after reaching a peer on %s", caller.name, got, agent.router)
-				}
-			})
-		}
+			if res := m.call(t, provider, "mcp://"+serviceName, "add", map[string]any{"a": 1, "b": 2}); res.IsError || !contains(res.Text, "fake-result:add") {
+				t.Fatalf("%s calling add on the provider: got %+v, want fake-result:add", m.name, res)
+			}
+			if verified := m.auth(t, provider); verified.PeerID != provider {
+				t.Fatalf("%s authenticated %s, want %s", m.name, verified.PeerID, provider)
+			}
+		})
 	}
 	for _, m := range members {
 		m.quit(t)
@@ -978,10 +922,11 @@ func TestNativeSDKsAcrossRouters(t *testing.T) {
 }
 
 // A router rescheduled keeps its key and comes back on another address. A
-// member that reserved on it advertises a dead relayed address until it
-// reserves again, and it must do so at the router's new address: here a
-// literal one, as agentmesh-one hands out, so there is no name to re-resolve and
-// only the control plane's list, which the member pulls, names it.
+// member that holds it is cut off from the mesh until it attaches again, and
+// it must do so at the router's new address: here a literal one, as
+// agentmesh-one hands out, so there is no name to re-resolve and only the
+// control plane's list, which the member pulls, names it. The router at its
+// new address reports the member connected.
 func TestNativeSDKsFollowAMovedRouter(t *testing.T) {
 	mesh := startSDKMesh(t)
 	keys := t.TempDir()
@@ -995,16 +940,13 @@ func TestNativeSDKsFollowAMovedRouter(t *testing.T) {
 			t.Logf("%s SDK skipped: %s", launcher.name, skip)
 			continue
 		}
-		m := launchSDKMember(t, launcher.name, cmd, mesh.root, mesh.baseURL, mesh.adminToken, "AGENTMESH_SDK_ROUTERS="+router, "AGENTMESH_SDK_RELAY_CHECK_SECONDS=0.5")
+		m := launchSDKMember(t, launcher.name, cmd, mesh.root, mesh.baseURL, mesh.adminToken, "AGENTMESH_SDK_ROUTERS="+router, "AGENTMESH_SDK_ROUTER_CHECK_SECONDS=0.5")
 		if got := routerIDs(m.report); !reflect.DeepEqual(got, []string{router}) {
 			t.Fatalf("%s joined through %v, want %s only", m.name, got, router)
 		}
-		for _, a := range m.report.RelayAddresses {
-			if !strings.HasPrefix(a, routerAddr) {
-				t.Fatalf("%s reserved on %s, want %s", m.name, a, routerAddr)
-			}
+		if got := m.report.Routers[0].Addr; got != routerAddr {
+			t.Fatalf("%s joined through the router at %s, want %s", m.name, got, routerAddr)
 		}
-		m.accept(t, "agent")
 		members = append(members, m)
 	}
 	if len(members) == 0 {
@@ -1024,31 +966,20 @@ func TestNativeSDKsFollowAMovedRouter(t *testing.T) {
 		}
 		deadline := time.Now().Add(15 * time.Second)
 		for {
-			relayed := m.relayAddresses(t)
-			if len(relayed) > 0 && strings.HasPrefix(relayed[0], movedAddr) {
+			held := m.routers(t)
+			var attached []string
+			for _, lease := range fetchAdminStatus(t, mesh.cpPort, mesh.adminToken).GetActiveRouters() {
+				if slices.Contains(lease.GetAddresses(), movedAddr) {
+					attached = lease.GetConnectedPeers()
+				}
+			}
+			if contains(held, router) && contains(attached, m.report.PeerID) {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("%s still advertises %v, want the router at %s", m.name, relayed, movedAddr)
+				t.Fatalf("%s holds routers %v and the router at %s reports %v connected, want the member attached there", m.name, held, movedAddr, attached)
 			}
 			time.Sleep(200 * time.Millisecond)
-		}
-	}
-
-	// A peer that knows the router where it is now reaches each member there.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	goPeer := newAdmittedGoPeer(t, ctx, mesh.cpPriv, []string{movedAddr})
-	for _, m := range members {
-		sdkPeer, err := peer.Decode(m.report.PeerID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := goPeer.Connect(ctx, peer.AddrInfo{ID: sdkPeer, Addrs: []multiaddr.Multiaddr{multiaddr.StringCast(m.relayAddresses(t)[0])}}); err != nil {
-			t.Fatalf("go peer could not reach %s through the moved router: %v", m.name, err)
-		}
-		if status, body := libp2pHTTPGet(t, ctx, goPeer, sdkPeer, goHostBiscuit(t, mesh.cpPriv, goPeer.ID()), "/a2a/agent/card"); status != 200 || !strings.Contains(body, goPeer.ID().String()) {
-			t.Fatalf("%s answered %d %s through the moved router", m.name, status, body)
 		}
 	}
 	for _, m := range members {
@@ -1058,7 +989,7 @@ func TestNativeSDKsFollowAMovedRouter(t *testing.T) {
 
 // TestNativeSDKsHoldTwoRoutersAndHandleGoAway verifies that when the control
 // plane lists three routers in /info, each SDK member picks two by preference
-// and load, authenticates and reserves a relay slot on those two only, and
+// and load and authenticates with those two only, and
 // when one held router stops and sends a /mesh/goaway/1.0.0 DRAINING frame,
 // the member records the go-away reason, drops the draining router, and
 // attaches to the remaining router from the catalog.
@@ -1088,10 +1019,6 @@ func TestNativeSDKsHoldTwoRoutersAndHandleGoAway(t *testing.T) {
 		if m.report.Routers[0].PeerID != routerC.peerID.String() {
 			t.Fatalf("%s picked %v, want preferred router %s first", m.name, routerIDs(m.report), routerC.peerID)
 		}
-		if len(m.report.RelayAddresses) != 2 {
-			t.Fatalf("%s reserved %d relay addresses (%v), want 2", m.name, len(m.report.RelayAddresses), m.report.RelayAddresses)
-		}
-		m.accept(t, "agent")
 		members = append(members, m)
 	}
 	if len(members) == 0 {
@@ -1113,12 +1040,12 @@ func TestNativeSDKsHoldTwoRoutersAndHandleGoAway(t *testing.T) {
 			ans := m.routersAnswer(t)
 			got := slices.Clone(ans.Routers)
 			slices.Sort(got)
-			if ans.GoAwayReceived["DRAINING"] == 1 && slices.Equal(got, wantRemaining) && len(ans.RelayAddresses) == 2 {
+			if ans.GoAwayReceived["DRAINING"] == 1 && slices.Equal(got, wantRemaining) {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("%s after router-c drained: routers=%v relay_addresses=%v go_away_received=%v, want routers=%v and DRAINING=1",
-					m.name, ans.Routers, ans.RelayAddresses, ans.GoAwayReceived, wantRemaining)
+				t.Fatalf("%s after router-c drained: routers=%v go_away_received=%v, want routers=%v and DRAINING=1",
+					m.name, ans.Routers, ans.GoAwayReceived, wantRemaining)
 			}
 			time.Sleep(150 * time.Millisecond)
 		}
@@ -1140,8 +1067,8 @@ func routerIDs(report sdkJoinReport) []string {
 
 func startSDKMember(t *testing.T, name string, cmd *exec.Cmd, root, baseURL, adminToken string, routerAddrs []string) *sdkMember {
 	t.Helper()
-	m := launchSDKMember(t, name, cmd, root, baseURL, adminToken, "AGENTMESH_SDK_LISTEN_ADDRS=/ip4/127.0.0.1/tcp/0")
-	// Both routers in the fixture admit the member and grant it a relay reservation.
+	m := launchSDKMember(t, name, cmd, root, baseURL, adminToken)
+	// Both routers in the fixture admit the member.
 	var admitted []string
 	for _, r := range m.report.Routers {
 		admitted = append(admitted, r.PeerID)
@@ -1157,15 +1084,6 @@ func startSDKMember(t *testing.T, name string, cmd *exec.Cmd, root, baseURL, adm
 	sort.Strings(want)
 	if !reflect.DeepEqual(admitted, want) {
 		t.Fatalf("%s report routers %v, want every router the control plane listed %v", name, admitted, want)
-	}
-	if len(m.report.RelayAddresses) != len(m.report.Routers) {
-		t.Fatalf("%s: got %d relay addresses (%v), want one for each of %d routers", name, len(m.report.RelayAddresses), m.report.RelayAddresses, len(m.report.Routers))
-	}
-	for _, r := range m.report.Routers {
-		wantRelay := r.Addr + "/p2p-circuit/p2p/" + m.report.PeerID
-		if !contains(m.report.RelayAddresses, wantRelay) {
-			t.Fatalf("%s relay addresses %v lack %s for router %s", name, m.report.RelayAddresses, wantRelay, r.PeerID)
-		}
 	}
 	return m
 }
@@ -1270,26 +1188,14 @@ func (m *sdkMember) auth(t *testing.T, addr string) sdkAuthResult {
 	return res
 }
 
-func (m *sdkMember) peers(t *testing.T) []string {
-	t.Helper()
-	var res struct {
-		AuthenticatedPeers []string `json:"authenticated_peers"`
-	}
-	if line := m.send(t, map[string]string{"cmd": "peers"}); json.Unmarshal(line, &res) != nil {
-		t.Fatalf("%s member: peers answered %q", m.name, line)
-	}
-	return res.AuthenticatedPeers
-}
-
 // sdkBanned answers a {"cmd":"banned"} command.
 type sdkBanned struct {
-	Banned             []string `json:"banned"`
-	AuthenticatedPeers []string `json:"authenticated_peers"`
+	Banned []string `json:"banned"`
 }
 
 // bannedUntil polls the member's ban set, without asking it to pull, until
 // wantPeer is in it: this is how long a gossip event takes to land.
-func (m *sdkMember) bannedUntil(t *testing.T, wantPeer string, timeout time.Duration) sdkBanned {
+func (m *sdkMember) bannedUntil(t *testing.T, wantPeer string, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
@@ -1298,7 +1204,7 @@ func (m *sdkMember) bannedUntil(t *testing.T, wantPeer string, timeout time.Dura
 			t.Fatalf("%s member: banned answered %q", m.name, line)
 		}
 		if contains(res.Banned, wantPeer) {
-			return res
+			return
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("%s member never learned the ban of %s from the gossip event; banned=%v\nstderr:\n%s", m.name, wantPeer, res.Banned, m.stderr.String())
@@ -1330,6 +1236,27 @@ func (m *sdkMember) sync(t *testing.T) sdkSyncResult {
 		t.Fatalf("%s member: sync failed: %s", m.name, res.Error)
 	}
 	return res
+}
+
+// waitForNodeServices waits until the directory answers for each service of
+// the fixture's agentmesh-node, asked by an SDK member the way the example
+// programs ask.
+func waitForNodeServices(t *testing.T, mesh *sdkMesh, services ...svcDecl) {
+	t.Helper()
+	for _, launcher := range sdkMemberLaunchers {
+		cmd, skip := launcher.cmd(mesh.root)
+		if skip != "" {
+			t.Logf("%s SDK skipped: %s", launcher.name, skip)
+			continue
+		}
+		m := launchSDKMember(t, launcher.name+"-probe", cmd, mesh.root, mesh.baseURL, mesh.adminToken)
+		for _, service := range services {
+			m.discoverUntil(t, service.Type, service.Name, mesh.samNode.peerID.String(), 20*time.Second)
+		}
+		m.quit(t)
+		return
+	}
+	t.Skip("no SDK toolchain available; see sdk/README.md")
 }
 
 // sdkProvider is one entry of a {"cmd":"discover"} answer.
@@ -1368,23 +1295,6 @@ func (m *sdkMember) discoverUntil(t *testing.T, serviceType, name, wantPeer stri
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-}
-
-// discoverOnce is one DHT lookup, whatever it returns.
-func (m *sdkMember) discoverOnce(t *testing.T, serviceType, name string) []sdkProvider {
-	t.Helper()
-	var res struct {
-		OK        bool          `json:"ok"`
-		Error     string        `json:"error"`
-		Providers []sdkProvider `json:"providers"`
-	}
-	if line := m.send(t, map[string]string{"cmd": "discover", "type": serviceType, "name": name}); json.Unmarshal(line, &res) != nil {
-		t.Fatalf("%s member: discover answered %q", m.name, line)
-	}
-	if !res.OK {
-		t.Fatalf("%s member: discover failed: %s", m.name, res.Error)
-	}
-	return res.Providers
 }
 
 func (m *sdkMember) tools(t *testing.T, addr, service string) []string {
@@ -1456,26 +1366,6 @@ func (m *sdkMember) call(t *testing.T, addr, service, tool string, args map[stri
 	return res
 }
 
-// accept asks the member to accept A2A requests for its agent, answered in
-// its own process.
-func (m *sdkMember) accept(t *testing.T, name string) {
-	t.Helper()
-	var res struct {
-		OK      bool   `json:"ok"`
-		Error   string `json:"error"`
-		Service string `json:"service"`
-	}
-	if line := m.send(t, map[string]string{"cmd": "accept", "name": name}); json.Unmarshal(line, &res) != nil {
-		t.Fatalf("%s member: accept answered %q", m.name, line)
-	}
-	if !res.OK {
-		t.Fatalf("%s member could not accept a2a://%s: %s", m.name, name, res.Error)
-	}
-	if res.Service != "a2a://"+name {
-		t.Fatalf("%s member accepts %q after asking for a2a://%s", m.name, res.Service, name)
-	}
-}
-
 // sdkHTTPResult answers an {"cmd":"http"} command.
 type sdkHTTPResult struct {
 	OK     bool   `json:"ok"`
@@ -1495,6 +1385,37 @@ func (m *sdkMember) httpRaw(t *testing.T, addr, service, path string) sdkHTTPRes
 	return res
 }
 
+// httpAttenuated asks the member to append rules to its credential in
+// order, seal it if asked, and call an HTTP service with the result.
+func (m *sdkMember) httpAttenuated(t *testing.T, addr, service, method, path string, rules []*api.TaskAuthorizationRule, seal bool) sdkHTTPResult {
+	t.Helper()
+	command := map[string]any{"cmd": "http", "addr": addr, "service": service, "method": method, "path": path}
+	if rules != nil {
+		taskRules := make([]json.RawMessage, len(rules))
+		for i, rule := range rules {
+			raw, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(rule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			taskRules[i] = raw
+		}
+		command["task_rules"] = taskRules
+		command["seal"] = seal
+	}
+	line, err := json.Marshal(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.stdin.Write(append(line, '\n')); err != nil {
+		t.Fatalf("%s member: write command: %v", m.name, err)
+	}
+	var res sdkHTTPResult
+	if answer := m.readLine(t, 20*time.Second); json.Unmarshal(answer, &res) != nil {
+		t.Fatalf("%s member: http answered %q", m.name, answer)
+	}
+	return res
+}
+
 // http is httpRaw that must be answered.
 func (m *sdkMember) http(t *testing.T, addr, service, path string) sdkHTTPResult {
 	t.Helper()
@@ -1505,24 +1426,16 @@ func (m *sdkMember) http(t *testing.T, addr, service, path string) sdkHTTPResult
 	return res
 }
 
-// routers asks the member which routers admitted it so far.
+// routers asks the member which routers it holds.
 func (m *sdkMember) routers(t *testing.T) []string {
 	t.Helper()
 	return m.routersAnswer(t).Routers
-}
-
-// relayAddresses are the `.../p2p-circuit/p2p/<member>` addresses the member
-// holds a reservation for right now.
-func (m *sdkMember) relayAddresses(t *testing.T) []string {
-	t.Helper()
-	return m.routersAnswer(t).RelayAddresses
 }
 
 func (m *sdkMember) routersAnswer(t *testing.T) (res struct {
 	OK             bool           `json:"ok"`
 	Error          string         `json:"error"`
 	Routers        []string       `json:"routers"`
-	RelayAddresses []string       `json:"relay_addresses"`
 	GoAwayReceived map[string]int `json:"go_away_received"`
 }) {
 	t.Helper()
@@ -1586,11 +1499,13 @@ func (m *sdkMember) readLine(t *testing.T, timeout time.Duration) []byte {
 }
 
 // newAdmittedGoPeer is a libp2p host configured like agentmesh-node's, connected
-// to every router and past their auth handshakes, so each relays for it.
+// to every router and past their auth handshakes. It listens on loopback and
+// answers /mesh/auth/1.0.0 as a node does: a caller whose credential
+// verifies gets the host's own, any other a refusal that says why.
 func newAdmittedGoPeer(t *testing.T, ctx context.Context, cpPriv ed25519.PrivateKey, routerAddrs []string) host.Host {
 	t.Helper()
 	h, err := libp2p.New(
-		libp2p.NoListenAddrs,
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
 		libp2p.Security(libp2ptls.ID, libp2ptls.New),
 		libp2p.EnableRelay(),
 	)
@@ -1598,6 +1513,23 @@ func newAdmittedGoPeer(t *testing.T, ctx context.Context, cpPriv ed25519.Private
 		t.Fatalf("failed to create go peer: %v", err)
 	}
 	t.Cleanup(func() { _ = h.Close() })
+	ownBiscuit := goHostBiscuit(t, cpPriv, h.ID())
+	h.SetStreamHandler(api.AuthProtocolID, func(s network.Stream) {
+		defer func() { _ = s.Close() }()
+		msg, err := msgio.NewVarintReaderSize(s, 64*1024).ReadMsg()
+		if err != nil {
+			return
+		}
+		resp := &api.AuthResponse{Success: true, Biscuit: ownBiscuit}
+		var frame api.AuthFrame
+		if err := proto.Unmarshal(msg, &frame); err != nil {
+			resp = &api.AuthResponse{Error: err.Error()}
+		} else if _, err := identity.VerifyBiscuitAndGetExpiry(frame.Biscuit, s.Conn().RemotePeer(), []ed25519.PublicKey{cpPriv.Public().(ed25519.PublicKey)}, 5*time.Second); err != nil {
+			resp = &api.AuthResponse{Error: err.Error()}
+		}
+		out, _ := proto.Marshal(resp)
+		_ = msgio.NewVarintWriter(s).WriteMsg(out)
+	})
 	for _, routerAddr := range routerAddrs {
 		info, err := peer.AddrInfoFromString(routerAddr)
 		if err != nil {
@@ -1626,40 +1558,6 @@ func goHostBiscuit(t *testing.T, cpPriv ed25519.PrivateKey, id peer.ID) []byte {
 	return b
 }
 
-// guestHostBiscuit is a valid control plane credential for a role the mesh
-// policy does not know, so it grants nothing anywhere.
-func guestHostBiscuit(t *testing.T, cpPriv ed25519.PrivateKey, id peer.ID) []byte {
-	t.Helper()
-	b, err := identity.MintBootstrapBiscuitToken(cpPriv, id, "mesh:role:guest", time.Now().Add(time.Hour), nil, nil)
-	if err != nil {
-		t.Fatalf("failed to mint guest biscuit for %s: %v", id, err)
-	}
-	return b
-}
-
-// newGuestGoPeer is a Go peer admitted by the routers with a node-role token;
-// what it presents to providers is chosen per request.
-func newGuestGoPeer(t *testing.T, ctx context.Context, cpPriv ed25519.PrivateKey, routerAddrs []string) host.Host {
-	t.Helper()
-	return newAdmittedGoPeer(t, ctx, cpPriv, routerAddrs)
-}
-
-// tryMCPStream opens /mesh/mcp/1.0.0 to target through addr and reports
-// whether the peer speaks it at all.
-func tryMCPStream(ctx context.Context, h host.Host, target peer.ID, addr multiaddr.Multiaddr) error {
-	ctx, cancel := context.WithTimeout(network.WithAllowLimitedConn(ctx, "mcp"), 10*time.Second)
-	defer cancel()
-	if err := h.Connect(ctx, peer.AddrInfo{ID: target, Addrs: []multiaddr.Multiaddr{addr}}); err != nil {
-		return err
-	}
-	s, err := h.NewStream(ctx, target, api.MCPProtocolID)
-	if err != nil {
-		return err
-	}
-	_ = s.Close()
-	return nil
-}
-
 // libp2pHTTPGet is one GET over /libp2p-http with the biscuit in
 // X-Mesh-Biscuit, the way agentmesh-node's egress proxy sends it.
 func libp2pHTTPGet(t *testing.T, ctx context.Context, h host.Host, target peer.ID, biscuit []byte, path string) (int, string) {
@@ -1682,32 +1580,25 @@ func libp2pHTTPGet(t *testing.T, ctx context.Context, h host.Host, target peer.I
 // egressGet is a GET through agentmesh-node's egress proxy with the node API token.
 func egressGet(t *testing.T, apiAddr, token, path string) (int, string) {
 	t.Helper()
-	return egressGetRequiring(t, apiAddr, token, path, nil)
-}
-
-// egressGetRequiring is egressGet with a caller-side label requirement on the
-// destination, as X-Mesh-Required-Labels carries it.
-func egressGetRequiring(t *testing.T, apiAddr, token, path string, required map[string]string) (int, string) {
-	t.Helper()
 	req, err := http.NewRequest(http.MethodGet, "http://"+apiAddr+path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.Header.Set(api.HeaderMeshAuthentication, "Bearer "+token)
-	if required != nil {
-		req.Header.Set(api.HeaderMeshRequiredLabels, labelsEnv(required))
-	}
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
 		t.Fatalf("GET %s through the sidecar: %v", path, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("GET %s through the sidecar: reading the body: %v", path, err)
+	}
 	return resp.StatusCode, string(body)
 }
 
-// labelsEnv renders labels as "k=v,k2=v2", the form the runners' AGENTMESH_SDK_LABELS
-// and agentmesh-node's X-Mesh-Required-Labels both take, keys sorted.
+// labelsEnv renders labels as "k=v,k2=v2", the form the runners'
+// AGENTMESH_SDK_LABELS takes, keys sorted.
 func labelsEnv(labels map[string]string) string {
 	keys := make([]string, 0, len(labels))
 	for k := range labels {
@@ -1751,58 +1642,6 @@ func authHandshake(t *testing.T, ctx context.Context, h host.Host, target peer.I
 	return resp.Biscuit
 }
 
-// tryAuthHandshake reconnects to target through addr if needed and runs the
-// client side of /mesh/auth/1.0.0, returning the error a refusal produces: a
-// connection the gate denies, or a stream closed without an answer.
-func tryAuthHandshake(ctx context.Context, h host.Host, target peer.ID, addr multiaddr.Multiaddr, biscuit []byte) error {
-	dialCtx, cancel := context.WithTimeout(network.WithAllowLimitedConn(ctx, "auth"), 10*time.Second)
-	defer cancel()
-	if err := h.Connect(dialCtx, peer.AddrInfo{ID: target, Addrs: []multiaddr.Multiaddr{addr}}); err != nil {
-		return err
-	}
-	s, err := h.NewStream(dialCtx, target, api.AuthProtocolID)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = s.Close() }()
-	_ = s.SetDeadline(time.Now().Add(5 * time.Second))
-	frame, _ := proto.Marshal(&api.AuthFrame{Biscuit: biscuit})
-	if err := msgio.NewVarintWriter(s).WriteMsg(frame); err != nil {
-		return err
-	}
-	msg, err := msgio.NewVarintReaderSize(s, 64*1024).ReadMsg()
-	if err != nil {
-		return err
-	}
-	var resp api.AuthResponse
-	if err := proto.Unmarshal(msg, &resp); err != nil {
-		return err
-	}
-	if !resp.Success {
-		return fmt.Errorf("refused: %s", resp.Error)
-	}
-	return nil
-}
-
-// refuseForgedFrame checks that target answers a frame it cannot verify
-// with a closed stream and nothing else, as agentmesh-node does.
-func refuseForgedFrame(t *testing.T, ctx context.Context, h host.Host, target peer.ID) {
-	t.Helper()
-	s, err := h.NewStream(network.WithAllowLimitedConn(ctx, "auth"), target, api.AuthProtocolID)
-	if err != nil {
-		t.Fatalf("open auth stream for the forged frame: %v", err)
-	}
-	defer func() { _ = s.Close() }()
-	forged, _ := proto.Marshal(&api.AuthFrame{Biscuit: []byte("not a biscuit")})
-	if err := msgio.NewVarintWriter(s).WriteMsg(forged); err != nil {
-		t.Fatalf("write forged frame: %v", err)
-	}
-	_ = s.SetReadDeadline(time.Now().Add(5 * time.Second))
-	if msg, err := msgio.NewVarintReaderSize(s, 64*1024).ReadMsg(); err == nil {
-		t.Fatalf("%s answered a forged frame with %d bytes", target, len(msg))
-	}
-}
-
 // startStalledRelay is a circuit relay that answers every CONNECT with OK and
 // forwards nothing: what a caller sees when the relay's destination accepted
 // the circuit but never completes its side of the handshake. It speaks no
@@ -1833,21 +1672,6 @@ func startStalledRelay(t *testing.T) (string, *atomic.Int32) {
 		released.Add(1)
 	})
 	return h.Addrs()[0].String() + "/p2p/" + h.ID().String(), released
-}
-
-// pickDirectAddr is the member's loopback TCP address with its peer ID.
-func pickDirectAddr(t *testing.T, addrs []string, peerID string) string {
-	t.Helper()
-	for _, a := range addrs {
-		if strings.HasPrefix(a, "/ip4/127.0.0.1/tcp/") {
-			if strings.Contains(a, "/p2p/") {
-				return a
-			}
-			return a + "/p2p/" + peerID
-		}
-	}
-	t.Fatalf("no loopback TCP address among %v", addrs)
-	return ""
 }
 
 func contains(values []string, want string) bool {

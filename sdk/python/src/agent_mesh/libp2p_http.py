@@ -13,9 +13,7 @@
 # limitations under the License.
 
 """The /libp2p-http protocol (go-libp2p-http): the client that calls inference
-and A2A services on the mesh, and the ingress that accepts A2A requests for
-this member's own agent, gated by the authorizer the way agentmesh-node gates its
-ingress (StartIngressServer in internal/node)."""
+and A2A services on the mesh."""
 
 from __future__ import annotations
 
@@ -24,19 +22,15 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Awaitable, Callable, Mapping, Optional, Sequence, Union
+from typing import AsyncIterator, Mapping, Optional, Sequence, Union
 
 import h11
-import httpx
 import trio
 from libp2p.abc import IHost, INetStream
 from libp2p.custom_types import TProtocol
 from libp2p.network.stream.exceptions import StreamEOF
 from libp2p.peer.id import ID
 
-from .auth import AUTH_HANDSHAKE_TIMEOUT
-from .authorizer import AuthorizationError, AuthorizeRequest, ProviderAuthorizerOptions, authorize_caller
-from .biscuit import VerifiedBiscuit
 from .host import open_stream
 
 logger = logging.getLogger("agent_mesh")
@@ -47,10 +41,6 @@ HTTP_PROTOCOL = TProtocol("/libp2p-http")
 # Headers of the mesh HTTP datapath (api/network.go).
 HEADER_MESH_BISCUIT = "x-mesh-biscuit"
 HEADER_PEER_ID = "x-peer-id"
-HEADER_MESH_NO_TRAILING_SLASH = "x-mesh-no-trailing-slash"
-
-# The service name an agent answers under unless it picks another.
-DEFAULT_A2A_NAME = "agent"
 
 # The path prefix of a mesh URL, http://mesh/mesh/<peer-id>/<type>/<name>/<path>:
 # the shape of agentmesh-node's egress proxy and of an agent card rewritten for the
@@ -65,24 +55,9 @@ _MAX_AGENT_CARD_BYTES = 1 << 20
 _AGENT_CARD_TARGET = re.compile(r"^/a2a/([^/?]+)(?:/(?:\.well-known/agent-card\.json)?)?(?:\?.*)?$")
 _HTTP_BINDINGS = ("JSONRPC", "HTTP+JSON")
 
-_MAX_INGRESS_BODY_BYTES = 8 * 1024 * 1024
+_MAX_BODY_BYTES = 8 * 1024 * 1024
 _READ_CHUNK = 64 * 1024
 _REQUEST_TIMEOUT = 60.0
-
-
-@dataclass(frozen=True)
-class HTTPRequest:
-    """What an in-process HTTP handler receives: the request as it reached
-    the agent, path relative to /a2a/<name>."""
-
-    method: str
-    path: str
-    headers: dict[str, str]
-    body: bytes
-
-    @property
-    def text(self) -> str:
-        return self.body.decode("utf-8", "replace")
 
 
 @dataclass(frozen=True)
@@ -97,205 +72,6 @@ class HTTPResponse:
 
     def json(self):  # type: ignore[no-untyped-def]
         return json.loads(self.body)
-
-
-HTTPHandler = Callable[[HTTPRequest, VerifiedBiscuit], Awaitable[HTTPResponse]]
-
-
-@dataclass(frozen=True)
-class A2AEndpoint:
-    """This member's agent as other members reach it: `a2a://<name>`, answered
-    by target, the base URL of an A2A server beside this process or a handler
-    in it. Authorized requests are forwarded with the biscuit header
-    stripped and X-Peer-Id naming the verified caller, as agentmesh-node does. The
-    endpoint is not announced anywhere; a caller reaches it by peer ID."""
-
-    target: Union[str, HTTPHandler]
-    name: str = DEFAULT_A2A_NAME
-
-    @property
-    def service(self) -> str:
-        return f"a2a://{self.name}"
-
-
-@dataclass(frozen=True)
-class ProviderOptions:
-    authorizer: ProviderAuthorizerOptions
-    # Peers the control plane has banned; refused before their token is looked at.
-    is_banned: Optional[Callable[[str], bool]] = None
-    # Called after a caller is authorized, e.g. for the session's admitted set.
-    on_authorized: Optional[Callable[[str, VerifiedBiscuit, str], None]] = None
-
-
-_DOT_ENCODED = re.compile("%2e", re.IGNORECASE)
-
-
-def _has_dot_segment(path: str) -> bool:
-    # A URL parser reads %2e as a dot too (WHATWG URL, path state), and %2f/%5c/\
-    # as path separators on some backends, so the check rejects those and dot segments.
-    if not path.startswith("/") or "#" in path:
-        return True
-    for i, c in enumerate(path):
-        if ord(c) < 0x20 or ord(c) == 0x7F or c in ("\\", '"'):
-            return True
-        if c == "%" and i + 2 < len(path):
-            if path[i + 1 : i + 3].lower() in ("2f", "5c", "00"):
-                return True
-    return any(_DOT_ENCODED.sub(".", seg) in (".", "..") for seg in path.split("/"))
-
-
-async def _read_http_request(stream: INetStream, conn: h11.Connection, limit: int) -> tuple[h11.Request, bytes]:
-    request: Optional[h11.Request] = None
-    body = bytearray()
-    while True:
-        event = conn.next_event()
-        if event is h11.NEED_DATA:
-            try:
-                data = await stream.read(_READ_CHUNK)
-            except Exception:  # noqa: BLE001 - EOF or reset: the parser sees end of input
-                data = b""
-            conn.receive_data(data)
-            continue
-        if isinstance(event, h11.Request):
-            request = event
-        elif isinstance(event, h11.Data):
-            body.extend(event.data)
-            if len(body) > limit:
-                raise ValueError(f"body exceeds {limit} bytes")
-        elif isinstance(event, h11.EndOfMessage):
-            if request is None:
-                raise ValueError("end of message before request")
-            return request, bytes(body)
-        elif isinstance(event, (h11.ConnectionClosed, h11.PAUSED)):
-            raise ValueError("connection closed before a request")
-
-
-async def _write_http_response(stream: INetStream, conn: h11.Connection, status: int, headers: Mapping[str, str], body: bytes) -> None:
-    out = [(k.encode(), v.encode()) for k, v in headers.items() if k.lower() not in ("content-length", "transfer-encoding", "connection")]
-    out.append((b"content-length", str(len(body)).encode()))
-    out.append((b"connection", b"close"))
-    data = conn.send(h11.Response(status_code=status, headers=out)) or b""
-    data += conn.send(h11.Data(data=body)) or b""
-    data += conn.send(h11.EndOfMessage()) or b""
-    await stream.write(data)
-
-
-def http_ingress_handler(endpoint: A2AEndpoint, options: ProviderOptions):  # type: ignore[no-untyped-def]
-    """Server side of /libp2p-http, as agentmesh-node's StartIngressServer: the path
-    is /<type>/<name>[/<upstream>], the caller's biscuit is X-Mesh-Biscuit, and
-    the request is authorized for <type>://<name> before anything is forwarded.
-    Only the agent's own endpoint is answered; anything else is 404 after
-    authorization, so an unauthorized caller learns nothing about it."""
-
-    async def handle(stream: INetStream) -> None:
-        peer_id = str(stream.muxed_conn.peer_id)
-        conn = h11.Connection(h11.SERVER)
-
-        async def reply(status: int, text: str) -> None:
-            await _write_http_response(stream, conn, status, {"content-type": "text/plain; charset=utf-8"}, (text + "\n").encode())
-
-        try:
-            try:
-                with trio.fail_after(AUTH_HANDSHAKE_TIMEOUT):
-                    request, body = await _read_http_request(stream, conn, _MAX_INGRESS_BODY_BYTES)
-            except (ValueError, h11.RemoteProtocolError, trio.TooSlowError) as err:
-                logger.debug("http ingress from %s: %s", peer_id, err)
-                return
-            status, headers, out = await _handle_ingress(request, body, peer_id, endpoint, options)
-            await _write_http_response(stream, conn, status, headers, out)
-        except Exception as err:  # noqa: BLE001 - one caller's failure must not take the handler down
-            logger.debug("http ingress from %s failed: %s", peer_id, err)
-            try:
-                await reply(500, f"ingress error: {err}")
-            except Exception:  # noqa: BLE001
-                pass
-        finally:
-            await stream.close()
-
-    return handle
-
-
-async def _handle_ingress(
-    request: h11.Request, body: bytes, peer_id: str, endpoint: A2AEndpoint, options: ProviderOptions
-) -> tuple[int, dict[str, str], bytes]:
-    def plain(status: int, text: str) -> tuple[int, dict[str, str], bytes]:
-        return status, {"content-type": "text/plain; charset=utf-8"}, (text + "\n").encode()
-
-    target = request.target.decode("latin-1")
-    raw_path, _, query = target.partition("?")
-    # Policy is decided on the /<type>/<name> prefix; a dot segment in what
-    # follows could resolve to a sibling path on the backend.
-    if _has_dot_segment(raw_path):
-        return plain(400, "Invalid path")
-    raw_path = _DOT_ENCODED.sub(".", raw_path)
-    parts = raw_path.lstrip("/").split("/")
-    if len(parts) < 2 or not parts[0] or not parts[1]:
-        return plain(400, "Invalid path")
-    service_type, service_name, rest = parts[0], parts[1], parts[2:]
-    if service_type not in ("inference", "a2a", "mcp", "egress", "acp"):
-        return plain(400, "Invalid service type")
-    upstream_path = "/".join(rest)
-
-    headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in request.headers}
-    biscuit_b64 = headers.get(HEADER_MESH_BISCUIT, "")
-    if not biscuit_b64:
-        return plain(401, "Missing X-Mesh-Biscuit header")
-    try:
-        biscuit = base64.b64decode(biscuit_b64, validate=True)
-        if not biscuit:
-            raise ValueError("empty")
-    except (ValueError, TypeError):
-        return plain(400, "Invalid X-Mesh-Biscuit encoding")
-
-    target_service = f"{service_type}://{service_name}"
-    if options.is_banned is not None and options.is_banned(peer_id):
-        return plain(403, "Authorization failed")
-    try:
-        verified = await trio.to_thread.run_sync(
-            authorize_caller,
-            AuthorizeRequest(
-                biscuit=biscuit,
-                peer_id=peer_id,
-                target_service=target_service,
-                protocol=str(HTTP_PROTOCOL),
-                # The path as the backend sees it, decided before authorization
-                # so path() is what policy meant, never the routing prefix.
-                method=request.method.decode("latin-1"),
-                path="/" + upstream_path,
-            ),
-            options.authorizer,
-        )
-    except AuthorizationError as err:
-        logger.info("http ingress denied %s: %s", peer_id, err)
-        return plain(403, "Authorization failed")
-    if options.on_authorized:
-        options.on_authorized(peer_id, verified, target_service)
-
-    # Under the type the policy was evaluated on.
-    if target_service != endpoint.service:
-        return plain(404, "Service not found")
-
-    # The biscuit is for policy, not for the backend; X-Peer-Id
-    # is set, not added, so an inbound value cannot pose as the verified peer.
-    forwarded = {
-        k: v
-        for k, v in headers.items()
-        if k not in (HEADER_MESH_BISCUIT, HEADER_MESH_NO_TRAILING_SLASH, HEADER_PEER_ID, "host", "connection", "transfer-encoding", "content-length")
-    }
-    forwarded[HEADER_PEER_ID] = peer_id
-    if upstream_path == "" and not rest:
-        forwarded[HEADER_MESH_NO_TRAILING_SLASH] = "true"
-    method = request.method.decode()
-    path = "/" + upstream_path + (f"?{query}" if query else "")
-
-    if callable(endpoint.target):
-        response = await endpoint.target(HTTPRequest(method=method, path=path, headers=forwarded, body=body), verified)
-        return response.status, dict(response.headers), response.body
-
-    async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT, follow_redirects=False) as client:
-        upstream = await client.request(method, endpoint.target.rstrip("/") + path, headers=forwarded, content=body or None)
-    out_headers = {k: v for k, v in upstream.headers.items() if k.lower() not in ("content-length", "transfer-encoding", "connection")}
-    return upstream.status_code, out_headers, upstream.content
 
 
 async def _read_or_eof(stream: INetStream, peer_id: ID) -> bytes:
@@ -457,7 +233,7 @@ class StreamedResponse:
             elif isinstance(event, (h11.EndOfMessage, h11.ConnectionClosed, h11.PAUSED)):
                 return
 
-    async def read(self, limit: int = _MAX_INGRESS_BODY_BYTES) -> bytes:
+    async def read(self, limit: int = _MAX_BODY_BYTES) -> bytes:
         body = bytearray()
         async for chunk in self.iter_body():
             body.extend(chunk)
@@ -611,16 +387,10 @@ async def http_request_over_stream(
 
 __all__: Sequence[str] = (
     "AGENT_CARD_PATH",
-    "A2AEndpoint",
-    "DEFAULT_A2A_NAME",
     "HTTP_PROTOCOL",
     "MESH_PATH_PREFIX",
-    "HTTPHandler",
-    "HTTPRequest",
     "HTTPResponse",
-    "ProviderOptions",
     "StreamedResponse",
-    "http_ingress_handler",
     "http_request_over_stream",
     "mesh_http_target",
     "mesh_interface_url",

@@ -13,8 +13,8 @@
 // limitations under the License.
 
 // A mesh in one process: a fake control plane behind fetch, a fake router
-// (js-libp2p with a relay server and the auth handshake) and a peer that
-// reaches the member through the router. The real router and control
+// (js-libp2p with a relay server and the auth handshake) and nodes the
+// member reaches through the router. The real router and control
 // plane are exercised by tests/integration/sdk_join_test.go.
 
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
@@ -23,12 +23,12 @@ import { yamux } from "@chainsafe/libp2p-yamux";
 import { circuitRelayServer, circuitRelayTransport } from "@libp2p/circuit-relay-v2";
 import { privateKeyFromProtobuf } from "@libp2p/crypto/keys";
 import { peerIdFromString } from "@libp2p/peer-id";
-import { identify, identifyPush } from "@libp2p/identify";
+import { identify } from "@libp2p/identify";
 import type { Libp2p } from "@libp2p/interface";
 import { tcp } from "@libp2p/tcp";
 import { tls } from "@libp2p/tls";
 import { lpStream } from "@libp2p/utils";
-import { DIRECTORY_PROTOCOL, peerKey } from "./discovery.ts";
+import { DIRECTORY_PROTOCOL } from "./discovery.ts";
 import { multiaddr } from "@multiformats/multiaddr";
 import { createLibp2p } from "libp2p";
 import assert from "node:assert/strict";
@@ -36,12 +36,15 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { AUTH_HANDLER_OPTIONS, AUTH_HANDSHAKE_TIMEOUT_MS, AUTH_PROTOCOL, AuthRejectedError, GOAWAY_MAX_RETRY_AFTER_MS, GOAWAY_PROTOCOL, ROUTER_SHUN_DURATION_MS, authenticateWithPeer, authStreamHandler, clampGoAwayRetryAfterMs } from "./auth.ts";
+import { AUTH_HANDSHAKE_TIMEOUT_MS, AUTH_PROTOCOL, AuthRejectedError, GOAWAY_MAX_RETRY_AFTER_MS, GOAWAY_PROTOCOL, ROUTER_SHUN_DURATION_MS, authenticateWithPeer, clampGoAwayRetryAfterMs } from "./auth.ts";
 import { BiscuitVerificationError, ROLE_ROUTER, loadBiscuit, verifyPeerBiscuit } from "./biscuit.ts";
+import { fromBase64 } from "./bytes.ts";
 import { ROLE_NODE } from "./controlplane.ts";
-import { BootstrapEnrollRequestSchema, BootstrapEnrollResponseSchema, ControlPlaneInfoResponseSchema, EnrollmentStatus, KeysResponseSchema, AuthFrameSchema, DirectoryRequestSchema, DirectoryResponseSchema, PeerRecordSchema, RouterGoAwaySchema, RouterGoAway_Reason, RouterInfoSchema, TokenRefreshRequestSchema, TokenRefreshResponseSchema, type RouterInfo } from "./gen/agentmesh_pb.ts";
+import { AUTH_HANDLER_OPTIONS, authStreamHandler } from "./fake-peer.test-util.ts";
+import { BootstrapEnrollRequestSchema, BootstrapEnrollResponseSchema, ControlPlaneInfoResponseSchema, EnrollmentStatus, KeysResponseSchema, DirectoryRequestSchema, DirectoryResponseSchema, PeerRecordSchema, RouterGoAwaySchema, RouterGoAway_Reason, RouterInfoSchema, TokenRefreshRequestSchema, TokenRefreshResponseSchema, type RouterInfo } from "./gen/agentmesh_pb.ts";
 import { Identity } from "./identity.ts";
-import { HTTP_HANDLER_OPTIONS, HTTP_PROTOCOL, a2aEndpoint, httpIngressHandler } from "./libp2p-http.ts";
+import { ByteReader, MAX_HEAD_BYTES, sendAll, streamSource } from "./http1.ts";
+import { HTTP_PROTOCOL } from "./libp2p-http.ts";
 import { LabelsNotSatisfiedError } from "./mcp.ts";
 import { AgentMesh } from "./mesh.ts";
 import { JOIN_SYNC_TIMEOUT_MS, JOIN_TIMEOUT_MS, MeshSession, candidatesFromRouterInfos, joinMesh, selectRouters, type JoinOptions } from "./session.ts";
@@ -79,14 +82,6 @@ function mint(peerId: string, role: string, expiration = "2035-01-01T00:00:00Z",
   }
   return b.build(signer.getPrivateKey()).toBytes();
 }
-
-// What the control plane renders for a policy granting the node role every
-// A2A service on any target, and nothing else.
-const POLICY_RULES = [
-  `granted_service_all("a2a") <- role("mesh:role:node")`,
-  `granted_service_all("mesh:system") <- role("mesh:role:node")`,
-  `target_unrestricted(true) <- role("mesh:role:node")`,
-];
 
 function proto(bytes: Uint8Array): Response {
   return new Response(Buffer.from(bytes), { status: 200, headers: { "Content-Type": "application/x-protobuf" } });
@@ -173,6 +168,63 @@ async function silentRouter(): Promise<Libp2p> {
   return node;
 }
 
+/**
+ * A provider's node behind a router: answers /mesh/auth and is reached only
+ * through the router's relay, where it holds a reservation.
+ */
+async function relayedNode(via: string): Promise<Libp2p> {
+  const identity = Identity.generate();
+  const biscuit = mint(identity.peerId, ROLE_NODE);
+  const node = await createLibp2p({
+    privateKey: privateKeyFromProtobuf(identity.toLibp2pPrivateKey()),
+    addresses: { listen: [`${via}/p2p-circuit`] },
+    transports: [tcp(), circuitRelayTransport()],
+    connectionEncrypters: [tls()],
+    streamMuxers: [yamux()],
+    services: { identify: identify() },
+  });
+  await node.handle(AUTH_PROTOCOL, authStreamHandler({ ownBiscuit: () => biscuit, trustedKeys: () => [cpKey] }), AUTH_HANDLER_OPTIONS);
+  const deadline = Date.now() + 5_000;
+  while (!node.getMultiaddrs().some((ma) => ma.toString().includes("/p2p-circuit")) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(node.getMultiaddrs().some((ma) => ma.toString().includes("/p2p-circuit")), `the node holds no reservation on ${via}`);
+  return node;
+}
+
+/**
+ * Answers /libp2p-http as a provider's node does, as far as these tests
+ * look: the caller's biscuit is verified and the request is answered 200,
+ * or 403. Every biscuit received is appended to received.
+ */
+function serveHTTP(host: Libp2p, received: Uint8Array[] = []): Promise<void> {
+  return host.handle(
+    HTTP_PROTOCOL,
+    (stream, connection) =>
+      void (async () => {
+        const reader = new ByteReader(streamSource(stream));
+        await reader.readLine(MAX_HEAD_BYTES);
+        let biscuit = "";
+        for (let line = await reader.readLine(MAX_HEAD_BYTES); line !== null && line !== ""; line = await reader.readLine(MAX_HEAD_BYTES)) {
+          const colon = line.indexOf(":");
+          if (line.slice(0, colon).toLowerCase() === "x-mesh-biscuit") {
+            biscuit = line.slice(colon + 1).trim();
+          }
+        }
+        let status = "200 OK";
+        try {
+          received.push(fromBase64(biscuit));
+          await verifyPeerBiscuit(fromBase64(biscuit), connection.remotePeer.toString(), [cpKey]);
+        } catch {
+          status = "403 Forbidden";
+        }
+        await sendAll(stream, new TextEncoder().encode(`HTTP/1.1 ${status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`));
+        await stream.close();
+      })(),
+    { runOnLimitedConnection: true },
+  );
+}
+
 before(async () => {
   wasm = await loadBiscuit();
   cpKeyPair = biscuitKeyPair(cpIdentity);
@@ -184,9 +236,7 @@ before(async () => {
     transports: [tcp()],
     connectionEncrypters: [tls()],
     streamMuxers: [yamux()],
-    // identifyPush on the receiving side, as a Go router has it: a member's
-    // relay address arrives after it connected.
-    services: { identify: identify(), identifyPush: identifyPush(), relay: circuitRelayServer() },
+    services: { identify: identify(), relay: circuitRelayServer() },
     // Every member here dials from loopback; the per-host inbound rate limit would refuse the later ones.
     connectionManager: { inboundConnectionThreshold: Infinity },
   });
@@ -203,59 +253,19 @@ after(async () => {
   await router.stop();
 });
 
-test("join authenticates with the router, reserves a relay slot and answers peers", async () => {
+test("join authenticates with the router and answers no handshake on its connection", async () => {
   const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr]) });
   const session = await mesh.join({ refreshLeadMs: 0 });
   try {
     assert.equal(session.routers.length, 1);
     assert.equal(session.routers[0]?.peerId, router.peerId.toString());
     assert.ok(session.routers[0]?.credential.roles.includes(ROLE_ROUTER));
-    assert.ok(session.relayAddresses.length > 0, "no relayed address after the reservation");
-    const relayed = session.relayAddresses.find((ma) => ma.toString().startsWith(routerAddr));
-    assert.ok(relayed, `relayed address ${session.relayAddresses.map(String).join(",")} does not go through ${routerAddr}`);
+    assert.deepEqual(session.node.getMultiaddrs().map(String), [], "a member listens nowhere");
 
-    // The router learned the member's addresses when it connected, before
-    // the reservation; the member pushes the relay address to it once it
-    // has one, so a lookup that reaches this router finds the member. The
-    // router keeps a peer's address without the peer's own /p2p suffix.
-    const pushed = `${routerAddr}/p2p-circuit`;
-    const deadline = Date.now() + 5_000;
-    let known: string[] = [];
-    while (Date.now() < deadline && !known.includes(pushed)) {
-      known = (await router.peerStore.get(peerIdFromString(mesh.peerId))).addresses.map((a) => a.multiaddr.toString());
-      if (!known.includes(pushed)) await new Promise((r) => setTimeout(r, 50));
-    }
-    assert.ok(known.includes(pushed), `the router holds ${JSON.stringify(known)} for the member, not its address through the router ${pushed}`);
-
-    // A peer reaches the member through the router and both sides verify each other.
-    const peerIdentity = Identity.generate();
-    const peerBiscuit = mint(peerIdentity.peerId, ROLE_NODE);
-    const peer = await createLibp2p({
-      privateKey: privateKeyFromProtobuf(peerIdentity.toLibp2pPrivateKey()),
-      transports: [tcp(), circuitRelayTransport()],
-      connectionEncrypters: [tls()],
-      streamMuxers: [yamux()],
-      services: { identify: identify() },
-    });
-    try {
-      const conn = await peer.dial(relayed);
-      assert.equal(conn.remotePeer.toString(), mesh.peerId);
-      const frame = toBinary(AuthFrameSchema, create(AuthFrameSchema, { biscuit: peerBiscuit }));
-      const memberCredential = await authenticateWithPeer(conn, frame, [cpKey]);
-      assert.equal(memberCredential.peerId, mesh.peerId);
-      assert.deepEqual(memberCredential.roles, [ROLE_NODE]);
-      assert.equal(session.authenticatedPeers.get(peerIdentity.peerId)?.toISOString(), "2035-01-01T00:00:00.000Z");
-
-      // A forged credential gets no answer, only a closed stream.
-      const forged = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
-      const fb = wasm.Biscuit.builder();
-      fb.addFact(wasm.Fact.fromString(`node(${JSON.stringify(peerIdentity.peerId)})`));
-      fb.addFact(wasm.Fact.fromString("expiration(2035-01-01T00:00:00Z)"));
-      const forgedFrame = toBinary(AuthFrameSchema, create(AuthFrameSchema, { biscuit: fb.build(forged.getPrivateKey()).toBytes() }));
-      await assert.rejects(authenticateWithPeer(conn, forgedFrame, [cpKey]));
-    } finally {
-      await peer.stop();
-    }
+    // A member is a client only: the router cannot open the handshake toward it on the member's own connection.
+    const conn = router.getConnections(peerIdFromString(mesh.peerId))[0];
+    assert.ok(conn !== undefined, "the router holds no connection to the member");
+    await assert.rejects(conn.newStream(AUTH_PROTOCOL), { name: "UnsupportedProtocolError" });
   } finally {
     await session.close();
   }
@@ -273,8 +283,8 @@ test("a router handed out as /dnsaddr still relays to peers", async () => {
     },
   } as unknown as NonNullable<Parameters<typeof createLibp2p>[0]>["dns"];
 
-  const agent = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr]) });
-  const agentSession = await agent.join({ refreshLeadMs: 0 });
+  const agent = await relayedNode(routerAddr);
+  const agentId = agent.peerId.toString();
   const caller = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([dnsaddr]) });
   const callerSession = await caller.join({ refreshLeadMs: 0, dns });
   try {
@@ -282,23 +292,21 @@ test("a router handed out as /dnsaddr still relays to peers", async () => {
     // relay address for a peer is dialable as it stands.
     const routerAddrs = callerSession.routers.map((r) => r.addr.toString());
     assert.deepEqual(routerAddrs, [routerAddr]);
-    assert.ok(callerSession.relayAddresses.some((ma) => ma.toString().startsWith(routerAddr)), `reserved on ${callerSession.relayAddresses.map(String).join(",")}`);
-    const targets = callerSession.dialTargets(agent.peerId).addrs.map(String);
-    assert.deepEqual(targets, [`${routerAddr}/p2p-circuit/p2p/${agent.peerId}`]);
+    const targets = callerSession.dialTargets(agentId).addrs.map(String);
+    assert.deepEqual(targets, [`${routerAddr}/p2p-circuit/p2p/${agentId}`]);
 
-    const verified = await callerSession.authenticate(agent.peerId);
-    assert.equal(verified.peerId, agent.peerId);
+    const verified = await callerSession.authenticate(agentId);
+    assert.equal(verified.peerId, agentId);
   } finally {
     await callerSession.close();
-    await agentSession.close();
+    await agent.stop();
   }
 });
 
-test("a dropped router connection is authenticated and reserved again", async () => {
-  // A router that restarts or trims the connection forgets the admission
-  // and drops the reservation with it; js-libp2p does not ask a configured
-  // relay again. The member notices within the check interval, runs the
-  // handshake again and holds a relayed address once more.
+test("a dropped router connection is redialed and authenticated again", async () => {
+  // A router that restarts or trims the connection forgets the admission.
+  // The member notices within the check interval, dials the router again
+  // and runs the handshake on the new connection.
   const handshakes: string[] = [];
   const strict = await createLibp2p({
     addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
@@ -315,41 +323,20 @@ test("a dropped router connection is authenticated and reserved again", async ()
     );
     const addr = (strict.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
     const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([addr]) });
-    const session = await mesh.join({ refreshLeadMs: 0, relayCheckIntervalMs: 200 });
+    const session = await mesh.join({ refreshLeadMs: 0, routerCheckIntervalMs: 200 });
     try {
       assert.deepEqual(handshakes, [mesh.peerId]);
-      const reserved = session.relayAddresses.map(String);
-      assert.equal(reserved.length, 1);
 
       await strict.hangUp(session.node.peerId);
+      const connected = () => session.node.getConnections(strict.peerId).some((c) => c.status === "open");
       const deadline = Date.now() + 10_000;
-      while (session.relayAddresses.length > 0 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      assert.equal(session.relayAddresses.length, 0, "the reservation should go with the connection");
-
-      while ((session.relayAddresses.length === 0 || handshakes.length < 2) && Date.now() < deadline) {
+      while ((!connected() || handshakes.length < 2) && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 50));
       }
-      assert.deepEqual(session.relayAddresses.map(String), reserved, "the relayed address is back");
-      // Once on the connection js-libp2p reopened, once ahead of the new
-      // reservation; both are the member, and both after the drop.
-      assert.ok(handshakes.length >= 2, "the member authenticated again before reserving");
+      assert.ok(connected(), "the member did not dial the router again");
+      assert.ok(handshakes.length >= 2, "the member did not authenticate again");
       assert.ok(handshakes.every((p) => p === mesh.peerId));
-
-      // And a peer reaches the member through the router as before.
-      const peer = await createLibp2p({
-        transports: [tcp(), circuitRelayTransport()],
-        connectionEncrypters: [tls()],
-        streamMuxers: [yamux()],
-        services: { identify: identify() },
-      });
-      try {
-        const conn = await peer.dial(multiaddr(reserved[0] as string));
-        assert.equal(conn.remotePeer.toString(), mesh.peerId);
-      } finally {
-        await peer.stop();
-      }
+      assert.deepEqual(session.routers.map((r) => r.peerId), [strict.peerId.toString()]);
     } finally {
       await session.close();
     }
@@ -358,7 +345,7 @@ test("a dropped router connection is authenticated and reserved again", async ()
   }
 });
 
-test("a router the control plane lists elsewhere is reserved on there", async () => {
+test("a router the control plane lists elsewhere is redialed there", async () => {
   // A router rescheduled keeps its key and comes back on another address. In
   // a mesh that hands out literal addresses there is no name to re-resolve:
   // the router is known only through the control plane's list, refreshed by
@@ -384,7 +371,7 @@ test("a router the control plane lists elsewhere is reserved on there", async ()
   try {
     const listed = [before.addr];
     const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane(listed) });
-    const session = await mesh.join({ refreshLeadMs: 0, relayCheckIntervalMs: 200 });
+    const session = await mesh.join({ refreshLeadMs: 0, routerCheckIntervalMs: 200 });
     try {
       assert.deepEqual(session.routers.map((r) => r.addr.toString()), [before.addr]);
       assert.deepEqual(handshakes, { before: [mesh.peerId], after: [] });
@@ -396,11 +383,9 @@ test("a router the control plane lists elsewhere is reserved on there", async ()
       await before.node.stop();
 
       const deadline = Date.now() + 10_000;
-      while (!session.relayAddresses.some((ma) => ma.toString().startsWith(after.addr)) && Date.now() < deadline) {
+      while ((session.routers[0]?.addr.toString() !== after.addr || handshakes.after.length === 0) && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 50));
       }
-      assert.deepEqual(session.relayAddresses.map(String), [`${after.addr}/p2p-circuit/p2p/${mesh.peerId}`]);
-      // On the connection's open and ahead of the reservation, as after any drop; both the member.
       assert.ok(handshakes.after.length >= 1 && handshakes.after.every((p) => p === mesh.peerId), `handshakes ${handshakes.after.join(",")}`);
       assert.deepEqual(session.routers.map((r) => r.addr.toString()), [after.addr]);
       const target = "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB";
@@ -414,10 +399,10 @@ test("a router the control plane lists elsewhere is reserved on there", async ()
   }
 });
 
-test("a member on one router reaches a member on another", async () => {
-  // The caller joined through router A only and the agent reserved on router
+test("a member on one router reaches a node on another", async () => {
+  // The caller joined through router A only and the node reserved on router
   // B only; the credential lists both, as the control plane's does. The
-  // caller must not depend on having joined through the agent's router:
+  // caller must not depend on having joined through the node's router:
   // it admits B on the way and dials the circuit.
   const routerB = await createLibp2p({
     addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
@@ -433,23 +418,22 @@ test("a member on one router reaches a member on another", async () => {
     const routerBAddr = (routerB.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
     const both = [routerAddr, routerBAddr];
 
-    const agent = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane(both) });
-    const agentSession = await agent.join({ refreshLeadMs: 0, routerAddresses: [routerBAddr] });
+    const agent = await relayedNode(routerBAddr);
+    const agentId = agent.peerId.toString();
     const caller = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane(both) });
-    const callerSession = await caller.join({ refreshLeadMs: 0, routerAddresses: [routerAddr], reserveRelay: false });
+    const callerSession = await caller.join({ refreshLeadMs: 0, routerAddresses: [routerAddr] });
     try {
-      assert.deepEqual(agentSession.routers.map((r) => r.peerId), [routerB.peerId.toString()]);
       assert.deepEqual(callerSession.routers.map((r) => r.peerId), [router.peerId.toString()]);
-      assert.deepEqual(handshakesB, [agent.peerId]);
+      assert.deepEqual(handshakesB, []);
 
-      const verified = await callerSession.authenticate(agent.peerId, AbortSignal.timeout(15_000));
-      assert.equal(verified.peerId, agent.peerId);
+      const verified = await callerSession.authenticate(agentId, AbortSignal.timeout(15_000));
+      assert.equal(verified.peerId, agentId);
       // Router B admitted the caller on the way and stays admitted.
-      assert.deepEqual(handshakesB, [agent.peerId, caller.peerId]);
+      assert.deepEqual(handshakesB, [caller.peerId]);
       assert.deepEqual(callerSession.routers.map((r) => r.peerId).sort(), [router.peerId.toString(), routerB.peerId.toString()].sort());
     } finally {
       await callerSession.close();
-      await agentSession.close();
+      await agent.stop();
     }
   } finally {
     await routerB.stop();
@@ -500,7 +484,7 @@ test("a peer no path reaches is reported with the reason each path failed", asyn
     const strictAddr = (strict.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
 
     const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr, routerBAddr, strictAddr]) });
-    const session = await mesh.join({ refreshLeadMs: 0, routerAddresses: [routerAddr, routerBAddr], reserveRelay: false });
+    const session = await mesh.join({ refreshLeadMs: 0, routerAddresses: [routerAddr, routerBAddr] });
     try {
       assert.equal(session.routers.length, 2);
       await assert.rejects(session.connect(offline, AbortSignal.timeout(10_000)), (err: Error) => {
@@ -531,7 +515,7 @@ test("a directory that fails the lookup is reported with the relay's answer", as
     })();
   });
   const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr]) });
-  const session = await mesh.join({ refreshLeadMs: 0, routerAddresses: [routerAddr], reserveRelay: false });
+  const session = await mesh.join({ refreshLeadMs: 0, routerAddresses: [routerAddr] });
   try {
     await assert.rejects(session.connect(offline, AbortSignal.timeout(10_000)), (err: Error) => {
       assert.match(err.message, /NO_RESERVATION/);
@@ -575,7 +559,7 @@ test("discovery asks a held router over the directory protocol and connects to n
       })();
     });
     const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr, otherAddr]) });
-    const session = await mesh.join({ refreshLeadMs: 0, routerAddresses: [routerAddr], reserveRelay: false });
+    const session = await mesh.join({ refreshLeadMs: 0, routerAddresses: [routerAddr] });
     try {
       const found = await session.discover("mcp", undefined, { timeoutMs: 5_000 });
       assert.deepEqual(found, [{ peerId: provider, addrs: [`${routerAddr}/p2p-circuit/p2p/${provider}`] }]);
@@ -592,17 +576,12 @@ test("discovery asks a held router over the directory protocol and connects to n
   }
 });
 
-test("a member announces where it is reached under its peer key and withdraws it on close", async () => {
-  // A member with a relay reservation announces its relayed addresses so
-  // that a peer on other routers finds it by ID; a member that reserves
-  // nothing has nothing to announce.
-  const requests: Array<{ op: string; key: Uint8Array; addrs: string[] }> = [];
+test("a member publishes nothing in the directory, at join or at close", async () => {
+  const requests: string[] = [];
   await router.handle(DIRECTORY_PROTOCOL, (stream) => {
     void (async () => {
       const lp = lpStream(stream, { maxDataLength: 64 * 1024 });
-      const req = fromBinary(DirectoryRequestSchema, (await lp.read()).subarray());
-      const value = req.request.value as { key?: Uint8Array; addrs?: string[] } | undefined;
-      requests.push({ op: req.request.case ?? "", key: value?.key ?? new Uint8Array(), addrs: value?.addrs ?? [] });
+      requests.push(fromBinary(DirectoryRequestSchema, (await lp.read()).subarray()).request.case ?? "");
       await lp.write(toBinary(DirectoryResponseSchema, create(DirectoryResponseSchema, {})));
       await stream.close();
     })();
@@ -610,26 +589,10 @@ test("a member announces where it is reached under its peer key and withdraws it
   try {
     const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr]) });
     const session = await mesh.join({ refreshLeadMs: 0 });
-    const relayed = session.relayAddresses.map(String).sort();
-    assert.ok(relayed.length > 0, "no relayed address after the reservation");
-    const key = await peerKey(session.peerId);
-    assert.deepEqual(
-      requests.map((r) => r.op),
-      ["provide"],
-    );
-    assert.equal(Buffer.from(requests[0]?.key ?? []).toString("hex"), Buffer.from(key).toString("hex"));
-    assert.deepEqual(requests[0]?.addrs, relayed);
+    await session.keepRouters();
+    assert.deepEqual(await session.discover("mcp://calc", undefined, { timeoutMs: 5_000 }), []);
     await session.close();
-    assert.deepEqual(
-      requests.map((r) => r.op),
-      ["provide", "withdraw"],
-    );
-    assert.equal(Buffer.from(requests[1]?.key ?? []).toString("hex"), Buffer.from(key).toString("hex"));
-
-    requests.length = 0;
-    const silent = await mesh.join({ refreshLeadMs: 0, reserveRelay: false });
-    await silent.close();
-    assert.deepEqual(requests, [], "a member with no relayed address announces nothing");
+    assert.deepEqual(requests, ["findProviders"]);
   } finally {
     await router.unhandle(DIRECTORY_PROTOCOL);
   }
@@ -653,7 +616,7 @@ test("close waits for a pull in flight, so nothing saves the state after it", as
   }) as typeof fetch;
   try {
     const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", stateDir, fetch: gated });
-    const session = await mesh.join({ refreshLeadMs: 0, reserveRelay: false, controlPlaneSyncIntervalMs: 10 });
+    const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 10 });
     await pulling;
     let closed = false;
     const closing = session.close().then(() => (closed = true));
@@ -690,7 +653,7 @@ test("close waits for a credential refresh in flight, so nothing saves the state
   try {
     const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", stateDir, fetch: gated });
     // A lead longer than the credential's hour makes the first refresh due at once.
-    const session = await mesh.join({ refreshLeadMs: 2 * 3600_000, reserveRelay: false, controlPlaneSyncIntervalMs: 600_000 });
+    const session = await mesh.join({ refreshLeadMs: 2 * 3600_000, controlPlaneSyncIntervalMs: 600_000 });
     await refreshing;
     let closed = false;
     const closing = session.close().then(() => (closed = true));
@@ -750,7 +713,7 @@ test("a resumed member adopts a rotated key before admitting routers", async () 
     // Resumed after it, with the routers now under the new key.
     const resumed = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", stateDir, fetch: controlPlaneAfterRotation });
     assert.deepEqual(resumed.credential.biscuit, before.credential.biscuit);
-    const session = await resumed.join({ reserveRelay: false, refreshLeadMs: 0 });
+    const session = await resumed.join({ refreshLeadMs: 0 });
     try {
       assert.deepEqual(
         session.routers.map((r) => r.peerId),
@@ -849,7 +812,7 @@ test("a join goes on with the stored credential when the control plane does not 
   const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: cp.fetch });
   cp.stall();
   const started = Date.now();
-  const session = await mesh.join({ refreshLeadMs: 0, reserveRelay: false, controlPlaneSyncIntervalMs: 0 });
+  const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 0 });
   try {
     const took = Date.now() - started;
     assert.ok(took < JOIN_TIMEOUT_MS, `join took ${took}ms, want the sync to give up after about ${JOIN_SYNC_TIMEOUT_MS}ms`);
@@ -875,7 +838,7 @@ test("a top-up whose signal has aborted tries no router and shuns none", async (
   const listed = [routerAddr];
   try {
     const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane(listed) });
-    const session = await mesh.join({ refreshLeadMs: 0, reserveRelay: false, controlPlaneSyncIntervalMs: 0 });
+    const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 0 });
     try {
       // The control plane now lists a router the session has not tried.
       listed.push(secondAddr);
@@ -908,7 +871,7 @@ test("a join that runs out of its own time keeps the router that admitted it", a
     ];
     const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr, silentAddr], routers) });
     const started = Date.now();
-    const session = await joinMesh(mesh, { refreshLeadMs: 0, reserveRelay: false, controlPlaneSyncIntervalMs: 0 }, 2_000);
+    const session = await joinMesh(mesh, { refreshLeadMs: 0, controlPlaneSyncIntervalMs: 0 }, 2_000);
     try {
       const took = Date.now() - started;
       assert.ok(took < AUTH_HANDSHAKE_TIMEOUT_MS, `join took ${took}ms, want its own timeout to end it before the ${AUTH_HANDSHAKE_TIMEOUT_MS}ms handshake timeout`);
@@ -930,7 +893,7 @@ test("an explicit rejection is reported with its reason", async () => {
 });
 
 test("an egress floor stated at join is held on the HTTP path, and the provider is verified with or without one", async () => {
-  // A provider answering /mesh/auth and /libp2p-http as a member does, with
+  // A provider answering /mesh/auth and /libp2p-http as a node does, with
   // whatever credential mintFor gives it; the handshakes it answers are counted.
   const handshakes: string[] = [];
   const serve = async (mintFor: (peerId: string) => Uint8Array): Promise<Libp2p> => {
@@ -945,7 +908,7 @@ test("an egress floor stated at join is held on the HTTP path, and the provider 
       services: { identify: identify() },
     });
     await host.handle(AUTH_PROTOCOL, authStreamHandler({ ownBiscuit: () => biscuit, trustedKeys: () => [cpKey], onAuthenticated: (peerId) => handshakes.push(peerId) }), AUTH_HANDLER_OPTIONS);
-    await host.handle(HTTP_PROTOCOL, httpIngressHandler(a2aEndpoint({ handler: () => Response.json({ ok: true }) }), { ownBiscuit: () => biscuit, trustedKeys: () => [cpKey], policyRules: () => POLICY_RULES }), HTTP_HANDLER_OPTIONS);
+    await serveHTTP(host);
     return host;
   };
   const provider = await serve((peerId) => mint(peerId, ROLE_NODE, undefined, { region: "eu" }));
@@ -963,7 +926,7 @@ test("an egress floor stated at join is held on the HTTP path, and the provider 
   const sessions: MeshSession[] = [];
   const join = async (options: JoinOptions): Promise<MeshSession> => {
     const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr]) });
-    const session = await mesh.join({ refreshLeadMs: 0, reserveRelay: false, ...options });
+    const session = await mesh.join({ refreshLeadMs: 0, ...options });
     sessions.push(session);
     return session;
   };
@@ -1008,15 +971,8 @@ test("session.attenuate and session.seal narrow outbound requests across hops an
     services: { identify: identify() },
   });
   await provider.handle(AUTH_PROTOCOL, authStreamHandler({ ownBiscuit: () => providerBiscuit, trustedKeys: () => [cpKey] }), AUTH_HANDLER_OPTIONS);
-  await provider.handle(
-    HTTP_PROTOCOL,
-    httpIngressHandler(a2aEndpoint({ handler: () => Response.json({ ok: true }) }), {
-      ownBiscuit: () => providerBiscuit,
-      trustedKeys: () => [cpKey],
-      policyRules: () => POLICY_RULES,
-    }),
-    HTTP_HANDLER_OPTIONS,
-  );
+  const received: Uint8Array[] = [];
+  await serveHTTP(provider, received);
   const providerAddr = (provider.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
 
   const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr]) });
@@ -1030,7 +986,7 @@ test("session.attenuate and session.seal narrow outbound requests across hops an
     BiscuitVerificationError,
   );
 
-  const session = await mesh.join({ refreshLeadMs: 0, reserveRelay: false });
+  const session = await mesh.join({ refreshLeadMs: 0 });
   try {
     const hop1 = await session.attenuate({
       name: "tasks/hop-1",
@@ -1044,8 +1000,8 @@ test("session.attenuate and session.seal narrow outbound requests across hops an
     ).seal();
 
     assert.equal((await hop2.request(providerAddr, "a2a://agent", "/v1/allowed")).status, 200);
-    assert.equal((await hop2.request(providerAddr, "a2a://agent", "/v1/denied")).status, 403);
-    assert.equal((await hop2.request(providerAddr, "a2a://agent", "/v1/allowed", { method: "POST" })).status, 403);
+    const carried = await verifyPeerBiscuit(received.at(-1)!, mesh.peerId, [cpKey]);
+    assert.deepEqual(carried.taskRules.map((r) => r.name), ["tasks/hop-1", "tasks/hop-2"]);
     await assert.rejects(
       hop2.attenuate({ name: "tasks/hop-3", rules: [{ allowedServices: ["a2a://agent"] }] }),
       BiscuitVerificationError,
@@ -1053,6 +1009,7 @@ test("session.attenuate and session.seal narrow outbound requests across hops an
     await hop2.close();
     // Closing the derived task view leaves the parent session open.
     assert.equal((await session.request(providerAddr, "a2a://agent", "/v2/anything")).status, 200);
+    assert.deepEqual(received.at(-1), mesh.credential.biscuit, "the parent session carries the unattenuated credential");
   } finally {
     await Promise.all([session.close(), provider.stop()]);
   }
@@ -1186,19 +1143,16 @@ test("join holds two routers chosen by load and labels, handles /mesh/goaway/1.0
       routers: 2,
       routerSelector: { region: "us" },
       routerPrefer: { tier: "primary" },
-      relayCheckIntervalMs: 200,
+      routerCheckIntervalMs: 200,
       routerRedialBackoffsMs: [30, 60],
     });
     try {
-      // Only r1 and r2 were authenticated and reserved on at join; r3 is untouched in the catalog.
+      // Only r1 and r2 were authenticated at join; r3 is untouched in the catalog.
       assert.deepEqual(
         session.routers.map((r) => r.peerId).sort(),
         [r1.peerId, r2.peerId].sort(),
       );
       assert.deepEqual(r3.handshakes, []);
-      assert.equal(session.relayAddresses.length, 2);
-      assert.ok(session.relayAddresses.some((ma) => ma.toString().startsWith(r1.addr)));
-      assert.ok(session.relayAddresses.some((ma) => ma.toString().startsWith(r2.addr)));
 
       // A go-away from a peer we do NOT hold (r3) is ignored.
       await session.handleGoAway(r3.peerId, create(RouterGoAwaySchema, { reason: RouterGoAway_Reason.DRAINING }), 600_000);
@@ -1218,9 +1172,7 @@ test("join holds two routers chosen by load and labels, handles /mesh/goaway/1.0
       // Wait for the member to drop r1, shun it, and top up with r3 from the catalog.
       const deadline = Date.now() + 10_000;
       while (
-        (!session.routers.some((r) => r.peerId === r3.peerId) ||
-          session.routers.some((r) => r.peerId === r1.peerId) ||
-          !session.relayAddresses.some((ma) => ma.toString().startsWith(r3.addr))) &&
+        (!session.routers.some((r) => r.peerId === r3.peerId) || session.routers.some((r) => r.peerId === r1.peerId)) &&
         Date.now() < deadline
       ) {
         await new Promise((r) => setTimeout(r, 50));
@@ -1231,9 +1183,6 @@ test("join holds two routers chosen by load and labels, handles /mesh/goaway/1.0
       );
       assert.deepEqual(Object.fromEntries(session.goAwayReceived), { DRAINING: 1 });
       assert.ok(session.shunnedRouters.has(r1.peerId), "r1 should be shunned after go-away");
-      assert.ok(session.relayAddresses.some((ma) => ma.toString().startsWith(r2.addr)));
-      assert.ok(session.relayAddresses.some((ma) => ma.toString().startsWith(r3.addr)));
-      assert.ok(!session.relayAddresses.some((ma) => ma.toString().startsWith(r1.addr)));
 
       // Stop r3 completely so redialing r3 fails and shuns r3.
       await r3.host.stop();

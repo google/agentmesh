@@ -1,10 +1,11 @@
 # The cold path, on a schedule: a node with no identity enrolls with the
 # control plane, authenticates to a router, finds a service on the mesh and
-# speaks MCP to it through the mesh, then reaches an agent written with each
-# SDK by peer ID, and exits. The long-lived canaries only do this when a pod
+# speaks MCP to it through the mesh, finds the echo canary's A2A agent by
+# name and fetches its agent card the way an A2A client behind the node
+# would, and exits. The long-lived canaries only do this when a pod
 # restarts, so between rollouts nobody re-checks that a new user could still
-# join. Each run enrolls fresh identities, the node's and the agents'; the
-# control plane's --node-retention sweep reclaims the rows.
+# join. Each run enrolls a fresh identity; the control plane's
+# --node-retention sweep reclaims the rows.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -20,8 +21,8 @@ spec:
       # One attempt: a retry would hide exactly the flakiness this exists to
       # measure. A failed Job is the signal.
       backoffLimit: 0
-      # 180s to be ready, 120s to reach a provider, 120s for the SDK
-      # agents, with headroom.
+      # 180s to be ready, 120s to reach a provider, 120s for the A2A
+      # agent, with headroom.
       activeDeadlineSeconds: 480
       template:
         metadata:
@@ -32,12 +33,9 @@ spec:
           # is what lets the probe call the canaries' services.
           serviceAccountName: agentmesh-node-sa
           restartPolicy: Never
-          # The agent sidecars run under a shell that pipes to tee; the shell
-          # gets the SIGTERM, the agent the SIGKILL that follows.
-          terminationGracePeriodSeconds: 10
           initContainers:
-          # Native sidecars: they stay up for the probe container's lifetime
-          # and are stopped when that container exits, so the Job completes.
+          # A native sidecar: it stays up for the probe container's lifetime
+          # and is stopped when that container exits, so the Job completes.
           - name: agentmesh-node
             restartPolicy: Always
             image: ghcr.io/google/agentmesh-node:${IMAGE_TAG}
@@ -64,67 +62,6 @@ spec:
               readOnly: true
             - name: agentmesh-uds
               mountPath: /var/run/agentmesh
-          # An agent written with each SDK and the official A2A SDK
-          # (sdk/js/examples/a2a-agent.ts, sdk/python/examples/a2a_agent.py),
-          # the programs the docs embed. Each accepts A2A requests for
-          # a2a://agent and publishes nothing; its stdout goes to the container
-          # log and to the shared volume, where the probe reads its peer ID.
-          - name: js-agent
-            restartPolicy: Always
-            image: ghcr.io/google/agentmesh-sdk-js:${IMAGE_TAG}
-            command: ["/bin/sh", "-c", "node build/examples/a2a-agent.js 2>&1 | tee /var/run/agentmesh-agents/js-agent.log"]
-            env:
-            - name: AGENTMESH_CONTROL_PLANE_URL
-              value: "http://agentmesh-control-plane-${ENV_NAME}.${NAMESPACE}.svc.cluster.local:8080"
-            - name: AGENTMESH_INSECURE_CONTROL_PLANE
-              value: "true"
-            - name: AGENTMESH_JWT_PATH
-              value: /var/run/secrets/tokens/agentmesh-token
-            - name: AGENTMESH_STATE_DIR
-              value: /var/run/agentmesh-agents/js-agent
-            securityContext:
-              allowPrivilegeEscalation: false
-              capabilities:
-                drop: ["ALL"]
-            resources:
-              requests:
-                cpu: 50m
-                memory: 128Mi
-            volumeMounts:
-            - name: agentmesh-token
-              mountPath: /var/run/secrets/tokens
-              readOnly: true
-            - name: agentmesh-agents
-              mountPath: /var/run/agentmesh-agents
-          - name: python-agent
-            restartPolicy: Always
-            image: ghcr.io/google/agentmesh-sdk-python:${IMAGE_TAG}
-            command: ["/bin/sh", "-c", "python examples/a2a_agent.py 2>&1 | tee /var/run/agentmesh-agents/python-agent.log"]
-            env:
-            - name: AGENTMESH_CONTROL_PLANE_URL
-              value: "http://agentmesh-control-plane-${ENV_NAME}.${NAMESPACE}.svc.cluster.local:8080"
-            - name: AGENTMESH_INSECURE_CONTROL_PLANE
-              value: "true"
-            - name: AGENTMESH_JWT_PATH
-              value: /var/run/secrets/tokens/agentmesh-token
-            - name: AGENTMESH_STATE_DIR
-              value: /var/run/agentmesh-agents/python-agent
-            - name: PYTHONUNBUFFERED
-              value: "1"
-            securityContext:
-              allowPrivilegeEscalation: false
-              capabilities:
-                drop: ["ALL"]
-            resources:
-              requests:
-                cpu: 50m
-                memory: 128Mi
-            volumeMounts:
-            - name: agentmesh-token
-              mountPath: /var/run/secrets/tokens
-              readOnly: true
-            - name: agentmesh-agents
-              mountPath: /var/run/agentmesh-agents
           containers:
           - name: probe
             image: alpine/curl:8.12.1
@@ -141,9 +78,6 @@ spec:
               # The everything canary's MCP server (agentmesh-node-everything-template.yaml):
               # a real server, so the node advertises it and initialize succeeds.
               value: everything
-            - name: SDK_AGENTS
-              # The agent sidecars above, by the log each prints its peer ID to.
-              value: "js python"
             resources:
               requests:
                 cpu: 10m
@@ -151,9 +85,6 @@ spec:
             volumeMounts:
             - name: agentmesh-uds
               mountPath: /var/run/agentmesh
-            - name: agentmesh-agents
-              mountPath: /var/run/agentmesh-agents
-              readOnly: true
             command: ["/bin/sh", "-c"]
             args:
             - |
@@ -223,48 +154,38 @@ spec:
               done
               REACH_S=$(( $(date +%s) - REACH_START ))
 
-              # 4. An agent written with each SDK, reachable by peer ID alone:
-              # it published nothing, so there is nothing to discover, and the
-              # node finds the path through the router by itself. The probe
-              # reads the peer ID from the line the agent printed, then fetches
-              # its agent card through the egress proxy, the way an A2A client
-              # behind this node would; the node rewrites the card's URL to the
-              # mesh path it serves.
-              SDK_START=$(date +%s)
-              SDK_PEERS=""
-              for lang in ${SDK_AGENTS}; do
-                AGENT_LOG=/var/run/agentmesh-agents/${lang}-agent.log
-                AGENT_PEER=""
-                while [ -z "$AGENT_PEER" ]; do
-                  AGENT_PEER=$(grep -o 'accepting a2a://agent as [^ ]*' "$AGENT_LOG" 2>/dev/null | tail -1 | cut -d' ' -f4)
-                  [ -n "$AGENT_PEER" ] && break
-                  [ $(( $(date +%s) - SDK_START )) -ge 120 ] && fail sdk "the ${lang} agent announced no peer ID in 120s"
-                  sleep 2
-                done
-                LAST_ERR=""
-                CALL_START=$(date +%s)
-                while :; do
-                  CODE=$(curl -s --unix-socket "$SOCK" -o /tmp/sdk-card.out -w '%{http_code}' "http://localhost/mesh/${AGENT_PEER}/a2a/agent/.well-known/agent-card.json")
-                  if [ "$CODE" = "200" ] && grep -q 'Echo agent' /tmp/sdk-card.out && grep -q "/mesh/${AGENT_PEER}/a2a/agent" /tmp/sdk-card.out; then
-                    break
-                  fi
-                  LAST_ERR="HTTP ${CODE} $(head -c 160 /tmp/sdk-card.out | tr -d '"\n')"
-                  [ $(( $(date +%s) - CALL_START )) -ge 120 ] && fail sdk "the ${lang} agent ${AGENT_PEER} did not answer its card in 120s (last: ${LAST_ERR})"
-                  sleep 5
-                done
-                SDK_PEERS="${SDK_PEERS}${SDK_PEERS:+,}\"${lang}\":\"${AGENT_PEER}\""
+              # 4. The echo canary's A2A agent, found by name, answers its
+              # card through the egress proxy, the way an A2A client behind
+              # this node would fetch it; the node rewrites the card's URL to
+              # the mesh path it serves. Every provider is tried, as in 3.
+              A2A_PEER=""
+              LAST_ERR=""
+              A2A_START=$(date +%s)
+              while [ -z "$A2A_PEER" ]; do
+                if curl -sf --unix-socket "$SOCK" -o /tmp/agents.json \
+                  "http://localhost/mesh/service/discover?type=a2a&name=agentmesh-canary-echo&timeout=20s"; then
+                  for p in $(grep -oE '"peer_id":"[^"]+"' /tmp/agents.json | cut -d'"' -f4); do
+                    CODE=$(curl -s --unix-socket "$SOCK" -o /tmp/card.out -w '%{http_code}' "http://localhost/mesh/${p}/a2a/agentmesh-canary-echo/.well-known/agent-card.json")
+                    if [ "$CODE" = "200" ] && grep -q 'Echo agent' /tmp/card.out && grep -q "/mesh/${p}/a2a/agentmesh-canary-echo" /tmp/card.out; then
+                      A2A_PEER=$p
+                      break
+                    fi
+                    LAST_ERR="${p}: HTTP ${CODE} $(head -c 160 /tmp/card.out | tr -d '"\n')"
+                  done
+                fi
+                [ -n "$A2A_PEER" ] && break
+                [ $(( $(date +%s) - A2A_START )) -ge 120 ] && fail a2a "no provider of a2a://agentmesh-canary-echo answered its card in 120s (last: ${LAST_ERR:-none discovered})"
+                sleep 5
               done
-              SDK_S=$(( $(date +%s) - SDK_START ))
+              A2A_S=$(( $(date +%s) - A2A_START ))
 
-              printf '{"probe":"agentmesh-cold-path","ok":true,"ready_s":%d,"router_latency_ms":%s,"connected_peers":%s,"reach_s":%d,"providers_tried":%d,"call_s":%s,"provider":"%s","sdk_s":%d,"sdk_agents":{%s},"elapsed_s":%d}\n' \
-                "$READY_S" "${ROUTER_MS:-null}" "${PEERS:-null}" "$REACH_S" "$TRIED" "$CALL_S" "$PEER" "$SDK_S" "$SDK_PEERS" "$(( $(date +%s) - START ))"
+              printf '{"probe":"agentmesh-cold-path","ok":true,"ready_s":%d,"router_latency_ms":%s,"connected_peers":%s,"reach_s":%d,"providers_tried":%d,"call_s":%s,"provider":"%s","a2a_s":%d,"a2a_provider":"%s","elapsed_s":%d}\n' \
+                "$READY_S" "${ROUTER_MS:-null}" "${PEERS:-null}" "$REACH_S" "$TRIED" "$CALL_S" "$PEER" "$A2A_S" "$A2A_PEER" "$(( $(date +%s) - START ))"
           volumes:
           - name: config-volume
             configMap:
               name: agentmesh-probe-config-${ENV_NAME}
           - name: agentmesh-uds
-            emptyDir: {}
-          - name: agentmesh-agents
             emptyDir: {}
           - name: agentmesh-token
             projected:

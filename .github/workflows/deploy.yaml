@@ -729,7 +729,10 @@ jobs:
             exit 1
           }
 
-      - name: Deploy Everything Canary
+      # The everything canary's MCP server and the echo canary's A2A agent:
+      # the services agentmesh-node publishes that the SDK canaries and the
+      # probes call.
+      - name: Deploy Everything and A2A Echo Canaries
         env:
           VAR_ENV_NAME: ${{ vars.ENV_NAME }}
           VAR_IMAGE_TAG: ${{ env.IMAGE_TAG }}
@@ -773,6 +776,17 @@ jobs:
             exit 1
           }
 
+          envsubst '${ENV_NAME} ${NAMESPACE} ${IMAGE_TAG}' < .github/k8s/agentmesh-node-a2a-echo-template.yaml | kubectl apply -f -
+          kubectl rollout status deployment/a2a-echo-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --timeout=120s || {
+            echo "A2A Echo Canary Deployment failed!"
+            print_rollout_diagnostics "${CANARY_NAMESPACE}" "a2a-echo-canary-${ENV_NAME}" "app=a2a-echo-canary-${ENV_NAME}"
+
+            echo "Rolling back A2A Echo Canary deployment..."
+            kubectl rollout undo deployment/a2a-echo-canary-${ENV_NAME} -n ${CANARY_NAMESPACE}
+            kubectl rollout status deployment/a2a-echo-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} || true
+            exit 1
+          }
+
       # A resident fleet of plain members that join and stay. Its readiness
       # is each node's /readyz, so this rollout only completes once every
       # member holds a router, and every later deploy restarts the routers
@@ -799,10 +813,9 @@ jobs:
             exit 1
           }
 
-      # Two long-lived pairs with no agentmesh-node: an agent written with one SDK
-      # and the official A2A SDK, and a caller written with the other that
-      # sends it a message with the A2A SDK's client every few minutes, by
-      # peer ID. The caller's readiness is the last call's outcome.
+      # A long-lived caller per SDK with no agentmesh-node: every few minutes
+      # it finds the echo canary's A2A agent by name and sends it a message
+      # with the A2A SDK's client. Its readiness is the last call's outcome.
       - name: Deploy SDK Canaries
         env:
           VAR_ENV_NAME: ${{ vars.ENV_NAME }}
@@ -813,23 +826,21 @@ jobs:
           export NAMESPACE="sam-${ENV_NAME}"
           export IMAGE_TAG="${VAR_IMAGE_TAG}"
 
-          # The SDK canaries that published services, replaced by these.
-          kubectl delete deployment js-canary-${ENV_NAME} python-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --ignore-not-found
+          # The SDK canaries that ran an SDK agent, replaced by these.
+          kubectl delete deployment js-canary-${ENV_NAME} python-canary-${ENV_NAME} js-agent-canary-${ENV_NAME} python-agent-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --ignore-not-found
           envsubst '${ENV_NAME} ${NAMESPACE} ${IMAGE_TAG}' < .github/k8s/agentmesh-sdk-canary-template.yaml | kubectl apply -f -
           for lang in js python; do
-            kubectl rollout status deployment/${lang}-agent-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --timeout=180s || {
-              echo "${lang} agent canary deployment failed: the other SDK's caller could not reach the agent."
-              kubectl describe deployment/${lang}-agent-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} || true
-              kubectl get pods -n ${CANARY_NAMESPACE} -l app=${lang}-agent-canary-${ENV_NAME} -o wide || true
-              kubectl describe pods -n ${CANARY_NAMESPACE} -l app=${lang}-agent-canary-${ENV_NAME} || true
-              for c in agent caller; do
-                echo "==== ${c} log ===="
-                kubectl logs -n ${CANARY_NAMESPACE} -l app=${lang}-agent-canary-${ENV_NAME} -c ${c} --tail=-1 || true
-              done
+            kubectl rollout status deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --timeout=180s || {
+              echo "${lang} A2A canary deployment failed: the ${lang} caller could not reach the echo agent."
+              kubectl describe deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} || true
+              kubectl get pods -n ${CANARY_NAMESPACE} -l app=${lang}-a2a-canary-${ENV_NAME} -o wide || true
+              kubectl describe pods -n ${CANARY_NAMESPACE} -l app=${lang}-a2a-canary-${ENV_NAME} || true
+              echo "==== caller log ===="
+              kubectl logs -n ${CANARY_NAMESPACE} -l app=${lang}-a2a-canary-${ENV_NAME} -c caller --tail=-1 || true
 
-              echo "Rolling back ${lang} agent canary deployment..."
-              kubectl rollout undo deployment/${lang}-agent-canary-${ENV_NAME} -n ${CANARY_NAMESPACE}
-              kubectl rollout status deployment/${lang}-agent-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} || true
+              echo "Rolling back ${lang} A2A canary deployment..."
+              kubectl rollout undo deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE}
+              kubectl rollout status deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} || true
               exit 1
             }
           done
@@ -888,8 +899,8 @@ jobs:
           }
 
       # A fresh node enrolls, reaches a router, calls the everything
-      # canary's MCP server through the mesh and reaches an agent written
-      # with each SDK by peer ID: what a new user does. The CronJob keeps
+      # canary's MCP server through the mesh and fetches the echo canary's
+      # A2A agent card: what a new user does. The CronJob keeps
       # doing it every 15 minutes; running it once here, after every canary
       # is up, makes the rollout prove it before the deploy is called good.
       - name: Deploy and run the cold-path probe
@@ -925,23 +936,21 @@ jobs:
           case "${status:-}" in
             *Complete=True*) echo "Cold-path probe passed." ;;
             *)
-              echo "Cold-path probe did not pass: a fresh node could not enroll, reach a router, call a mesh service, or reach an SDK agent."
-              for c in agentmesh-node js-agent python-agent; do
-                echo "==== ${c} sidecar log ===="
-                kubectl logs "job/${JOB}" -n "${CANARY_NAMESPACE}" -c "${c}" --tail=200 || true
-              done
+              echo "Cold-path probe did not pass: a fresh node could not enroll, reach a router, call a mesh service, or reach the A2A agent."
+              echo "==== agentmesh-node sidecar log ===="
+              kubectl logs "job/${JOB}" -n "${CANARY_NAMESPACE}" -c agentmesh-node --tail=200 || true
               kubectl describe job "${JOB}" -n "${CANARY_NAMESPACE}" || true
               exit 1
               ;;
           esac
 
-      # The same cold path through each SDK: an agent written with the A2A
-      # SDK and a caller enroll with the JavaScript and the Python SDK; each
-      # caller reaches the everything canary's MCP server (a agentmesh-node) by
-      # name and the other SDK's agent by peer ID, its card with the mesh
-      # SDK's client and a message with the A2A SDK's. With the node probe
-      # above, every pair of implementations is crossed in both directions
-      # on every rollout and every 15 minutes after.
+      # The same cold path through each SDK: a caller enrolls with the
+      # JavaScript and the Python SDK and reaches two services an
+      # agentmesh-node serves by name, the everything canary's MCP server and
+      # the echo canary's A2A agent, its card with the mesh SDK's client and
+      # a message with the A2A SDK's. With the node probe above, each
+      # implementation is checked as a caller against agentmesh-node on
+      # every rollout and every 15 minutes after.
       - name: Deploy and run the SDK cold-path probe
         env:
           VAR_ENV_NAME: ${{ vars.ENV_NAME }}
@@ -975,11 +984,7 @@ jobs:
           case "${status:-}" in
             *Complete=True*) echo "SDK cold-path probe passed." ;;
             *)
-              echo "SDK cold-path probe did not pass: an SDK could not enroll, reach a router, call a service a node serves, or reach the other SDK's agent."
-              for lang in js python; do
-                echo "==== ${lang} agent sidecar log ===="
-                kubectl logs "job/${JOB}" -n "${CANARY_NAMESPACE}" -c "${lang}-agent" --tail=200 || true
-              done
+              echo "SDK cold-path probe did not pass: an SDK could not enroll, reach a router, or call a service a node serves."
               kubectl describe job "${JOB}" -n "${CANARY_NAMESPACE}" || true
               exit 1
               ;;

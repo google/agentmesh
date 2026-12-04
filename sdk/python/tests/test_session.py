@@ -13,14 +13,16 @@
 # limitations under the License.
 
 """A mesh in one process: a fake control plane behind the transport hook, a
-fake router (py-libp2p with the auth handshake and a hop handler) and a peer
-that dials the member directly. The real router and control plane are
+fake router (py-libp2p with the auth handshake) and a peer the member
+dials. The real router and control plane are
 exercised by tests/integration/sdk_join_test.go."""
 
+import base64
 import time
 import urllib.parse
 
 import biscuit_auth as ba
+import h11
 import httpx
 import multiaddr
 import pytest
@@ -28,6 +30,7 @@ import trio
 import trio.testing
 from libp2p import new_host
 from libp2p.crypto.ed25519 import create_new_key_pair
+from libp2p.host.exceptions import StreamFailure
 from libp2p.custom_types import TProtocol
 from libp2p.peer.id import ID
 from libp2p.peer.peerinfo import info_from_p2p_addr
@@ -38,30 +41,28 @@ from libp2p.stream_muxer.yamux.yamux import PROTOCOL_ID as YAMUX_PROTOCOL_ID
 from libp2p.stream_muxer.yamux.yamux import Yamux
 from libp2p.utils.varint import encode_varint_prefixed, read_varint_prefixed_bytes
 
-from agent_mesh._proto import circuit_pb2 as circuit
 from agent_mesh._proto import agentmesh_pb2 as pb
 from agent_mesh.auth import (
     AUTH_PROTOCOL,
     GOAWAY_MAX_RETRY_AFTER,
     GOAWAY_PROTOCOL,
     ROUTER_SHUN_DURATION,
-    auth_stream_handler,
-    authenticate_with_peer,
     clamp_go_away_retry_after,
 )
-from agent_mesh.authorizer import ProviderAuthorizerOptions
-from agent_mesh.biscuit import ROLE_ROUTER, BiscuitVerificationError
+from agent_mesh.biscuit import ROLE_ROUTER, BiscuitVerificationError, attenuate_biscuit, verify_peer_biscuit
+from agent_mesh.conformance_join import _handle
 from agent_mesh.controlplane import ROLE_NODE
-from agent_mesh.discovery import DIRECTORY_PROTOCOL, DiscoveredProvider, peer_key
+from agent_mesh.discovery import DIRECTORY_PROTOCOL, DiscoveredProvider
 from agent_mesh.httpx_transport import MeshTransport
 from agent_mesh.identity import Identity
-from agent_mesh.libp2p_http import HTTP_PROTOCOL, A2AEndpoint, HTTPResponse, ProviderOptions, http_ingress_handler
+from agent_mesh.libp2p_http import HTTP_PROTOCOL
 from agent_mesh.mcp_client import LabelsNotSatisfiedError
 from agent_mesh.mesh import AgentMesh
-from agent_mesh.relay import HOP_PROTOCOL as RELAY_HOP_PROTOCOL
 from agent_mesh.session import AdmittedRouter, MeshSession, candidates_from_router_infos, select_routers
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.timestamp_pb2 import Timestamp
+
+from .fake_peer import auth_stream_handler
 
 
 def _ts_ms(ms: int) -> Timestamp:
@@ -93,15 +94,6 @@ def mint(peer_id: str, role: str, expiration: str = "2035-01-01T00:00:00Z", labe
         params[f"k{i}"] = k
         params[f"v{i}"] = v
     return ba.BiscuitBuilder(code, params).build(signer.private_key).to_bytes()
-
-
-# What the control plane renders for a policy granting the node role every
-# A2A service on any target, and nothing else.
-POLICY_RULES = [
-    'granted_service_all("a2a") <- role("mesh:role:node")',
-    'granted_service_all("mesh:system") <- role("mesh:role:node")',
-    'target_unrestricted(true) <- role("mesh:role:node")',
-]
 
 
 def fake_control_plane(router_addresses, routers=None):
@@ -142,34 +134,10 @@ def libp2p_host(identity: Identity):
     )
 
 
-def hop_handler(relay_addr: str, grants, ttl: int = 3600, events=None):
-    """Answers RESERVE like a go-libp2p relay whose ACL either admits or refuses
-    us; `grants` is a bool or a callable of the RESERVE count so far."""
-    reserves = 0
-
-    async def handle(stream):
-        nonlocal reserves
-        req = circuit.HopMessage.FromString(await read_varint_prefixed_bytes(stream))
-        assert req.type == circuit.HopMessage.RESERVE
-        reserves += 1
-        if events is not None:
-            events.append(("reserve", str(stream.muxed_conn.peer_id)))
-        if grants(reserves) if callable(grants) else grants:
-            resp = circuit.HopMessage(
-                type=circuit.HopMessage.STATUS,
-                status=circuit.OK,
-                reservation=circuit.Reservation(expire=int(time.time()) + ttl, addrs=[multiaddr.Multiaddr(relay_addr).to_bytes()]),
-            )
-        else:
-            resp = circuit.HopMessage(type=circuit.HopMessage.STATUS, status=circuit.PERMISSION_DENIED)
-        await stream.write(encode_varint_prefixed(resp.SerializeToString()))
-        await stream.close()
-
-    return handle
-
-
-async def start_router(nursery, role=ROLE_ROUTER, trusted=(CP_KEY,), grants=True, ttl=3600, events=None, identity=None, signer=CP):
-    """events, when given, records ("auth", peer) per handshake and ("reserve", peer) per RESERVE."""
+async def start_router(nursery, role=ROLE_ROUTER, trusted=(CP_KEY,), events=None, identity=None, signer=CP, refuse=None):
+    """events, when given, records ("auth", peer) per handshake the router
+    admits; refuse, given the count of handshakes so far and the handshake
+    stream, says whether to reset this one instead of answering it."""
     identity = identity or Identity.generate()
     router = libp2p_host(identity)
     router_biscuit = mint(identity.peer_id, role, signer=signer)
@@ -178,14 +146,24 @@ async def start_router(nursery, role=ROLE_ROUTER, trusted=(CP_KEY,), grants=True
         if events is not None:
             events.append(("auth", peer))
 
-    router.set_stream_handler(AUTH_PROTOCOL, auth_stream_handler(lambda: router_biscuit, lambda: list(trusted), on_authenticated=on_authenticated))
+    answer = auth_stream_handler(lambda: router_biscuit, lambda: list(trusted), on_authenticated=on_authenticated)
+    handshakes = 0
+
+    async def auth(stream):
+        nonlocal handshakes
+        handshakes += 1
+        if refuse is not None and refuse(handshakes, stream):
+            await stream.reset()
+            return
+        await answer(stream)
+
+    router.set_stream_handler(AUTH_PROTOCOL, auth)
     started = trio.Event()
     addr_box = []
 
     async def run():
         async with router.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")]):
             addr = f"{router.get_addrs()[0]}"
-            router.set_stream_handler(RELAY_HOP_PROTOCOL, hop_handler(addr, grants, ttl, events))
             addr_box.append(addr)
             started.set()
             await trio.sleep_forever()
@@ -195,20 +173,42 @@ async def start_router(nursery, role=ROLE_ROUTER, trusted=(CP_KEY,), grants=True
     return router, addr_box[0]
 
 
-async def start_provider(nursery, biscuit_for, handshakes: list[str]):
-    """A provider answering /mesh/auth and /libp2p-http as a member does, with
-    whatever credential biscuit_for gives it; the handshakes it answers are
-    recorded in handshakes."""
+async def read_http_request(stream) -> tuple[h11.Connection, h11.Request, bytes]:
+    """Reads one /libp2p-http request off a stream, as a provider's node does."""
+    conn = h11.Connection(h11.SERVER)
+    request, body = None, b""
+    while True:
+        event = conn.next_event()
+        if event is h11.NEED_DATA:
+            conn.receive_data(await stream.read(64 * 1024))
+        elif isinstance(event, h11.Request):
+            request = event
+        elif isinstance(event, h11.Data):
+            body += event.data
+        elif isinstance(event, h11.EndOfMessage):
+            return conn, request, body
+        else:
+            raise AssertionError(f"request ended with {event!r}")
+
+
+async def start_provider(nursery, biscuit_for, handshakes: list[str], biscuits: list[bytes] | None = None):
+    """A provider answering /mesh/auth as a node does and every /libp2p-http
+    request with 200, with whatever credential biscuit_for gives it; the
+    handshakes it answers are recorded in handshakes, and the X-Mesh-Biscuit
+    of each request in biscuits."""
     identity = Identity.generate()
     host = libp2p_host(identity)
     biscuit = biscuit_for(identity.peer_id)
     host.set_stream_handler(AUTH_PROTOCOL, auth_stream_handler(lambda: biscuit, lambda: [CP_KEY], on_authenticated=lambda peer, _v: handshakes.append(peer)))
 
-    async def card(_request, _caller) -> HTTPResponse:
-        return HTTPResponse(status=200, body=b'{"ok": true}')
+    async def answer(stream) -> None:
+        conn, request, _ = await read_http_request(stream)
+        if biscuits is not None:
+            biscuits.append(base64.b64decode(dict(request.headers)[b"x-mesh-biscuit"]))
+        await stream.write(conn.send(h11.Response(status_code=200, headers=[("content-length", "2")])) + conn.send(h11.Data(data=b"{}")) + conn.send(h11.EndOfMessage()))
+        await stream.close()
 
-    options = ProviderOptions(authorizer=ProviderAuthorizerOptions(trusted_keys=lambda: [CP_KEY], own_biscuit=lambda: biscuit, policy_rules=lambda: POLICY_RULES))
-    host.set_stream_handler(HTTP_PROTOCOL, http_ingress_handler(A2AEndpoint(target=card), options))
+    host.set_stream_handler(HTTP_PROTOCOL, answer)
     started = trio.Event()
     addr_box = []
 
@@ -228,37 +228,51 @@ async def with_timeout(seconds, fn):
         return await fn()
 
 
-def test_join_authenticates_reserves_and_answers_peers():
+def test_join_authenticates_and_answers_no_handshake():
     async def main():
         async with trio.open_nursery() as nursery:
             router, router_addr = await start_router(nursery)
             assert "/p2p/12D3Koo" in router_addr
 
             mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([router_addr]))
-            async with mesh.join(listen_addrs=["/ip4/127.0.0.1/tcp/0"], refresh_lead=0) as session:
+            async with mesh.join(refresh_lead=0) as session:
                 assert [r.peer_id for r in session.routers] == [str(router.get_id())]
                 assert ROLE_ROUTER in session.routers[0].credential.roles
-                assert session.relay_addresses == [f"{router_addr}/p2p-circuit/p2p/{mesh.peer_id}"]
 
-                # A peer dials the member and both sides verify each other.
+                # A member is a client only: a peer on a connection the member
+                # dialed cannot open the handshake toward it.
                 peer_identity = Identity.generate()
                 peer = libp2p_host(peer_identity)
-                async with peer.run(listen_addrs=[]):
-                    member_addr = multiaddr.Multiaddr(f"{session.host.get_addrs()[0]}")
-                    await peer.connect(info_from_p2p_addr(member_addr))
-                    frame = pb.AuthFrame(biscuit=mint(peer_identity.peer_id, ROLE_NODE)).SerializeToString()
-                    member = await authenticate_with_peer(peer, session.host.get_id(), frame, [CP_KEY])
-                    assert member.peer_id == mesh.peer_id
-                    assert member.roles == [ROLE_NODE]
-                    assert session.authenticated_peers[peer_identity.peer_id].year == 2035
+                async with peer.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")]):
+                    assert session.host.get_addrs() == []
+                    await session.host.connect(info_from_p2p_addr(multiaddr.Multiaddr(f"{peer.get_addrs()[0]}")))
+                    with pytest.raises(StreamFailure):
+                        await peer.new_stream(session.host.get_id(), [AUTH_PROTOCOL])
+            nursery.cancel_scope.cancel()
 
-                    # A forged credential gets no answer, only a closed stream.
-                    forged = ba.KeyPair()
-                    forged_frame = pb.AuthFrame(
-                        biscuit=ba.BiscuitBuilder("node({p}); expiration(2035-01-01T00:00:00Z);", {"p": peer_identity.peer_id}).build(forged.private_key).to_bytes()
-                    ).SerializeToString()
-                    with pytest.raises(Exception):
-                        await authenticate_with_peer(peer, session.host.get_id(), forged_frame, [CP_KEY])
+    trio.run(with_timeout, 30, main)
+
+
+def test_a_member_publishes_nothing_in_the_directory_at_join_or_at_close():
+    async def main():
+        async with trio.open_nursery() as nursery:
+            router, router_addr = await start_router(nursery)
+            requests: list[str] = []
+
+            async def directory(stream) -> None:
+                req = pb.DirectoryRequest.FromString(await read_varint_prefixed_bytes(stream))
+                requests.append(req.WhichOneof("request") or "")
+                await stream.write(encode_varint_prefixed(pb.DirectoryResponse().SerializeToString()))
+                await stream.close()
+
+            router.set_stream_handler(DIRECTORY_PROTOCOL, directory)
+            mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([router_addr]))
+            async with mesh.join(refresh_lead=0) as session:
+                await session.top_up_routers()
+                assert requests == []
+                # The control: the handler sees what the member does send.
+                assert await session.discover("mcp://calc") == []
+            assert requests == ["find_providers"]
             nursery.cancel_scope.cancel()
 
     trio.run(with_timeout, 30, main)
@@ -303,7 +317,7 @@ def test_a_resumed_member_adopts_a_rotated_key_before_admitting_routers(tmp_path
             # Resumed after it, with the routers now under the new key.
             resumed = AgentMesh.enroll("http://127.0.0.1:1", state_dir=tmp_path, transport=control_plane_after_rotation())
             assert resumed.credential.biscuit == before.credential.biscuit
-            async with resumed.join(reserve=False) as session:
+            async with resumed.join() as session:
                 assert [r.peer_id for r in session.routers] == [str(router.get_id())]
             assert {bytes(k) for k in resumed.credential.control_plane_keys} == {CP_KEY, rotated_key}
             assert resumed.credential.biscuit != before.credential.biscuit
@@ -339,26 +353,8 @@ def test_join_reports_a_router_that_refuses_the_handshake():
     trio.run(with_timeout, 30, main)
 
 
-def test_join_fails_when_the_relay_refuses_the_reservation():
-    async def main():
-        async with trio.open_nursery() as nursery:
-            _, addr = await start_router(nursery, grants=False)
-            mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([addr]))
-            with pytest.raises(RuntimeError, match="PERMISSION_DENIED"):
-                async with mesh.join():
-                    pass
-            # Without a reservation the member still joins.
-            async with mesh.join(reserve=False) as session:
-                assert session.routers[0].reservation is None
-                assert session.relay_addresses == []
-            nursery.cancel_scope.cancel()
-
-    trio.run(with_timeout, 30, main)
-
-
-def test_join_admits_every_router_and_reserves_on_the_first():
-    """A member attaches to and reserves a relay slot on up to `routers`
-    (default 2) chosen routers."""
+def test_join_admits_every_router():
+    """A member attaches to up to `routers` (default 2) chosen routers."""
 
     async def main():
         async with trio.open_nursery() as nursery:
@@ -368,13 +364,7 @@ def test_join_admits_every_router_and_reserves_on_the_first():
             mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([addr_a, addr_b]))
             async with mesh.join(refresh_lead=0) as session:
                 assert sorted(r.peer_id for r in session.routers) == sorted([str(router_a.get_id()), str(router_b.get_id())])
-                assert [r.reservation is not None for r in session.routers] == [True, True]
-                assert sorted(session.relay_addresses) == sorted([
-                    f"{addr_a}/p2p-circuit/p2p/{mesh.peer_id}",
-                    f"{addr_b}/p2p-circuit/p2p/{mesh.peer_id}",
-                ])
                 assert events.count(("auth", mesh.peer_id)) == 2
-                assert events.count(("reserve", mesh.peer_id)) == 2
             nursery.cancel_scope.cancel()
 
     trio.run(with_timeout, 30, main)
@@ -383,15 +373,14 @@ def test_join_admits_every_router_and_reserves_on_the_first():
 def test_a_router_nobody_answers_costs_join_one_dial_timeout(monkeypatch):
     """The control plane may list a router this member cannot reach (a
     public address a network policy drops). Routers in the batch are dialed at
-    once, so join ends at DIAL_TIMEOUT whatever the dark one's position, and
-    reservations go to the admitted routers."""
+    once, so join ends at DIAL_TIMEOUT whatever the dark one's position, with
+    the routers that answered admitted."""
     from agent_mesh import session as session_module
     from agent_mesh.host import DIAL_TIMEOUT
 
     dark = "/ip4/203.0.113.7/tcp/4501/p2p/12D3KooWGvdRCJLYATauVWfsieF2j3a2wXZoEQJUS2MsvRdDtgLM"
     router_a = "/ip4/10.0.0.1/tcp/4501/p2p/12D3KooWG1pA6goegCncqwbZLSr8pnjUZ6JMAAe6SmnHTgUNCk88"
     router_b = "/ip4/10.0.0.2/tcp/4501/p2p/12D3KooWBTdQ3QQZztZFaxQSTzJx5ZSbpgM8zfs43VYzBXAFkdZm"
-    reserved = []
 
     class Host:
         def get_peerstore(self):
@@ -407,20 +396,13 @@ def test_a_router_nobody_answers_costs_join_one_dial_timeout(monkeypatch):
     async def authenticated(host, mesh, peer_id):
         return f"credential of {peer_id}"
 
-    async def reserve(host, peer_id):
-        reserved.append(str(peer_id))
-        return circuit.Reservation()
-
     monkeypatch.setattr(session_module, "_authenticate_router", authenticated)
-    monkeypatch.setattr(session_module, "reserve_relay", reserve)
 
     async def main():
         started = trio.current_time()
-        routers = await session_module._admit(Host(), None, [multiaddr.Multiaddr(a) for a in (dark, router_a, router_b)], reserve=True)
+        routers = await session_module._admit(Host(), None, [multiaddr.Multiaddr(a) for a in (dark, router_a, router_b)])
         assert trio.current_time() - started == pytest.approx(DIAL_TIMEOUT)
         assert [r.peer_id[-6:] for r in routers] == ["UNCk88", "AFkdZm"]
-        assert [r.reservation is not None for r in routers] == [True, True]
-        assert [p[-6:] for p in reserved] == ["UNCk88", "AFkdZm"]
 
     trio.run(main, clock=trio.testing.MockClock(autojump_threshold=0))
 
@@ -574,10 +556,9 @@ def test_a_replaced_peer_costs_connect_one_dial_timeout_per_step(monkeypatch):
     trio.run(main, clock=trio.testing.MockClock(autojump_threshold=0))
 
 
-def test_a_dropped_router_connection_is_reserved_again_before_the_ttl():
-    """A router restart takes the reservation with the connection. The member
-    notices within the check interval and reserves again, authenticated
-    anew, long before the TTL would have had it renew."""
+def test_a_dropped_router_connection_is_redialed():
+    """A router restart takes the connection. The member notices within the
+    check interval, dials the router again and authenticates anew."""
 
     async def wait_for(predicate):
         while not predicate():
@@ -586,29 +567,28 @@ def test_a_dropped_router_connection_is_reserved_again_before_the_ttl():
     async def main():
         async with trio.open_nursery() as nursery:
             events = []
-            router, addr = await start_router(nursery, ttl=3600, events=events)
+            router, addr = await start_router(nursery, events=events)
             mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([addr]))
-            async with mesh.join(refresh_lead=0, reservation_check_interval=0.5) as session:
+            async with mesh.join(refresh_lead=0, router_check_interval=0.5) as session:
                 member = session.host.get_id()
-                assert events == [("auth", mesh.peer_id), ("reserve", mesh.peer_id)]
+                assert events == [("auth", mesh.peer_id)]
 
                 await router.disconnect(member)
                 await wait_for(lambda: member not in router.get_connected_peers())
-                await wait_for(lambda: events.count(("reserve", mesh.peer_id)) >= 2)
-                assert events[2:] == [("auth", mesh.peer_id), ("reserve", mesh.peer_id)]
+                await wait_for(lambda: len(events) >= 2)
+                assert events == [("auth", mesh.peer_id), ("auth", mesh.peer_id)]
                 assert member in router.get_connected_peers()
-                assert session.relay_addresses == [f"{addr}/p2p-circuit/p2p/{mesh.peer_id}"]
             nursery.cancel_scope.cancel()
 
     trio.run(with_timeout, 60, main)
 
 
-def test_a_router_that_came_back_on_another_address_is_reserved_on_again(monkeypatch):
+def test_a_router_that_came_back_on_another_address_is_redialed_there(monkeypatch):
     """A router pod rescheduled keeps its key and gets a new IP; the name the
     control plane hands out resolves to it. The member's connection went with
-    the old pod; the reservation loop dials the router by name again and must
+    the old pod; the router upkeep dials the router by name again and must
     land on the new address, not on the one the peerstore remembers from the
-    old pod, and advertise the relayed address the new pod lists."""
+    old pod."""
     from multiaddr.resolvers import DNSResolver
 
     class TXT:
@@ -644,32 +624,30 @@ def test_a_router_that_came_back_on_another_address_is_reserved_on_again(monkeyp
             records["_dnsaddr.router.test"] = [f"dnsaddr={before_addr}"]
 
             mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([name]))
-            async with mesh.join(refresh_lead=0, refresh_retry=0.5, reservation_check_interval=0.5) as session:
+            async with mesh.join(refresh_lead=0, refresh_retry=0.5, router_check_interval=0.5) as session:
                 member = session.host.get_id()
-                assert before_events == [("auth", mesh.peer_id), ("reserve", mesh.peer_id)]
-                assert session.relay_addresses == [f"{before_addr}/p2p-circuit/p2p/{mesh.peer_id}"]
+                auth = ("auth", mesh.peer_id)
+                assert before_events == [auth]
 
                 # The pod goes: its connection with it, and the name now resolves to the new one.
                 records["_dnsaddr.router.test"] = [f"dnsaddr={after_addr}"]
                 await before.disconnect(member)
                 await wait_for(lambda: member not in before.get_connected_peers())
 
-                reserve = ("reserve", mesh.peer_id)
-                await wait_for(lambda: before_events.count(reserve) + after_events.count(reserve) >= 2)
-                assert before_events.count(reserve) == 1, "dialed the old pod's address again"
-                assert after_events == [("auth", mesh.peer_id), reserve]
+                await wait_for(lambda: before_events.count(auth) + after_events.count(auth) >= 2)
+                assert before_events == [auth], "dialed the old pod's address again"
+                assert after_events == [auth]
                 assert member in after.get_connected_peers()
-                assert session.relay_addresses == [f"{after_addr}/p2p-circuit/p2p/{mesh.peer_id}"]
             nursery.cancel_scope.cancel()
 
     trio.run(with_timeout, 60, main)
 
 
-def test_a_router_the_control_plane_lists_elsewhere_is_reserved_on_there():
+def test_a_router_the_control_plane_lists_elsewhere_is_redialed_there():
     """A mesh that hands out literal addresses (agentmesh-one, a kind cluster) has
     no name to re-resolve: a router that came back on another address is
     known only through the control plane's list, refreshed by every pull.
-    The reservation loop dials the router at the address that list names
+    The router upkeep dials the router at the address that list names
     now and keeps it as the router's address, so the circuits connect()
     opens through it go to the right place too."""
 
@@ -686,7 +664,7 @@ def test_a_router_the_control_plane_lists_elsewhere_is_reserved_on_there():
             listed = [before_addr]
 
             mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane(listed))
-            async with mesh.join(refresh_lead=0, refresh_retry=0.5, reservation_check_interval=0.5) as session:
+            async with mesh.join(refresh_lead=0, refresh_retry=0.5, router_check_interval=0.5) as session:
                 member = session.host.get_id()
                 assert [str(r.addr) for r in session.routers] == [before_addr]
 
@@ -697,22 +675,20 @@ def test_a_router_the_control_plane_lists_elsewhere_is_reserved_on_there():
                 await before.disconnect(member)
                 await wait_for(lambda: member not in before.get_connected_peers())
 
-                reserve = ("reserve", mesh.peer_id)
-                await wait_for(lambda: before_events.count(reserve) + after_events.count(reserve) >= 2)
-                assert before_events.count(reserve) == 1, "dialed the address admitted at join again"
-                assert after_events == [("auth", mesh.peer_id), reserve]
+                auth = ("auth", mesh.peer_id)
+                await wait_for(lambda: before_events.count(auth) + after_events.count(auth) >= 2)
+                assert before_events == [auth], "dialed the address admitted at join again"
+                assert after_events == [auth]
                 assert [str(r.addr) for r in session.routers] == [after_addr]
-                assert session.relay_addresses == [f"{after_addr}/p2p-circuit/p2p/{mesh.peer_id}"]
             nursery.cancel_scope.cancel()
 
     trio.run(with_timeout, 60, main)
 
 
-def test_join_renews_the_reservation_and_reauthenticates_after_a_disconnect():
-    """go-libp2p's relay drops a reservation when its TTL passes and grants one
-    only to a peer authenticated on the current connection. The member renews
-    ahead of the TTL; once the router has closed the connection, the renewal
-    runs the handshake again first."""
+def test_a_refused_redial_drops_the_connection_and_the_retry_authenticates_again():
+    """A router that resets the handshake on the redial gets a fresh
+    connection and handshake on the retry; the member does not keep a
+    connection the router never admitted it on."""
 
     async def wait_for(predicate):
         while not predicate():
@@ -721,52 +697,25 @@ def test_join_renews_the_reservation_and_reauthenticates_after_a_disconnect():
     async def main():
         async with trio.open_nursery() as nursery:
             events = []
-            router, addr = await start_router(nursery, ttl=4, events=events)
+            refused = []
+
+            def refuse(n, stream):
+                if n == 2:
+                    refused.append(stream.swarm_conn)
+                return n == 2
+
+            router, addr = await start_router(nursery, events=events, refuse=refuse)
             mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([addr]))
-            async with mesh.join(refresh_lead=0, reservation_lead=1) as session:
+            async with mesh.join(refresh_lead=0, router_check_interval=0.5, router_redial_backoffs=(0.5,)) as session:
                 member = session.host.get_id()
-                assert events == [("auth", mesh.peer_id), ("reserve", mesh.peer_id)]
-                first = session.routers[0].reservation.expire
-
-                # Renewed before the TTL, on the same admission.
-                await wait_for(lambda: events.count(("reserve", mesh.peer_id)) >= 2)
-                assert events.count(("auth", mesh.peer_id)) == 1
-                assert session.routers[0].reservation.expire >= first
-                assert session.relay_addresses == [f"{addr}/p2p-circuit/p2p/{mesh.peer_id}"]
-
-                # The router drops the connection and with it the admission.
                 await router.disconnect(member)
                 await wait_for(lambda: member not in router.get_connected_peers())
-                reserves = events.count(("reserve", mesh.peer_id))
-                await wait_for(lambda: events.count(("reserve", mesh.peer_id)) > reserves)
-                assert events.count(("auth", mesh.peer_id)) == 2
-                assert events.index(("auth", mesh.peer_id), 2) < len(events) - 1
+                await wait_for(lambda: len(events) >= 2)
+                assert events == [("auth", mesh.peer_id), ("auth", mesh.peer_id)]
+                await wait_for(lambda: refused[0].is_closed)
+                assert refused[0] not in router.get_network().get_connections(member)
                 assert member in router.get_connected_peers()
-            nursery.cancel_scope.cancel()
-
-    trio.run(with_timeout, 60, main)
-
-
-def test_a_refused_renewal_drops_the_connection_and_the_retry_authenticates_again():
-    """A router that refuses the renewal, PERMISSION_DENIED when it no longer
-    holds the admission, gets a fresh connection and handshake on the retry
-    instead of the same RESERVE on the same connection forever."""
-
-    async def wait_for(predicate):
-        while not predicate():
-            await trio.sleep(0.1)
-
-    async def main():
-        async with trio.open_nursery() as nursery:
-            events = []
-            _, addr = await start_router(nursery, grants=lambda n: n != 2, ttl=4, events=events)
-            mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([addr]))
-            async with mesh.join(refresh_lead=0, refresh_retry=0.5, reservation_lead=1) as session:
-                first = session.routers[0].reservation.expire
-                await wait_for(lambda: events.count(("reserve", mesh.peer_id)) >= 3)
-                await wait_for(lambda: session.routers[0].reservation.expire > first)
-                auth, reserve = ("auth", mesh.peer_id), ("reserve", mesh.peer_id)
-                assert events[:5] == [auth, reserve, reserve, auth, reserve]
+                assert [r.peer_id for r in session.routers] == [str(router.get_id())]
             nursery.cancel_scope.cancel()
 
     trio.run(with_timeout, 60, main)
@@ -791,7 +740,7 @@ def test_an_egress_floor_stated_at_join_is_held_on_the_http_path():
 
             def join(**options):
                 mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([router_addr]))
-                return mesh.join(reserve=False, refresh_lead=0, **options)
+                return mesh.join(refresh_lead=0, **options)
 
             async with join(egress_require_labels={"region": "eu"}) as held, join(egress_require_labels={"region": "eu", "team": "platform"}) as missed, join() as plain:
                 card = MeshSession.mesh_url(str(provider.get_id()), "a2a://agent", "/card")
@@ -833,7 +782,8 @@ def test_session_attenuate_and_seal_narrows_outbound_requests():
     async def main():
         async with trio.open_nursery() as nursery:
             _, router_addr = await start_router(nursery)
-            _, provider_addr = await start_provider(nursery, lambda p: mint(p, ROLE_NODE), [])
+            biscuits: list[bytes] = []
+            _, provider_addr = await start_provider(nursery, lambda p: mint(p, ROLE_NODE), [], biscuits)
             mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([router_addr]))
 
             cred_att = mesh.credential.attenuate(
@@ -851,7 +801,7 @@ def test_session_attenuate_and_seal_narrows_outbound_requests():
             with pytest.raises(BiscuitVerificationError):
                 cred_sealed.attenuate(pb.TaskAuthorizationRule(name="tasks/after-seal", rules=[pb.TaskRule(allowed_services=["a2a://agent"])]))
 
-            async with mesh.join(reserve=False, refresh_lead=0) as session:
+            async with mesh.join(refresh_lead=0) as session:
                 hop1 = session.attenuate(
                     pb.TaskAuthorizationRule(
                         name="tasks/hop-1",
@@ -876,14 +826,57 @@ def test_session_attenuate_and_seal_narrows_outbound_requests():
                 ).seal()
 
                 assert (await hop2.request(provider_addr, "a2a://agent", "/v1/allowed")).status == 200
-                assert (await hop2.request(provider_addr, "a2a://agent", "/v1/denied")).status == 403
-                assert (await hop2.request(provider_addr, "a2a://agent", "/v1/allowed", method="POST")).status == 403
+                carried = verify_peer_biscuit(biscuits[-1], mesh.peer_id, [CP_KEY])
+                assert [r.name for r in carried.task_rules] == ["tasks/hop-1", "tasks/hop-2"]
 
                 with pytest.raises(BiscuitVerificationError):
                     hop2.attenuate(pb.TaskAuthorizationRule(name="tasks/hop-3", rules=[pb.TaskRule(allowed_services=["a2a://agent"])]))
 
                 # Parent session remains unattenuated.
                 assert (await session.request(provider_addr, "a2a://agent", "/v2/anything")).status == 200
+                assert biscuits[-1] == mesh.credential.biscuit
+            nursery.cancel_scope.cancel()
+
+    trio.run(with_timeout, 60, main)
+
+
+def test_the_runner_http_command_attenuates_and_seals_in_order():
+    """The conformance runner's http command sends from the session attenuated
+    with each task rule, in order, and sealed when told; without them it sends
+    the session's own credential."""
+
+    async def main():
+        async with trio.open_nursery() as nursery:
+            _, router_addr = await start_router(nursery)
+            biscuits: list[bytes] = []
+            _, provider_addr = await start_provider(nursery, lambda p: mint(p, ROLE_NODE), [], biscuits)
+            mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([router_addr]))
+            after_seal = pb.TaskAuthorizationRule(name="tasks/after-seal", rules=[pb.TaskRule(allowed_services=["a2a://agent"])])
+            async with mesh.join(refresh_lead=0) as session:
+                command = {"cmd": "http", "addr": provider_addr, "service": "a2a://agent", "path": "/v1/allowed"}
+
+                answer = await _handle(session, command)
+                assert answer["status"] == 200, answer
+                assert biscuits[-1] == mesh.credential.biscuit
+
+                rules = [
+                    {"name": "tasks/hop-1", "rules": [{"allowed_services": ["a2a://agent"], "operation": {"allowed_methods": ["GET"], "allowed_paths": ["/v1/*"]}}]},
+                    {"name": "tasks/hop-2", "rules": [{"allowed_services": ["a2a://agent"], "operation": {"allowed_paths": ["/v1/allowed"]}}]},
+                ]
+                answer = await _handle(session, {**command, "task_rules": rules})
+                assert answer["status"] == 200, answer
+                carried = verify_peer_biscuit(biscuits[-1], mesh.peer_id, [CP_KEY])
+                assert [r.name for r in carried.task_rules] == ["tasks/hop-1", "tasks/hop-2"]
+                assert carried.task_rules[1].rules[0].operation.allowed_paths == ["/v1/allowed"]
+                attenuate_biscuit(biscuits[-1], after_seal, [CP_KEY])
+
+                answer = await _handle(session, {**command, "task_rules": rules, "seal": True})
+                assert answer["status"] == 200, answer
+                with pytest.raises(BiscuitVerificationError):
+                    attenuate_biscuit(biscuits[-1], after_seal, [CP_KEY])
+
+                answer = await _handle(session, {**command, "task_rules": [{"name": "tasks/typo", "rulez": []}]})
+                assert answer["ok"] is False and "rulez" in answer["error"], answer
             nursery.cancel_scope.cancel()
 
     trio.run(with_timeout, 60, main)
@@ -998,15 +991,12 @@ def test_join_holds_two_routers_handles_go_away_and_redials_before_failover():
                 routers=2,
                 router_selector={"region": "us"},
                 router_prefer={"tier": "primary"},
-                reservation_check_interval=0.2,
+                router_check_interval=0.2,
                 router_redial_backoffs=(0.05, 0.1),
             ) as session:
-                # Only r1 and r2 were authenticated and reserved on at join; r3 is untouched in the catalog.
+                # Only r1 and r2 were authenticated at join; r3 is untouched in the catalog.
                 assert sorted(r.peer_id for r in session.routers) == sorted([pid1, pid2])
                 assert events3 == []
-                assert len(session.relay_addresses) == 2
-                assert any(a.startswith(addr1) for a in session.relay_addresses)
-                assert any(a.startswith(addr2) for a in session.relay_addresses)
 
                 # A go-away from a peer we do not hold (r3) is ignored.
                 assert await session.handle_go_away(pid3, pb.RouterGoAway(reason=pb.RouterGoAway.DRAINING), 600.0) is False
@@ -1018,15 +1008,10 @@ def test_join_holds_two_routers_handles_go_away_and_redials_before_failover():
                 await stream.write(encode_varint_prefixed(msg.SerializeToString()))
                 await stream.close()
 
-                await wait_for(
-                    lambda: sorted(r.peer_id for r in session.routers) == sorted([pid2, pid3])
-                    and any(a.startswith(addr3) for a in session.relay_addresses)
-                )
+                await wait_for(lambda: sorted(r.peer_id for r in session.routers) == sorted([pid2, pid3]))
                 assert session.go_away_received == {"DRAINING": 1}
                 assert pid1 in session.shunned_routers
-                assert any(a.startswith(addr2) for a in session.relay_addresses)
-                assert any(a.startswith(addr3) for a in session.relay_addresses)
-                assert not any(a.startswith(addr1) for a in session.relay_addresses)
+                assert events3 == [("auth", mesh.peer_id)]
 
                 # Now make r3 refuse future auth handshakes and drop the connection so redial fails and shuns r3.
                 r3.set_stream_handler(
@@ -1041,51 +1026,11 @@ def test_join_holds_two_routers_handles_go_away_and_redials_before_failover():
     trio.run(with_timeout, 60, main)
 
 
-
-def test_a_member_announces_where_it_is_reached_and_withdraws_it_on_leaving():
-    """A member with a relay reservation announces its relayed addresses under
-    its peer key to a router it holds, so that a peer on other routers finds
-    it by ID; it withdraws the record as it leaves."""
-    requests = []
-
-    def directory_handler(stream):
-        async def run():
-            req = pb.DirectoryRequest.FromString(await read_varint_prefixed_bytes(stream))
-            requests.append((req.WhichOneof("request"), req))
-            await stream.write(encode_varint_prefixed(pb.DirectoryResponse().SerializeToString()))
-            await stream.close()
-
-        return run()
-
-    async def main():
-        async with trio.open_nursery() as nursery:
-            router, router_addr = await start_router(nursery)
-            router.set_stream_handler(DIRECTORY_PROTOCOL, directory_handler)
-            mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([router_addr]))
-            async with mesh.join(listen_addrs=["/ip4/127.0.0.1/tcp/0"], refresh_lead=0) as session:
-                relayed = f"{router_addr}/p2p-circuit/p2p/{mesh.peer_id}"
-                assert session.relay_addresses == [relayed]
-                assert [op for op, _ in requests] == ["provide"]
-                assert requests[0][1].provide.key == peer_key(session.host.get_id())
-                assert list(requests[0][1].provide.addrs) == [relayed]
-            assert [op for op, _ in requests] == ["provide", "withdraw"]
-            assert requests[1][1].withdraw.key == peer_key(session.host.get_id())
-
-            # A member that reserves no relay has no address to announce.
-            del requests[:]
-            async with mesh.join(reserve=False) as session:
-                assert session.relay_addresses == []
-            assert requests == []
-            nursery.cancel_scope.cancel()
-
-    trio.run(with_timeout, 30, main)
-
-
 def test_go_away_replaces_draining_router_immediately_even_when_connection_closes():
     """A GoAway failover must finish on the session nursery even when the
     draining router disconnects immediately (which cancels that connection's
     stream-handler nursery in py-libp2p >=0.8.3) and without waiting for the
-    periodic reservation_check_interval poll."""
+    periodic router_check_interval poll."""
 
     async def main():
         async with trio.open_nursery() as nursery:
@@ -1108,7 +1053,7 @@ def test_go_away_replaces_draining_router_immediately_even_when_connection_close
                 refresh_lead=0,
                 routers=2,
                 router_prefer={"tier": "primary"},
-                reservation_check_interval=30.0,
+                router_check_interval=30.0,
             ) as session:
                 assert sorted(r.peer_id for r in session.routers) == sorted([pid1, pid2])
 
@@ -1119,7 +1064,7 @@ def test_go_away_replaces_draining_router_immediately_even_when_connection_close
                 await r1.disconnect(session.host.get_id())
 
                 with trio.fail_after(5):
-                    while sorted(r.peer_id for r in session.routers) != sorted([pid2, pid3]) or len(session.relay_addresses) != 2:
+                    while sorted(r.peer_id for r in session.routers) != sorted([pid2, pid3]):
                         await trio.sleep(0.05)
                 assert session.go_away_received == {"DRAINING": 1}
                 assert pid1 in session.shunned_routers

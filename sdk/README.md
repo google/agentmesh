@@ -32,15 +32,13 @@ ingress) to the router directory unless `NoAnnounce: true`, answers
 `AttenuateToken()`, `MCPHandler()`, and `InferenceHandler()` in-process; see
 [`sdk/meshnet/README.md`](meshnet/README.md).
 
-In JavaScript (`sdk/js`) and Python (`sdk/python`), an SDK member is an agent,
-not a service provider. It calls what the mesh
-offers: MCP tools, inference and A2A services that `agentmesh-node`s (or
-`sdk/meshnet` Go servers) publish and
-the discovery table names. Inbound, it accepts one thing: A2A requests for
-itself, as `a2a://<name>`, reached by peer ID through a router. It publishes
-no service, writes no directory record and reports no catalog; a tool, a
-model or a named agent in JS/Python that others should find by name runs behind an
-`agentmesh-node`. The reasons are in [Agents, not services](#agents-not-services).
+In JavaScript (`sdk/js`) and Python (`sdk/python`), an SDK member is a
+client. It calls what the mesh offers: MCP tools, inference and A2A services
+that `agentmesh-node`s (or `sdk/meshnet` Go servers) publish and the
+discovery table names. It publishes no service, accepts no call, writes no
+directory record and reports no catalog; a tool, a model or an agent in
+JS/Python that others call runs behind an `agentmesh-node`. The reasons are
+in [Clients, not providers](#clients-not-providers).
 
 ## What exists today
 
@@ -55,31 +53,27 @@ Milestones 1 to 5 are implemented and tested in both languages:
 | Signed key-set sync (`GET /keys`) | yes | yes |
 | Persisted state (identity and credential, owner-only files; IndexedDB in a browser) | yes | yes |
 | Biscuit verification of a peer's credential (signature, expiry, peer binding, roles, labels) | yes | yes |
-| libp2p host as `agentmesh-node` configures it (TCP and WebSocket, TLS first and Noise, yamux) | yes | yes |
-| `/mesh/auth/1.0.0`, both sides; join = pick `k` routers (default 2) by selector, preference and load, handshake and check role | yes | yes |
-| Circuit relay v2 reservation on each held router; dial and accept through them | yes | yes |
+| libp2p host as `agentmesh-node` configures it (TCP and WebSocket, TLS, yamux) | yes | yes |
+| `/mesh/auth/1.0.0`, client side; join = pick `k` routers (default 2) by selector, preference and load, handshake and check role | yes | yes |
+| Circuit relay v2 client: dial a peer through a held router | yes | yes |
 | `/mesh/goaway/1.0.0`: shun a draining or overloaded router for `retry_after` and replace it from the catalog; redial (`2s, 4s, 8s`) before failing over on a dropped connection | yes | yes |
 | Service discovery through a held router (`/mesh/directory/1.0.0`) | yes | yes |
 | `/mesh/mcp/1.0.0` client: list and call a provider's tools, or its catalog | yes | yes |
 | Caller-side label requirements on the provider's credential | yes | yes |
 | `/libp2p-http` client: call inference and A2A services on the mesh; response bodies stream | yes | yes |
 | The mesh as a transport for HTTP clients: `session.fetch()` for fetch-based clients, `MeshTransport` for httpx, so the official A2A SDK's client works unchanged | `fetch` | httpx |
-| Provider authorizer: the baseline Datalog and the mesh policy (`GET /policies`), evaluated as `agentmesh-node` does | yes | yes |
-| A2A ingress for the agent: `/libp2p-http` for `a2a://<name>`, forwarded to an A2A server beside the process or answered in it; not announced anywhere | yes | yes |
+| Provider's grant checked before a request: its credential must be granted the service it serves, under the baseline Datalog and the mesh policy (`GET /policies`) | yes | yes |
 | Control plane pull before join and on `agentmesh-node`'s interval: `/keys` verified against the trusted set, credential refresh after a rotation, `/info` bans and router catalog (`routers` and `router_addresses`) | yes | yes |
 | Gossip events from the control plane (`/mesh/events/v1`, StrictSign): ban enforced at once, key rotation adopted, policy update pulls | yes | yes |
-| Banned peers refused: connections dropped and denied, handshakes and requests refused, dials refused | yes | yes |
-| Runs in a browser page: WebSocket or WebTransport, with Noise, to the router, state in IndexedDB, the agent answered by a fetch handler; `sdk/js/examples/browser` against `agentmesh-one`, tested in Chromium | yes | — |
+| Banned peers refused: connections dropped and denied, dials refused | yes | yes |
+| Runs in a browser page: WebSocket or WebTransport, with Noise, to the router, state in IndexedDB; `sdk/js/examples/browser` against `agentmesh-one`, tested in Chromium | yes | — |
 | Published to a registry from the release workflow | npm `@agentmesh-p2p/sdk` | PyPI `agentmesh-p2p` |
 
-A member built this way is on the mesh and uses it in both directions: it
-finds a service in the directory and calls it through the router, verifying the
-provider on every call, and it answers A2A requests for its own agent from
-a `agentmesh-node` or another SDK member that names it by peer ID, authorizing
-every caller with the same Datalog the Go node evaluates. It follows the
-control plane while it runs: a ban reaches it as a gossip event within a
-second and again with the next pull, and a key rotation makes it refresh
-its credential under the new key.
+A member built this way is on the mesh as a client: it finds a service in
+the directory and calls it through the router, verifying the provider on
+every call. It follows the control plane while it runs: a ban reaches it as
+a gossip event within a second and again with the next pull, and a key
+rotation makes it refresh its credential under the new key.
 
 Facts about the libp2p implementations that the SDKs work around, each
 pinned by a test:
@@ -93,36 +87,14 @@ pinned by a test:
   `extensions[0]` of the peer certificate. py-libp2p's default certificate
   puts BasicConstraints and KeyUsage first, so the Python host uses a
   certificate template with only the libp2p extension.
-- A router grants a relay reservation only after the auth handshake on
-  the same connection, and drops it with the connection. The Python SDK
-  carries the relay protocol itself (`sdk/python/src/agent_mesh/relay.py`,
+- A router opens a relay circuit only for a source that passed the auth
+  handshake on the same connection. The Python SDK carries the relay
+  protocol itself (`sdk/python/src/agent_mesh/relay.py`,
   `sdk/python/proto/circuit.proto`) on top of py-libp2p's raw-connection
-  upgrade, so the session decides when to reserve, renew and, after a
-  dropped connection, authenticate and reserve again; py-libp2p's own
-  `RelayDiscovery` reserves again only after the expiry has passed, when
-  the router has already dropped the slot.
-- go-libp2p's relay leaves private addresses out of a reservation, so a
-  router on loopback (every test) grants a reservation that lists no
-  address. js-libp2p falls back to the connection's address; the Python SDK
-  does the same.
-- js-libp2p reserves a relay slot when it starts listening on
-  `<relay>/p2p-circuit`, and a router refuses that before the auth
-  handshake. The JS SDK starts the listener after the handshake, through the
-  transport manager, which is not on the public `Libp2p` interface
-  ([libp2p/js-libp2p#3645](https://github.com/libp2p/js-libp2p/issues/3645)).
-- go-libp2p's relay grants a reservation for one hour and drops it when
-  that passes, and with the connection it was made on; a member that still
-  advertises the relayed address is then unreachable (`NO_RESERVATION`).
-  js-libp2p's listener renews on its own, but only on a connection the
-  router still holds the admission of, and does not reserve again on a
-  static relay after the connection dropped
-  ([libp2p/js-libp2p#3601](https://github.com/libp2p/js-libp2p/issues/3601));
-  the JS SDK runs the handshake again on every new connection to a router
-  and, when the relayed address is gone, authenticates and reserves again
-  within thirty seconds. The Python
-  SDK renews two minutes before the expiry the router returned, and within
-  thirty seconds of the connection to that router going, running the auth
-  handshake again first.
+  upgrade, so the session decides when to authenticate.
+- A router drops a member's admission with the connection it was made on.
+  Both SDKs run the auth handshake again on every new connection to a
+  router they hold.
 - py-libp2p's yamux gives a stream's backlog slot (256 per connection) back
   when the stream closes since 0.8, but not for the `trio.Cancelled` of a
   caller's deadline while the SYN waits on a stalled connection. Every
@@ -146,17 +118,16 @@ pinned by a test:
   records and the routers closest to the key. `sdk/testdata/service_keys.json`
   pins the keys both SDKs derive against `api/directory_keys.go`.
 - go-libp2p-http is plain HTTP/1.1 on a stream, one request per stream,
-  with `Host` set to the peer ID. The JS SDK bridges the stream to a Node
-  duplex and runs Node's HTTP server and client on it; the Python SDK
-  drives `h11` over the stream. Both read the response body as it arrives,
+  with `Host` set to the peer ID. The JS SDK frames requests and responses
+  itself (`http1.ts`); the Python SDK drives `h11` over the stream. Both
+  read the response body as it arrives,
   which an A2A `message/stream` (server-sent events) needs.
 - URL parsers lowercase the host (WHATWG `URL`, httpx), and a base58 peer
   ID is case-sensitive. The URL an HTTP client uses for a peer's service
   therefore carries the peer ID in the path,
   `http://mesh/mesh/<peer-id>/<type>/<name>/<path>`, the shape of `agentmesh-node`'s
   egress proxy and of an agent card rewritten for the mesh; the host is ignored.
-- A member that publishes nothing has announced no address, so nothing in
-  the directory names one. `agentmesh-node` dials
+- A peer named by its ID alone comes with no address. `agentmesh-node` dials
   `/p2p/<router>/p2p-circuit` for every router it authenticated with when
   it knows nothing else about a peer, as both SDKs do for a peer named by
   ID (`internal/node/mcp.go`, `preparePeerAddrs`).
@@ -169,8 +140,8 @@ pinned by a test:
   and its host logs an error for peers that do not run pubsub, which is
   expected on a mesh with plain peers.
 - py-libp2p's connection gate is address-based, not peer-based, so the
-  Python SDK enforces a ban by disconnecting the peer and refusing its
-  handshakes, requests and dials; js-libp2p's `connectionGater` also denies
+  Python SDK enforces a ban by disconnecting the peer and refusing to
+  dial it; js-libp2p's `connectionGater` also denies
   the connection itself, as agentmesh-node's gater does.
 
 ## Wire contract
@@ -240,7 +211,6 @@ messages in `api/agentmesh.proto`. Bodies are capped at 1 MiB on both sides.
 | `GET /policies` | headers `Authorization: Bearer <base64 biscuit>`, `X-Mesh-Challenge-Ts`, `X-Mesh-Challenge-Sig` | `PolicyConfigGetResponse{datalog_rules}` | sign `mesh:policies:<peer_id>:<ts>` |
 | `GET /egress` | headers `Authorization: Bearer <base64 biscuit>`, `X-Mesh-Challenge-Ts`, `X-Mesh-Challenge-Sig` | `EgressAssignmentsResponse` | sign `mesh:egress:<peer_id>:<ts>` (`agentmesh-node` only) |
 | `GET /revocations` | headers `Authorization: Bearer <base64 biscuit>`, `X-Mesh-Challenge-Ts`, `X-Mesh-Challenge-Sig` | `RevocationsResponse` | sign `mesh:revocations:<peer_id>:<ts>` (`agentmesh-node` only) |
-| `POST /nodes/catalog` | `NodeCatalogReport`, headers `Authorization: Bearer <base64 biscuit>`, `X-Mesh-Challenge-Ts`, `X-Mesh-Challenge-Sig` | `204` | sign `mesh:nodes-catalog:<peer_id>:<ts>`; `agentmesh-node` reports what it publishes, while an SDK member publishes nothing and does not call it |
 
 - `<ts>` is the request's `challenge_unix_ms`, unix milliseconds, and must
   be within 5 minutes of the control plane's clock (`challengeMaxAge`). When
@@ -283,11 +253,10 @@ messages in `api/agentmesh.proto`. Bodies are capped at 1 MiB on both sides.
 - Transports: `libp2p.DefaultTransports` (TCP, QUIC, WebSocket).
 - Security: TLS first, Noise accepted (`libp2p.Security` twice, in that
   order, on `agentmesh-node` and `agentmesh-router`). Both bind the connection to the
-  peer ID. The Node and Python SDKs offer the same two in the same order and
-  land on TLS with a Go peer and with each other; in a browser the JS SDK
-  offers Noise alone, since a page cannot run libp2p's TLS, and a Node or
-  Python member reached through a relay meets it on Noise. js-libp2p has
-  both; py-libp2p gained TLS in
+  peer ID. The Node and Python SDKs offer TLS alone and land on it with
+  every Go peer; in a browser the JS SDK offers Noise alone, since a page
+  cannot run libp2p's TLS, and a `agentmesh-node` it reaches through a relay
+  meets it on Noise. js-libp2p has both; py-libp2p gained TLS in
   [libp2p/py-libp2p#831](https://github.com/libp2p/py-libp2p/pull/831) and
   has passed the libp2p transport interoperability suite against the other
   implementations since
@@ -311,8 +280,7 @@ length, then the bytes), with a 64 KiB cap on the first frame.
   credential. The client verifies that credential the same way and, for a
   router, requires the router role. This is how a member joins: connect to a
   router, run this handshake, and the router admits it to the relay and
-  gossip. Both SDKs answer it too, so a `agentmesh-node` can verify them before
-  calling.
+  gossip. The SDKs run the client side only; a member answers no handshake.
 - `/mesh/mcp/1.0.0` (`WithBiscuitAuth` then `HandleMCPStream`). Client sends
   `AuthFrame{biscuit, target_service: "mcp://<service>", agent}`; server
   authorizes the request with the Biscuit authorizer described below and
@@ -327,11 +295,10 @@ length, then the bytes), with a 64 KiB cap on the first frame.
   `/<type>/<name>/<upstream>`; the server authorizes `<type>://<name>` with
   the same authorizer, then forwards `<upstream>` to the service with those
   two headers stripped and `X-Peer-Id` set to the verified caller. The SDKs
-  are clients of this for `inference://`, `a2a://` and `egress://` services
+  are clients of this only, for `inference://`, `a2a://` and `egress://` services
   (an egress destination is one a `agentmesh-node` serves for a hostname outside
   the mesh, as the control plane assigned it; the SDK reaches it as any
-  other service, `/egress/<hostname>/<path>` on that node), and servers of
-  it for their own agent, `a2a://<name>`, only. Bodies are framed by
+  other service, `/egress/<hostname>/<path>` on that node). Bodies are framed by
   `Content-Length` or chunked transfer coding; a response with neither runs
   to the end of the stream. The JS SDK frames these itself
   (`http1.ts`), so the same code runs in a browser.
@@ -341,7 +308,7 @@ length, then the bytes), with a 64 KiB cap on the first frame.
   than its high watermark. Both SDKs register the protocol, act only on a
   message from a router the session holds, close the stream, record the
   router as shunned for `retry_after` (default 5m, cap 1h), and immediately
-  attach and reserve on another router from the catalog; the router closes
+  attach to another router from the catalog; the router closes
   the connection 5 seconds after the message either way. When a held
   router's connection drops without a go-away, the member redials it first
   (`2s, 4s, 8s`) and, if it does not come back or refuses auth, shuns it and
@@ -357,12 +324,11 @@ the routers closest to the key. A consumer asks a router it holds for the
 providers of the same key, dials one and opens `/mesh/mcp/1.0.0`. The SDKs
 look records up and announce none.
 
-A peer that announced nothing is still reachable by peer ID: every router
-relays for the peers it admitted, so a caller dials
+A provider is also reached by its peer ID alone: a router relays for the
+peers that hold a reservation on it, so a caller dials
 `<router>/p2p-circuit/p2p/<peer>` through each router that admitted it.
 Both SDKs do this for a bare peer ID, and `agentmesh-node` does it when it knows
 no other address for a peer (`preparePeerAddrs` in `internal/node/mcp.go`).
-This is how an SDK agent is reached.
 
 ### Authorization on the provider side (`internal/node/middleware.go`)
 
@@ -372,14 +338,20 @@ that has, in this order: the biscuit's own authority facts (`node`, `role`,
 `connection_peer_id(<peer>)` and `time(<now>)`,
 the baseline checks, rules and policies from `api/datalog.go`, the
 `target_fact` facts derived from the provider's own biscuit, and the mesh
-policy rules. Deny by default.
+policy rules. Deny by default. An SDK member is on the other side of this:
+it presents the biscuit the node evaluates, and before it sends a request
+to a provider it found by name it checks that the provider's credential is
+granted the service (`requirePublish` / `require_publish`, as
+`identity.RequirePublish`).
 
 All of that Datalog is text every Biscuit implementation parses, and none
 of it is derived in the SDK:
 
-- The baseline (checks, rules, policies, fact names) is generated from
-  `api/datalog.go` by `hack/gen-sdk-datalog` into `sdk/js/src/gen/datalog.ts`
-  and `sdk/python/src/agent_mesh/_gen/datalog.json`;
+- What a member takes from the baseline (the publish policies and fact,
+  and the name, patterns and limits of the `tar_block` facts it appends) is
+  generated from `api/datalog.go` and `api/tar.go` by `hack/gen-sdk-datalog`
+  into `sdk/js/src/gen/datalog.ts` and
+  `sdk/python/src/agent_mesh/_gen/datalog.json`;
   `hack/verify-sdk-generated.sh` fails when they are stale.
 - The mesh policy arrives rendered: `GET /policies` answers
   `PolicyConfigGetResponse{datalog_rules}`, one rule per entry, rendered by
@@ -394,54 +366,39 @@ of it is derived in the SDK:
   accepts as a rule (`role("dev") <- true` for a
   `mesh:system:authenticated` binding).
 
-## Agents, not services
+## Clients, not providers
 
-An SDK member calls services and accepts A2A requests for its own agent.
-It does not publish services: no MCP server, no named inference or A2A
-service, no directory record, no catalog entry. The reasons:
+An SDK member calls services. It serves nothing: no MCP server, no
+inference or A2A service, no directory record, no catalog entry, no relay
+reservation. The reasons:
 
 - **The agent is the principal; a service is infrastructure.** A harness
   (LangChain, Claude Code, a browser agent) is an MCP client. The tools it
   should see through the mesh are the ones `agentmesh-node`s publish. Something
-  that must be reachable by name, a tool, a model, a named agent, is a
-  deployment concern, and the sidecar model exists for it: the `agentmesh-node`
-  beside it publishes the service and enforces the policy once, in Go.
-- **Publishing is the expensive part.** Being a provider needs an
-  announcement loop, a catalog report and records that go stale on every
-  rollout. Accepting requests for the agent itself needs the relay
-  reservation, the auth handshake and the authorizer, all of which a member
-  needs anyway to be verified by a `agentmesh-node` before it is called.
-- **One inbound protocol.** A2A is the protocol for talking to an agent,
-  and the A2A SDKs serve one agent card each. One ingress means one
-  authorizer path to audit in three languages instead of two ingress
-  protocols times a registry of services. The exported authorizer
-  (`authorizeCaller`, `authorize_caller`) decides one request. Under a task
-  rule with `allowed_tools` it allows a request that names no tool only with
-  `allowMCPStreamInit` (`allow_mcp_stream_init`), so an application that
-  serves MCP on it must authorize each message of a session.
-- **The browser.** A browser cannot listen. An agent in a browser is
-  reachable through a router's relay and nothing else, which is what
-  `accept_a2a` is. The JS SDK runs in a page: it reaches the router over
-  WebSocket (`wss` when the router sits behind a TLS-terminating edge, as
-  `agentmesh-one --tunnel` puts it), secures the connection with Noise, keeps its
-  state in IndexedDB and answers its agent with a fetch handler.
+  that others call, a tool, a model, an agent, is a deployment concern, and
+  the sidecar model exists for it: the `agentmesh-node` beside it publishes
+  the service and enforces the policy once, in Go.
+- **Serving is the expensive part.** Being a provider needs a relay
+  reservation kept alive, an authorizer for every caller, an announcement
+  loop, a catalog report and records that go stale on every rollout. A
+  client needs none of them.
+- **One place decides who may call.** Every request to a service is
+  authorized by the `agentmesh-node` in front of it, on one authorizer path
+  to audit, not one per language.
+- **The browser.** A browser cannot listen. The JS SDK runs in a page as the
+  same client: it reaches the router over WebSocket (`wss` when the router
+  sits behind a TLS-terminating edge, as `agentmesh-one --tunnel` puts it),
+  secures the connection with Noise and keeps its state in IndexedDB.
 
-What an SDK agent is on the wire: a peer with a relay reservation on a
-router, answering `/mesh/auth/1.0.0` and `/libp2p-http` for `a2a://<name>`,
-with no directory record and no catalog entry. To a `agentmesh-node` it is a peer whose
-address nobody announced, reached through the router that admitted both,
-and whose credential it verifies before forwarding
-`/mesh/<peer>/a2a/<name>/...`. Routers, the control plane and the Datalog
-need no special case.
+What an SDK member is on the wire: a peer connected to its routers,
+answering `/mesh/goaway/1.0.0` for them, with no
+listen address, no relay reservation, no directory record and no catalog
+entry. Routers, the
+control plane and the Datalog need no special case.
 
-Two agents that both wrote nothing down still meet: A learns B's peer ID
-(an invite, an agent card, a coordinator), dials it through a router, both
-present their credentials, and A opens the A2A conversation on that
-connection; libp2p's secure channel is end to end, so the router carries
-ciphertext.
-An agent that must be *found* by name runs behind a `agentmesh-node`. Two agents
-that both can only call out (two browsers) meet at a third agent behind a
-`agentmesh-node` that both call.
+An agent that others call runs behind a `agentmesh-node`. Two programs that
+both can only call out (two SDK members, two browsers) meet at an agent
+behind a `agentmesh-node` that both call.
 
 ## Plan
 
@@ -475,27 +432,25 @@ holds against the control plane's records.
   `sdk/testdata/biscuit_vectors.json` holds tokens minted by
   `internal/identity` (valid, other peer, expired, untrusted key, appended
   block, garbage) and both verifiers agree with the Go one on all of them.
-- `/mesh/auth/1.0.0` on both sides. Join connects to the routers in the
+- `/mesh/auth/1.0.0`, client side. Join connects to the routers in the
   credential, runs the handshake, requires the router role under the key
-  that verified the token, and reserves a relay slot; the router grants one
-  only to an authenticated peer. Inbound handshakes are answered the way
-  `HandleAuthHandshake` does: a credential that does not verify gets a
-  closed stream and nothing else.
+  that verified the token. A member answers no handshake: a peer that
+  opens `/mesh/auth/1.0.0` toward it is refused at the protocol negotiation.
 - `session.authenticate(addr)` connects to any peer, directly or through a
-  router (`/p2p-circuit`), and runs the handshake; `session.authenticatedPeers`
-  is the admitted set. Background refresh is driven by the biscuit's
-  expiration, as `StartRenewalLoop` does.
+  router (`/p2p-circuit`), and runs the handshake. Background refresh is
+  driven by the biscuit's expiration, as `StartRenewalLoop` does.
 - Tests. Unit: each SDK joins an in-process fake router (its own libp2p
   with the handshake and a relay), and refuses a relay without the router
-  role, a router that trusts another control plane, and a refused
-  reservation. Integration: `tests/integration/sdk_mesh_test.go` runs one
-  mesh with a control plane, a `agentmesh-router`, a `agentmesh-node` and one member per
-  SDK, all real, then walks the connectivity matrix: every member on the
-  router's lease; each SDK member verifies the `agentmesh-node` and the other SDK
-  member on both the direct and the relayed path, and is verified by them;
-  the `agentmesh-node` reaches each member through the router; an admitted Go peer
-  does the same and sends a forged frame; an address behind the router for
-  a peer that is not on the mesh fails. About 7 seconds.
+  role and a router that trusts another control plane. Integration:
+  `tests/integration/sdk_mesh_test.go` runs one mesh with a control plane,
+  two `agentmesh-router`s, a `agentmesh-node` and one member per SDK, all
+  real, then walks what a member does as a client: every member is on the
+  router's lease; each SDK member authenticates to the `agentmesh-node`
+  directly, and both ends verify the other's credential; a member listens
+  nowhere, so it dials an admitted Go peer, which on that connection is
+  refused a `/mesh/auth/1.0.0`, a `/mesh/mcp/1.0.0` and a `/libp2p-http`
+  stream; an address behind the router for a peer that is not on the mesh
+  fails.
 
 ### Milestone 3 — call tools (done)
 
@@ -541,27 +496,16 @@ holds against the control plane's records.
   service the node does not have. The runners took `discover`, `tools` and
   `call` commands for it.
 
-### Milestone 4 — be an agent (done)
+### Milestone 4 — call HTTP services (done)
 
 - Datalog as the contract, Go side: the baseline moved into a generated
   artifact both SDKs embed, the control plane renders the mesh policy as
   `datalog_rules`, and `agentmesh-node` consumes that text like any other member.
   See the authorization section above.
-- Provider authorizer in each SDK (`authorizer.ts`, `authorizer.py`), built
-  from the artifact and `datalog_rules`, evaluated on every inbound
-  `/libp2p-http` request in the order `internal/node/middleware.go` uses.
-- `/libp2p-http` server for the agent: the path is
-  `/<type>/<name>/<upstream>`, the biscuit is `X-Mesh-Biscuit`; after
-  authorization for `<type>://<name>`, a request for the agent's own
-  `a2a://<name>` goes to an A2A server beside the process or a handler in
-  it, with the biscuit and agent headers stripped and `X-Peer-Id` set to the
-  verified caller; anything else is 404, after authorization, so an
-  unauthorized caller learns nothing. JS also takes a Node request
-  listener, which is what an Express app with the A2A SDK's handlers is,
-  and runs it on the ingress's own `http.Server`.
-- `session.accept_a2a(target, name=)` / `session.acceptA2A(spec)` fetches
-  the mesh policy, re-reads it on `agentmesh-node`'s sync interval and starts
-  answering. It announces nothing. One agent per session.
+- `/libp2p-http` client: the path is `/<type>/<name>/<upstream>`, the
+  biscuit is `X-Mesh-Biscuit`. `session.request(peer, service, path)`
+  verifies the provider, its labels and its grant for the service, then
+  sends the request.
 - `/libp2p-http` client for callers built on HTTP libraries:
   `open_http_request` / `fetchOverStream` return once the headers are in
   and stream the body; `MeshTransport` (httpx) and `session.fetch()`
@@ -573,33 +517,22 @@ holds against the control plane's records.
   serves it rewritten (`rewriteAgentCard` / `rewrite_agent_card`): HTTP
   interfaces point at the mesh URL, gRPC ones are dropped, signatures go.
   Streaming stays as the agent declares it, since the transport streams.
-- `agentmesh-node`: a peer it knows no address for is dialed through every
-  router it authenticated with, so its egress proxy reaches an agent by
-  peer ID (`preparePeerAddrs`).
-- Examples with the official A2A SDKs (`a2a-agent.ts`, `a2a-call.ts`;
-  `a2a_agent.py`, `a2a_call.py`): the A2A SDK's server is the listener
-  `acceptA2A` runs (JS) or a uvicorn process `accept_a2a` forwards to
-  (Python), its card names the agent by its mesh URL, and the A2A SDK's
-  client runs on `session.fetch()` or `MeshTransport`. The A2A SDKs are
+- Examples with the official A2A SDKs (`a2a-call.ts`, `a2a_call.py`): the
+  A2A SDK's client runs on `session.fetch()` or `MeshTransport` and talks
+  to an agent a `agentmesh-node` serves, named by the node's peer ID and the
+  agent's service, such as `a2a://agent`. The A2A SDKs are
   dependencies of the examples only: dev dependencies in `sdk/js`, the
   `examples` extra in `sdk/python`.
-- Tests. Unit: each SDK's ingress behind an in-process host, called with
-  its own clients: a forwarded A2A server that sees `X-Peer-Id` and never
-  the biscuit, an SSE body read event by event, an in-process handler (and
-  a Node listener), an httpx client on `MeshTransport`, and refusals for a
-  role that grants nothing, an ungranted type, another agent name (404), a
-  missing biscuit and a dotted path; plus the authorizer alone against the
-  decisions `internal/node/middleware_test.go` pins, and `agentmesh-node`'s
-  router fallback. Integration: in the mesh of `sdk_mesh_test.go` each SDK
-  member accepts `a2a://agent`; the `agentmesh-node` reaches it by peer ID
-  through its egress proxy, the other SDK member does the same with no
-  lookup, a lookup for `a2a://agent` finds nothing, the member refuses a
-  `/mesh/mcp/1.0.0` stream, and a Go peer whose role the policy grants
-  nothing gets 403 and is answered once it presents a node-role token.
-  About 9 seconds for the whole mesh. `TestNativeSDKA2A` runs the A2A SDK
-  agents and calls each from the other language with the A2A SDK's client;
-  the answer names the caller's peer, and a `agentmesh-node` fetches the card
-  through its egress proxy.
+- Tests. Unit: each SDK's client against an in-process provider: a
+  request that carries the session's biscuit to the service path, a
+  streamed body, and an agent card rewritten for the mesh. Integration: in the mesh of `sdk_mesh_test.go` each SDK member
+  fetches the card of the A2A agent behind the `agentmesh-node`, rewritten
+  for the mesh, and narrows its credential with `attenuate` and `seal`
+  before calling the node's egress destination: the node answers a request
+  outside an appended `TaskAuthorizationRule` with 403, and stacked rules
+  allow only what every one of them allows. `TestNativeSDKA2A` runs each language's A2A SDK client
+  against a stock A2A agent behind the `agentmesh-node`: the caller gets the
+  agent's answer and the agent's server is told the verified caller.
 
 ### Milestone 5 — parity and release (done)
 
@@ -610,8 +543,8 @@ holds against the control plane's records.
   was unknown when the credential was issued (`issuedUnderKeys` in the
   credential file); `/info` for router addresses and the ban set,
   reconciled with the rule that a ban recorded after the request went out
-  survives an answer that omits it; the mesh policy while accepting
-  callers. Runs
+  survives an answer that omits it; the mesh policy, which grants a
+  provider the service it serves. Runs
   once shortly after join, then on `agentmesh-node`'s interval with the same
   jitter, and whenever an event triggers it.
 - Gossip events on `/mesh/events/v1`: the topic validator rejects
@@ -619,8 +552,7 @@ holds against the control plane's records.
   events; `BANNED` evicts the peer at once, `KEY_ROTATION` adopts the key
   and triggers a pull, `POLICY_UPDATE` triggers a pull. Bans are not
   persisted; a restarted member reads them from `/info`.
-- Ban enforcement: the auth handshake and the A2A ingress refuse a banned
-  peer before looking at its token; `connect()` refuses to dial one; its
+- Ban enforcement: `connect()` refuses to dial a banned peer, and its
   connections are dropped when the ban lands.
 - Publishing: `.github/workflows/sdk.yml` stamps the release tag's
   version on both packages (`hack/sdk-version.sh`) and publishes
@@ -653,29 +585,6 @@ holds against the control plane's records.
   that verifies only under the new one, and still authenticating with the
   `agentmesh-node`.
 
-### On the testnets
-
-Both testnets run the example programs, unchanged, as canaries beside the
-`agentmesh-node` ones (`.github/k8s/agentmesh-sdk-canary-template.yaml`): two pairs, an
-agent written with one SDK and the official A2A SDK (`a2a-agent.ts`,
-`a2a_agent.py`) and a caller written with the other in one pod, enrolled
-with the pod's projected service account token through `AGENTMESH_JWT_PATH`. The
-agent accepts `a2a://agent`; the caller reads its peer ID from the line it
-prints, through a volume the pod shares, sends it a message with the A2A
-SDK's client every five minutes and is Ready while the last answer named
-the caller, so the Deployment's availability says whether an agent is still
-reachable after hours on the mesh. Two CronJobs cross every implementation
-boundary every 15 minutes and once per rollout: the `agentmesh-node` cold-path
-probe (`agentmesh-probe-cronjob-template.yaml`) runs an agent per SDK as sidecars
-and fetches each one's agent card by peer ID through the egress proxy
-(node → SDK), and the SDK cold-path probe
-(`agentmesh-sdk-probe-cronjob-template.yaml`) runs each SDK's callers against the
-everything canary by name (SDK → node) and the other SDK's agent by peer ID,
-the card with the mesh SDK's client and a message with the A2A SDK's
-(SDK → SDK). The images (`Dockerfile.agentmesh-sdk-js`, `Dockerfile.agentmesh-sdk-python`)
-are built per commit by `deploy.yaml`, so `bananas` runs the SDKs at the
-same commit as the Go components they talk to.
-
 ### Later
 
 - The connector interface for platforms (issue #480): `Attach`, `Detach`,
@@ -687,9 +596,9 @@ same commit as the Go components they talk to.
 ### Non-goals
 
 - Rewriting the control plane, router or sandbox components; they stay Go.
-- Publishing services from an SDK: an MCP server, a named inference or A2A
-  service, a directory record or a catalog entry. That is `agentmesh-node`'s job; see
-  [Agents, not services](#agents-not-services).
+- Serving from an SDK: an MCP server, an inference or A2A service, a
+  directory record or a catalog entry. That is `agentmesh-node`'s job; see
+  [Clients, not providers](#clients-not-providers).
 - Any SDK-only wire protocol. If an SDK needs something the Go node does not
   speak, the Go node learns it first.
 
@@ -724,7 +633,7 @@ both so nothing skips there. The SDK members in the mesh test are the
 runners `sdk/js/src/conformance-join.ts` and
 `sdk/python/src/agent_mesh/conformance_join.py`: each joins, prints what it
 holds, then takes JSON commands on stdin (`auth`, `discover`, `tools`,
-`call`, `accept`, `http`, `peers`, `sync`, `banned`, `quit`) so the Go test
+`call`, `http`, `routers`, `sync`, `banned`, `quit`) so the Go test
 can drive both languages through the same script.
 
 The programs the package READMEs and the Native SDKs guide show are
@@ -762,16 +671,14 @@ one follows is named so a change on one side can be carried to the others.
 | `mesh.ts` | `mesh.py` | `AgentMesh`: enroll (resumes a credential in the state directory before spending a token, while the control plane still serves a key it trusts), load, refresh, `syncControlPlane` as `SyncControlPlane` in `internal/node/controlplane_sync.go`; state directory (`identity.key`, `credential.json`, the same layout in both languages) |
 | `biscuit.ts` | `biscuit.py` | verification of a peer's credential, as `internal/identity.verifyBiscuit` |
 | `host.ts` | `host.py` | the libp2p host as `internal/node/node.go` configures it, plus gossipsub and the connection gater |
-| `auth.ts` | `auth.py` | `/mesh/auth/1.0.0` on both sides, as `HandleAuthHandshake` |
-| — | `relay.py` | circuit relay v2 client (py-libp2p's cannot talk to go-libp2p) |
-| `session.ts` | `session.py` | `MeshSession`: join, relay reservation, refresh loop, control plane sync loop, gossip events, `acceptA2A()` / `accept_a2a()`, `fetch()` |
+| `auth.ts` | `auth.py` | the client side of `/mesh/auth/1.0.0`, and `/mesh/goaway/1.0.0` |
+| — | `relay.py` | circuit relay v2 client, to dial a peer through a router |
+| `session.ts` | `session.py` | `MeshSession`: join, held routers, refresh loop, control plane sync loop, gossip events, `request()`, `fetch()` |
 | `discovery.ts` | `discovery.py` | service keys and directory requests to a held router, as `internal/node/directory_client.go`; lookups only, no records |
 | `mcp.ts` | `mcp_client.py` | MCP over `/mesh/mcp/1.0.0`, the client side of `internal/node/gate.go` |
-| `authorizer.ts` | `authorizer.py` | the provider authorizer, as `internal/node.(*AgentMeshNode).Authorize`, over the generated baseline and `datalog_rules` |
-| `libp2p-http.ts` | `libp2p_http.py` | `/libp2p-http` client (streaming) and the A2A ingress for the agent, as go-libp2p-http and `StartIngressServer`; mesh URLs |
+| `libp2p-http.ts` | `libp2p_http.py` | `/libp2p-http` client (streaming), as go-libp2p-http; mesh URLs |
 | `http1.ts` | — | HTTP/1.1 heads and bodies on a libp2p stream, for `libp2p-http.ts` (Python uses `h11` in `libp2p_http.py`) |
-| `libp2p-http-node.ts` | — | the ingress for a Node request listener (an Express app), Node's own HTTP server over the stream |
-| `platform/*.ts`, `platform/*.browser.ts` | — | what differs between Node and a browser: transports and security (TCP+WebSocket with TLS then Noise; WebSocket and WebTransport with Noise), state (files; IndexedDB), the biscuit WASM loader, the ingress. `package.json`'s `browser` field maps each to its twin; `scripts/bundle-browser.mjs` bundles for a page and fails if the browser graph reaches a `node:` module |
+| `platform/*.ts`, `platform/*.browser.ts` | — | what differs between Node and a browser: transports and security (TCP+WebSocket with TLS; WebSocket and WebTransport with Noise), state (files; IndexedDB), the biscuit WASM loader. `package.json`'s `browser` field maps each to its twin; `scripts/bundle-browser.mjs` bundles for a page and fails if the browser graph reaches a `node:` module |
 | — | `httpx_transport.py` | `MeshTransport`, the mesh as an `httpx.AsyncBaseTransport` (JS has `session.fetch()` instead) |
 | `sync.ts` | `sync.py` | ban set and mesh event verification, as `reconcileBannedPeers` and `verifyEvent` |
 | `conformance.ts`, `conformance-join.ts` | `conformance.py`, `conformance_join.py` | the runners the integration tests drive |

@@ -75,6 +75,50 @@ test("no trusted keys means nothing verifies", async () => {
   await assert.rejects(verifyPeerBiscuit(b64(v.biscuit), v.peer_id, [], NOW), /no trusted control plane key/);
 });
 
+// Minted by hack/gen-sdk-datalog with the node's own appended-block shapes, so
+// the SDK refuses the same chains internal/node refuses.
+const tarSuite = JSON.parse(readFileSync(new URL("../../testdata/tar_conformance.json", import.meta.url), "utf8")) as {
+  public_key_b64: string;
+  caller_peer_id: string;
+  evaluation_time: string;
+  vectors: { name: string; biscuit_b64: string }[];
+};
+
+function verifyTARVector(name: string) {
+  const v = tarSuite.vectors.find((x) => x.name === name);
+  assert.ok(v, `tar_conformance.json has no vector ${name}`);
+  return verifyPeerBiscuit(b64(v.biscuit_b64), tarSuite.caller_peer_id, [b64(tarSuite.public_key_b64)], new Date(tarSuite.evaluation_time));
+}
+
+async function assertTARVectorRefused(name: string, reason: RegExp): Promise<void> {
+  await assert.rejects(verifyTARVector(name), (err: unknown) => err instanceof BiscuitVerificationError && reason.test(err.message), name);
+}
+
+test("an appended block that is not exactly one well-formed tar_block fact is refused", async () => {
+  const grammar = /biscuit block 1: non-authority block does not match single tar_block\("<base64url>"\) grammar/;
+  await assertTARVectorRefused("block_with_rule_rejected", grammar);
+  await assertTARVectorRefused("block_with_check_rejected", grammar);
+  await assertTARVectorRefused("block_with_two_facts_rejected", grammar);
+  await assertTARVectorRefused("block_with_wrong_predicate_rejected", grammar);
+  await assertTARVectorRefused("block_with_bytes_term_rejected", grammar);
+  await assertTARVectorRefused("block_with_unknown_proto_field_rejected", /biscuit block 1: .*unknown protobuf wire fields/);
+  await assertTARVectorRefused("empty_allowed_services_in_rule_rejected", /biscuit block 1: .*allowed_services must not be empty/);
+
+  const verified = await verifyTARVector("two_hop_intersection_mcp_allowed");
+  assert.deepEqual(verified.taskRules.map((r) => r.name), ["orchestrator-hop", "subagent-hop"]);
+});
+
+test("a token with more appended blocks than max_attenuation_blocks is refused", async () => {
+  await assertTARVectorRefused("nine_blocks_rejected", /biscuit carries 9 appended blocks; maximum is 8/);
+});
+
+test("a tar_block expire_time caps the token's expiration", async () => {
+  await assertTARVectorRefused("expired_tar_block_rejected", /expired at 2026-10-03T12:00:00.000Z \(effective expiration 2020-01-01T00:00:00.000Z\)/);
+
+  const verified = await verifyTARVector("two_hop_intersection_mcp_allowed");
+  assert.equal(verified.expiration.toISOString(), "2034-03-01T00:00:00.000Z");
+});
+
 test("tokens minted here verify and report their facts", async () => {
   const wasm = await loadBiscuit();
   const kp = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);

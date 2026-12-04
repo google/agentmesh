@@ -41,33 +41,31 @@ type canaryVerdict struct {
 }
 
 // TestSDKCanaryScript runs the testnet's SDK canary script, taken from
-// .github/k8s/agentmesh-sdk-canary-template.yaml, the way its pod runs it: an
-// agent example in one language writes its output to the directory the pod
-// shares, and the script calls it with the other language's A2A example,
-// both enrolled with the same projected token, the caller resuming its
-// identity from AGENTMESH_STATE_DIR on the second call. The script reports each
-// call as one JSON line and keeps the readiness file while the last call
-// succeeded; a failed call is reported by the line that names the error.
+// .github/k8s/agentmesh-sdk-canary-template.yaml, the way its pod runs it: it
+// finds a2a://agentmesh-canary-echo by name with each language's call example, here a stock
+// A2A agent behind the agentmesh-node, and calls the provider it names with
+// that language's A2A example, enrolled with a projected token, the caller
+// resuming its identity from AGENTMESH_STATE_DIR on the second call. The
+// script reports each call as one JSON line and keeps the readiness file
+// while the last call succeeded; a failed discovery or call is reported by
+// the line that names the error.
 func TestSDKCanaryScript(t *testing.T) {
 	script := canaryScript(t)
 
-	t.Run("a failed call is reported by the line naming the error", func(t *testing.T) {
-		for _, tc := range []struct{ name, output, want string }{
-			{"node", nodeCrash, "NoValidAddressesError: The dial request has no valid addresses for peer: 12D3KooWfake"},
-			{"python", pythonTraceback, "ConnectionError: cannot reach 12D3KooWfake:"},
+	t.Run("a failure is reported by the line naming the error", func(t *testing.T) {
+		const discovered = "a2a://agentmesh-canary-echo is served by 12D3KooWfake\n"
+		for _, tc := range []struct{ name, discoverOutput, callOutput, want, wantPeer string }{
+			{"node", discovered, nodeCrash, "NoValidAddressesError: The dial request has no valid addresses for peer: 12D3KooWfake", "12D3KooWfake"},
+			{"python", discovered, pythonTraceback, "ConnectionError: cannot reach 12D3KooWfake:", "12D3KooWfake"},
+			{"discovery", noProvider, "", "Error: no member of the mesh serves a2a://agentmesh-canary-echo", ""},
 		} {
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "agent.log"), []byte("accepting a2a://agent as 12D3KooWfake\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			call := filepath.Join(dir, "call.sh")
-			if err := os.WriteFile(call, []byte("#!/bin/sh\ncat <<'EOF' >&2\n"+tc.output+"EOF\nexit 1\n"), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			verdicts := runCanaryScript(t, script, dir, tc.name+"-fails", call, nil)
+			discover := fakeProgram(t, dir, "discover.sh", tc.discoverOutput, tc.wantPeer != "")
+			call := fakeProgram(t, dir, "call.sh", tc.callOutput, false)
+			verdicts := runCanaryScript(t, script, dir, tc.name+"-fails", discover, call, nil)
 			v := <-verdicts
-			if v.OK || v.Error != tc.want || v.AgentPeer != "12D3KooWfake" {
-				t.Fatalf("%s failure reported as %+v, want error %q", tc.name, v, tc.want)
+			if v.OK || v.Error != tc.want || v.AgentPeer != tc.wantPeer {
+				t.Fatalf("%s failure reported as %+v, want error %q and agent peer %q", tc.name, v, tc.want, tc.wantPeer)
 			}
 			if _, err := os.Stat(filepath.Join(dir, "reachable")); err == nil {
 				t.Fatalf("%s: the readiness file is present after a failed call", tc.name)
@@ -78,7 +76,7 @@ func TestSDKCanaryScript(t *testing.T) {
 	root := repoRoot(t)
 	var launchers []sdkExampleLauncher
 	for _, l := range sdkExampleLaunchers {
-		_, skip := l.cmd(context.Background(), root, "a2a-agent")
+		_, skip := l.cmd(context.Background(), root, "a2a-call")
 		if skip == "" {
 			skip = a2aSDKMissing(root, l.name)
 		}
@@ -91,10 +89,10 @@ func TestSDKCanaryScript(t *testing.T) {
 	if len(launchers) == 0 {
 		t.Skip("no SDK toolchain with the A2A SDK available; see sdk/README.md")
 	}
-	mesh := startSDKMesh(t)
-	for i, agent := range launchers {
-		caller := launchers[(i+1)%len(launchers)]
-		t.Run(caller.name+"-calls-"+agent.name+"-agent", func(t *testing.T) {
+	mesh := startSDKMesh(t, svcDecl{Type: "a2a", Name: "agentmesh-canary-echo", TargetURL: startEchoA2AAgent(t)})
+	waitForNodeServices(t, mesh, svcDecl{Type: "a2a", Name: "agentmesh-canary-echo"})
+	for _, caller := range launchers {
+		t.Run(caller.name+"-calls-the-agent", func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
 			jwtPath := filepath.Join(dir, "agentmesh-token")
@@ -108,36 +106,14 @@ func TestSDKCanaryScript(t *testing.T) {
 				"AGENTMESH_JWT_PATH=" + jwtPath,
 				"PYTHONUNBUFFERED=1",
 			}
-
-			// The agent's output is the log the caller reads the peer ID from.
-			logFile, err := os.Create(filepath.Join(dir, "agent.log"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			agentCmd, _ := agent.cmd(context.Background(), mesh.root, "a2a-agent")
-			agentCmd.Env = append(os.Environ(), append(env, "AGENTMESH_STATE_DIR="+filepath.Join(dir, "agent"))...)
-			agentCmd.Dir = mesh.root
-			agentCmd.Stdout, agentCmd.Stderr = logFile, logFile
-			if err := agentCmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				_ = agentCmd.Process.Kill()
-				_ = agentCmd.Wait()
-				_ = logFile.Close()
-				if t.Failed() {
-					log, _ := os.ReadFile(filepath.Join(dir, "agent.log"))
-					t.Logf("%s agent log:\n%s", agent.name, log)
-				}
-			})
-
+			discoverCmd, _ := caller.cmd(context.Background(), mesh.root, "call")
 			callCmd, _ := caller.cmd(context.Background(), mesh.root, "a2a-call")
-			verdicts := runCanaryScript(t, script, dir, caller.name+"-calls-"+agent.name+"-agent", strings.Join(callCmd.Args, " "),
+			verdicts := runCanaryScript(t, script, dir, caller.name+"-calls-the-agent", strings.Join(discoverCmd.Args, " "), strings.Join(callCmd.Args, " "),
 				append(env, "AGENTMESH_STATE_DIR="+filepath.Join(dir, "caller"), "INTERVAL=0"))
 			for i := 0; i < 2; i++ {
 				v := <-verdicts
-				if !v.OK || v.Error != "" || v.AgentPeer == "" {
-					t.Fatalf("call %d: %+v", i+1, v)
+				if !v.OK || v.Error != "" || v.AgentPeer != mesh.samNode.peerID.String() {
+					t.Fatalf("call %d: got %+v, want ok for the agent on %s", i+1, v, mesh.samNode.peerID)
 				}
 			}
 			if _, err := os.Stat(filepath.Join(dir, "reachable")); err != nil {
@@ -176,14 +152,28 @@ func canaryScript(t *testing.T) string {
 	return path
 }
 
+// fakeProgram writes a script that prints output to stderr and exits 0 if ok.
+func fakeProgram(t *testing.T, dir, name, output string, ok bool) string {
+	t.Helper()
+	exit := "1"
+	if ok {
+		exit = "0"
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("#!/bin/sh\ncat <<'EOF' >&2\n"+output+"EOF\nexit "+exit+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 // runCanaryScript starts the canary script as the pod does, `sh canary.sh`
-// with CANARY and CALL in the environment, and streams its verdict lines.
-// The script loops forever; it is killed with its children at cleanup.
-func runCanaryScript(t *testing.T, script, dir, canary, call string, env []string) <-chan canaryVerdict {
+// with CANARY, DISCOVER and CALL in the environment, and streams its verdict
+// lines. The script loops forever; it is killed with its children at cleanup.
+func runCanaryScript(t *testing.T, script, dir, canary, discover, call string, env []string) <-chan canaryVerdict {
 	t.Helper()
 	cmd := exec.Command("sh", script)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), append(env, "AGENTMESH_CANARY_DIR="+dir, "CANARY="+canary, "CALL="+call)...)
+	cmd.Env = append(os.Environ(), append(env, "AGENTMESH_CANARY_DIR="+dir, "CANARY="+canary, "DISCOVER="+discover, "CALL="+call)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -236,6 +226,17 @@ const nodeCrash = `file:///app/node_modules/libp2p/dist/src/connection-manager/d
 NoValidAddressesError: The dial request has no valid addresses for peer: 12D3KooWfake
     at DialQueue.calculateMultiaddrs (file:///app/node_modules/libp2p/dist/src/connection-manager/dial-queue.js:398:19)
     at async Job.run (file:///app/node_modules/@libp2p/utils/dist/src/queue/job.js:62:28)
+
+Node.js v22.23.3
+`
+
+const noProvider = `on the mesh as 12D3KooWcaller
+file:///app/build/examples/call.js:52
+    throw new Error(` + "`" + `no member of the mesh serves ${service}` + "`" + `);
+          ^
+
+Error: no member of the mesh serves a2a://agentmesh-canary-echo
+    at file:///app/build/examples/call.js:52:11
 
 Node.js v22.23.3
 `

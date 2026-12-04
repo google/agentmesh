@@ -17,8 +17,7 @@
 routers it holds over /mesh/directory/1.0.0, one DirectoryRequest per
 stream, one DirectoryResponse back. A request goes to one held router and
 to the next when it fails. The routers run the lookup across their own DHT.
-A key is the sha256 multihash of "mesh:service:<type>[:<name>]" for a
-service and of "mesh:peer:<peer_id>" for a member."""
+A key is the sha256 multihash of "mesh:service:<type>[:<name>]"."""
 
 from __future__ import annotations
 
@@ -76,11 +75,6 @@ def service_key(service_type: ServiceType, name: str | None = None) -> bytes:
     return _key(":".join(parts))
 
 
-def peer_key(peer_id: ID) -> bytes:
-    """The directory key a member announces where it is reached under (api.PeerKey)."""
-    return _key(f"mesh:peer:{peer_id}")
-
-
 def parse_service_target(target: str) -> tuple[str, str]:
     """Splits "mcp://calculator" into ("mcp", "calculator"); "" is the node's own catalog."""
     if target == "":
@@ -110,11 +104,10 @@ async def _ask(host: IHost, router: ID, req: pb.DirectoryRequest) -> pb.Director
 
 
 async def request(host: IHost, routers: Iterable[ID], req: pb.DirectoryRequest) -> pb.DirectoryResponse:
-    """Sends req to the held routers in turn until one answers. A router that
-    is restarting costs the request a timeout, not an answer. A lookup one
-    router answers with nothing is put to the next as well: a router cut off
-    from the routers closest to the key answers from what it can reach."""
-    lookup = req.WhichOneof("request") in ("find_providers", "find_peer")
+    """Sends a lookup to the held routers in turn until one answers. A router
+    that is restarting costs the request a timeout, not an answer. A lookup
+    one router answers with nothing is put to the next as well: a router cut
+    off from the routers closest to the key answers from what it can reach."""
     last: Exception | None = None
     asked = 0
     empty: pb.DirectoryResponse | None = None
@@ -126,7 +119,7 @@ async def request(host: IHost, routers: Iterable[ID], req: pb.DirectoryRequest) 
             last = err
             logger.warning("directory: request through router %s failed: %s", router, err)
             continue
-        if lookup and not resp.providers and not resp.HasField("peer"):
+        if not resp.providers and not resp.HasField("peer"):
             empty = resp
             continue
         return resp
@@ -135,20 +128,6 @@ async def request(host: IHost, routers: Iterable[ID], req: pb.DirectoryRequest) 
     if asked == 0:
         raise DirectoryError("no held router to ask")
     raise DirectoryError(f"no held router answered: {last}")
-
-
-async def provide(host: IHost, routers: Iterable[ID], key: bytes, addrs: Iterable[multiaddr.Multiaddr]) -> None:
-    """Announces this member as a provider of key, reached at addrs, to a
-    held router; the router keeps the record and places it on the routers
-    closest to the key."""
-    req = pb.DirectoryRequest(provide=pb.DirectoryProvide(key=key, addrs=[str(a) for a in addrs]))
-    await request(host, routers, req)
-
-
-async def withdraw(host: IHost, routers: Iterable[ID], key: bytes) -> None:
-    """Removes this member's record under key from the held router and from
-    the routers it was placed on."""
-    await request(host, routers, pb.DirectoryRequest(withdraw=pb.DirectoryWithdraw(key=key)))
 
 
 async def find_providers(host: IHost, routers: Iterable[ID], key: bytes, limit: int = DEFAULT_LIMIT) -> list[DiscoveredProvider]:

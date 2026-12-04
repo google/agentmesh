@@ -3,7 +3,10 @@
 // card and sends messages as it would to any A2A server, and every request
 // travels to the peer through a router with this member's credential.
 //
-//   node a2a-call.js 12D3KooW... "hello"
+//   node a2a-call.js 12D3KooW... a2a://agent "hello"
+//
+// The second argument names the service the agent is published under on that
+// peer.
 //
 // AGENTMESH_CONTROL_PLANE_URL names the mesh. The first run enrolls with the file
 // AGENTMESH_BOOTSTRAP_TOKEN_PATH (a token the mesh operator gave you) or
@@ -16,9 +19,9 @@ import { Message, Role, type SendMessageRequest } from "@a2a-js/sdk";
 import { ClientFactory, DefaultAgentCardResolver, JsonRpcTransportFactory } from "@a2a-js/sdk/client";
 import { AgentMesh, MeshSession } from "@agentmesh-p2p/sdk";
 
-const [peerId, text = "hello"] = process.argv.slice(2);
-if (peerId === undefined) {
-  throw new Error("usage: a2a-call.js <peer-id> [text]");
+const [peerId, service, text = "hello"] = process.argv.slice(2);
+if (peerId === undefined || service === undefined) {
+  throw new Error("usage: a2a-call.js <peer-id> <service> [text]");
 }
 
 const mesh = await AgentMesh.enroll({
@@ -33,7 +36,7 @@ const session = await mesh.join();
 console.log(`on the mesh as ${session.peerId}`);
 
 // The agent's URL on the mesh, and a fetch that carries requests to it.
-const agentURL = MeshSession.meshURL(peerId, "a2a://agent");
+const agentURL = MeshSession.meshURL(peerId, service);
 const fetchImpl = session.fetch();
 const factory = new ClientFactory({
   transports: [new JsonRpcTransportFactory({ fetchImpl })],

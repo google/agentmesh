@@ -33,30 +33,29 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/agentmesh/internal/standalone"
 )
 
-// TestStandaloneSDKAgents pins that both SDKs work with agentmesh-one. Its
+// TestStandaloneSDKCallers pins that both SDKs work with agentmesh-one. Its
 // embedded router listens on WebSocket alone, on the single port that also
 // serves the control plane, so a member that dials TCP only never gets on.
-// One agent example per language (sdk/js/examples/a2a-agent.ts,
-// sdk/python/examples/a2a_agent.py) enrolls with the join token and accepts
-// A2A requests; the other language's caller (its own when the other
-// toolchain is missing) reaches it by peer ID through the router with the
-// A2A SDK's client and gets an answer naming the verified caller. A language
-// whose toolchain or A2A SDK is missing is skipped.
-func TestStandaloneSDKAgents(t *testing.T) {
+// A agentmesh-node enrolls with the join token and serves a stock A2A agent
+// as a2a://agent; each language's caller (sdk/js/examples/a2a-call.ts,
+// sdk/python/examples/a2a_call.py) enrolls with the same token, reaches the
+// agent by the node's peer ID through the router with the A2A SDK's client
+// and gets an answer naming the verified caller. A language whose toolchain
+// or A2A SDK is missing is skipped.
+func TestStandaloneSDKCallers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	srv := startStandalone(t, ctx, standalone.Options{BindAddress: "127.0.0.1:0", DataDir: t.TempDir()})
-	runStandaloneSDKAgents(t, ctx, srv, srv.PublicURL(), nil)
+	runStandaloneSDKCallers(t, ctx, srv, srv.PublicURL(), nil, nil)
 }
 
-// TestStandaloneSDKAgentsBehindTLSEdge is the same pair behind what
+// TestStandaloneSDKCallersBehindTLSEdge is the same mesh behind what
 // `agentmesh-one --tunnel` puts in front of it: a TLS-terminating edge reached by
 // name, which selects the origin by the TLS server name and the Host header
 // and answers anything else with 403, as Cloudflare does. agentmesh-one advertises
@@ -64,9 +63,9 @@ func TestStandaloneSDKAgents(t *testing.T) {
 // carry the name to the edge instead of what it resolves to. Both SDKs
 // trust the edge's certificate through the file their TLS stacks read
 // (NODE_EXTRA_CA_CERTS, SSL_CERT_FILE).
-func TestStandaloneSDKAgentsBehindTLSEdge(t *testing.T) {
+func TestStandaloneSDKCallersBehindTLSEdge(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	edge, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +73,7 @@ func TestStandaloneSDKAgentsBehindTLSEdge(t *testing.T) {
 	edgeURL := "https://localhost:" + fmt.Sprint(edge.Addr().(*net.TCPAddr).Port)
 	srv := startStandalone(t, ctx, standalone.Options{BindAddress: "127.0.0.1:0", DataDir: t.TempDir(), ExternalURL: edgeURL})
 	caFile := serveTLSEdge(t, edge, "localhost", srv.Addr())
-	runStandaloneSDKAgents(t, ctx, srv, edgeURL, []string{"NODE_EXTRA_CA_CERTS=" + caFile, "SSL_CERT_FILE=" + caFile})
+	runStandaloneSDKCallers(t, ctx, srv, edgeURL, []string{"--ca-cert", caFile}, []string{"NODE_EXTRA_CA_CERTS=" + caFile, "SSL_CERT_FILE=" + caFile})
 }
 
 func startStandalone(t *testing.T, ctx context.Context, opts standalone.Options) *standalone.Server {
@@ -90,14 +89,15 @@ func startStandalone(t *testing.T, ctx context.Context, opts standalone.Options)
 	return srv
 }
 
-// runStandaloneSDKAgents runs each language's A2A agent example against
-// agentmesh-one at publicURL and calls it with the other language's A2A caller.
-func runStandaloneSDKAgents(t *testing.T, ctx context.Context, srv *standalone.Server, publicURL string, extraEnv []string) {
+// runStandaloneSDKCallers serves a stock A2A agent from a agentmesh-node on
+// agentmesh-one at publicURL, started with nodeArgs, and calls the agent
+// with each language's A2A caller.
+func runStandaloneSDKCallers(t *testing.T, ctx context.Context, srv *standalone.Server, publicURL string, nodeArgs, extraEnv []string) {
 	t.Helper()
 	root := repoRoot(t)
 	var launchers []sdkExampleLauncher
 	for _, l := range sdkExampleLaunchers {
-		_, skip := l.cmd(ctx, root, "a2a-agent")
+		_, skip := l.cmd(ctx, root, "a2a-call")
 		if skip == "" {
 			skip = a2aSDKMissing(root, l.name)
 		}
@@ -111,48 +111,42 @@ func runStandaloneSDKAgents(t *testing.T, ctx context.Context, srv *standalone.S
 		t.Skip("no SDK toolchain with the A2A SDK available; see sdk/README.md")
 	}
 
-	tokenPath := filepath.Join(t.TempDir(), "join-token")
-	if err := os.WriteFile(tokenPath, []byte(srv.JoinToken()+"\n"), 0o600); err != nil {
+	joinTokenPath := filepath.Join(t.TempDir(), "join-token")
+	if err := os.WriteFile(joinTokenPath, []byte(srv.JoinToken()+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	env := func(stateDir string) []string {
-		return append([]string{
-			"AGENTMESH_CONTROL_PLANE_URL=" + publicURL,
-			"AGENTMESH_BOOTSTRAP_TOKEN_PATH=" + tokenPath,
-			"AGENTMESH_STATE_DIR=" + filepath.Join(t.TempDir(), stateDir),
-			"PYTHONUNBUFFERED=1",
-		}, extraEnv...)
-	}
+	agentURL := startEchoA2AAgent(t)
+	nodeHome := t.TempDir()
+	provider := launchNode(t, buildBinary(t, "./cmd/agentmesh-node"),
+		append(os.Environ(), "HOME="+nodeHome, "XDG_CONFIG_HOME="+filepath.Join(nodeHome, ".config")),
+		nodeHome, append(nodeArgs, "run",
+			"--control-plane", publicURL,
+			"--bootstrap-token-path", joinTokenPath,
+			"--allow-loopback",
+			"--api-token-path", tokenPath(t, "provider-token"),
+			"--config", writeNodeConfig(t, nodeHome, nil, svcDecl{Type: "a2a", Name: "agent", TargetURL: agentURL}),
+		)...)
+	provider.waitForAPI(t)
+	// A caller reaches the provider through the router once the provider
+	// holds a relay reservation there.
+	waitForEqual(t, "the routers the provider is reached through", func() []string {
+		return circuitRelaysInRecord(t, provider, provider.peerID)
+	}, []string{srv.PeerID()}, 15*time.Second)
 
-	agents := make([]*sdkExampleAgent, len(launchers))
-	errs := make([]error, len(launchers))
-	var wg sync.WaitGroup
-	for i, l := range launchers {
-		cmd, _ := l.cmd(context.Background(), root, "a2a-agent")
-		cmd.Env = append(os.Environ(), env(l.name+"-agent")...)
-		cmd.Dir = root
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			agents[i], errs[i] = startExampleAgent(t, launchers[i].name, cmd)
-		}(i)
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	for i, l := range launchers {
-		l, target := l, agents[(i+1)%len(agents)]
-		t.Run(l.name+"-calls-"+target.name, func(t *testing.T) {
+	for _, l := range launchers {
+		t.Run(l.name+"-calls-the-agent", func(t *testing.T) {
 			t.Parallel()
-			out := runExample(t, root, l, env(l.name+"-caller"), "a2a-call", target.peerID, "hello from "+l.name)
+			env := append([]string{
+				"AGENTMESH_CONTROL_PLANE_URL=" + publicURL,
+				"AGENTMESH_BOOTSTRAP_TOKEN_PATH=" + joinTokenPath,
+				"AGENTMESH_STATE_DIR=" + filepath.Join(t.TempDir(), "state"),
+				"PYTHONUNBUFFERED=1",
+			}, extraEnv...)
+			out := runExample(t, root, l, env, "a2a-call", provider.peerID.String(), "a2a://agent", "hello from "+l.name)
 			caller := expectLine(t, out, "on the mesh as ")
 			expectLine(t, out, "agent: Echo agent, ")
 			if want := caller + " said: hello from " + l.name; !strings.Contains(out, want) {
-				t.Fatalf("%s calling the %s agent through agentmesh-one: want %q in\n%s", l.name, target.name, want, out)
+				t.Fatalf("%s calling the agent through agentmesh-one: want %q in\n%s", l.name, want, out)
 			}
 		})
 	}

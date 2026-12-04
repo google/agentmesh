@@ -31,16 +31,16 @@ from libp2p.peer.peerinfo import info_from_p2p_addr
 
 from agent_mesh import base58
 from agent_mesh._proto import agentmesh_pb2 as pb
-from agent_mesh.auth import AUTH_PROTOCOL, auth_stream_handler, authenticate_with_peer
+from agent_mesh.auth import AUTH_PROTOCOL
 from agent_mesh.biscuit import ROLE_ROUTER, verify_peer_biscuit
 from agent_mesh.controlplane import ROLE_NODE
 from agent_mesh.discovery import DiscoveredProvider
 from agent_mesh.identity import Identity
 from agent_mesh.mesh import AgentMesh
-from agent_mesh.relay import HOP_PROTOCOL as RELAY_HOP_PROTOCOL
 from agent_mesh.sync import EVENT_FRESHNESS_MS, BanSet, verify_mesh_event
 
-from .test_session import hop_handler, libp2p_host
+from .fake_peer import auth_stream_handler
+from .test_session import libp2p_host
 from google.protobuf.timestamp_pb2 import Timestamp
 
 
@@ -132,9 +132,7 @@ async def start_router(nursery, cp_keys):  # type: ignore[no-untyped-def]
 
     async def run():
         async with router.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")]):
-            addr = f"{router.get_addrs()[0]}"
-            router.set_stream_handler(RELAY_HOP_PROTOCOL, hop_handler(addr, True))
-            box.append(addr)
+            box.append(f"{router.get_addrs()[0]}")
             started.set()
             await trio.sleep_forever()
 
@@ -258,35 +256,35 @@ def test_pull_learns_a_key_rotation_and_refreshes_the_credential():
     trio.run(with_timeout)
 
 
+async def _next_millisecond():
+    # A pull lifts only bans stamped in an earlier millisecond, so an unban pull must start in a new one.
+    start = int(time.time() * 1000)
+    while int(time.time() * 1000) == start:
+        await trio.sleep(0)
+
+
 def test_banned_peer_is_disconnected_and_refused():
     async def main():
         async with trio.open_nursery() as nursery:
             _router, cp = await start_router(nursery, SigningKey())
             mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=cp.transport)
-            async with mesh.join(listen_addrs=["/ip4/127.0.0.1/tcp/0"], refresh_lead=0, control_plane_sync_interval=0) as session:
+            async with mesh.join(refresh_lead=0, control_plane_sync_interval=0) as session:
                 peer_identity = Identity.generate()
                 peer = libp2p_host(peer_identity)
-                frame = pb.AuthFrame(biscuit=cp.current.mint(peer_identity.peer_id, ROLE_NODE)).SerializeToString()
-                async with peer.run(listen_addrs=[]):
-                    member_addr = multiaddr.Multiaddr(f"{session.host.get_addrs()[0]}")
-                    await peer.connect(info_from_p2p_addr(member_addr))
-                    await authenticate_with_peer(peer, session.host.get_id(), frame, [cp.current.pub])
-                    assert peer_identity.peer_id in session.authenticated_peers
+                async with peer.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")]):
+                    peer_info = info_from_p2p_addr(multiaddr.Multiaddr(f"{peer.get_addrs()[0]}"))
+                    await session.host.connect(peer_info)
+                    assert peer.get_id() in session.host.get_connected_peers()
 
-                    # The control plane bans the peer; the next pull evicts it.
+                    # The control plane bans the peer; the next pull hangs up on it.
                     cp.banned = [peer_identity.peer_id]
                     result = await session.sync()
                     assert result.errors == []
                     assert session.banned.peers() == [peer_identity.peer_id]
-                    assert peer_identity.peer_id not in session.authenticated_peers
                     await trio.sleep(0.2)
                     assert peer.get_id() not in session.host.get_connected_peers()
 
-                    # Its token still verifies, and it is still refused at the handshake ...
-                    await peer.connect(info_from_p2p_addr(member_addr))
-                    with pytest.raises(Exception):
-                        await authenticate_with_peer(peer, session.host.get_id(), frame, [cp.current.pub])
-                    # ... and outbound, before any dial, however the peer is named.
+                    # It is refused outbound, before any dial, however the peer is named.
                     cid = cid_form(peer_identity.peer_id)
                     with pytest.raises(PermissionError, match="banned"):
                         await session.connect(f"{cp.router_addr}/p2p-circuit/p2p/{peer_identity.peer_id}")
@@ -300,12 +298,14 @@ def test_banned_peer_is_disconnected_and_refused():
                     # Lifted by the control plane: the next pull unbans it. A ban
                     # list that names the peer in its CIDv1 form bans the same peer.
                     cp.banned = []
+                    await _next_millisecond()
                     await session.sync()
                     assert session.banned.peers() == []
                     cp.banned = [cid, "not-a-peer"]
                     await session.sync()
                     assert session.banned.peers() == [peer_identity.peer_id]
                     cp.banned = []
+                    await _next_millisecond()
                     await session.sync()
                     assert session.banned.peers() == []
             nursery.cancel_scope.cancel()
