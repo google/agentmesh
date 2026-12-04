@@ -60,7 +60,7 @@ func (g *Gateway) HandleModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	meta := RequestMetaFromContext(r.Context())
-	models := g.ListVisibleModels(r.Context(), meta.SessionMode)
+	models := g.ListVisibleModelEntries(r.Context(), meta.SessionMode)
 
 	w.Header().Set("Content-Type", "application/json")
 	if isGemini {
@@ -69,8 +69,8 @@ func (g *Gateway) HandleModels(w http.ResponseWriter, r *http.Request) {
 			DisplayName string `json:"displayName"`
 		}
 		list := make([]gemModel, 0, len(models))
-		for _, id := range models {
-			list = append(list, gemModel{Name: "models/" + id, DisplayName: id})
+		for _, m := range models {
+			list = append(list, gemModel{Name: "models/" + m.ID, DisplayName: m.ID})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"models": list})
 		return
@@ -82,12 +82,8 @@ func (g *Gateway) HandleModels(w http.ResponseWriter, r *http.Request) {
 		OwnedBy string `json:"owned_by"`
 	}
 	data := make([]oaiModel, 0, len(models))
-	for _, id := range models {
-		owner := "agentmesh"
-		if strings.HasPrefix(id, "mesh:") {
-			owner = "mesh"
-		}
-		data = append(data, oaiModel{ID: id, Object: "model", OwnedBy: owner})
+	for _, m := range models {
+		data = append(data, oaiModel{ID: m.ID, Object: "model", OwnedBy: m.OwnedBy})
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
 }

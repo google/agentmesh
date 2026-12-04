@@ -61,8 +61,16 @@ type fakeMeshBackend struct {
 
 func (f *fakeMeshBackend) IsAttached() bool  { return f.attached }
 func (f *fakeMeshBackend) IsConnected() bool { return f.connected }
-func (f *fakeMeshBackend) ListModels(context.Context) ([]string, error) {
-	return append([]string(nil), f.models...), nil
+func (f *fakeMeshBackend) ListModels(context.Context) ([]MeshModel, error) {
+	out := make([]MeshModel, 0, len(f.models))
+	for _, id := range f.models {
+		owner := "mesh"
+		if targets := f.targets[id]; len(targets) > 0 && targets[0].PeerID != "" {
+			owner = targets[0].PeerID
+		}
+		out = append(out, MeshModel{ID: id, OwnedBy: owner})
+	}
+	return out, nil
 }
 func (f *fakeMeshBackend) ResolveTargets(_ context.Context, model string, _ map[string]string, _ []byte) ([]MeshTarget, error) {
 	return f.targets[model], nil
@@ -629,5 +637,32 @@ func TestOpenAIChatToOpenAIResponsesTranslation(t *testing.T) {
 	}
 	if gjson.GetBytes(rec.Body.Bytes(), "choices.0.message.content").String() != "Translated OK" {
 		t.Fatalf("unexpected response: %s", rec.Body.String())
+	}
+}
+
+func TestHandleModelsPreservesMeshPeerOwner(t *testing.T) {
+	gw, err := New(context.Background(), Options{
+		Config: api.GatewayConfig{Mode: "enterprise"},
+		Mesh: &fakeMeshBackend{
+			attached:  true,
+			connected: true,
+			models:    []string{"e2e-model"},
+			targets: map[string][]MeshTarget{
+				"e2e-model": {{PeerID: "12D3KooWProviderPeerA", ServiceName: "laptop-llm"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	rec := httptest.NewRecorder()
+	gw.HandleModels(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `"id":"e2e-model"`) || !strings.Contains(body, `"owned_by":"12D3KooWProviderPeerA"`) {
+		t.Fatalf("GET /v1/models missing mesh peer owner: %s", body)
 	}
 }

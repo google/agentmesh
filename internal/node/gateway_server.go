@@ -65,6 +65,9 @@ func StartGatewaySidecarServer(
 	if (certFile != "") != (keyFile != "") {
 		return nil, nil, fmt.Errorf("both --tls-cert and --tls-key must be provided to enable TLS")
 	}
+	if caFile != "" && certFile == "" {
+		return nil, nil, fmt.Errorf("--tls-ca requires --tls-cert and --tls-key")
+	}
 
 	mux := http.NewServeMux()
 
@@ -122,7 +125,7 @@ func StartGatewaySidecarServer(
 		handleNodeOAuthRevoke(ms.node, token, w, r)
 	})
 
-	envoy.NewGatewayServer(func(ctx context.Context, in envoy.CheckInput) envoy.CheckResult {
+	envoyGW := envoy.NewGatewayServer(func(ctx context.Context, in envoy.CheckInput) envoy.CheckResult {
 		ms := rt.acquireMesh()
 		if ms == nil || ms.node == nil {
 			if ms != nil {
@@ -132,7 +135,9 @@ func StartGatewaySidecarServer(
 		}
 		defer rt.releaseMesh(ms)
 		return evaluateExtAuthz(ctx, ms.node, in)
-	}).RegisterRoutes(mux)
+	})
+	envoyGW.TrustedTransport = fromTrustedTransport
+	envoyGW.RegisterRoutes(mux)
 
 	// Prometheus metrics: includes node state when mesh is attached, or the
 	// process-wide gateway metrics when running local-only.
@@ -314,7 +319,7 @@ func serveGatewayTCP(server *http.Server, rt *GatewayRuntime, addr, token, certF
 		reloaderCtx, cancelReloader := context.WithCancel(context.Background())
 		server.RegisterOnShutdown(cancelReloader)
 		go reloader.Start(reloaderCtx)
-		logger.Infof("Starting Agent Mesh Gateway on TCP address %s (with TLS)", actualAddr)
+		logger.Infof("Starting MCP server on TCP address %s (with TLS Sidecar)", actualAddr)
 		go func() {
 			defer cancelReloader()
 			if err := server.ServeTLS(listener, "", ""); err != nil && err != http.ErrServerClosed {
@@ -333,7 +338,7 @@ func serveGatewayTCP(server *http.Server, rt *GatewayRuntime, addr, token, certF
 	}
 	actualAddr := listener.Addr().String()
 	rt.BoundHTTPAddr = actualAddr
-	logger.Infof("Starting Agent Mesh Gateway on TCP address %s", actualAddr)
+	logger.Infof("Starting MCP server on TCP address %s", actualAddr)
 	go func() {
 		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			logger.Errorf("Gateway TCP server error: %v", err)

@@ -116,7 +116,9 @@
   </div>
 </div>
 <script>
+const esc = s => !s ? "" : String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
 const modeLabel = { GATEWAY_MODE_ENTERPRISE: "enterprise", GATEWAY_MODE_PUBLIC: "public", GATEWAY_MODE_BOTH: "both", GATEWAY_MODE_OFFLINE: "offline" };
+const zoneClass = z => (z === "enterprise" || z === "public" || z === "on-device") ? z : "";
 function fmtTok(n) { if (!n) return "0"; if (n >= 1e6) return (n/1e6).toFixed(2)+"M"; if (n >= 1e3) return (n/1e3).toFixed(1)+"k"; return String(n); }
 function showErr(msg) { const b = document.getElementById("errBanner"); b.textContent = msg; b.style.display = msg ? "block" : "none"; }
 
@@ -174,7 +176,8 @@ async function refresh() {
       opt.value = p.name; opt.textContent = p.name + " (" + p.trust_zone + " · " + p.protocol + ")";
       sel.appendChild(opt);
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td class="mono">${p.name}</td><td><span class="pill ${p.trust_zone}">${p.trust_zone}</span></td><td class="mono">${p.protocol}</td><td>${p.backend}</td><td class="${p.healthy?'ok':'warn'}">${p.healthy?'ready':'needs key'}</td><td class="mono">${(p.models||[]).slice(0,4).join(", ")}</td>`;
+      const models = (p.models||[]).slice(0,4).map(esc).join(", ");
+      tr.innerHTML = `<td class="mono">${esc(p.name)}</td><td><span class="pill ${zoneClass(p.trust_zone)}">${esc(p.trust_zone)}</span></td><td class="mono">${esc(p.protocol)}</td><td>${esc(p.backend)}</td><td class="${p.healthy?'ok':'warn'}">${p.healthy?'ready':'needs key'}</td><td class="mono">${models}</td>`;
       pb.appendChild(tr);
     });
     sel.value = curSel || status.active_provider || "";
@@ -183,7 +186,7 @@ async function refresh() {
     sb.innerHTML = "";
     (status.sessions || []).forEach(s => {
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td class="mono">${s.session_id}</td><td>${s.client||"—"}</td><td>${modeLabel[s.mode]||""}</td><td class="mono">${s.pinned_provider||"auto"}</td><td class="mono">${s.cwd||"—"}</td>`;
+      tr.innerHTML = `<td class="mono">${esc(s.session_id)}</td><td>${esc(s.client)||"—"}</td><td>${esc(modeLabel[s.mode])||""}</td><td class="mono">${esc(s.pinned_provider)||"auto"}</td><td class="mono">${esc(s.cwd)||"—"}</td>`;
       sb.appendChild(tr);
     });
 
@@ -196,7 +199,7 @@ async function refresh() {
       const wire = ev.translated ? `${ev.ingress_protocol}->${ev.upstream_protocol}` : (ev.ingress_protocol||"");
       const vCls = ev.decision === "allow" ? "ok" : "deny";
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td class="mono">${t}</td><td>${ev.client||"—"}</td><td>${ev.trust_zone||""}</td><td class="mono">${ev.provider||"—"}</td><td class="mono">${ev.served_model||ev.requested_model||""}</td><td class="mono">${wire}</td><td>${fmtTok(tok)}</td><td>${costStr}</td><td>${ev.ttft_ms||0}ms</td><td class="${vCls}">${ev.decision} (${ev.http_status})</td>`;
+      tr.innerHTML = `<td class="mono">${esc(t)}</td><td>${esc(ev.client)||"—"}</td><td>${esc(ev.trust_zone)}</td><td class="mono">${esc(ev.provider)||"—"}</td><td class="mono">${esc(ev.served_model)||esc(ev.requested_model)||""}</td><td class="mono">${esc(wire)}</td><td>${esc(fmtTok(tok))}</td><td>${esc(costStr)}</td><td>${Number(ev.ttft_ms)||0}ms</td><td class="${vCls}">${esc(ev.decision)} (${Number(ev.http_status)||0})</td>`;
       eb.appendChild(tr);
     });
   } catch (e) {

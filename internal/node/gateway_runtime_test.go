@@ -723,3 +723,22 @@ func TestGatewayWorkspaceEnterpriseGuardrail(t *testing.T) {
 		t.Fatalf("expected enterprise managed lock to block public session even with force")
 	}
 }
+
+func TestGatewayUIEscapesDynamicFields(t *testing.T) {
+	html := string(gatewayUIHTML)
+	for _, want := range []string{
+		"const esc =",
+		"${esc(s.client)",
+		"${esc(s.cwd)",
+		"${esc(ev.client)",
+		"${esc(ev.provider)",
+		"esc(ev.served_model)",
+		"esc(ev.requested_model)",
+		"${esc(p.name)",
+		"${zoneClass(p.trust_zone)}",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("gateway UI index.html missing expected XSS escape pattern %q", want)
+		}
+	}
+}

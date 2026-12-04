@@ -363,7 +363,7 @@ func (rt *GatewayRuntime) IsConnected() bool {
 	return ms.node != nil && ms.node.IsConnected()
 }
 
-func (rt *GatewayRuntime) ListModels(ctx context.Context) ([]string, error) {
+func (rt *GatewayRuntime) ListModels(ctx context.Context) ([]llmgateway.MeshModel, error) {
 	ms := rt.acquireMesh()
 	if ms == nil {
 		return nil, nil
@@ -373,9 +373,13 @@ func (rt *GatewayRuntime) ListModels(ctx context.Context) ([]string, error) {
 		return nil, nil
 	}
 	view := ms.facade.modelsView(ctx)
-	out := make([]string, 0, len(view))
-	for id := range view {
-		out = append(out, id)
+	out := make([]llmgateway.MeshModel, 0, len(view))
+	for id, providers := range view {
+		ownedBy := "local"
+		if len(providers) > 0 && providers[0].peerID != "" {
+			ownedBy = providers[0].peerID
+		}
+		out = append(out, llmgateway.MeshModel{ID: id, OwnedBy: ownedBy})
 	}
 	return out, nil
 }
