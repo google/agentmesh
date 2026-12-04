@@ -122,7 +122,12 @@ func daemonizeRun(socketPath string) error {
 
 // storedEnrollment reports whether this data directory already holds a mesh
 // identity, along with the control plane to enroll with if it does not.
+// A store another process holds is reported at once, as node.ErrStoreLocked,
+// rather than after NewStore's wait for the lock.
 func storedEnrollment(dataDir string) (bool, string, error) {
+	if _, err := node.HasIdentity(dataDir); errors.Is(err, node.ErrStoreLocked) {
+		return false, "", err
+	}
 	store, err := node.NewStore(dataDir)
 	if err != nil {
 		return false, "", fmt.Errorf("opening the node store: %w", err)

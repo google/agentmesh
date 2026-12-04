@@ -17,6 +17,7 @@ package node
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os"
@@ -576,5 +577,86 @@ func TestGetDefaultDataDir(t *testing.T) {
 	}
 	if got != custom {
 		t.Fatalf("GetDefaultDataDir = %q, want %q", got, custom)
+	}
+}
+
+func TestHasIdentity(t *testing.T) {
+	dir := t.TempDir()
+	if got, err := HasIdentity(dir); got || err != nil {
+		t.Fatalf("HasIdentity(no store) = %t, %v; want false, nil", got, err)
+	}
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got, err := HasIdentity(dir); got || err != nil {
+		t.Fatalf("HasIdentity(not enrolled) = %t, %v; want false, nil", got, err)
+	}
+
+	store, err = NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.SaveIdentity([]byte("biscuit")); err != nil {
+		t.Fatalf("SaveIdentity: %v", err)
+	}
+	if err := store.SaveControlPlaneURL("https://cp.example.com"); err != nil {
+		t.Fatalf("SaveControlPlaneURL: %v", err)
+	}
+	// A running node holds the store: the answer comes at once, not after
+	// NewStore's wait for the lock.
+	start := time.Now()
+	_, err = HasIdentity(dir)
+	if !errors.Is(err, ErrStoreLocked) {
+		t.Fatalf("HasIdentity(held store) error = %v; want ErrStoreLocked", err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("HasIdentity(held store) took %v; want no wait", d)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	before, err := os.ReadFile(filepath.Join(dir, StoreFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := HasIdentity(dir); !got || err != nil {
+		t.Fatalf("HasIdentity(enrolled) = %t, %v; want true, nil", got, err)
+	}
+	after, err := os.ReadFile(filepath.Join(dir, StoreFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("HasIdentity changed the store: got %d bytes with sha256 %x, want %d bytes with sha256 %x", len(after), sha256.Sum256(after), len(before), sha256.Sum256(before))
+	}
+}
+
+func TestHasIdentityReadsLegacyStore(t *testing.T) {
+	dir := t.TempDir()
+	db, err := bbolt.Open(filepath.Join(dir, StoreFile), 0600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *bbolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte(bucketIdentity))
+		if err != nil {
+			return err
+		}
+		if err := b.Put([]byte("identity_biscuit"), []byte("biscuit-bytes")); err != nil {
+			return err
+		}
+		return b.Put([]byte("control_plane_url"), []byte("https://cp.example.com"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := HasIdentity(dir); !got || err != nil {
+		t.Fatalf("HasIdentity(legacy store) = %t, %v; want true, nil", got, err)
 	}
 }

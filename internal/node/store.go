@@ -91,6 +91,51 @@ func GetDefaultDataDir() (string, error) {
 	return dir, nil
 }
 
+// HasIdentity reports whether the store in dir holds a node identity and
+// the control plane URL it was issued for, which is what a node that has
+// enrolled keeps. It opens the store read-only and changes nothing, and it
+// does not wait for the lock: when another process holds the store, as a
+// running node does, it returns ErrStoreLocked at once. A dir without a
+// store has no identity.
+func HasIdentity(dir string) (found bool, err error) {
+	dbPath := filepath.Join(dir, StoreFile)
+	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	db, err := bbolt.Open(dbPath, 0600, &bbolt.Options{ReadOnly: true, Timeout: time.Millisecond})
+	if errors.Is(err, bbolterrors.ErrTimeout) {
+		return false, fmt.Errorf("%w: %s", ErrStoreLocked, dbPath)
+	} else if err != nil {
+		return false, err
+	}
+	defer func() {
+		if cerr := db.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+	err = db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket([]byte(bucketIdentity))
+		if b == nil {
+			return nil
+		}
+		// A database written before MemberCredential keeps the fields
+		// apart; NewStore migrates them, which a read-only open cannot.
+		if b.Get([]byte(keyCredential)) == nil {
+			found = len(b.Get([]byte("identity_biscuit"))) > 0 && len(b.Get([]byte("control_plane_url"))) > 0
+			return nil
+		}
+		c, err := getCredential(b)
+		if err != nil {
+			return err
+		}
+		found = len(c.Biscuit) > 0 && c.ControlPlaneUrl != ""
+		return nil
+	})
+	return found, err
+}
+
 func NewStore(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create data directory: %w", err)
