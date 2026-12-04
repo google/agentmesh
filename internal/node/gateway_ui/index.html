@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Mesh Gateway</title>
+<style>
+  :root {
+    --bg: #0f1117; --card: #181c26; --border: #2a3142; --fg: #e6eaf2; --muted: #9aa4b8;
+    --ent: #34d399; --pub: #60a5fa; --both: #c084fc; --off: #fbbf24; --err: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); padding: 20px; }
+  .wrap { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+  .top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px; }
+  .brand { font-weight: 700; font-size: 18px; display: flex; align-items: center; gap: 10px; }
+  .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; font-weight: 600; border: 1px solid var(--border); }
+  .pill.enterprise { color: var(--ent); border-color: var(--ent); }
+  .pill.public { color: var(--pub); border-color: var(--pub); }
+  .pill.both { color: var(--both); border-color: var(--both); }
+  .pill.offline { color: var(--off); border-color: var(--off); }
+  .seg { display: inline-flex; background: #10131b; border: 1px solid var(--border); border-radius: 9px; padding: 3px; gap: 3px; }
+  .seg button { background: transparent; color: var(--muted); border: 0; padding: 7px 13px; border-radius: 7px; font-weight: 600; cursor: pointer; font-size: 13px; }
+  .seg button.active { background: #263047; color: var(--fg); }
+  .seg button:disabled { opacity: 0.4; cursor: not-allowed; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+  .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .kpi-val { font-size: 26px; font-weight: 700; margin-top: 4px; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  h2 { font-size: 14px; margin: 0 0 10px 0; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  select, input, button.btn { background: #10131b; color: var(--fg); border: 1px solid var(--border); border-radius: 7px; padding: 6px 10px; font-size: 13px; }
+  button.btn { cursor: pointer; font-weight: 600; }
+  button.btn:hover { border-color: var(--pub); }
+  .ok { color: var(--ent); } .deny { color: var(--err); } .warn { color: var(--off); }
+  #errBanner { display: none; background: #3b171b; border: 1px solid var(--err); color: #fecaca; padding: 10px 14px; border-radius: 8px; font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="errBanner"></div>
+  <div class="top">
+    <div class="brand">
+      Agent Mesh Gateway
+      <span id="modeBadge" class="pill">loading</span>
+      <span id="meshBadge" class="pill">mesh: detached</span>
+    </div>
+    <div class="seg" id="modeSwitch">
+      <button data-mode="GATEWAY_MODE_ENTERPRISE">Enterprise</button>
+      <button data-mode="GATEWAY_MODE_BOTH">Both</button>
+      <button data-mode="GATEWAY_MODE_PUBLIC">Public</button>
+      <button data-mode="GATEWAY_MODE_OFFLINE">Offline</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="kpi-label">Public Spend (24h)</div>
+      <div class="kpi-val" id="kpiPubCost">$0.00</div>
+      <div class="kpi-sub" id="kpiPubTok">0 tokens</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Enterprise / On-Device Saved</div>
+      <div class="kpi-val ok" id="kpiSaved">$0.00</div>
+      <div class="kpi-sub" id="kpiEntTok">0 mesh/local tokens</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Requests &amp; Translations</div>
+      <div class="kpi-val" id="kpiReqs">0</div>
+      <div class="kpi-sub" id="kpiBlocked">0 blocked · 0 translated</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Last Served Backend</div>
+      <div class="kpi-val" style="font-size:18px" id="kpiLast">—</div>
+      <div class="kpi-sub" id="kpiLastModel">no calls yet</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Active Provider Override &amp; Mesh Control</h2>
+    <div class="row">
+      <select id="providerSelect"><option value="">Auto (policy routing)</option><option value="mesh">mesh (Agent Mesh peers)</option></select>
+      <input id="modelOverride" placeholder="optional model override (e.g. qwen3-coder)" size="32">
+      <button class="btn" id="applyPin">Apply Pin</button>
+      <button class="btn" id="clearPin">Reset to Auto</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Configured Providers</h2>
+    <table>
+      <thead><tr><th>Name</th><th>Trust Zone</th><th>Protocol</th><th>Backend</th><th>Status</th><th>Models</th></tr></thead>
+      <tbody id="providersBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Active Wrapped Agent Sessions</h2>
+    <table>
+      <thead><tr><th>Session</th><th>Client</th><th>Mode</th><th>Pin</th><th>Workspace</th></tr></thead>
+      <tbody id="sessionsBody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Live Request &amp; Policy Feed</h2>
+    <table>
+      <thead><tr><th>Time</th><th>Client</th><th>Zone</th><th>Provider</th><th>Model</th><th>Wire</th><th>Tokens</th><th>Cost / Saved</th><th>TTFT</th><th>Verdict</th></tr></thead>
+      <tbody id="eventsBody"></tbody>
+    </table>
+  </div>
+</div>
+<script>
+const modeLabel = { GATEWAY_MODE_ENTERPRISE: "enterprise", GATEWAY_MODE_PUBLIC: "public", GATEWAY_MODE_BOTH: "both", GATEWAY_MODE_OFFLINE: "offline" };
+function fmtTok(n) { if (!n) return "0"; if (n >= 1e6) return (n/1e6).toFixed(2)+"M"; if (n >= 1e3) return (n/1e3).toFixed(1)+"k"; return String(n); }
+function showErr(msg) { const b = document.getElementById("errBanner"); b.textContent = msg; b.style.display = msg ? "block" : "none"; }
+
+async function apiFetch(path, opts) {
+  const res = await fetch(path, opts);
+  if (!res.ok) { const txt = await res.text(); throw new Error(txt || res.statusText); }
+  return res.json();
+}
+
+async function refresh() {
+  try {
+    const [status, stats, events] = await Promise.all([
+      apiFetch("/ui/api/status"),
+      apiFetch("/ui/api/stats?since=24h"),
+      apiFetch("/ui/api/events?limit=30")
+    ]);
+    showErr("");
+    const mName = modeLabel[status.mode] || "public";
+    const mb = document.getElementById("modeBadge");
+    mb.textContent = status.org_locked ? mName + " (org-locked)" : mName;
+    mb.className = "pill " + mName;
+
+    const meshB = document.getElementById("meshBadge");
+    meshB.textContent = status.mesh_connected ? "mesh: connected (" + (status.mesh_model_count||0) + " models)" : (status.mesh_attached ? "mesh: connecting" : "mesh: detached");
+
+    document.querySelectorAll("#modeSwitch button").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.mode === status.mode);
+      btn.disabled = Boolean(status.org_locked && btn.dataset.mode !== status.mode && btn.dataset.mode !== "GATEWAY_MODE_OFFLINE");
+    });
+
+    const zones = stats.by_trust_zone || {};
+    const pub = zones.public || {};
+    const ent = zones.enterprise || {};
+    const ondev = zones["on-device"] || {};
+    const tot = stats.totals || {};
+
+    document.getElementById("kpiPubCost").textContent = "$" + (pub.estimated_cost_usd || 0).toFixed(2);
+    document.getElementById("kpiPubTok").textContent = fmtTok((pub.input_tokens||0)+(pub.output_tokens||0)+(pub.cache_read_tokens||0)) + " tokens";
+    const saved = (ent.estimated_saved_usd || 0) + (ondev.estimated_saved_usd || 0);
+    document.getElementById("kpiSaved").textContent = "$" + saved.toFixed(2);
+    const savedTok = (ent.input_tokens||0)+(ent.output_tokens||0)+(ondev.input_tokens||0)+(ondev.output_tokens||0);
+    document.getElementById("kpiEntTok").textContent = fmtTok(savedTok) + " mesh/on-device tokens";
+    document.getElementById("kpiReqs").textContent = String(tot.requests || 0);
+    document.getElementById("kpiBlocked").textContent = (tot.blocked||0) + " blocked · " + (tot.translations||0) + " translated · " + (tot.failovers||0) + " failovers";
+    document.getElementById("kpiLast").textContent = status.last_served_backend || "—";
+    document.getElementById("kpiLastModel").textContent = (status.last_served_model || "no calls yet") + (status.last_remapped ? " (remapped)" : "") + (status.last_translated ? " (translated)" : "");
+
+    const sel = document.getElementById("providerSelect");
+    const curSel = sel.value;
+    sel.innerHTML = '<option value="">Auto (policy routing)</option><option value="mesh">mesh (Agent Mesh peers)</option>';
+    const pb = document.getElementById("providersBody");
+    pb.innerHTML = "";
+    (status.providers || []).forEach(p => {
+      const opt = document.createElement("option");
+      opt.value = p.name; opt.textContent = p.name + " (" + p.trust_zone + " · " + p.protocol + ")";
+      sel.appendChild(opt);
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td class="mono">${p.name}</td><td><span class="pill ${p.trust_zone}">${p.trust_zone}</span></td><td class="mono">${p.protocol}</td><td>${p.backend}</td><td class="${p.healthy?'ok':'warn'}">${p.healthy?'ready':'needs key'}</td><td class="mono">${(p.models||[]).slice(0,4).join(", ")}</td>`;
+      pb.appendChild(tr);
+    });
+    sel.value = curSel || status.active_provider || "";
+
+    const sb = document.getElementById("sessionsBody");
+    sb.innerHTML = "";
+    (status.sessions || []).forEach(s => {
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td class="mono">${s.session_id}</td><td>${s.client||"—"}</td><td>${modeLabel[s.mode]||""}</td><td class="mono">${s.pinned_provider||"auto"}</td><td class="mono">${s.cwd||"—"}</td>`;
+      sb.appendChild(tr);
+    });
+
+    const eb = document.getElementById("eventsBody");
+    eb.innerHTML = "";
+    (events.events || []).forEach(ev => {
+      const t = ev.event_time ? new Date(ev.event_time).toLocaleTimeString() : "";
+      const tok = (ev.input_tokens||0) + (ev.output_tokens||0);
+      const costStr = ev.estimated_saved_usd > 0 ? ("saved $" + ev.estimated_saved_usd.toFixed(4)) : ("$" + (ev.estimated_cost_usd||0).toFixed(4));
+      const wire = ev.translated ? `${ev.ingress_protocol}->${ev.upstream_protocol}` : (ev.ingress_protocol||"");
+      const vCls = ev.decision === "allow" ? "ok" : "deny";
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td class="mono">${t}</td><td>${ev.client||"—"}</td><td>${ev.trust_zone||""}</td><td class="mono">${ev.provider||"—"}</td><td class="mono">${ev.served_model||ev.requested_model||""}</td><td class="mono">${wire}</td><td>${fmtTok(tok)}</td><td>${costStr}</td><td>${ev.ttft_ms||0}ms</td><td class="${vCls}">${ev.decision} (${ev.http_status})</td>`;
+      eb.appendChild(tr);
+    });
+  } catch (e) {
+    showErr(e.message);
+  }
+}
+
+async function postRoute(body) {
+  try {
+    await apiFetch("/ui/api/route", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+    await refresh();
+  } catch (e) { showErr(e.message); }
+}
+
+document.querySelectorAll("#modeSwitch button").forEach(btn => {
+  btn.addEventListener("click", () => postRoute({ mode: btn.dataset.mode }));
+});
+document.getElementById("applyPin").addEventListener("click", () => {
+  const prov = document.getElementById("providerSelect").value;
+  const mod = document.getElementById("modelOverride").value.trim();
+  if (!prov) { postRoute({ clear_override: true }); return; }
+  postRoute({ active_provider: prov, active_model: mod });
+});
+document.getElementById("clearPin").addEventListener("click", () => {
+  document.getElementById("modelOverride").value = "";
+  postRoute({ clear_override: true });
+});
+
+refresh();
+setInterval(refresh, 2500);
+</script>
+</body>
+</html>

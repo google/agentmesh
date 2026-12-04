@@ -36,6 +36,7 @@ func TestTargetPaths(t *testing.T) {
 	want := map[string]bool{
 		filepath.Join("/home/u", ".claude", "skills", Name, "SKILL.md"):           true,
 		filepath.Join("/home/u", ".gemini", "config", "skills", Name, "SKILL.md"): true,
+		filepath.Join("/home/u", ".codex", "skills", Name, "SKILL.md"):            true,
 	}
 	for _, target := range user {
 		if !want[target.Path()] {

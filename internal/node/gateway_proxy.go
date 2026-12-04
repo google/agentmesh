@@ -1,0 +1,386 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package node
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/tlsinspect"
+	"github.com/google/agentmesh/internal/usage"
+)
+
+// withGatewayProxy intercepts BOTH HTTP CONNECT tunnels and plain HTTP forward
+// proxy requests (r.URL.IsAbs()) BEFORE the HTTP mux so they never fall into
+// the MCP handler, and parses Proxy-Authorization: Basic strictly for proxy
+// tokens (amw_proxy_) or static API tokens.
+func withGatewayProxy(rt *GatewayRuntime, staticToken string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		isConnect := r.Method == http.MethodConnect
+		isForwardHTTP := !isConnect && r.URL.IsAbs() && (r.URL.Scheme == "http" || r.URL.Scheme == "https")
+		if !isConnect && !isForwardHTTP {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		// Authenticate proxy caller: accept Unix socket, amw_proxy_ Basic/Bearer,
+		// static token Basic/Bearer, or mesh Biscuit. Reject amw_llm_ tokens!
+		ws, authedNode, ok := authenticateProxyRequest(rt, staticToken, r)
+		if !ok {
+			w.Header().Set("Proxy-Authenticate", `Basic realm="agentmesh"`)
+			refuse(w, http.StatusProxyAuthRequired, "Proxy Authentication Required", proxyStatusDenied)
+			return
+		}
+		r.Header.Del("Proxy-Authorization")
+
+		effMode := rt.gateway.Mode()
+		sessionID := ""
+		clientName := ""
+		if ws != nil {
+			effMode = ws.mode
+			sessionID = ws.id
+			clientName = ws.client
+		}
+
+		if isConnect {
+			rt.handleGatewayConnect(w, r, effMode, sessionID, clientName, authedNode)
+			return
+		}
+		rt.handleGatewayForwardHTTP(w, r, effMode, sessionID, clientName)
+	})
+}
+
+func authenticateProxyRequest(rt *GatewayRuntime, staticToken string, r *http.Request) (*wrapSession, *AgentMeshNode, bool) {
+	if fromLocalSocket(r) {
+		ms := rt.acquireMesh()
+		var n *AgentMeshNode
+		if ms != nil {
+			n = ms.node
+			rt.releaseMesh(ms)
+		}
+		return nil, n, true
+	}
+
+	rawCred := extractProxyCredential(r)
+	if rawCred == "" {
+		return nil, nil, false
+	}
+	// Capability isolation: LLM tokens (amw_llm_) are strictly refused on proxy routes.
+	if strings.HasPrefix(rawCred, wrapTokenPrefixLLM) {
+		return nil, nil, false
+	}
+	if ws, ok := rt.lookupProxyToken(rawCred); ok {
+		return ws, nil, true
+	}
+	if staticToken != "" && constantTimeEqual(rawCred, staticToken) {
+		ms := rt.acquireMesh()
+		var n *AgentMeshNode
+		if ms != nil {
+			n = ms.node
+			rt.releaseMesh(ms)
+		}
+		return nil, n, true
+	}
+	// Check if rawCred is a verified Mesh Biscuit when mesh is attached.
+	if ms := rt.acquireMesh(); ms != nil {
+		defer rt.releaseMesh(ms)
+		if ms.node != nil {
+			if biscuitBytes, isMesh, err := ms.node.resolveCallerCredential(r.Context(), rawCred); isMesh && err == nil {
+				*r = *r.WithContext(WithCallerBiscuit(r.Context(), biscuitBytes))
+				return nil, ms.node, true
+			}
+		}
+	}
+	return nil, nil, false
+}
+
+func extractProxyCredential(r *http.Request) string {
+	if v := r.Header.Get("Proxy-Authorization"); v != "" {
+		scheme, rest, ok := strings.Cut(strings.TrimSpace(v), " ")
+		if ok {
+			switch strings.ToLower(scheme) {
+			case "basic":
+				if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rest)); err == nil {
+					_, pass, hasColon := strings.Cut(string(dec), ":")
+					if hasColon && pass != "" {
+						return pass
+					}
+					return string(dec)
+				}
+			case "bearer":
+				return strings.TrimSpace(rest)
+			}
+		}
+	}
+	if v := r.Header.Get(api.HeaderMeshAuthentication); v != "" {
+		scheme, rest, ok := strings.Cut(strings.TrimSpace(v), " ")
+		if ok && strings.EqualFold(scheme, "bearer") {
+			return strings.TrimSpace(rest)
+		}
+	}
+	return ""
+}
+
+func (rt *GatewayRuntime) handleGatewayConnect(w http.ResponseWriter, r *http.Request, effMode api.GatewayMode, sessionID, clientName string, _ *AgentMeshNode) {
+	host, port, err := parseConnectHostPort(r)
+	if err != nil {
+		refuse(w, http.StatusBadRequest, err.Error(), proxyStatusDenied)
+		return
+	}
+	start := time.Now()
+	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
+
+	// Offline mode: block all external network egress.
+	if effMode == api.GatewayMode_GATEWAY_MODE_OFFLINE {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZoneOnDevice, hostPort, http.StatusForbidden, "deny", "offline_mode")
+		refuse(w, http.StatusForbidden, "external egress blocked in offline mode", proxyStatusDenied)
+		return
+	}
+
+	// Enterprise and Both modes: check control-plane egress:// first.
+	// CRITICAL: If enterprise egress DENIES a destination (403), NEVER fall back
+	// to local allow_hosts (prevents enterprise PEP bypass!).
+	if effMode == api.GatewayMode_GATEWAY_MODE_ENTERPRISE || effMode == api.GatewayMode_GATEWAY_MODE_BOTH {
+		ms := rt.acquireMesh()
+		if ms != nil && ms.node != nil {
+			// Check whether this destination is served locally or on the mesh.
+			servedLocally := ms.node.services != nil && func() bool {
+				_, ok := ms.node.services.GetTyped(api.ServiceType_SERVICE_TYPE_EGRESS, host)
+				return ok
+			}()
+			if effMode == api.GatewayMode_GATEWAY_MODE_ENTERPRISE || servedLocally {
+				handleConnectTunnel(ms.node, w, r)
+				rt.releaseMesh(ms)
+				return
+			}
+			// In BOTH mode, also check if any remote mesh peer serves egress://<host>.
+			if ms.node.Host != nil {
+				if provs, dErr := ms.node.DiscoverRemoteServices(r.Context(), api.ServiceType_SERVICE_TYPE_EGRESS, host); dErr == nil && len(provs) > 0 {
+					handleConnectTunnel(ms.node, w, r)
+					rt.releaseMesh(ms)
+					return
+				}
+			}
+			rt.releaseMesh(ms)
+		} else if effMode == api.GatewayMode_GATEWAY_MODE_ENTERPRISE {
+			rt.recordEgressAudit(start, sessionID, clientName, api.TrustZoneEnterprise, hostPort, http.StatusServiceUnavailable, "deny", "mesh_unavailable")
+			refuse(w, http.StatusServiceUnavailable, "enterprise mode requires a connected Agent Mesh for egress", proxyStatusDestinationUnreachable)
+			return
+		}
+	}
+
+	// Public or unassigned-in-Both: govern by local egress_proxy config (deny-by-default).
+	egCfg := rt.nodeConfig.Gateway.EgressProxy
+	if !egCfg.Enabled {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "egress_proxy_disabled")
+		refuse(w, http.StatusForbidden, "local egress proxy is disabled (enable gateway.egress_proxy)", proxyStatusDenied)
+		return
+	}
+	if !egCfg.AuditOnly && !isLocalHostAllowed(host, port, egCfg.AllowHosts) {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "host_not_allowed")
+		refuse(w, http.StatusForbidden, fmt.Sprintf("egress host %s is not in gateway.egress_proxy.allow_hosts", hostPort), proxyStatusDenied)
+		return
+	}
+
+	// Hijack CONNECT tunnel, verify TLS SNI on port 443, and dial via SSRF-safe dialSafeEgressTCP.
+	rc := http.NewResponseController(w)
+	clientConn, clientBuf, err := rc.Hijack()
+	if err != nil {
+		http.Error(w, "TCP tunnel hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	defer func() { _ = clientConn.Close() }()
+
+	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		return
+	}
+
+	var reader io.Reader = clientConn
+	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
+		buffered, _ := clientBuf.Peek(clientBuf.Reader.Buffered())
+		_, _ = clientBuf.Discard(len(buffered))
+		reader = io.MultiReader(bytes.NewReader(buffered), clientConn)
+	}
+
+	var rawHello []byte
+	if port == 443 {
+		_ = clientConn.SetReadDeadline(time.Now().Add(clientHelloReadTimeout))
+		hello, sni, sErr := tlsinspect.VerifyClientHello(reader, host)
+		_ = clientConn.SetReadDeadline(time.Time{})
+		if sErr != nil {
+			logger.Warnw("Local Egress CONNECT SNI Denied", "host", host, "sni", sni, "error", sErr.Error())
+			rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "sni_mismatch")
+			return
+		}
+		rawHello = hello
+	}
+
+	dialCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	upstreamConn, dErr := dialSafeEgressTCP(dialCtx, hostPort, false)
+	cancel()
+	if dErr != nil {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusBadGateway, "error", "dial_refused")
+		return
+	}
+	defer func() { _ = upstreamConn.Close() }()
+
+	if len(rawHello) > 0 {
+		if _, err := upstreamConn.Write(rawHello); err != nil {
+			return
+		}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(upstreamConn, reader)
+		if cw, ok := upstreamConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(clientConn, upstreamConn)
+		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	wg.Wait()
+
+	rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusOK, "allow", "")
+}
+
+func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *http.Request, effMode api.GatewayMode, sessionID, clientName string) {
+	start := time.Now()
+	host := api.NormalizeMeshHost(r.URL.Hostname())
+	port := 80
+	if r.URL.Scheme == "https" {
+		port = 443
+	}
+	if pStr := r.URL.Port(); pStr != "" {
+		if p, err := strconv.Atoi(pStr); err == nil {
+			port = p
+		}
+	}
+	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
+
+	if effMode == api.GatewayMode_GATEWAY_MODE_OFFLINE || effMode == api.GatewayMode_GATEWAY_MODE_ENTERPRISE {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZoneEnterprise, hostPort, http.StatusForbidden, "deny", "mode_blocked")
+		refuse(w, http.StatusForbidden, "plain HTTP forward proxy is forbidden in "+api.GatewayModeString(effMode)+" mode", proxyStatusDenied)
+		return
+	}
+	egCfg := rt.nodeConfig.Gateway.EgressProxy
+	if !egCfg.Enabled || (!egCfg.AuditOnly && !isLocalHostAllowed(host, port, egCfg.AllowHosts)) {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusForbidden, "deny", "host_not_allowed")
+		refuse(w, http.StatusForbidden, fmt.Sprintf("forward HTTP proxy to %s denied", hostPort), proxyStatusDenied)
+		return
+	}
+
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return dialSafeEgressTCP(ctx, addr, false)
+		},
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	outReq := r.Clone(r.Context())
+	outReq.RequestURI = ""
+	outReq.Header.Del("Proxy-Authorization")
+	outReq.Header.Del("Proxy-Connection")
+	outReq.Header.Del(api.HeaderMeshAuthentication)
+
+	resp, err := client.Do(outReq)
+	if err != nil {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusBadGateway, "error", "upstream_dial_error")
+		refuse(w, http.StatusBadGateway, "forward proxy upstream error", proxyStatusDestinationUnreachable)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+	rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, resp.StatusCode, "allow", "")
+}
+
+func (rt *GatewayRuntime) recordEgressAudit(start time.Time, sessionID, client, zone, hostPort string, status int, decision, errCode string) {
+	logger.Infow("Gateway Egress Audit",
+		"session_id", sessionID,
+		"client", client,
+		"trust_zone", zone,
+		"destination", hostPort,
+		"status", status,
+		"decision", decision,
+		"error_code", errCode,
+	)
+	if rt.sink != nil {
+		rt.sink.Record(usage.Record{
+			EventTime:      start.UTC(),
+			SessionID:      sessionID,
+			Client:         client,
+			TrustZone:      zone,
+			RouteKind:      "egress",
+			Provider:       hostPort,
+			RequestedModel: "egress",
+			DurationMs:     time.Since(start).Milliseconds(),
+			HTTPStatus:     status,
+			Decision:       decision,
+			ErrorCode:      errCode,
+		})
+	}
+}
+
+func isLocalHostAllowed(host string, port int, allowList []string) bool {
+	wantHostPort := net.JoinHostPort(host, strconv.Itoa(port))
+	for _, entry := range allowList {
+		e := strings.ToLower(strings.TrimSpace(entry))
+		if e == "" {
+			continue
+		}
+		if e == wantHostPort || e == host {
+			return true
+		}
+		if strings.HasPrefix(e, "*.") {
+			suffix := e[1:] // ".example.com"
+			if strings.HasSuffix(host, suffix) {
+				return true
+			}
+			if h, p, err := net.SplitHostPort(e); err == nil && strings.HasPrefix(h, "*.") && p == strconv.Itoa(port) && strings.HasSuffix(host, h[1:]) {
+				return true
+			}
+		}
+	}
+	return false
+}

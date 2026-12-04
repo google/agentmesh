@@ -655,7 +655,7 @@ func (s *Server) seedPolicyOnFirstBoot(ctx context.Context) error {
 		return fmt.Errorf("invalid seed mesh policy: %w", err)
 	}
 	// The whole document, as POST /policies stores it: a seed file that names
-	// egress destinations or attested_claims must persist them too.
+	// egress destinations, attested_claims, or gateway_policy must persist them too.
 	if err := s.store.SavePolicyConfig(ctx, &seed); err != nil {
 		return fmt.Errorf("failed to seed mesh policy: %w", err)
 	}

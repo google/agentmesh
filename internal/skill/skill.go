@@ -53,6 +53,7 @@ func UserTargets(home string) []Target {
 	return []Target{
 		{Agent: "Claude", Root: filepath.Join(home, ".claude", "skills")},
 		{Agent: "Antigravity", Root: filepath.Join(home, ".gemini", "config", "skills")},
+		{Agent: "Codex", Root: filepath.Join(home, ".codex", "skills")},
 	}
 }
 

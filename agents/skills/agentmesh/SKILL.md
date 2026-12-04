@@ -19,7 +19,8 @@ Pick the path that matches the need:
   [Diagnose The Node](#diagnose-the-node).
 - The task needs a remote tool or capability:
   [Inspect The Mesh](#inspect-the-mesh).
-- The task needs a model completion:
+- The task needs a model completion or gateway usage/provider info:
+  [Gateway Mode, Providers & Usage](#gateway-mode-providers--usage) and
   [Use Mesh Inference](#use-mesh-inference).
 - The task needs a remote A2A agent: [Call A2A Agents](#call-a2a-agents).
 
@@ -207,6 +208,35 @@ Use `call_remote_tool` with:
 - `arguments`: a JSON object whose keys match the described input schema
 
 `arguments` must be a JSON object, not a string containing JSON.
+
+## Gateway Mode, Providers & Usage
+
+When `agentmesh-node` runs in local-first or mesh gateway mode, it translates
+and meters traffic across OpenAI Chat (`/v1/chat/completions`), OpenAI Responses
+(`/v1/responses`, `/responses`), Anthropic Messages (`/v1/messages`), and Gemini
+(`/v1beta/models/*`) endpoints while enforcing strict trust-zone isolation
+(`enterprise`, `public`, `both`, `offline`).
+
+Read-only MCP tools available in every session (scoped to the caller's trust zone):
+
+- `get_gateway_status`: shows the active mode, provider override, and last served backend.
+- `list_inference_providers`: lists model IDs reachable in the current trust zone.
+- `get_usage_stats`: returns token counts, latency, public USD spend, and estimated
+  avoided spend for `enterprise` / `on-device` calls (`since`, `group_by`).
+
+Routing mode and provider switches are strictly operator-controlled over
+`operator.sock` (agents never mutate trust zones). If the user asks to switch
+mode, pin a provider, inspect full usage, or attach to an enterprise mesh, show
+them the exact CLI command:
+
+```bash
+agentmesh-node mode enterprise|public|both|offline  # Switch trust-zone mode
+agentmesh-node use <provider>[:<model>] | auto      # Pin provider/model or reset
+agentmesh-node usage [--daily|--blocks|--by model]  # Token spend & avoided spend
+agentmesh-node ui                                   # Open local web dashboard
+agentmesh-node wrap -- claude|codex|gemini          # Wrap a coding agent session
+agentmesh-node join <control-plane-url>             # Hot-attach running gateway to mesh
+```
 
 ## Use Mesh Inference
 

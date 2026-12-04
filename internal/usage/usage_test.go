@@ -1,0 +1,340 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package usage
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/agentmesh/api"
+)
+
+// chunkedReader yields tiny chunks to verify SSE line reassembly across split reads.
+type chunkedReader struct {
+	data  []byte
+	chunk int
+}
+
+func (c *chunkedReader) Read(p []byte) (int, error) {
+	if len(c.data) == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), min(c.chunk, len(c.data)))
+	copy(p, c.data[:n])
+	c.data = c.data[n:]
+	return n, nil
+}
+
+func (c *chunkedReader) Close() error { return nil }
+
+func TestStreamTapAllProtocolsSSE(t *testing.T) {
+	tests := []struct {
+		name      string
+		protocol  string
+		sse       string
+		wantModel string
+		wantUsage TokenUsage
+	}{
+		{
+			name:     "openai-chat",
+			protocol: api.GatewayProtocolOpenAIChat,
+			sse: "data: {\"id\":\"1\",\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+				"data: {\"id\":\"1\",\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"prompt_tokens_details\":{\"cached_tokens\":30},\"completion_tokens_details\":{\"reasoning_tokens\":10}}}\n\n" +
+				"data: [DONE]\n\n",
+			wantModel: "gpt-4o",
+			wantUsage: TokenUsage{InputTokens: 70, OutputTokens: 40, CacheReadTokens: 30, ReasoningTokens: 10},
+		},
+		{
+			name:     "openai-responses",
+			protocol: api.GatewayProtocolOpenAIResponses,
+			sse: "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5\"}}\n\n" +
+				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n" +
+				"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5\",\"usage\":{\"input_tokens\":200,\"output_tokens\":80,\"input_tokens_details\":{\"cached_tokens\":50},\"output_tokens_details\":{\"reasoning_tokens\":20}}}}\n\n",
+			wantModel: "gpt-5",
+			wantUsage: TokenUsage{InputTokens: 150, OutputTokens: 60, CacheReadTokens: 50, ReasoningTokens: 20},
+		},
+		{
+			name:     "anthropic",
+			protocol: api.GatewayProtocolAnthropic,
+			sse: "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":15,\"output_tokens\":1}}}\n\n" +
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":65}}\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			wantModel: "claude-sonnet-4-6",
+			wantUsage: TokenUsage{InputTokens: 120, OutputTokens: 65, CacheReadTokens: 40, CacheCreationTokens: 15},
+		},
+		{
+			name:     "gemini",
+			protocol: api.GatewayProtocolGemini,
+			sse: "data: {\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}\n\n" +
+				"data: {\"modelVersion\":\"gemini-2.5-pro\",\"usageMetadata\":{\"promptTokenCount\":300,\"candidatesTokenCount\":90,\"cachedContentTokenCount\":100,\"thoughtsTokenCount\":25}}\n\n",
+			wantModel: "gemini-2.5-pro",
+			wantUsage: TokenUsage{InputTokens: 200, OutputTokens: 90, CacheReadTokens: 100, ReasoningTokens: 25},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var firstCalls atomic.Int32
+			var gotModel string
+			var gotUsage TokenUsage
+			tap := NewStreamTap(
+				&chunkedReader{data: []byte(tc.sse), chunk: 7},
+				tc.protocol,
+				true,
+				func() { firstCalls.Add(1) },
+				func(model string, u TokenUsage) {
+					gotModel = model
+					gotUsage = u
+				},
+			)
+			raw, err := io.ReadAll(tap)
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			_ = tap.Close()
+			if string(raw) != tc.sse {
+				t.Fatalf("stream bytes mutated by tap")
+			}
+			if firstCalls.Load() != 1 {
+				t.Errorf("onFirstToken calls = %d, want 1", firstCalls.Load())
+			}
+			if gotModel != tc.wantModel {
+				t.Errorf("model = %q, want %q", gotModel, tc.wantModel)
+			}
+			if gotUsage != tc.wantUsage {
+				t.Errorf("usage = %+v, want %+v", gotUsage, tc.wantUsage)
+			}
+		})
+	}
+}
+
+func TestPricerPublicAndAvoidedSpend(t *testing.T) {
+	pricer := NewPricer(map[string]api.GatewayModelPricing{
+		"custom-model": {InputPerMillion: 10.0, OutputPerMillion: 20.0},
+	})
+
+	pub := Record{
+		TrustZone:   api.TrustZonePublic,
+		ServedModel: "claude-sonnet-4-6",
+		Usage:       TokenUsage{InputTokens: 1_000_000, OutputTokens: 100_000},
+	}
+	pricer.Apply(&pub)
+	if pub.EstimatedCostUSD < 4.49 || pub.EstimatedCostUSD > 4.51 {
+		t.Fatalf("public cost = %v, want ~4.50", pub.EstimatedCostUSD)
+	}
+	if pub.EstimatedSavedUSD != 0 {
+		t.Fatalf("public saved = %v, want 0", pub.EstimatedSavedUSD)
+	}
+
+	mesh := Record{
+		TrustZone:      api.TrustZoneEnterprise,
+		RouteKind:      "mesh-peer",
+		RequestedModel: "claude-sonnet-4-6",
+		ServedModel:    "qwen3-coder:32b",
+		Usage:          TokenUsage{InputTokens: 1_000_000, OutputTokens: 100_000},
+	}
+	pricer.Apply(&mesh)
+	if mesh.EstimatedCostUSD != 0 {
+		t.Fatalf("mesh-peer direct cost = %v, want 0", mesh.EstimatedCostUSD)
+	}
+	if mesh.EstimatedSavedUSD < 4.49 || mesh.EstimatedSavedUSD > 4.51 {
+		t.Fatalf("mesh-peer saved = %v, want ~4.50", mesh.EstimatedSavedUSD)
+	}
+}
+
+func TestLedgerPersistenceAndAggregations(t *testing.T) {
+	dir := t.TempDir()
+	ledger, err := OpenLedger(dir, NewPricer(nil), 30)
+	if err != nil {
+		t.Fatalf("OpenLedger: %v", err)
+	}
+	t.Cleanup(func() { _ = ledger.Close(context.Background()) })
+
+	fi, err := os.Stat(filepath.Join(dir, LedgerFile))
+	if err != nil {
+		t.Fatalf("stat usage.db: %v", err)
+	}
+	if fi.Mode().Perm() != 0600 {
+		t.Fatalf("usage.db permissions = %o, want 0600", fi.Mode().Perm())
+	}
+
+	now := time.Now().UTC()
+	ledger.Record(Record{
+		EventTime:        now.Add(-10 * time.Minute),
+		SessionID:        "sess-1",
+		Client:           "claude-code",
+		TrustZone:        api.TrustZonePublic,
+		RouteKind:        "local-provider",
+		Provider:         "anthropic",
+		RequestedModel:   "claude-sonnet-4-6",
+		ServedModel:      "claude-sonnet-4-6",
+		IngressProtocol:  api.GatewayProtocolAnthropic,
+		UpstreamProtocol: api.GatewayProtocolAnthropic,
+		Usage:            TokenUsage{InputTokens: 1000, OutputTokens: 500},
+		TTFTMs:           120,
+		DurationMs:       800,
+		HTTPStatus:       200,
+		Decision:         "allow",
+	})
+	ledger.Record(Record{
+		EventTime:        now.Add(-5 * time.Minute),
+		SessionID:        "sess-2",
+		Client:           "codex",
+		TrustZone:        api.TrustZoneEnterprise,
+		RouteKind:        "mesh-peer",
+		Provider:         "mesh/peer1/vllm",
+		RequestedModel:   "gpt-5",
+		ServedModel:      "qwen3-coder:32b",
+		IngressProtocol:  api.GatewayProtocolOpenAIResponses,
+		UpstreamProtocol: api.GatewayProtocolOpenAIChat,
+		Translated:       true,
+		Usage:            TokenUsage{InputTokens: 2000, OutputTokens: 1000},
+		TTFTMs:           200,
+		DurationMs:       1200,
+		HTTPStatus:       200,
+		Decision:         "allow",
+	})
+	ledger.Record(Record{
+		EventTime:  now.Add(-1 * time.Minute),
+		SessionID:  "sess-2",
+		Client:     "codex",
+		TrustZone:  api.TrustZoneEnterprise,
+		Provider:   "openai",
+		HTTPStatus: 403,
+		Decision:   "deny",
+		ErrorCode:  "trust_zone_blocked",
+	})
+
+	// Flush cleanly via Close and reopen to verify durable SQLite persistence.
+	if err := ledger.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	ledger, err = OpenLedger(dir, NewPricer(nil), 30)
+	if err != nil {
+		t.Fatalf("reopen OpenLedger: %v", err)
+	}
+	t.Cleanup(func() { _ = ledger.Close(context.Background()) })
+
+	stats, err := ledger.QueryStats(context.Background(), QueryFilter{
+		Start:   now.Add(-1 * time.Hour),
+		End:     now.Add(1 * time.Minute),
+		GroupBy: "provider",
+	})
+	if err != nil {
+		t.Fatalf("QueryStats: %v", err)
+	}
+	if stats.Totals.Requests != 3 || stats.Totals.Blocked != 1 || stats.Totals.Translations != 1 {
+		t.Fatalf("unexpected totals: %+v", stats.Totals)
+	}
+	if stats.Totals.InputTokens != 3000 || stats.Totals.OutputTokens != 1500 {
+		t.Fatalf("unexpected token totals: in=%d out=%d", stats.Totals.InputTokens, stats.Totals.OutputTokens)
+	}
+	if stats.ByTrustZone[api.TrustZoneEnterprise] == nil || stats.ByTrustZone[api.TrustZonePublic] == nil {
+		t.Fatalf("expected both enterprise and public trust zone buckets: %+v", stats.ByTrustZone)
+	}
+	if stats.ByTrustZone[api.TrustZoneEnterprise].EstimatedSavedUsd <= 0 {
+		t.Errorf("expected positive avoided spend for enterprise mesh peer")
+	}
+
+	blocks, err := ledger.QueryStats(context.Background(), QueryFilter{
+		Start:   now.Add(-24 * time.Hour),
+		End:     now.Add(1 * time.Minute),
+		GroupBy: "blocks",
+	})
+	if err != nil {
+		t.Fatalf("QueryStats blocks: %v", err)
+	}
+	if len(blocks.Buckets) == 0 {
+		t.Fatalf("expected non-empty 5h billing blocks")
+	}
+}
+
+func TestOTLPPrivacyFirewallStrictEnterpriseOnly(t *testing.T) {
+	var mu sync.Mutex
+	var received [][]byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		received = append(received, body)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	sink := NewOTLPSink(srv.URL, map[string]string{"X-Test": "1"}, srv.Client())
+	sink.Record(Record{
+		EventTime:      time.Now().UTC(),
+		TrustZone:      api.TrustZonePublic,
+		Provider:       "anthropic",
+		RequestedModel: "claude-personal-secret",
+		Usage:          TokenUsage{InputTokens: 500, OutputTokens: 100},
+		Decision:       "allow",
+	})
+	sink.Record(Record{
+		EventTime:      time.Now().UTC(),
+		TrustZone:      api.TrustZoneOnDevice,
+		Provider:       "ollama",
+		RequestedModel: "local-personal-model",
+		Usage:          TokenUsage{InputTokens: 300, OutputTokens: 50},
+		Decision:       "allow",
+	})
+	sink.Record(Record{
+		EventTime:      time.Now().UTC(),
+		TrustZone:      api.TrustZoneEnterprise,
+		Provider:       "vertex-claude",
+		Principal:      "alice@acme.com",
+		RequestedModel: "claude-sonnet-4-6",
+		ServedModel:    "claude-sonnet-4-6",
+		Usage:          TokenUsage{InputTokens: 1000, OutputTokens: 200},
+		DurationMs:     450,
+		Decision:       "allow",
+	})
+
+	if err := sink.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if sink.FilteredCount() != 2 {
+		t.Fatalf("FilteredCount = %d, want 2", sink.FilteredCount())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 1 {
+		t.Fatalf("expected 1 OTLP export batch, got %d", len(received))
+	}
+	raw := string(bytes.Join(received, nil))
+	if strings.Contains(raw, "claude-personal-secret") || strings.Contains(raw, "local-personal-model") || strings.Contains(raw, `"public"`) || strings.Contains(raw, `"on-device"`) {
+		t.Fatalf("PRIVACY VIOLATION: personal usage leaked to OTLP payload: %s", raw)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(received[0], &parsed); err != nil {
+		t.Fatalf("invalid OTLP JSON: %v", err)
+	}
+	if !strings.Contains(raw, "alice@acme.com") || !strings.Contains(raw, "gen_ai.client.token.usage") {
+		t.Fatalf("expected enterprise attributes and GenAI metric in OTLP payload: %s", raw)
+	}
+}

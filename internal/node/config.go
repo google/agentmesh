@@ -44,6 +44,11 @@ type NodeConfigComplete struct {
 	// means no floor, so a caller's requirement — or the absence of one —
 	// stands on its own, as it always has.
 	EgressRequireLabels map[string]string
+
+	// Gateway configures the local-first multi-protocol proxy and usage ledger.
+	Gateway api.GatewayConfig
+	// Workspaces holds operator-defined directory-to-mode routing rules.
+	Workspaces []api.WorkspaceRule
 }
 
 // LoadNodeConfig loads the node configuration from the specified path.
@@ -98,6 +103,8 @@ func CompleteNodeConfig(config api.NodeConfig) (*NodeConfigComplete, error) {
 		Services:         config.Services,
 		Labels:           config.Labels,
 		RequireTaskScope: config.Attenuation.RequireTaskScope,
+		Gateway:          config.Gateway,
+		Workspaces:       config.Workspaces,
 	}
 
 	if rawTTL := strings.TrimSpace(config.Attenuation.MaxTaskTTL); rawTTL != "" {
@@ -107,6 +114,24 @@ func CompleteNodeConfig(config api.NodeConfig) (*NodeConfigComplete, error) {
 		}
 		complete.MaxTaskTTL = d
 		complete.RequireTaskScope = true
+	}
+
+	if err := validateGatewayConfig(config.Gateway); err != nil {
+		return nil, err
+	}
+	for i, ws := range config.Workspaces {
+		if strings.TrimSpace(ws.Path) == "" {
+			return nil, fmt.Errorf("workspaces[%d]: path is required", i)
+		}
+		m, err := api.ParseGatewayMode(ws.Mode)
+		if err != nil || m == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+			return nil, fmt.Errorf("workspaces[%d] (%q): %w", i, ws.Path, err)
+		}
+		if ws.Preference != "" {
+			if _, err := api.ParseRoutePreference(ws.Preference); err != nil {
+				return nil, fmt.Errorf("workspaces[%d] (%q): %w", i, ws.Path, err)
+			}
+		}
 	}
 
 	// Rejected at load, not at first use: a floor that cannot compile would
@@ -184,4 +209,78 @@ func CompleteNodeConfig(config api.NodeConfig) (*NodeConfigComplete, error) {
 	}
 
 	return complete, nil
+}
+
+func validateGatewayConfig(cfg api.GatewayConfig) error {
+	if cfg.Mode != "" {
+		if _, err := api.ParseGatewayMode(cfg.Mode); err != nil {
+			return fmt.Errorf("invalid gateway.mode: %w", err)
+		}
+	}
+	if cfg.Preference != "" {
+		if _, err := api.ParseRoutePreference(cfg.Preference); err != nil {
+			return fmt.Errorf("invalid gateway.preference: %w", err)
+		}
+	}
+	if cfg.MaxBodyMiB < 0 {
+		return fmt.Errorf("invalid gateway.max_body_mib: must be non-negative")
+	}
+	seen := make(map[string]bool, len(cfg.Providers))
+	for _, p := range cfg.Providers {
+		if err := api.ValidateGatewayProviderConfig(p); err != nil {
+			return fmt.Errorf("invalid gateway.providers: %w", err)
+		}
+		if seen[p.Name] {
+			return fmt.Errorf("invalid gateway.providers: duplicate provider name %q", p.Name)
+		}
+		seen[p.Name] = true
+	}
+	return nil
+}
+
+// DefaultManagedPolicyPath is the root-owned OS managed policy path checked
+// automatically at startup when present.
+const DefaultManagedPolicyPath = "/etc/agentmesh/managed-policy.yaml"
+
+// LoadManagedPolicy loads an optional OS managed policy file. A missing file
+// returns (nil, nil). Unknown YAML keys are rejected strictly.
+func LoadManagedPolicy(path string) (*api.ManagedPolicy, error) {
+	if path == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(path) // #nosec G304 -- managed policy path supplied by OS/operator
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading managed policy %s: %w", path, err)
+	}
+	var mp api.ManagedPolicy
+	if err := yaml.UnmarshalStrict(data, &mp); err != nil {
+		return nil, fmt.Errorf("invalid managed policy %s: %w", path, err)
+	}
+	if mp.LockedMode != "" {
+		if _, err := api.ParseGatewayMode(mp.LockedMode); err != nil {
+			return nil, fmt.Errorf("managed policy %s locked_mode: %w", path, err)
+		}
+	}
+	for _, m := range mp.AllowedModes {
+		if _, err := api.ParseGatewayMode(m); err != nil {
+			return nil, fmt.Errorf("managed policy %s allowed_modes: %w", path, err)
+		}
+	}
+	if len(mp.MandatoryEgressFloor) > 0 {
+		if err := api.ValidateLabels(mp.MandatoryEgressFloor); err != nil {
+			return nil, fmt.Errorf("managed policy %s mandatory_egress_floor: %w", path, err)
+		}
+	}
+	for i, ws := range mp.Workspaces {
+		if strings.TrimSpace(ws.Path) == "" {
+			return nil, fmt.Errorf("managed policy %s workspaces[%d]: path is required", path, i)
+		}
+		if m, err := api.ParseGatewayMode(ws.Mode); err != nil || m == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+			return nil, fmt.Errorf("managed policy %s workspaces[%d]: invalid mode %q", path, i, ws.Mode)
+		}
+	}
+	return &mp, nil
 }

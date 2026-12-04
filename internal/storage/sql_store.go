@@ -608,6 +608,22 @@ var migrations = []migration{
 			)`,
 		},
 	},
+	{
+		// Optional enterprise gateway guardrails (PolicyConfig.gateway_policy).
+		version: 23,
+		postgres: []string{
+			`CREATE TABLE IF NOT EXISTS gateway_policy (
+				id INT PRIMARY KEY,
+				config_json TEXT NOT NULL
+			)`,
+		},
+		sqlite: []string{
+			`CREATE TABLE IF NOT EXISTS gateway_policy (
+				id INTEGER PRIMARY KEY,
+				config_json TEXT NOT NULL
+			)`,
+		},
+	},
 }
 
 var meshPrefixMigration = []string{
@@ -1420,8 +1436,8 @@ func (s *SQLStore) SavePolicyDocument(ctx context.Context, roles []*api.PolicyRo
 	})
 }
 
-// SavePolicyConfig replaces roles, bindings, egress destinations, and
-// attested_claims in one transaction.
+// SavePolicyConfig replaces roles, bindings, egress destinations,
+// attested_claims, and optional gateway_policy in one transaction.
 func (s *SQLStore) SavePolicyConfig(ctx context.Context, cfg *api.PolicyConfig) error {
 	if cfg == nil {
 		cfg = &api.PolicyConfig{}
@@ -1433,7 +1449,10 @@ func (s *SQLStore) SavePolicyConfig(ctx context.Context, cfg *api.PolicyConfig) 
 		if err := s.saveEgressDestinationsTx(ctx, tx, cfg.Egress); err != nil {
 			return err
 		}
-		return s.saveAttestedClaimsTx(ctx, tx, cfg.AttestedClaims)
+		if err := s.saveAttestedClaimsTx(ctx, tx, cfg.AttestedClaims); err != nil {
+			return err
+		}
+		return s.saveGatewayPolicyTx(ctx, tx, cfg.GatewayPolicy)
 	})
 }
 
@@ -1478,6 +1497,41 @@ func (s *SQLStore) GetAttestedClaims(ctx context.Context) ([]string, error) {
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+func (s *SQLStore) saveGatewayPolicyTx(ctx context.Context, tx *sql.Tx, gp *api.GatewayPolicy) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM gateway_policy"); err != nil {
+		return err
+	}
+	if gp == nil {
+		return nil
+	}
+	data, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(gp)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, s.rebind("INSERT INTO gateway_policy (id, config_json) VALUES (1, ?)"), string(data))
+	return err
+}
+
+// GetGatewayPolicy loads the optional enterprise gateway policy.
+func (s *SQLStore) GetGatewayPolicy(ctx context.Context) (*api.GatewayPolicy, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, "SELECT config_json FROM gateway_policy WHERE id = 1").Scan(&raw)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	gp := &api.GatewayPolicy{}
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal([]byte(raw), gp); err != nil {
+		return nil, fmt.Errorf("stored gateway_policy does not parse: %w", err)
+	}
+	return gp, nil
 }
 
 // inTx runs fn in a transaction and commits when it returns nil.

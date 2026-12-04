@@ -1,0 +1,754 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package llmgateway
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/google/agentmesh/api"
+	"google.golang.org/genai"
+)
+
+// DecodeRequest parses an incoming JSON request body from any of the four
+// supported ingress wire dialects into a CanonicalRequest.
+func DecodeRequest(protocol, pathModel string, body []byte) (*CanonicalRequest, error) {
+	switch protocol {
+	case api.GatewayProtocolOpenAIChat:
+		return decodeOpenAIChatRequest(body)
+	case api.GatewayProtocolOpenAIResponses:
+		return decodeOpenAIResponsesRequest(body)
+	case api.GatewayProtocolAnthropic:
+		return decodeAnthropicRequest(body)
+	case api.GatewayProtocolGemini:
+		return decodeGeminiRequest(pathModel, body)
+	default:
+		return nil, &CanonicalError{
+			StatusCode: http.StatusBadRequest,
+			Code:       "unsupported_protocol",
+			Message:    fmt.Sprintf("unsupported ingress protocol %q", protocol),
+		}
+	}
+}
+
+// --- OpenAI Chat Completions (/v1/chat/completions, /v1/completions) ---
+
+type oaiChatReq struct {
+	Model               string             `json:"model"`
+	Stream              bool               `json:"stream"`
+	Messages            []oaiChatMsg       `json:"messages"`
+	Prompt              json.RawMessage    `json:"prompt"` // legacy /v1/completions
+	Tools               []oaiChatTool      `json:"tools"`
+	ToolChoice          json.RawMessage    `json:"tool_choice"`
+	MaxTokens           *int               `json:"max_tokens"`
+	MaxCompletionTokens *int               `json:"max_completion_tokens"`
+	Temperature         *float64           `json:"temperature"`
+	TopP                *float64           `json:"top_p"`
+	Stop                json.RawMessage    `json:"stop"`
+	ReasoningEffort     string             `json:"reasoning_effort"`
+	ResponseFormat      *oaiResponseFormat `json:"response_format"`
+}
+
+type oaiChatMsg struct {
+	Role             string            `json:"role"`
+	Content          json.RawMessage   `json:"content"`
+	ReasoningContent string            `json:"reasoning_content"`
+	ToolCalls        []oaiChatToolCall `json:"tool_calls"`
+	ToolCallID       string            `json:"tool_call_id"`
+	Name             string            `json:"name"`
+}
+
+type oaiChatToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type oaiChatTool struct {
+	Type     string `json:"type"`
+	Function struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+	} `json:"function"`
+}
+
+type oaiResponseFormat struct {
+	Type       string `json:"type"`
+	JSONSchema *struct {
+		Name   string          `json:"name"`
+		Schema json.RawMessage `json:"schema"`
+	} `json:"json_schema"`
+}
+
+func decodeOpenAIChatRequest(body []byte) (*CanonicalRequest, error) {
+	var raw oaiChatReq
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, badRequest("invalid OpenAI JSON body: " + err.Error())
+	}
+	if strings.TrimSpace(raw.Model) == "" {
+		return nil, badRequest("missing required field: model")
+	}
+
+	req := &CanonicalRequest{
+		Model:       raw.Model,
+		Stream:      raw.Stream,
+		MaxTokens:   raw.MaxCompletionTokens,
+		Temperature: raw.Temperature,
+		TopP:        raw.TopP,
+	}
+	if req.MaxTokens == nil {
+		req.MaxTokens = raw.MaxTokens
+	}
+	if raw.ReasoningEffort != "" {
+		req.Reasoning = &ReasoningConfig{Effort: raw.ReasoningEffort}
+	}
+	if len(raw.Stop) > 0 {
+		req.StopSequences = parseStringOrSlice(raw.Stop)
+	}
+	if raw.ResponseFormat != nil {
+		rf := &ResponseFormat{Type: raw.ResponseFormat.Type}
+		if raw.ResponseFormat.JSONSchema != nil {
+			rf.SchemaName = raw.ResponseFormat.JSONSchema.Name
+			rf.Schema = raw.ResponseFormat.JSONSchema.Schema
+		}
+		req.ResponseFormat = rf
+	}
+
+	// Legacy /v1/completions prompt fallback.
+	if len(raw.Messages) == 0 && len(raw.Prompt) > 0 {
+		for _, p := range parseStringOrSlice(raw.Prompt) {
+			req.Messages = append(req.Messages, Message{
+				Role:    "user",
+				Content: []ContentBlock{{Type: ContentText, Text: p}},
+			})
+		}
+	}
+
+	for _, m := range raw.Messages {
+		blocks, err := decodeOpenAIContent(m.Content)
+		if err != nil {
+			return nil, err
+		}
+		switch m.Role {
+		case "system", "developer":
+			req.System = append(req.System, blocks...)
+		case "tool":
+			req.Messages = append(req.Messages, Message{
+				Role: "tool",
+				Content: []ContentBlock{{
+					Type:     ContentToolResult,
+					ToolID:   m.ToolCallID,
+					ToolName: m.Name,
+					Text:     joinTextBlocks(blocks),
+				}},
+			})
+		case "assistant":
+			var out []ContentBlock
+			if m.ReasoningContent != "" {
+				out = append(out, ContentBlock{Type: ContentThinking, Thinking: m.ReasoningContent})
+			}
+			out = append(out, blocks...)
+			for _, tc := range m.ToolCalls {
+				args := json.RawMessage(tc.Function.Arguments)
+				if len(args) == 0 || !json.Valid(args) {
+					args = json.RawMessage(`{}`)
+				}
+				out = append(out, ContentBlock{
+					Type:      ContentToolUse,
+					ToolID:    tc.ID,
+					ToolName:  tc.Function.Name,
+					ToolInput: args,
+				})
+			}
+			req.Messages = append(req.Messages, Message{Role: "assistant", Content: out})
+		default:
+			req.Messages = append(req.Messages, Message{Role: "user", Content: blocks})
+		}
+	}
+
+	for _, t := range raw.Tools {
+		if t.Type != "" && t.Type != "function" {
+			continue
+		}
+		req.Tools = append(req.Tools, ToolDefinition{
+			Name:        t.Function.Name,
+			Description: t.Function.Description,
+			InputSchema: t.Function.Parameters,
+		})
+	}
+	if len(raw.ToolChoice) > 0 {
+		req.ToolChoice = decodeOpenAIToolChoice(raw.ToolChoice)
+	}
+	return req, nil
+}
+
+func decodeOpenAIContent(raw json.RawMessage) ([]ContentBlock, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if s == "" {
+			return nil, nil
+		}
+		return []ContentBlock{{Type: ContentText, Text: s}}, nil
+	}
+	var parts []struct {
+		Type     string `json:"type"`
+		Text     string `json:"text"`
+		ImageURL *struct {
+			URL string `json:"url"`
+		} `json:"image_url"`
+	}
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return nil, badRequest("invalid message content: " + err.Error())
+	}
+	out := make([]ContentBlock, 0, len(parts))
+	for _, p := range parts {
+		switch p.Type {
+		case "text", "input_text", "output_text":
+			out = append(out, ContentBlock{Type: ContentText, Text: p.Text})
+		case "image_url", "input_image":
+			if p.ImageURL == nil {
+				continue
+			}
+			mediaType, imgBytes, err := decodeDataImageURI(p.ImageURL.URL)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, ContentBlock{Type: ContentImage, MediaType: mediaType, ImageData: imgBytes})
+		}
+	}
+	return out, nil
+}
+
+// decodeDataImageURI enforces SSRF safety: only inline data: URIs are accepted
+// during cross-protocol translation; remote HTTP(S) image URLs are rejected so
+// the gateway never fetches attacker-supplied URLs.
+func decodeDataImageURI(raw string) (string, []byte, error) {
+	if !strings.HasPrefix(raw, "data:") {
+		return "", nil, badRequest("remote image URLs are not permitted during cross-protocol translation; use data: base64 URIs")
+	}
+	meta, payload, ok := strings.Cut(strings.TrimPrefix(raw, "data:"), ",")
+	if !ok {
+		return "", nil, badRequest("malformed data URI for image")
+	}
+	mediaType := strings.TrimSuffix(meta, ";base64")
+	if mediaType == "" {
+		mediaType = "image/png"
+	}
+	decoded, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil {
+		return "", nil, badRequest("invalid base64 image data")
+	}
+	return mediaType, decoded, nil
+}
+
+// --- OpenAI Responses API (/v1/responses, /responses) ---
+
+type oaiResponsesReq struct {
+	Model              string          `json:"model"`
+	Stream             bool            `json:"stream"`
+	Instructions       string          `json:"instructions"`
+	Input              json.RawMessage `json:"input"`
+	Tools              []oaiRespTool   `json:"tools"`
+	ToolChoice         json.RawMessage `json:"tool_choice"`
+	MaxOutputTokens    *int            `json:"max_output_tokens"`
+	Temperature        *float64        `json:"temperature"`
+	TopP               *float64        `json:"top_p"`
+	PreviousResponseID string          `json:"previous_response_id"`
+	Store              *bool           `json:"store"`
+	Reasoning          *struct {
+		Effort string `json:"effort"`
+	} `json:"reasoning"`
+}
+
+type oaiRespTool struct {
+	Type        string          `json:"type"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
+}
+
+func decodeOpenAIResponsesRequest(body []byte) (*CanonicalRequest, error) {
+	var raw oaiResponsesReq
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, badRequest("invalid OpenAI Responses JSON body: " + err.Error())
+	}
+	if strings.TrimSpace(raw.Model) == "" {
+		return nil, badRequest("missing required field: model")
+	}
+	req := &CanonicalRequest{
+		Model:              raw.Model,
+		Stream:             raw.Stream,
+		MaxTokens:          raw.MaxOutputTokens,
+		Temperature:        raw.Temperature,
+		TopP:               raw.TopP,
+		PreviousResponseID: raw.PreviousResponseID,
+		Store:              raw.Store,
+	}
+	if raw.Instructions != "" {
+		req.System = append(req.System, ContentBlock{Type: ContentText, Text: raw.Instructions})
+	}
+	if raw.Reasoning != nil && raw.Reasoning.Effort != "" {
+		req.Reasoning = &ReasoningConfig{Effort: raw.Reasoning.Effort}
+	}
+
+	if len(raw.Input) > 0 && string(raw.Input) != "null" {
+		var s string
+		if err := json.Unmarshal(raw.Input, &s); err == nil {
+			req.Messages = append(req.Messages, Message{
+				Role:    "user",
+				Content: []ContentBlock{{Type: ContentText, Text: s}},
+			})
+		} else {
+			var items []json.RawMessage
+			if err := json.Unmarshal(raw.Input, &items); err != nil {
+				return nil, badRequest("invalid responses input: " + err.Error())
+			}
+			for _, itemRaw := range items {
+				var item struct {
+					Type      string          `json:"type"`
+					Role      string          `json:"role"`
+					Content   json.RawMessage `json:"content"`
+					CallID    string          `json:"call_id"`
+					Name      string          `json:"name"`
+					Arguments string          `json:"arguments"`
+					Output    json.RawMessage `json:"output"`
+				}
+				if err := json.Unmarshal(itemRaw, &item); err != nil {
+					continue
+				}
+				switch item.Type {
+				case "function_call":
+					args := json.RawMessage(item.Arguments)
+					if len(args) == 0 || !json.Valid(args) {
+						args = json.RawMessage(`{}`)
+					}
+					req.Messages = append(req.Messages, Message{
+						Role: "assistant",
+						Content: []ContentBlock{{
+							Type:      ContentToolUse,
+							ToolID:    item.CallID,
+							ToolName:  item.Name,
+							ToolInput: args,
+						}},
+					})
+				case "function_call_output":
+					outText := extractJSONStringOrRaw(item.Output)
+					req.Messages = append(req.Messages, Message{
+						Role: "tool",
+						Content: []ContentBlock{{
+							Type:   ContentToolResult,
+							ToolID: item.CallID,
+							Text:   outText,
+						}},
+					})
+				default:
+					blocks, err := decodeOpenAIContent(item.Content)
+					if err != nil {
+						return nil, err
+					}
+					role := item.Role
+					if role == "" {
+						role = "user"
+					}
+					if role == "system" || role == "developer" {
+						req.System = append(req.System, blocks...)
+					} else {
+						req.Messages = append(req.Messages, Message{Role: role, Content: blocks})
+					}
+				}
+			}
+		}
+	}
+
+	for _, t := range raw.Tools {
+		if t.Type != "" && t.Type != "function" {
+			continue
+		}
+		req.Tools = append(req.Tools, ToolDefinition{
+			Name:        t.Name,
+			Description: t.Description,
+			InputSchema: t.Parameters,
+		})
+	}
+	if len(raw.ToolChoice) > 0 {
+		req.ToolChoice = decodeOpenAIToolChoice(raw.ToolChoice)
+	}
+	return req, nil
+}
+
+// --- Anthropic Messages API (/v1/messages) ---
+
+type anthropicReq struct {
+	Model         string          `json:"model"`
+	Stream        bool            `json:"stream"`
+	MaxTokens     *int            `json:"max_tokens"`
+	System        json.RawMessage `json:"system"`
+	Messages      []anthropicMsg  `json:"messages"`
+	Tools         []anthropicTool `json:"tools"`
+	ToolChoice    json.RawMessage `json:"tool_choice"`
+	Temperature   *float64        `json:"temperature"`
+	TopP          *float64        `json:"top_p"`
+	StopSequences []string        `json:"stop_sequences"`
+	Thinking      *struct {
+		Type         string `json:"type"`
+		BudgetTokens int    `json:"budget_tokens"`
+	} `json:"thinking"`
+}
+
+type anthropicMsg struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
+
+type anthropicTool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema json.RawMessage `json:"input_schema"`
+}
+
+func decodeAnthropicRequest(body []byte) (*CanonicalRequest, error) {
+	var raw anthropicReq
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, badRequest("invalid Anthropic JSON body: " + err.Error())
+	}
+	if strings.TrimSpace(raw.Model) == "" {
+		return nil, badRequest("missing required field: model")
+	}
+	req := &CanonicalRequest{
+		Model:         raw.Model,
+		Stream:        raw.Stream,
+		MaxTokens:     raw.MaxTokens,
+		Temperature:   raw.Temperature,
+		TopP:          raw.TopP,
+		StopSequences: raw.StopSequences,
+	}
+	if raw.Thinking != nil && raw.Thinking.Type == "enabled" {
+		req.Reasoning = &ReasoningConfig{BudgetToken: raw.Thinking.BudgetTokens}
+	}
+	if len(raw.System) > 0 && string(raw.System) != "null" {
+		blocks, err := decodeAnthropicBlocks(raw.System)
+		if err != nil {
+			return nil, err
+		}
+		req.System = blocks
+	}
+	for _, m := range raw.Messages {
+		blocks, err := decodeAnthropicBlocks(m.Content)
+		if err != nil {
+			return nil, err
+		}
+		req.Messages = append(req.Messages, Message{Role: m.Role, Content: blocks})
+	}
+	for _, t := range raw.Tools {
+		req.Tools = append(req.Tools, ToolDefinition(t))
+	}
+	if len(raw.ToolChoice) > 0 {
+		var tc struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(raw.ToolChoice, &tc); err == nil {
+			switch tc.Type {
+			case "auto":
+				req.ToolChoice = ToolChoice{Mode: "auto"}
+			case "none":
+				req.ToolChoice = ToolChoice{Mode: "none"}
+			case "any":
+				req.ToolChoice = ToolChoice{Mode: "required"}
+			case "tool":
+				req.ToolChoice = ToolChoice{Mode: "tool", Name: tc.Name}
+			}
+		}
+	}
+	return req, nil
+}
+
+func decodeAnthropicBlocks(raw json.RawMessage) ([]ContentBlock, error) {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if s == "" {
+			return nil, nil
+		}
+		return []ContentBlock{{Type: ContentText, Text: s}}, nil
+	}
+	var blocks []struct {
+		Type      string          `json:"type"`
+		Text      string          `json:"text"`
+		Thinking  string          `json:"thinking"`
+		Signature string          `json:"signature"`
+		ID        string          `json:"id"`
+		Name      string          `json:"name"`
+		Input     json.RawMessage `json:"input"`
+		ToolUseID string          `json:"tool_use_id"`
+		Content   json.RawMessage `json:"content"`
+		IsError   bool            `json:"is_error"`
+		Source    *struct {
+			Type      string `json:"type"`
+			MediaType string `json:"media_type"`
+			Data      string `json:"data"`
+		} `json:"source"`
+	}
+	if err := json.Unmarshal(raw, &blocks); err != nil {
+		return nil, badRequest("invalid Anthropic content blocks: " + err.Error())
+	}
+	out := make([]ContentBlock, 0, len(blocks))
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			out = append(out, ContentBlock{Type: ContentText, Text: b.Text})
+		case "thinking":
+			out = append(out, ContentBlock{Type: ContentThinking, Thinking: b.Thinking, Signature: b.Signature})
+		case "image":
+			if b.Source == nil || b.Source.Type != "base64" {
+				return nil, badRequest("only base64 inline images are supported during cross-protocol translation")
+			}
+			decoded, err := base64.StdEncoding.DecodeString(b.Source.Data)
+			if err != nil {
+				return nil, badRequest("invalid base64 image block")
+			}
+			out = append(out, ContentBlock{Type: ContentImage, MediaType: b.Source.MediaType, ImageData: decoded})
+		case "tool_use":
+			inp := b.Input
+			if len(inp) == 0 {
+				inp = json.RawMessage(`{}`)
+			}
+			out = append(out, ContentBlock{Type: ContentToolUse, ToolID: b.ID, ToolName: b.Name, ToolInput: inp})
+		case "tool_result":
+			var resultText string
+			if len(b.Content) > 0 {
+				if sub, err := decodeAnthropicBlocks(b.Content); err == nil {
+					resultText = joinTextBlocks(sub)
+				} else {
+					resultText = extractJSONStringOrRaw(b.Content)
+				}
+			}
+			out = append(out, ContentBlock{
+				Type:    ContentToolResult,
+				ToolID:  b.ToolUseID,
+				Text:    resultText,
+				IsError: b.IsError,
+			})
+		}
+	}
+	return out, nil
+}
+
+// --- Google Gemini GenAI REST API (/v1beta/models/{model}:generateContent) ---
+
+type geminiWireRequest struct {
+	Contents          []*genai.Content        `json:"contents"`
+	SystemInstruction *genai.Content          `json:"systemInstruction,omitempty"`
+	Tools             []*genai.Tool           `json:"tools,omitempty"`
+	ToolConfig        *genai.ToolConfig       `json:"toolConfig,omitempty"`
+	GenerationConfig  *genai.GenerationConfig `json:"generationConfig,omitempty"`
+}
+
+func decodeGeminiRequest(pathModel string, body []byte) (*CanonicalRequest, error) {
+	var raw geminiWireRequest
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, badRequest("invalid Gemini JSON body: " + err.Error())
+	}
+	if strings.TrimSpace(pathModel) == "" {
+		return nil, badRequest("missing model in Gemini path")
+	}
+	req := &CanonicalRequest{Model: pathModel}
+	if raw.SystemInstruction != nil {
+		for _, p := range raw.SystemInstruction.Parts {
+			if p != nil && p.Text != "" {
+				req.System = append(req.System, ContentBlock{Type: ContentText, Text: p.Text})
+			}
+		}
+	}
+	if gc := raw.GenerationConfig; gc != nil {
+		if gc.MaxOutputTokens > 0 {
+			v := int(gc.MaxOutputTokens)
+			req.MaxTokens = &v
+		}
+		if gc.Temperature != nil {
+			v := float64(*gc.Temperature)
+			req.Temperature = &v
+		}
+		if gc.TopP != nil {
+			v := float64(*gc.TopP)
+			req.TopP = &v
+		}
+		if len(gc.StopSequences) > 0 {
+			req.StopSequences = gc.StopSequences
+		}
+		if gc.ThinkingConfig != nil && gc.ThinkingConfig.ThinkingBudget != nil {
+			req.Reasoning = &ReasoningConfig{BudgetToken: int(*gc.ThinkingConfig.ThinkingBudget)}
+		}
+	}
+
+	callIdx := 0
+	for _, c := range raw.Contents {
+		if c == nil {
+			continue
+		}
+		role := "user"
+		if c.Role == "model" {
+			role = "assistant"
+		}
+		var blocks []ContentBlock
+		for _, p := range c.Parts {
+			if p == nil {
+				continue
+			}
+			switch {
+			case p.Thought && p.Text != "":
+				blocks = append(blocks, ContentBlock{
+					Type:             ContentThinking,
+					Thinking:         p.Text,
+					ThoughtSignature: p.ThoughtSignature,
+				})
+			case p.Text != "":
+				blocks = append(blocks, ContentBlock{Type: ContentText, Text: p.Text})
+			case p.InlineData != nil:
+				blocks = append(blocks, ContentBlock{
+					Type:      ContentImage,
+					MediaType: p.InlineData.MIMEType,
+					ImageData: p.InlineData.Data,
+				})
+			case p.FunctionCall != nil:
+				callIdx++
+				id := p.FunctionCall.ID
+				if id == "" {
+					id = fmt.Sprintf("call_%d", callIdx)
+				}
+				args, _ := json.Marshal(p.FunctionCall.Args)
+				if len(args) == 0 || string(args) == "null" {
+					args = json.RawMessage(`{}`)
+				}
+				blocks = append(blocks, ContentBlock{
+					Type:             ContentToolUse,
+					ToolID:           id,
+					ToolName:         p.FunctionCall.Name,
+					ToolInput:        args,
+					ThoughtSignature: p.ThoughtSignature,
+				})
+			case p.FunctionResponse != nil:
+				respBytes, _ := json.Marshal(p.FunctionResponse.Response)
+				blocks = append(blocks, ContentBlock{
+					Type:     ContentToolResult,
+					ToolID:   p.FunctionResponse.ID,
+					ToolName: p.FunctionResponse.Name,
+					Text:     string(respBytes),
+				})
+			}
+		}
+		if len(blocks) > 0 {
+			req.Messages = append(req.Messages, Message{Role: role, Content: blocks})
+		}
+	}
+
+	for _, t := range raw.Tools {
+		if t == nil {
+			continue
+		}
+		for _, fd := range t.FunctionDeclarations {
+			if fd == nil {
+				continue
+			}
+			var schemaBytes json.RawMessage
+			if fd.ParametersJsonSchema != nil {
+				schemaBytes, _ = json.Marshal(fd.ParametersJsonSchema)
+			} else if fd.Parameters != nil {
+				schemaBytes, _ = json.Marshal(fd.Parameters)
+			}
+			req.Tools = append(req.Tools, ToolDefinition{
+				Name:        fd.Name,
+				Description: fd.Description,
+				InputSchema: schemaBytes,
+			})
+		}
+	}
+	return req, nil
+}
+
+// --- shared decode helpers ---
+
+func decodeOpenAIToolChoice(raw json.RawMessage) ToolChoice {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return ToolChoice{Mode: s}
+	}
+	var obj struct {
+		Type     string `json:"type"`
+		Name     string `json:"name"`
+		Function *struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		if obj.Function != nil && obj.Function.Name != "" {
+			return ToolChoice{Mode: "tool", Name: obj.Function.Name}
+		}
+		if obj.Name != "" {
+			return ToolChoice{Mode: "tool", Name: obj.Name}
+		}
+	}
+	return ToolChoice{}
+}
+
+func parseStringOrSlice(raw json.RawMessage) []string {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return []string{s}
+	}
+	var ss []string
+	if err := json.Unmarshal(raw, &ss); err == nil {
+		return ss
+	}
+	return nil
+}
+
+func extractJSONStringOrRaw(raw json.RawMessage) string {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	return string(raw)
+}
+
+func joinTextBlocks(blocks []ContentBlock) string {
+	var sb strings.Builder
+	for _, b := range blocks {
+		if b.Type == ContentText && b.Text != "" {
+			if sb.Len() > 0 {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(b.Text)
+		}
+	}
+	return sb.String()
+}
+
+func badRequest(msg string) error {
+	return &CanonicalError{
+		StatusCode: http.StatusBadRequest,
+		Code:       "invalid_request_error",
+		Message:    msg,
+	}
+}
