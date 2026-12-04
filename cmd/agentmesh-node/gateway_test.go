@@ -98,6 +98,23 @@ func TestBuildWrapEnv(t *testing.T) {
 		}
 	})
 
+	t.Run("antigravity sets AGY_LLM_GATEWAY env vars and preserves custom wire protocol", func(t *testing.T) {
+		got := envSliceToMap(buildWrapEnv(base, "antigravity", "http://127.0.0.1:8080", "ws_5", "amw_llm_555", "", false))
+		if got["AGY_LLM_GATEWAY_URL"] != "http://127.0.0.1:8080" {
+			t.Errorf("AGY_LLM_GATEWAY_URL = %q", got["AGY_LLM_GATEWAY_URL"])
+		}
+		if got["AGY_LLM_GATEWAY_API_KEY"] != "amw_llm_555" {
+			t.Errorf("AGY_LLM_GATEWAY_API_KEY = %q", got["AGY_LLM_GATEWAY_API_KEY"])
+		}
+		if got["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] != "genai" {
+			t.Errorf("AGY_LLM_GATEWAY_WIRE_PROTOCOL = %q, want genai", got["AGY_LLM_GATEWAY_WIRE_PROTOCOL"])
+		}
+		custom := envSliceToMap(buildWrapEnv(append([]string{"AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai"}, base...), "antigravity", "http://127.0.0.1:8080", "ws_6", "amw_llm_666", "", false))
+		if custom["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] != "openai" {
+			t.Errorf("custom AGY_LLM_GATEWAY_WIRE_PROTOCOL = %q, want openai", custom["AGY_LLM_GATEWAY_WIRE_PROTOCOL"])
+		}
+	})
+
 	t.Run("preserves existing NO_PROXY and adds loopback hosts", func(t *testing.T) {
 		corpBase := append([]string{"HTTP_PROXY=http://corp-proxy:3128", "NO_PROXY=.corp.example,10.0.0.0/8"}, base...)
 		got := envSliceToMap(buildWrapEnv(corpBase, "claude", "http://127.0.0.1:8080", "ws_4", "amw_llm_444", "", false))

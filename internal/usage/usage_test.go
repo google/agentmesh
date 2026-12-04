@@ -164,6 +164,16 @@ func TestPricerPublicAndAvoidedSpend(t *testing.T) {
 	if mesh.EstimatedSavedUSD < 4.49 || mesh.EstimatedSavedUSD > 4.51 {
 		t.Fatalf("mesh-peer saved = %v, want ~4.50", mesh.EstimatedSavedUSD)
 	}
+
+	gem := Record{
+		TrustZone:   api.TrustZonePublic,
+		ServedModel: "gemini-3.1-flash-lite",
+		Usage:       TokenUsage{InputTokens: 1_000_000, OutputTokens: 100_000},
+	}
+	pricer.Apply(&gem)
+	if gem.EstimatedCostUSD < 0.39 || gem.EstimatedCostUSD > 0.41 {
+		t.Fatalf("gemini-3.1-flash-lite cost = %v, want ~0.40", gem.EstimatedCostUSD)
+	}
 }
 
 func TestLedgerPersistenceAndAggregations(t *testing.T) {

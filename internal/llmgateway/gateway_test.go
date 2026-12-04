@@ -246,7 +246,9 @@ func TestCrossProtocolOpenAIResponsesToAnthropicWithPreviousResponseID(t *testin
 
 func TestCrossProtocolAnthropicToGeminiPreservesThoughtSignature(t *testing.T) {
 	var turn2HadThoughtSig bool
+	var seenPaths []string
 	gemServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths = append(seenPaths, r.URL.Path)
 		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		if strings.Contains(string(body), "functionResponse") {
@@ -328,6 +330,14 @@ func TestCrossProtocolAnthropicToGeminiPreservesThoughtSignature(t *testing.T) {
 	}
 	if !turn2HadThoughtSig {
 		t.Fatalf("expected cached Gemini thoughtSignature to be re-attached on turn 2")
+	}
+	if len(seenPaths) != 2 {
+		t.Fatalf("seenPaths len = %d, want 2 (%v)", len(seenPaths), seenPaths)
+	}
+	for _, p := range seenPaths {
+		if !strings.HasPrefix(p, "/v1beta/") {
+			t.Errorf("Gemini API request path = %q, want /v1beta/ prefix", p)
+		}
 	}
 }
 
@@ -664,5 +674,153 @@ func TestHandleModelsPreservesMeshPeerOwner(t *testing.T) {
 	body := rec.Body.String()
 	if !strings.Contains(body, `"id":"e2e-model"`) || !strings.Contains(body, `"owned_by":"12D3KooWProviderPeerA"`) {
 		t.Fatalf("GET /v1/models missing mesh peer owner: %s", body)
+	}
+}
+
+func TestDecodeGeminiRequestProtoJSONToolSchema(t *testing.T) {
+	// ProtoJSON clients (e.g. Antigravity CLI) encode int64 schema bounds such as
+	// maxItems as JSON strings and schema types in uppercase.
+	body := `{
+		"contents": [{"role": "user", "parts": [{"text": "plan work"}]}],
+		"tools": [{
+			"functionDeclarations": [{
+				"name": "update_steps",
+				"description": "Update task checklist",
+				"parameters": {
+					"type": "OBJECT",
+					"properties": {
+						"steps": {
+							"type": "ARRAY",
+							"maxItems": "12",
+							"minItems": "1",
+							"items": {"type": "STRING", "maxLength": "80"}
+						}
+					},
+					"required": ["steps"]
+				}
+			}]
+		}]
+	}`
+	req, err := DecodeRequest(api.GatewayProtocolGemini, "mesh:gemma-4-26b-a4b-it", []byte(body))
+	if err != nil {
+		t.Fatalf("DecodeRequest: %v", err)
+	}
+	if len(req.Tools) != 1 || req.Tools[0].Name != "update_steps" {
+		t.Fatalf("unexpected tools: %+v", req.Tools)
+	}
+	schema := req.Tools[0].InputSchema
+	if got := gjson.GetBytes(schema, "type").String(); got != "object" {
+		t.Errorf("schema.type = %q, want object", got)
+	}
+	if got := gjson.GetBytes(schema, "properties.steps.type").String(); got != "array" {
+		t.Errorf("steps.type = %q, want array", got)
+	}
+	if got := gjson.GetBytes(schema, "properties.steps.maxItems"); got.Type != gjson.Number || got.Int() != 12 {
+		t.Errorf("steps.maxItems = %v (type %v), want number 12", got.Raw, got.Type)
+	}
+	if got := gjson.GetBytes(schema, "properties.steps.items.maxLength"); got.Type != gjson.Number || got.Int() != 80 {
+		t.Errorf("items.maxLength = %v (type %v), want number 80", got.Raw, got.Type)
+	}
+}
+
+type staticTokenProvider string
+
+func (s staticTokenProvider) Token(context.Context) (*auth.Token, error) {
+	return &auth.Token{Value: string(s), Type: "Bearer"}, nil
+}
+
+func TestVertexGeminiClientInjectsOAuthBearer(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"modelVersion": "gemini-2.5-flash-lite",
+			"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+			"usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 1}
+		}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	baseClient := srv.Client()
+	origTransport := baseClient.Transport
+	creds := auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider: staticTokenProvider("vertex-test-token"),
+	})
+	client, err := buildGeminiClient(context.Background(), api.GatewayProviderConfig{
+		Name:     "vertex",
+		Protocol: api.GatewayProtocolGemini,
+		Backend:  api.GatewayBackendVertex,
+		BaseURL:  srv.URL,
+		Project:  "demo-proj",
+		Location: "us-central1",
+	}, "", baseClient, creds)
+	if err != nil {
+		t.Fatalf("buildGeminiClient: %v", err)
+	}
+	if baseClient.Transport != origTransport {
+		t.Fatalf("buildGeminiClient mutated shared http.Client.Transport")
+	}
+	resp, _, err := invokeGemini(context.Background(), client, &CanonicalRequest{
+		Model:    "gemini-2.5-flash-lite",
+		Messages: []Message{{Role: "user", Content: []ContentBlock{{Type: ContentText, Text: "hi"}}}},
+	}, NewCorrelationCache(16, 0), "s1", api.TrustZoneEnterprise)
+	if err != nil {
+		t.Fatalf("invokeGemini: %v", err)
+	}
+	if gotAuth != "Bearer vertex-test-token" {
+		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer vertex-test-token")
+	}
+	if len(resp.Content) == 0 || resp.Content[0].Text != "ok" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+}
+
+func TestUnprefixedPublicModelReturns403InEnterpriseAndOfflineModes(t *testing.T) {
+	sink := &captureSink{}
+	gw, err := New(context.Background(), Options{
+		Config: api.GatewayConfig{
+			Mode: "enterprise",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "gemini",
+				Protocol:  api.GatewayProtocolGemini,
+				BaseURL:   "https://generativelanguage.googleapis.com",
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gemini-*"},
+			}},
+		},
+		Mesh: &fakeMeshBackend{attached: true, connected: true, models: []string{"gemma-4-26b-a4b-it"}},
+		Sink: sink,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3.1-flash-lite:generateContent",
+		strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+	rec := httptest.NewRecorder()
+	gw.HandleGemini(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("enterprise unprefixed public model status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "blocked in enterprise mode") {
+		t.Errorf("unexpected error body: %s", rec.Body.String())
+	}
+
+	if err := gw.SetRoute(&api.SetGatewayRouteRequest{Mode: api.GatewayMode_GATEWAY_MODE_OFFLINE}); err != nil {
+		t.Fatalf("SetRoute offline: %v", err)
+	}
+	req2 := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3.1-flash-lite:generateContent",
+		strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+	rec2 := httptest.NewRecorder()
+	gw.HandleGemini(rec2, req2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("offline unprefixed public model status = %d, want 403 (body=%s)", rec2.Code, rec2.Body.String())
+	}
+
+	recs := sink.list()
+	if len(recs) != 2 || recs[0].Decision != "deny" || recs[1].Decision != "deny" {
+		t.Fatalf("expected 2 deny usage records, got %+v", recs)
 	}
 }

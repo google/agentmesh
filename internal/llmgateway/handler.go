@@ -552,7 +552,7 @@ func inferClientName(ua, protocol string) string {
 		return "claude-code"
 	case strings.Contains(l, "codex"):
 		return "codex"
-	case strings.Contains(l, "jetski"), strings.Contains(l, "antigravity"):
+	case strings.Contains(l, "antigravity"), strings.Contains(l, "agy"):
 		return "antigravity"
 	case strings.Contains(l, "gemini"):
 		return "gemini-cli"

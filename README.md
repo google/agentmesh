@@ -28,14 +28,14 @@ Two properties hold everywhere:
 ### Local LLM gateway for coding agents (no mesh required)
 
 Use `agentmesh-node` immediately as a local multi-protocol LLM gateway for
-Claude Code, Codex CLI, Gemini CLI, and Antigravity—with live trust-zone
-switching (`public`, `enterprise`, `both`, `offline`), token and cost tracking,
-and a local `/ui` dashboard:
+Google Antigravity (`agy`), Claude Code, Codex CLI, and Gemini CLI—with live
+trust-zone switching (`public`, `enterprise`, `both`, `offline`), token and cost
+tracking, and a local `/ui` dashboard:
 
 ```bash
 curl -sL https://google.github.io/agentmesh/install.sh | bash
 agentmesh-node init                           # detect CLIs/keys/Ollama, install skills, start gateway
-agentmesh-node wrap -- claude                 # or codex, gemini — injects ephemeral session tokens
+agentmesh-node wrap -- agy                    # or claude, codex, gemini — injects ephemeral session tokens
 agentmesh-node usage --by zone                # view tokens, public spend, and avoided spend
 ```
 

@@ -35,13 +35,13 @@ on your `PATH`.
 
 ### Optional: start immediately as a local LLM gateway (no mesh required)
 
-If you want to wrap coding agents (`claude`, `codex`, `gemini`) with
+If you want to wrap coding agents (`agy`, `claude`, `codex`, `gemini`) with
 multi-provider routing, trust-zone switching (`public`, `enterprise`, `both`,
 `offline`), and token/spend tracking before joining a control plane, run:
 
 ```bash
 agentmesh-node init                   # detect CLIs/keys/Ollama, install skills, start local gateway
-agentmesh-node wrap -- claude         # or codex, gemini
+agentmesh-node wrap -- agy            # or claude, codex, gemini
 agentmesh-node usage --by zone        # view tokens, public spend, and avoided spend
 ```
 

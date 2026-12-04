@@ -25,12 +25,13 @@ caller.
 
 ## Quick wrap (`agentmesh-node wrap`)
 
-For coding agent CLIs (**Claude Code**, **Codex CLI**, **Gemini CLI**, and
-**Antigravity**), `agentmesh-node wrap` routes LLM traffic through the local
+For coding agent CLIs (**Google Antigravity**, **Claude Code**, **Codex CLI**,
+and **Gemini CLI**), `agentmesh-node wrap` routes LLM traffic through the local
 multi-protocol gateway automatically without editing client config files:
 
 ```bash
 agentmesh-node init                   # detect CLIs/keys/Ollama, install skills, start gateway
+agentmesh-node wrap -- agy            # Google Antigravity (GenAI or OpenAI ingress)
 agentmesh-node wrap -- claude         # Anthropic Messages ingress (/v1/messages)
 agentmesh-node wrap -- codex          # OpenAI Responses ingress (/v1/responses)
 agentmesh-node wrap -- gemini         # Gemini ingress (/v1beta/models/*)

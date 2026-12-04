@@ -49,9 +49,16 @@ var defaultModelRates = map[string]api.GatewayModelPricing{
 	"codex-mini":   {InputPerMillion: 1.50, OutputPerMillion: 6.0, CacheReadPerMillion: 0.375},
 
 	// Google Gemini
-	"gemini-2.5-pro":   {InputPerMillion: 1.25, OutputPerMillion: 10.0, CacheReadPerMillion: 0.31},
-	"gemini-2.5-flash": {InputPerMillion: 0.15, OutputPerMillion: 0.60, CacheReadPerMillion: 0.0375},
-	"gemini-2.0-flash": {InputPerMillion: 0.10, OutputPerMillion: 0.40, CacheReadPerMillion: 0.025},
+	"gemini-3.1-pro":        {InputPerMillion: 2.00, OutputPerMillion: 12.0, CacheReadPerMillion: 0.50},
+	"gemini-3.1-flash-lite": {InputPerMillion: 0.25, OutputPerMillion: 1.50, CacheReadPerMillion: 0.0625},
+	"gemini-3-pro":          {InputPerMillion: 2.00, OutputPerMillion: 12.0, CacheReadPerMillion: 0.50},
+	"gemini-3-flash":        {InputPerMillion: 0.50, OutputPerMillion: 3.00, CacheReadPerMillion: 0.125},
+	"gemini-pro-latest":     {InputPerMillion: 1.25, OutputPerMillion: 10.0, CacheReadPerMillion: 0.31},
+	"gemini-flash-latest":   {InputPerMillion: 0.30, OutputPerMillion: 2.50, CacheReadPerMillion: 0.075},
+	"gemini-2.5-pro":        {InputPerMillion: 1.25, OutputPerMillion: 10.0, CacheReadPerMillion: 0.31},
+	"gemini-2.5-flash":      {InputPerMillion: 0.30, OutputPerMillion: 2.50, CacheReadPerMillion: 0.075},
+	"gemini-2.5-flash-lite": {InputPerMillion: 0.10, OutputPerMillion: 0.40, CacheReadPerMillion: 0.025},
+	"gemini-2.0-flash":      {InputPerMillion: 0.10, OutputPerMillion: 0.40, CacheReadPerMillion: 0.025},
 }
 
 // referenceCloudRate is used to estimate avoided public-cloud spend when a

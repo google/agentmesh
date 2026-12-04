@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/google/agentmesh/api"
@@ -560,9 +561,23 @@ func decodeAnthropicBlocks(raw json.RawMessage) ([]ContentBlock, error) {
 type geminiWireRequest struct {
 	Contents          []*genai.Content        `json:"contents"`
 	SystemInstruction *genai.Content          `json:"systemInstruction,omitempty"`
-	Tools             []*genai.Tool           `json:"tools,omitempty"`
-	ToolConfig        *genai.ToolConfig       `json:"toolConfig,omitempty"`
+	Tools             []geminiWireTool        `json:"tools,omitempty"`
+	ToolConfig        json.RawMessage         `json:"toolConfig,omitempty"`
 	GenerationConfig  *genai.GenerationConfig `json:"generationConfig,omitempty"`
+}
+
+// geminiWireTool decodes Gemini REST tool declarations without going through
+// genai.Schema's strict int64 fields, because ProtoJSON clients encode int64
+// schema bounds (maxItems, minItems, maxLength, ...) as JSON strings.
+type geminiWireTool struct {
+	FunctionDeclarations []geminiWireFunctionDeclaration `json:"functionDeclarations,omitempty"`
+}
+
+type geminiWireFunctionDeclaration struct {
+	Name                 string          `json:"name,omitempty"`
+	Description          string          `json:"description,omitempty"`
+	Parameters           json.RawMessage `json:"parameters,omitempty"`
+	ParametersJSONSchema json.RawMessage `json:"parametersJsonSchema,omitempty"`
 }
 
 func decodeGeminiRequest(pathModel string, body []byte) (*CanonicalRequest, error) {
@@ -664,18 +679,15 @@ func decodeGeminiRequest(pathModel string, body []byte) (*CanonicalRequest, erro
 	}
 
 	for _, t := range raw.Tools {
-		if t == nil {
-			continue
-		}
 		for _, fd := range t.FunctionDeclarations {
-			if fd == nil {
+			if strings.TrimSpace(fd.Name) == "" {
 				continue
 			}
 			var schemaBytes json.RawMessage
-			if fd.ParametersJsonSchema != nil {
-				schemaBytes, _ = json.Marshal(fd.ParametersJsonSchema)
-			} else if fd.Parameters != nil {
-				schemaBytes, _ = json.Marshal(fd.Parameters)
+			if len(fd.ParametersJSONSchema) > 0 && string(fd.ParametersJSONSchema) != "null" {
+				schemaBytes = normalizeGeminiSchemaToJSONSchema(fd.ParametersJSONSchema)
+			} else if len(fd.Parameters) > 0 && string(fd.Parameters) != "null" {
+				schemaBytes = normalizeGeminiSchemaToJSONSchema(fd.Parameters)
 			}
 			req.Tools = append(req.Tools, ToolDefinition{
 				Name:        fd.Name,
@@ -685,6 +697,58 @@ func decodeGeminiRequest(pathModel string, body []byte) (*CanonicalRequest, erro
 		}
 	}
 	return req, nil
+}
+
+// normalizeGeminiSchemaToJSONSchema translates Gemini's OpenAPI/ProtoJSON
+// Schema dialect (uppercase TYPE enums and string-encoded int64 bounds like
+// maxItems: "12") into standard JSON Schema accepted by OpenAI and Anthropic.
+func normalizeGeminiSchemaToJSONSchema(raw json.RawMessage) json.RawMessage {
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return raw
+	}
+	normalized := normalizeGeminiSchemaNode(parsed)
+	out, err := json.Marshal(normalized)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func normalizeGeminiSchemaNode(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			switch k {
+			case "type":
+				if s, ok := val.(string); ok {
+					switch strings.ToUpper(s) {
+					case "OBJECT", "STRING", "INTEGER", "NUMBER", "BOOLEAN", "ARRAY", "NULL":
+						out[k] = strings.ToLower(s)
+						continue
+					}
+				}
+			case "maxItems", "minItems", "maxLength", "minLength", "maxProperties", "minProperties":
+				if s, ok := val.(string); ok {
+					if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+						out[k] = n
+						continue
+					}
+				}
+			}
+			out[k] = normalizeGeminiSchemaNode(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = normalizeGeminiSchemaNode(item)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 // --- shared decode helpers ---

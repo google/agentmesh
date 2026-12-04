@@ -16,7 +16,7 @@ agentmesh-node use <provider>[:<model>] | auto             pin an inference prov
 agentmesh-node usage [flags]                               show token usage, public spend, and avoided spend
 agentmesh-node ui [--no-open]                              open the local gateway dashboard in your browser
 agentmesh-node statusline [--claude|--prompt]              print compact status line for Claude Code or shell PS1
-agentmesh-node shell-init                                  print bash/zsh wrappers for claude, codex, and gemini
+agentmesh-node shell-init                                  print bash/zsh wrappers for agy, claude, codex, and gemini
 agentmesh-node join <control-plane-url> [flags]            enroll (or hot-attach a running gateway daemon)
 agentmesh-node detach                                      detach a running gateway from the mesh (keeps local routing)
 agentmesh-node run [flags]                                 run the node (mesh member and/or local gateway)
