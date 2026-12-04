@@ -810,12 +810,15 @@ func isLoopbackBindAddr(addr string) bool {
 
 // withLoopbackHostCheck rejects non-loopback Host headers on loopback-bound
 // TCP listeners to prevent DNS-rebinding attacks against the local gateway/UI.
+// Envoy ext_authz and gRPC ext_proc filter routes are exempt because Envoy
+// legitimately sends its cluster name (e.g. "agentmesh_node_b_h2c") or the
+// original upstream destination hostname as :authority / Host.
 func withLoopbackHostCheck(enabled bool, next http.Handler) http.Handler {
 	if !enabled {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if fromLocalSocket(r) || r.Host == "" {
+		if fromLocalSocket(r) || r.Host == "" || isEnvoyGatewayPath(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -835,6 +838,12 @@ func withLoopbackHostCheck(enabled bool, next http.Handler) http.Handler {
 		logger.Warnw("Gateway Rejected Non-Loopback Host Header", "host", r.Host, "path", r.URL.Path)
 		http.Error(w, "Forbidden: invalid Host header", http.StatusForbidden)
 	})
+}
+
+func isEnvoyGatewayPath(path string) bool {
+	return strings.HasPrefix(path, "/envoy.service.") ||
+		path == "/ext_authz" ||
+		strings.HasPrefix(path, "/ext_authz/")
 }
 
 func writeProtoJSONResponse(w http.ResponseWriter, msg proto.Message) {
