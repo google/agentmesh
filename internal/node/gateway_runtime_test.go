@@ -742,3 +742,35 @@ func TestGatewayUIEscapesDynamicFields(t *testing.T) {
 		}
 	}
 }
+
+func TestLoopbackHostCheckAllowsEnvoyClusterAuthority(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	h := withLoopbackHostCheck(true, okHandler)
+
+	cases := []struct {
+		name string
+		host string
+		path string
+		want int
+	}{
+		{name: "loopback ui allowed", host: "127.0.0.1:8080", path: "/ui", want: http.StatusOK},
+		{name: "dns rebind ui blocked", host: "evil.example:8080", path: "/ui", want: http.StatusForbidden},
+		{name: "dns rebind v1 blocked", host: "evil.example:8080", path: "/v1/messages", want: http.StatusForbidden},
+		{name: "envoy grpc ext_authz cluster authority allowed", host: "agentmesh_node_b_h2c", path: "/envoy.service.auth.v3.Authorization/Check", want: http.StatusOK},
+		{name: "envoy grpc ext_proc cluster authority allowed", host: "agentmesh_node_b_h2c", path: "/envoy.service.ext_proc.v3.ExternalProcessor/Process", want: http.StatusOK},
+		{name: "envoy http ext_authz upstream host allowed", host: "api.github.com", path: "/ext_authz/repos/acme/app", want: http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080"+tc.path, nil)
+			req.Host = tc.host
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("Host=%q Path=%q status = %d, want %d", tc.host, tc.path, rec.Code, tc.want)
+			}
+		})
+	}
+}
