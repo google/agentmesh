@@ -97,6 +97,16 @@ func TestBuildWrapEnv(t *testing.T) {
 			t.Errorf("GEMINI_API_KEY = %q", got["GEMINI_API_KEY"])
 		}
 	})
+
+	t.Run("preserves existing NO_PROXY and adds loopback hosts", func(t *testing.T) {
+		corpBase := append([]string{"HTTP_PROXY=http://corp-proxy:3128", "NO_PROXY=.corp.example,10.0.0.0/8"}, base...)
+		got := envSliceToMap(buildWrapEnv(corpBase, "claude", "http://127.0.0.1:8080", "ws_4", "amw_llm_444", "", false))
+		for _, want := range []string{".corp.example", "10.0.0.0/8", "127.0.0.1", "localhost", "::1"} {
+			if !strings.Contains(got["NO_PROXY"], want) {
+				t.Errorf("NO_PROXY = %q, want %q", got["NO_PROXY"], want)
+			}
+		}
+	})
 }
 
 func TestResolveWrapModeFlagsAndHelpers(t *testing.T) {

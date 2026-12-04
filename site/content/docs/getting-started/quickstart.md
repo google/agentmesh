@@ -33,6 +33,23 @@ On Windows, download `agentmesh_Windows_x86_64.zip` from the
 [releases page](https://github.com/google/agentmesh/releases) and put `agentmesh-node.exe`
 on your `PATH`.
 
+### Optional: start immediately as a local LLM gateway (no mesh required)
+
+If you want to wrap coding agents (`claude`, `codex`, `gemini`) with
+multi-provider routing, trust-zone switching (`public`, `enterprise`, `both`,
+`offline`), and token/spend tracking before joining a control plane, run:
+
+```bash
+agentmesh-node init                   # detect CLIs/keys/Ollama, install skills, start local gateway
+agentmesh-node wrap -- claude         # or codex, gemini
+agentmesh-node usage --by zone        # view tokens, public spend, and avoided spend
+```
+
+You can hot-attach the running gateway to a mesh control plane at any time with
+`agentmesh-node join <url>` without restarting your agent. See the
+[Local-first LLM gateway guide](../../guides/llm-gateway/) for full options and
+a recorded walkthrough.
+
 ## 2. Enroll with a control plane
 
 Every node joins a mesh by enrolling with a running **control plane** at its
@@ -152,8 +169,9 @@ agentmesh-node skill install
 ```
 
 This writes `SKILL.md` into the directories that the common agent harnesses
-read: `~/.claude/skills/agentmesh/` for Claude Code and Claude Desktop, and
-`~/.gemini/config/skills/agentmesh/` for Antigravity. Then register the node's
+read: `~/.claude/skills/agentmesh/` for Claude Code and Claude Desktop,
+`~/.gemini/config/skills/agentmesh/` for Antigravity, and
+`~/.codex/skills/agentmesh/` for Codex CLI. Then register the node's
 MCP endpoint with your agent. [Connecting agents](../../guides/connecting-agents/)
 has the configuration for each client.
 
@@ -182,6 +200,9 @@ Both commands refuse to run while a node is up. Stop the node first with the
 
 ## Next
 
+- [Local-first LLM gateway](../../guides/llm-gateway/) wraps Claude Code, Codex
+  CLI, and Gemini CLI with trust-zone switching, usage tracking, and hot mesh
+  attach.
 - [Your own mesh](../your-own-mesh/) runs a control plane and router on your
   laptop in one command.
 - [Exposing services](../../guides/exposing-services/) publishes a tool or a

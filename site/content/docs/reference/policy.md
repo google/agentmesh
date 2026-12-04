@@ -7,8 +7,8 @@ aliases:
 ---
 
 The mesh policy is one document held by the control plane: a list of roles,
-a list of bindings, a list of egress destinations, and an optional list of
-`attested_claims`. It is posted as JSON
+a list of bindings, a list of egress destinations, an optional list of
+`attested_claims`, and an optional `gateway_policy`. It is posted as JSON
 (protojson of `PolicyConfig` in `api/agentmesh.proto`) to `POST /policies`, read
 back from `GET /admin/policy`, edited in the console, or given to
 `agentmesh-one --policy-file` for first boot.
@@ -362,6 +362,37 @@ credential:
     `response_trailer_mode`.
   - `allow_mode_override`, `message_timeout` (default `200ms`),
     `failure_mode_allow` (default `false`), `max_buffered_bytes`.
+
+## Gateway policy (`gateway_policy`)
+
+`PolicyConfig.gateway_policy` (`GatewayPolicy` in `api/agentmesh.proto`) is an
+optional enterprise guardrail block distributed to enrolled nodes in
+`GET /policies` and refreshed live on every policy update. When an OS-managed
+policy file (`/etc/agentmesh/managed-policy.yaml`) is also present on a node,
+the two are merged with **strictest-wins** semantics—enterprise policy only
+tightens local controls and can never loosen them.
+
+```json
+{
+  "gateway_policy": {
+    "locked_mode": "GATEWAY_MODE_ENTERPRISE",
+    "mandatory_egress_floor": { "jurisdiction": "eu" },
+    "forbid_mesh_detach": true,
+    "forbid_static_local_api_keys": true,
+    "require_inspected_inference": true,
+    "max_session_ttl": "3600s"
+  }
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `locked_mode` | `GatewayMode` | Hard ceiling on allowed gateway modes (`GATEWAY_MODE_ENTERPRISE` forbids `PUBLIC` and `BOTH`; `GATEWAY_MODE_OFFLINE` permits `OFFLINE` only). |
+| `mandatory_egress_floor` | `map<string, string>` | Label requirements AND-merged with any local `egress.require_labels`. |
+| `forbid_mesh_detach` | `bool` | Refuses `agentmesh-node detach` while attached to this mesh. |
+| `forbid_static_local_api_keys` | `bool` | Rejects direct static API keys on managed endpoints; requires OIDC/mesh credentials. |
+| `require_inspected_inference` | `bool` | Forces enterprise inference through attested mesh inference or egress peers. |
+| `max_session_ttl` | `google.protobuf.Duration` | Positive upper bound on ephemeral `agentmesh-node wrap` session lifetimes. |
 
 ## Task-scoped attenuation (`TaskAuthorizationRule`)
 

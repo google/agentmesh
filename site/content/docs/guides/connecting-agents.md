@@ -23,6 +23,25 @@ node through the MCP registry server instead; see
 complementary: the node is the full member, the registry server is a light
 caller.
 
+## Quick wrap (`agentmesh-node wrap`)
+
+For coding agent CLIs (**Claude Code**, **Codex CLI**, **Gemini CLI**, and
+**Antigravity**), `agentmesh-node wrap` routes LLM traffic through the local
+multi-protocol gateway automatically without editing client config files:
+
+```bash
+agentmesh-node init                   # detect CLIs/keys/Ollama, install skills, start gateway
+agentmesh-node wrap -- claude         # Anthropic Messages ingress (/v1/messages)
+agentmesh-node wrap -- codex          # OpenAI Responses ingress (/v1/responses)
+agentmesh-node wrap -- gemini         # Gemini ingress (/v1beta/models/*)
+```
+
+Each wrapped session receives short-lived capability tokens (`amw_llm_*`),
+respects workspace and trust-zone modes (`enterprise`, `public`, `both`,
+`offline`), and prints a token/spend receipt on exit. See the
+[Local-first LLM gateway guide](../llm-gateway/) for switching modes live,
+`--oauth-passthrough`, `--proxy-all`, and hot-attaching to an enterprise mesh.
+
 ## What every client needs
 
 Three values, all printed by `agentmesh-node run --daemonize`:
@@ -42,7 +61,8 @@ is safe to put it in a shell profile or to let the agent run it.
 
 ## What the agent gets
 
-Six tools:
+When connected to a mesh in `enterprise` or `both` mode, six mesh tools plus
+three read-only gateway tools:
 
 | Tool | Purpose |
 |---|---|
@@ -52,12 +72,20 @@ Six tools:
 | `find_remote_tools` | The tools behind MCP services, across the mesh or limited to a peer, a service, or a tool name. |
 | `describe_remote_tool` | The input schema of one tool on one peer. Call this before `call_remote_tool`, because the provider chooses the argument names. |
 | `call_remote_tool` | Run a tool on a peer. Takes `peer_id`, the namespaced `tool_name` (`mcp://service/tool`) and `arguments`. |
+| `get_gateway_status` | Read-only gateway trust-zone mode, active provider pin, and last served backend (filtered to the caller's trust zone). |
+| `list_inference_providers` | Read-only list of inference providers and model IDs reachable in the caller's trust zone. |
+| `get_usage_stats` | Read-only token, latency, public spend, and avoided-spend summary for the caller's session or trust zone. |
+
+In `public` or `offline` gateway modes (or before joining a mesh), only the
+three read-only gateway tools are exposed so a public session cannot invoke
+enterprise mesh tools.
 
 Inference is not an MCP tool. `discover_remote_services` with
-`{"type":"inference"}` lists providers, but to use a model you send an
-ordinary OpenAI request to the node's `/v1` endpoint, with `base_url`
-`http://127.0.0.1:8080/v1` and the token as the API key. `/v1/models` lists
-the available models.
+`{"type":"inference"}` lists providers, and the node exposes OpenAI Chat
+(`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), Anthropic
+Messages (`/v1/messages`), and Gemini (`/v1beta/models/*`) endpoints on the
+same local listener. `/v1/models` lists the models visible in the active trust
+zone.
 
 A2A agents are not MCP tools either. `discover_remote_services` with
 `{"type":"a2a"}` lists them with a `local_proxy_url`, and any stock A2A
@@ -78,7 +106,7 @@ Tools tell an agent what it can do. A skill tells it when and how to use
 them. `agentmesh-node` ships one:
 
 ```bash
-agentmesh-node skill install            # ~/.claude/skills/agentmesh/ and ~/.gemini/config/skills/agentmesh/
+agentmesh-node skill install            # ~/.claude/skills/, ~/.gemini/config/skills/, and ~/.codex/skills/
 agentmesh-node skill install --project  # ./.claude/skills/ and ./.agents/skills/ in the current repository
 agentmesh-node skill install --dir DIR  # anywhere else
 agentmesh-node skill list               # where it is installed and whether it is current
@@ -115,6 +143,20 @@ The equivalent file entry, where `type` is required:
 `claude mcp list` should report the server as connected. Tools load at
 session start. `/mcp` inside a session shows them, and `/skills` shows
 `agentmesh-p2p` once the skill is installed.
+
+## Codex CLI
+
+Run Codex through the local gateway with:
+
+```bash
+agentmesh-node wrap -- codex
+```
+
+`wrap` points Codex at `http://127.0.0.1:8080/v1` (`/v1/responses`) with an
+ephemeral session key. `agentmesh-node skill install` writes the skill into
+`~/.codex/skills/agentmesh/SKILL.md`. To also call mesh MCP tools from Codex,
+register `http://127.0.0.1:8080/mcp` with `X-Mesh-Authentication: Bearer <token>`
+in `~/.codex/config.toml`.
 
 ## Google Antigravity
 

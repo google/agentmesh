@@ -25,6 +25,28 @@ Two properties hold everywhere:
 
 ## Try it
 
+### Local LLM gateway for coding agents (no mesh required)
+
+Use `agentmesh-node` immediately as a local multi-protocol LLM gateway for
+Claude Code, Codex CLI, Gemini CLI, and Antigravity—with live trust-zone
+switching (`public`, `enterprise`, `both`, `offline`), token and cost tracking,
+and a local `/ui` dashboard:
+
+```bash
+curl -sL https://google.github.io/agentmesh/install.sh | bash
+agentmesh-node init                           # detect CLIs/keys/Ollama, install skills, start gateway
+agentmesh-node wrap -- claude                 # or codex, gemini — injects ephemeral session tokens
+agentmesh-node usage --by zone                # view tokens, public spend, and avoided spend
+```
+
+Switch providers or trust zones live without restarting your agent
+(`agentmesh-node mode enterprise|public|both|offline`, `agentmesh-node use <provider>:<model>`,
+`agentmesh-node ui`), and hot-attach to an enterprise Agent Mesh at any time
+with `agentmesh-node join <control-plane-url>`. See the
+[LLM gateway guide & recorded demo](https://google.github.io/agentmesh/docs/guides/llm-gateway/).
+
+### Join an Agent Mesh
+
 ```bash
 curl -sL https://google.github.io/agentmesh/install.sh | bash  # agentmesh-node, mcp-client and friends
 agentmesh-node join https://bananas.sam-mesh.dev               # one-time login
@@ -55,7 +77,7 @@ steps, what persists and what stops.
 |---|---|
 | `agentmesh-control-plane` | Verifies who is joining, issues each node a signed credential, and holds the policy that says who may call what. |
 | `agentmesh-router` | A well-known peer that nodes connect to first. Relays traffic between nodes that cannot reach each other and hosts the discovery table. |
-| `agentmesh-node` | Runs next to your agent or service. Enrolls, connects, serves your local backends to the mesh, and exposes the mesh to your agent as a local MCP server and OpenAI-compatible API. |
+| `agentmesh-node` | Runs next to your agent or service. Works standalone as a local-first multi-protocol LLM gateway (`init`, `wrap`, `mode`, `usage`, `ui`) and hot-attaches to a mesh to serve local backends and expose remote MCP tools, A2A agents, and inference models. |
 | `agentmesh-one` | The control plane, a router and a web console in one binary, for laptops and small deployments. |
 
 ## Documentation
@@ -64,7 +86,7 @@ steps, what persists and what stops.
 
 - [Getting started](https://google.github.io/agentmesh/docs/getting-started/): one node on the testnet, then a mesh of your own.
 - [Concepts](https://google.github.io/agentmesh/docs/concepts/): architecture, identity and enrollment, authorization, networking.
-- [Guides](https://google.github.io/agentmesh/docs/guides/): exposing services, connecting agent clients, headless enrollment, Kubernetes, Cloud Run.
+- [Guides](https://google.github.io/agentmesh/docs/guides/): local-first LLM gateway, exposing services, connecting agent clients, headless enrollment, Kubernetes, Cloud Run.
 - [Reference](https://google.github.io/agentmesh/docs/reference/): every flag, configuration key, HTTP route and policy field.
 - [Preview](https://google.github.io/agentmesh/docs/preview/): sandboxed agents and the mobile app, which work but are still settling.
 - [Contributing](https://google.github.io/agentmesh/docs/contributing/): building, testing and the local kind environment.

@@ -295,6 +295,12 @@ func buildWrapEnv(baseEnv []string, client, gwURL, sessionID, llmTok, proxyTok s
 		set["https_proxy"] = proxyURL
 		set["NO_PROXY"] = "127.0.0.1,localhost,::1"
 		set["no_proxy"] = "127.0.0.1,localhost,::1"
+	} else {
+		// Ensure ambient HTTP_PROXY/HTTPS_PROXY never hijacks loopback traffic to the local gateway.
+		existingNoProxy := envLookup(baseEnv, "NO_PROXY", "no_proxy")
+		mergedNoProxy := mergeLoopbackNoProxy(existingNoProxy)
+		set["NO_PROXY"] = mergedNoProxy
+		set["no_proxy"] = mergedNoProxy
 	}
 
 	out := make([]string, 0, len(baseEnv)+len(set))
@@ -315,6 +321,40 @@ func buildWrapEnv(baseEnv []string, client, gwURL, sessionID, llmTok, proxyTok s
 		out = append(out, k+"="+v)
 	}
 	return out
+}
+
+func envLookup(env []string, keys ...string) string {
+	for _, want := range keys {
+		for _, kv := range env {
+			if k, v, ok := strings.Cut(kv, "="); ok && k == want && strings.TrimSpace(v) != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func mergeLoopbackNoProxy(existing string) string {
+	required := []string{"127.0.0.1", "localhost", "::1"}
+	seen := make(map[string]bool)
+	var parts []string
+	for _, item := range strings.Split(existing, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		lower := strings.ToLower(item)
+		if !seen[lower] {
+			seen[lower] = true
+			parts = append(parts, item)
+		}
+	}
+	for _, req := range required {
+		if !seen[req] {
+			parts = append(parts, req)
+		}
+	}
+	return strings.Join(parts, ",")
 }
 
 func holdWrapSession(ctx context.Context, opSock, sessionID string, ready chan<- error) {

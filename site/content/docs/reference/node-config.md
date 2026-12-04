@@ -7,8 +7,9 @@ aliases:
 ---
 
 `agentmesh-node.yaml` declares what a node is (labels), what it publishes
-(services), what it requires from callers (attenuation) and what it requires
-from providers (egress). Both `agentmesh-node join` and `agentmesh-node run` read it from
+(services), what it requires from callers (attenuation), what it requires
+from providers (egress), and how its local multi-protocol LLM gateway routes
+requests (`gateway`, `workspaces`). Both `agentmesh-node join` and `agentmesh-node run` read it from
 `--config`, by default `./agentmesh-node.yaml`. A missing file means an empty
 configuration. Unknown keys are an error, because a typo under `attenuation`
 would otherwise weaken the node without notice.
@@ -160,6 +161,82 @@ It can add requirements but cannot remove or relax the floor. A floor that
 names a label which no provider carries makes the node unable to reach any
 provider, which can serve as an egress kill switch. Omit the block for no
 floor.
+
+## `gateway`
+
+Configures the local-first multi-protocol LLM gateway, outbound provider
+catalog, usage ledger, and cooperative `HTTP_PROXY` egress filter. See the
+[Local-first LLM gateway guide](../../guides/llm-gateway/) for examples.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Start gateway mode without requiring `--gateway` on `agentmesh-node run`. |
+| `mode` | `public` (detached) / `enterprise` (attached) | Default trust-zone mode: `enterprise`, `public`, `both`, or `offline` (accepts aliases such as `mesh`, `work`, `personal`, `hybrid`, `airgap`). |
+| `preference` | `enterprise-first` | Routing order when `mode` is `both`: `enterprise-first` or `public-first`. |
+| `default_provider` | | Optional fallback provider name when a model prefix is omitted. |
+| `max_body_mib` | `32` | Maximum LLM request body size in MiB. |
+| `providers` | auto-detected presets | List of outbound LLM providers (see below). |
+| `usage` | enabled, 90d retention | Controls local SQLite ledger (`disabled`, `retention_days`, custom `pricing` map of `input_per_million` / `output_per_million` / `cache_read_per_million` / `cache_write_per_million`, and enterprise-only `otlp: {endpoint, headers_path, headers}`). |
+| `egress_proxy` | disabled | Controls `--proxy-all` cooperative HTTP/HTTPS proxy in `public` / `both` modes (`enabled`, `allow_hosts`, `audit_only`). In `enterprise` mode, control-plane `egress://` policy governs exclusively. |
+
+Each entry in `gateway.providers` accepts:
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name` | yes | Unique provider name (no `/`, `:`, whitespace; `mesh` and `auto` are reserved). |
+| `protocol` | yes | Upstream wire dialect: `openai-chat`, `openai-responses`, `anthropic`, or `gemini`. |
+| `backend` | no (`direct`) | Transport/auth backend: `direct`, `vertex` (`gemini`/`anthropic`), `bedrock` (`anthropic`), or `azure` (`openai-chat`/`openai-responses`). |
+| `trust_zone` | inferred | `enterprise`, `public`, or `on-device`. Defaults to `on-device` for loopback URLs, `enterprise` for `vertex`/`bedrock`/`azure`, and `public` otherwise. |
+| `base_url` | for `direct` / `azure` | HTTP(S) base URL without inline credentials. |
+| `auth` | no | `api_key`, `passthrough` (public mode only), `adc`, `aws_default`, `border_jwt`, or `none`. |
+| `api_key_path`, `api_key_env` | no | File path or environment variable name holding the provider API key (never inline). |
+| `project`, `location` | for `vertex` | Google Cloud project and region (for example `us-central1`). |
+| `aws_region`, `aws_profile` | for `bedrock` | AWS region and optional shared config profile. |
+| `azure_api_version` | for `azure` | Azure OpenAI `api-version` query parameter. |
+| `models`, `model_aliases`, `default_model`, `discover_models` | no | Explicit model list, alias map, fallback model, and optional `/v1/models` or Ollama `/api/tags` discovery. |
+| `allow_public_fallback` | `false` | Reserved; enterprise requests never silently fail over to public providers. |
+| `labels` | no | Optional key/value metadata labels validated with the same rules as node labels. |
+
+## `workspaces`
+
+A list of directory-to-mode rules evaluated by `agentmesh-node wrap` against
+the current working directory (most specific matching rule wins). Workspace
+rules live in operator config or OS managed policy, never inside untrusted
+repositories.
+
+```yaml
+workspaces:
+  - path: "~/work/**"
+    mode: enterprise
+  - path: "~/oss/**"
+    mode: public
+```
+
+| Key | Required | Meaning |
+|---|---|---|
+| `path` | yes | Directory path or `/**` subtree glob (`~/` expands against the user's home directory). |
+| `mode` | yes | Default trust-zone mode for sessions launched inside this directory (`enterprise`, `public`, `both`, `offline`). |
+| `preference` | no | Optional `enterprise-first` or `public-first` preference for `both` mode. |
+| `mesh` | no | Optional expected control-plane host. |
+
+## OS managed policy (`/etc/agentmesh/managed-policy.yaml`)
+
+If `/etc/agentmesh/managed-policy.yaml` exists (root-owned, deployed via MDM),
+`agentmesh-node` loads it automatically at startup with strict YAML decoding
+and merges it with any control-plane `GatewayPolicy` using **strictest-wins**
+semantics:
+
+| Key | Meaning |
+|---|---|
+| `version` | Optional schema version (`v1alpha1`). |
+| `control_plane_url` | Organization control-plane URL. |
+| `locked_mode` | Hard ceiling on allowed gateway modes (for example `enterprise` forbids `public` and `both`; `offline` permits `offline` only). |
+| `allowed_modes` | Explicit allowlist of permitted gateway modes. |
+| `forbid_static_local_api_keys` | Rejects direct static API keys on managed endpoints. |
+| `forbid_mesh_detach` | Refuses `agentmesh-node detach`. |
+| `require_inspected_inference` | Forces enterprise inference through attested mesh peers. |
+| `mandatory_egress_floor` | Map of `key: value` labels AND-merged with local `egress.require_labels`. |
+| `workspaces` | Mandatory workspace routing rules merged ahead of user rules. |
 
 ## Kubernetes
 
