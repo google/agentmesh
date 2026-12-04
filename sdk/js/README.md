@@ -4,10 +4,10 @@ Native JavaScript SDK for joining an Agent Mesh from inside the agent
 process. It replaces the `agentmesh-node` sidecar for agents written for Node.js
 or running in a browser page:
 the agent enrolls with the control plane, joins the mesh through a router,
-finds services and calls them, answers A2A requests for the agent itself,
-and follows the control plane's keys, bans and policy while it runs. It
-publishes no service; a tool or a model others should find by name runs
-behind a `agentmesh-node`.
+finds services and calls them, and follows the control plane's keys, bans
+and policy while it runs. It is a client only: it publishes nothing and
+accepts no calls. A tool, a model or an agent others call runs behind an
+`agentmesh-node`.
 
 Guide: [google.github.io/agentmesh/docs/guides/native-sdks](https://google.github.io/agentmesh/docs/guides/native-sdks/),
 from an empty machine to two programs on a mesh.
@@ -86,9 +86,9 @@ or an `agentmesh-node` HTTP proxy to invoke those protocols.
 
 ## Use
 
-Both programs below are in
+The program below is in
 [`examples/`](https://github.com/google/agentmesh/tree/main/sdk/js/examples) and
-run against a real mesh in the repository's tests. They read the mesh from
+runs against a real mesh in the repository's tests. They read the mesh from
 `AGENTMESH_CONTROL_PLANE_URL` and the enrollment token from
 `AGENTMESH_BOOTSTRAP_TOKEN_PATH`; the guide shows how to get both from `agentmesh-one`
 or from the operator of an existing mesh.
@@ -98,12 +98,11 @@ Find a service and call it:
 <!-- embed: sdk/js/examples/call.ts -->
 ```ts
 // Calls something on the mesh: a tool of an MCP service or a path of an
-// inference or A2A service someone published, found by name, or an agent that
-// published nothing, reached by its peer ID.
+// inference or A2A service, found by name or on a peer named by its peer ID.
 //
 //   node call.js mcp://everything echo '{"message": "hi"}'
 //   node call.js inference://ollama /v1/models
-//   node call.js 12D3KooW... a2a://agent /card
+//   node call.js 12D3KooW... a2a://agent /.well-known/agent-card.json
 //
 // AGENTMESH_CONTROL_PLANE_URL names the mesh. The first run enrolls with the file
 // AGENTMESH_BOOTSTRAP_TOKEN_PATH (a token the mesh operator gave you) or
@@ -114,12 +113,15 @@ import { homedir } from "node:os";
 import { AgentMesh, type DiscoveredProvider } from "@agentmesh-p2p/sdk";
 
 let argv = process.argv.slice(2);
-// A first argument that is not a service target is the peer ID of an agent.
+// A first argument that is not a service target is the peer ID of a provider.
 let peerId: string | undefined;
 if (argv[0] !== undefined && !argv[0].includes("://")) {
   [peerId, ...argv] = argv as [string, ...string[]];
 }
-const [service = peerId !== undefined ? "a2a://agent" : "mcp://everything", toolOrPath = peerId !== undefined ? "/card" : "echo", args = '{"message": "hi"}'] = argv;
+if (peerId !== undefined && argv[0] === undefined) {
+  throw new Error("usage: call.js <peer-id> <service> [tool|path] [args]");
+}
+const [service = "mcp://everything", toolOrPath = peerId !== undefined ? "/.well-known/agent-card.json" : "echo", args = '{"message": "hi"}'] = argv;
 
 const mesh = await AgentMesh.enroll({
   controlPlaneUrl: process.env.AGENTMESH_CONTROL_PLANE_URL ?? "https://mesh.example.com",
@@ -135,8 +137,7 @@ console.log(`on the mesh as ${session.peerId}`);
 // The peer to call: an agent named by ID, or a provider of a published service.
 let provider: DiscoveredProvider = { peerId: peerId ?? "", addrs: [] };
 if (peerId !== undefined) {
-  // An agent is not in the discovery table; the SDK finds the path to its
-  // peer ID through the routers.
+  // The SDK finds the path to the agent's peer ID through the routers.
   await session.connect(peerId);
 } else {
   const providers = await session.discover(service);
@@ -172,56 +173,6 @@ if (service.startsWith("mcp://")) {
 }
 
 await session.close();
-```
-<!-- /embed -->
-
-Be an agent others can call. Nothing is published; a caller reaches the
-agent by its peer ID, the one it prints, through a router:
-
-<!-- embed: sdk/js/examples/agent.ts -->
-```ts
-// An agent on the mesh: joins, then answers A2A requests from other members
-// until stopped. It publishes nothing. There is no service name to look up; a
-// caller reaches the agent by its peer ID, through a router, as a2a://agent.
-// The mesh policy decides which members may call; the SDK turns the others
-// away before anything reaches this code.
-//
-//   node agent.js                        # answered by the handler below
-//   node agent.js http://127.0.0.1:9999  # forwarded to an A2A server beside it
-//
-// AGENTMESH_CONTROL_PLANE_URL names the mesh. The first run enrolls with the file
-// AGENTMESH_BOOTSTRAP_TOKEN_PATH (a token the mesh operator gave you) or
-// AGENTMESH_JWT_PATH (a workload identity token your platform issues, such as a
-// Kubernetes projected service account token), and keeps the identity and
-// credential in AGENTMESH_STATE_DIR; later runs resume from there, as the same
-// peer, without it.
-import { homedir } from "node:os";
-import { AgentMesh } from "@agentmesh-p2p/sdk";
-
-const [backendURL] = process.argv.slice(2);
-
-const mesh = await AgentMesh.enroll({
-  controlPlaneUrl: process.env.AGENTMESH_CONTROL_PLANE_URL ?? "https://mesh.example.com",
-  bootstrapTokenPath: process.env.AGENTMESH_BOOTSTRAP_TOKEN_PATH,
-  jwtPath: process.env.AGENTMESH_JWT_PATH,
-  stateDir: process.env.AGENTMESH_STATE_DIR ?? `${homedir()}/.config/agentmesh/agent`,
-  // A plaintext http:// control plane is otherwise accepted only on loopback.
-  allowInsecure: process.env.AGENTMESH_INSECURE_CONTROL_PLANE === "true",
-});
-const session = await mesh.join();
-
-// Answers every path with who was asked and who asked; a real agent runs an
-// A2A server here, or beside this process at backendURL.
-const target = await session.acceptA2A(
-  backendURL !== undefined
-    ? { url: backendURL }
-    : { handler: (request, caller) => Response.json({ name: "agent", path: new URL(request.url).pathname, caller: caller.peerId }) },
-);
-console.log(`accepting ${target} as ${session.peerId}`);
-
-const stop = () => void session.close().then(() => process.exit(0));
-process.on("SIGINT", stop);
-process.on("SIGTERM", stop);
 ```
 <!-- /embed -->
 

@@ -32,6 +32,7 @@ import (
 	"github.com/google/agentmesh/internal/storage"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	"github.com/multiformats/go-multiaddr"
 )
 
@@ -47,9 +48,13 @@ import (
 // own renewal loop refreshes, and each SDK, which refreshes right after
 // joining since the credential is shorter than its refresh lead. Two things
 // are checked for each: the router's admission of the member moves to the
-// refreshed credential, and once the first credential has lapsed a peer
-// still opens a relay circuit to the member through the router and gets the
-// refreshed credential back on the handshake.
+// refreshed credential, and once the first credential has lapsed the router
+// still relays for the member. A peer reaches agentmesh-node through a relay
+// circuit on the router and gets the refreshed credential back on the
+// handshake. An SDK member is a client, so it is the caller: it dials a peer
+// that holds a reservation on the router through a circuit, which the router
+// opens only for a source it still admits, and the peer accepts only a
+// credential that has not expired.
 func TestMembersStayAdmittedAcrossCredentialRefresh(t *testing.T) {
 	// Parallel subtests outlive this function's body.
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -94,7 +99,7 @@ func TestMembersStayAdmittedAcrossCredentialRefresh(t *testing.T) {
 			}
 			jwtFile := writeJWTFile(t, mesh.memberJWT(runner.name+"-member", lifetime))
 			firstExpiry := time.Now().Add(lifetime)
-			m := launchSDKRunner(t, runner.name, cmd, mesh.root, mesh.baseURL, "AGENTMESH_JWT_PATH="+jwtFile, "AGENTMESH_SDK_LISTEN_ADDRS=/ip4/127.0.0.1/tcp/0")
+			m := launchSDKRunner(t, runner.name, cmd, mesh.root, mesh.baseURL, "AGENTMESH_JWT_PATH="+jwtFile)
 			rewriteJWTFile(t, jwtFile, mesh.memberJWT(runner.name+"-member", time.Hour))
 			peerID, err := peer.Decode(m.report.PeerID)
 			if err != nil {
@@ -102,7 +107,31 @@ func TestMembersStayAdmittedAcrossCredentialRefresh(t *testing.T) {
 			}
 			mesh.requireAdmittedUntil(t, peerID, firstExpiry)
 			mesh.waitForReadmission(t, peerID, firstExpiry)
-			mesh.requireReachableAcrossExpiry(t, ctx, peerID, firstExpiry)
+
+			sleepPastExpiry(firstExpiry)
+			// A peer the member was never connected to, so the member must
+			// ask the router for a circuit now.
+			target := newAdmittedGoPeer(t, ctx, mesh.cpPriv, []string{mesh.routerAddr})
+			routerInfo, err := peer.AddrInfoFromString(mesh.routerAddr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.Reserve(ctx, target, *routerInfo); err != nil {
+				t.Fatalf("the target could not reserve on the router: %v", err)
+			}
+			circuit := mesh.routerAddr + "/p2p-circuit/p2p/" + target.ID().String()
+			if res := m.authRaw(t, circuit); !res.OK || res.PeerID != target.ID().String() {
+				t.Fatalf("%s member authenticating through %s once the credential it joined with expired: got %+v, want the target %s", runner.name, circuit, res, target.ID())
+			}
+			conns := target.Network().ConnsToPeer(peerID)
+			if len(conns) == 0 {
+				t.Fatalf("the target holds no connection from %s after the handshake", peerID)
+			}
+			for _, c := range conns {
+				if _, err := c.RemoteMultiaddr().ValueForProtocol(multiaddr.P_CIRCUIT); err != nil {
+					t.Fatalf("%s reached the target at %s, not through the router's circuit", peerID, c.RemoteMultiaddr())
+				}
+			}
 		})
 	}
 }
@@ -272,9 +301,7 @@ func (m *readmissionMesh) requireReachableAcrossExpiry(t *testing.T, ctx context
 		time.Sleep(200 * time.Millisecond)
 	}
 
-	// Strictly after the expiry: the router compares against the biscuit's
-	// whole-second date.
-	time.Sleep(time.Until(firstExpiry.Add(time.Second)))
+	sleepPastExpiry(firstExpiry)
 	after, err := m.handshakeThroughRelay(t, ctx, member)
 	if err != nil {
 		t.Fatalf("no relay circuit to %s through the router once the credential it joined with expired (it presented one valid until %s before): %v", member, before.Format(time.RFC3339), err)
@@ -300,6 +327,12 @@ func (m *readmissionMesh) handshakeThroughRelay(t *testing.T, ctx context.Contex
 	}
 	presented := authHandshake(t, ctx, caller, member, goHostBiscuit(t, m.cpPriv, caller.ID()))
 	return identity.VerifyBiscuitAndGetExpiry(presented, member, []ed25519.PublicKey{m.cpPriv.Public().(ed25519.PublicKey)}, 5*time.Second)
+}
+
+// sleepPastExpiry returns strictly after firstExpiry: the router compares
+// against the biscuit's whole-second date.
+func sleepPastExpiry(firstExpiry time.Time) {
+	time.Sleep(time.Until(firstExpiry.Add(time.Second)))
 }
 
 // writeJWTFile writes token where a member reads its platform token from.

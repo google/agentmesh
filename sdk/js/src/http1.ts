@@ -15,14 +15,14 @@
 // HTTP/1.1 on a libp2p stream, as go-libp2p-http speaks it: one request and
 // one response per stream, the body framed by Content-Length or chunked
 // (RFC 9112 section 6), a response without either running to the end of the
-// stream. This is the whole of what a member needs to call a service or
-// answer as one, so it is written here rather than borrowed from Node and
-// runs wherever the SDK does, a browser included.
+// stream. This is the whole of what a member needs to call a service, so it
+// is written here rather than borrowed from Node and runs wherever the SDK
+// does, a browser included.
 
 import type { Stream } from "@libp2p/interface";
 import { concatBytes } from "./bytes.ts";
 
-/** Longest request or response head (start line and headers) accepted. */
+/** Longest response head (status line and headers) accepted. */
 export const MAX_HEAD_BYTES = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES = 1024;
 
@@ -173,12 +173,6 @@ export class ByteReader {
   }
 }
 
-export interface RequestHead {
-  method: string;
-  target: string;
-  headers: Headers;
-}
-
 export interface ResponseHead {
   status: number;
   statusText: string;
@@ -213,20 +207,6 @@ async function readHeaders(reader: ByteReader, budget: number): Promise<Headers>
   }
 }
 
-/** The request line and headers, as a server reads them. */
-export async function readRequestHead(reader: ByteReader): Promise<RequestHead | null> {
-  const line = await reader.readLine(MAX_HEAD_BYTES);
-  if (line === null) {
-    return null;
-  }
-  const parts = line.split(" ");
-  if (parts.length !== 3 || !TOKEN.test(parts[0] as string) || parts[1] === "" || !/^HTTP\/1\.[01]$/.test(parts[2] as string)) {
-    throw new HTTPParseError(`malformed request line ${JSON.stringify(line)}`);
-  }
-  const headers = await readHeaders(reader, MAX_HEAD_BYTES - line.length - 2);
-  return { method: parts[0] as string, target: parts[1] as string, headers };
-}
-
 /** The status line and headers, as a client reads them. */
 export async function readResponseHead(reader: ByteReader): Promise<ResponseHead> {
   const line = await reader.readLine(MAX_HEAD_BYTES);
@@ -244,8 +224,12 @@ export async function readResponseHead(reader: ByteReader): Promise<ResponseHead
 /** How the bytes after a head are delimited. */
 export type BodyFraming = { kind: "none" } | { kind: "length"; length: number } | { kind: "chunked" } | { kind: "until-close" };
 
-function framingOf(headers: Headers, whenUnframed: BodyFraming): BodyFraming {
-  const te = headers.get("transfer-encoding");
+/** A response body ends where the sender says, or with the stream. */
+export function responseBodyFraming(method: string, head: ResponseHead): BodyFraming {
+  if (method === "HEAD" || head.status === 204 || head.status === 304 || (head.status >= 100 && head.status < 200)) {
+    return { kind: "none" };
+  }
+  const te = head.headers.get("transfer-encoding");
   if (te !== null) {
     const codings = te.split(",").map((c) => c.trim().toLowerCase());
     if (codings.at(-1) !== "chunked" || codings.length !== 1) {
@@ -253,7 +237,7 @@ function framingOf(headers: Headers, whenUnframed: BodyFraming): BodyFraming {
     }
     return { kind: "chunked" };
   }
-  const cl = headers.get("content-length");
+  const cl = head.headers.get("content-length");
   if (cl !== null) {
     const values = new Set(cl.split(",").map((v) => v.trim()));
     if (values.size !== 1 || !/^\d{1,15}$/.test(cl.split(",")[0]?.trim() ?? "")) {
@@ -262,20 +246,7 @@ function framingOf(headers: Headers, whenUnframed: BodyFraming): BodyFraming {
     const length = Number(values.values().next().value);
     return length === 0 ? { kind: "none" } : { kind: "length", length };
   }
-  return whenUnframed;
-}
-
-/** A request body without Content-Length or Transfer-Encoding is empty (RFC 9112 section 6.3). */
-export function requestBodyFraming(head: RequestHead): BodyFraming {
-  return framingOf(head.headers, { kind: "none" });
-}
-
-/** A response body ends where the sender says, or with the stream. */
-export function responseBodyFraming(method: string, head: ResponseHead): BodyFraming {
-  if (method === "HEAD" || head.status === 204 || head.status === 304 || (head.status >= 100 && head.status < 200)) {
-    return { kind: "none" };
-  }
-  return framingOf(head.headers, { kind: "until-close" });
+  return { kind: "until-close" };
 }
 
 async function* chunkedBody(reader: ByteReader): AsyncGenerator<Uint8Array> {
@@ -344,23 +315,6 @@ export async function* bodyChunks(reader: ByteReader, framing: BodyFraming): Asy
   }
 }
 
-/** A whole body, refused past the limit. */
-export async function readBody(reader: ByteReader, framing: BodyFraming, limit: number): Promise<Uint8Array<ArrayBuffer>> {
-  if (framing.kind === "length" && framing.length > limit) {
-    throw new HTTPParseError(`body of ${framing.length} bytes exceeds ${limit}`);
-  }
-  const parts: Uint8Array[] = [];
-  let size = 0;
-  for await (const part of bodyChunks(reader, framing)) {
-    size += part.length;
-    if (size > limit) {
-      throw new HTTPParseError(`body exceeds ${limit} bytes`);
-    }
-    parts.push(part);
-  }
-  return concatBytes(...parts);
-}
-
 /** The body as a web stream; onDone runs once it is drained, failed or cancelled. */
 export function bodyStream(reader: ByteReader, framing: BodyFraming, onDone: (err?: Error) => void): ReadableStream<Uint8Array> {
   const chunks = bodyChunks(reader, framing);
@@ -410,16 +364,3 @@ function headerLines(headers: Headers): string {
 export function encodeRequestHead(method: string, target: string, headers: Headers): Uint8Array {
   return encoder.encode(`${method} ${target} HTTP/1.1\r\n${headerLines(headers)}\r\n`);
 }
-
-/** A response head on the wire. */
-export function encodeResponseHead(status: number, statusText: string, headers: Headers): Uint8Array {
-  return encoder.encode(`HTTP/1.1 ${status} ${statusText.replace(/[\r\n]/g, " ")}\r\n${headerLines(headers)}\r\n`);
-}
-
-/** One chunk of a chunked body. */
-export function encodeChunk(data: Uint8Array): Uint8Array {
-  return concatBytes(encoder.encode(`${data.length.toString(16)}\r\n`), data, encoder.encode("\r\n"));
-}
-
-/** The end of a chunked body. */
-export const LAST_CHUNK = encoder.encode("0\r\n\r\n");

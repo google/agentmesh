@@ -256,7 +256,7 @@ The [agentmesh-one reference](../../reference/agentmesh-one/) lists every flag.
 ## Where next
 
 - [Native SDKs](../../guides/native-sdks/): make a JavaScript or Python
-  program a member, publish a tool from it and call it from another.
+  program a member that calls the services on the mesh.
 - [Exposing services](../../guides/exposing-services/): the three service
   types in detail and what the policy must grant for each. The
   [A2A chat](../../use-cases/chat-a2a/) and

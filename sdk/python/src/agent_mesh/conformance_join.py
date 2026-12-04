@@ -27,14 +27,12 @@ then takes JSON commands on stdin, one per line, until stdin closes:
   {"cmd": "call", "addr": "<multiaddr>", "service": "mcp://calc",
    "tool": "add", "args": {...}, "required_labels": {...}}
                                            call one tool
-  {"cmd": "accept", "name": "agent", "target": "<url>"}
-                                           accept A2A requests for this
-                                           member's agent; without target, a
-                                           handler in this process answers
   {"cmd": "http", "addr": "<multiaddr>", "service": "a2a://agent",
-   "path": "/card", "method": "GET", "body": "..."}
-                                           call an HTTP service over the mesh
-  {"cmd": "peers"}                          peers that authenticated to us
+   "path": "/.well-known/agent-card.json", "method": "GET", "body": "...",
+   "task_rules": [{...}], "seal": true}  call an HTTP service over the mesh,
+                                           from the session attenuated with each
+                                           TaskAuthorizationRule (protojson) in
+                                           order, then sealed if seal is true
   {"cmd": "sync"}                           pull keys, bans and routers from
                                            the control plane now
   {"cmd": "banned"}                         peers banned by the control plane
@@ -52,8 +50,9 @@ import sys
 import traceback
 
 import trio
+from google.protobuf import json_format
 
-from .libp2p_http import DEFAULT_A2A_NAME, HTTPRequest, HTTPResponse
+from ._proto import agentmesh_pb2 as pb
 from .mesh import AgentMesh
 from .session import MeshSession
 
@@ -118,14 +117,11 @@ async def _handle(session: MeshSession, command: dict) -> dict:
                     command["addr"], command.get("service", ""), command["tool"], command.get("args") or {}, required_labels=command.get("required_labels")
                 )
             return {"cmd": cmd, "ok": True, "is_error": result.is_error, "text": result.text}
-        if cmd == "peers":
-            return {"cmd": cmd, "authenticated_peers": sorted(session.authenticated_peers)}
         if cmd == "routers":
             return {
                 "cmd": cmd,
                 "ok": True,
                 "routers": [r.peer_id for r in session.routers],
-                "relay_addresses": session.relay_addresses,
                 "go_away_received": dict(session.go_away_received),
             }
         if cmd == "sync":
@@ -142,21 +138,15 @@ async def _handle(session: MeshSession, command: dict) -> dict:
                 "router_addresses": list(session.mesh.credential.router_addresses),
             }
         if cmd == "banned":
-            return {"cmd": cmd, "ok": True, "banned": session.banned.peers(), "authenticated_peers": sorted(session.authenticated_peers)}
-        if cmd == "accept":
-            target = command.get("target")
-            if not target:
-
-                async def fake(request: HTTPRequest, caller) -> HTTPResponse:  # type: ignore[no-untyped-def]
-                    body = json.dumps({"sdk": "python", "peer": caller.peer_id, "method": request.method, "path": request.path.split("?")[0]})
-                    return HTTPResponse(status=200, headers={"content-type": "application/json"}, body=body.encode())
-
-                target = fake
-            service = await session.accept_a2a(target, name=command.get("name", DEFAULT_A2A_NAME))
-            return {"cmd": cmd, "ok": True, "service": service}
+            return {"cmd": cmd, "ok": True, "banned": session.banned.peers()}
         if cmd == "http":
+            caller = session
+            for rule in command.get("task_rules") or []:
+                caller = caller.attenuate(json_format.ParseDict(rule, pb.TaskAuthorizationRule()))
+            if command.get("seal"):
+                caller = caller.seal()
             with trio.fail_after(15):
-                res = await session.request(
+                res = await caller.request(
                     command["addr"],
                     command.get("service", ""),
                     command.get("path", "/"),
@@ -186,7 +176,6 @@ async def main() -> None:
         raise RuntimeError("exactly one of AGENTMESH_BOOTSTRAP_TOKEN_PATH or AGENTMESH_JWT_PATH is required")
     state_dir = _require_env("AGENTMESH_SDK_STATE_DIR")
     allow_insecure = os.environ.get("AGENTMESH_INSECURE_CONTROL_PLANE") == "1"
-    listen = [a for a in os.environ.get("AGENTMESH_SDK_LISTEN_ADDRS", "").split(",") if a]
     # Labels this member declares at enrollment; the policy's allowed_labels
     # decide whether the control plane attests them. AGENTMESH_SDK_EGRESS_REQUIRE_LABELS
     # is the floor every provider this member calls must attest.
@@ -196,17 +185,17 @@ async def main() -> None:
     router_prefer = _labels_from_env("AGENTMESH_SDK_ROUTER_PREFER")
     router_count_raw = os.environ.get("AGENTMESH_SDK_ROUTER_COUNT")
     redial_backoff_raw = os.environ.get("AGENTMESH_SDK_REDIAL_BACKOFF_SECONDS")
-    # AGENTMESH_SDK_RELAY_CHECK_SECONDS shortens how often the relay reservation is
-    # checked and how soon a failed renewal is retried, so a test that moves
+    # AGENTMESH_SDK_ROUTER_CHECK_SECONDS shortens how often the held routers are
+    # checked and how soon a failed refresh is retried, so a test that moves
     # a router sees the member follow it within its budget.
-    relay_check = os.environ.get("AGENTMESH_SDK_RELAY_CHECK_SECONDS")
-    relay_options: dict[str, object] = (
-        {"reservation_check_interval": float(relay_check), "refresh_retry": float(relay_check)} if relay_check else {}
+    router_check = os.environ.get("AGENTMESH_SDK_ROUTER_CHECK_SECONDS")
+    router_options: dict[str, object] = (
+        {"router_check_interval": float(router_check), "refresh_retry": float(router_check)} if router_check else {}
     )
     if router_count_raw:
-        relay_options["routers"] = int(router_count_raw)
+        router_options["routers"] = int(router_count_raw)
     if redial_backoff_raw:
-        relay_options["router_redial_backoffs"] = [float(s.strip()) for s in redial_backoff_raw.split(",") if s.strip()]
+        router_options["router_redial_backoffs"] = [float(s.strip()) for s in redial_backoff_raw.split(",") if s.strip()]
 
     mesh = AgentMesh.enroll(
         control_plane_url,
@@ -223,22 +212,19 @@ async def main() -> None:
     only = {p for p in os.environ.get("AGENTMESH_SDK_ROUTERS", "").split(",") if p}
     router_addresses = [a for a in mesh.credential.router_addresses if any(a.endswith(f"/p2p/{p}") for p in only)] if only else None
     async with mesh.join(
-        listen_addrs=listen,
         router_addresses=router_addresses,
         router_selector=router_selector or None,
         router_prefer=router_prefer or None,
         control_plane_sync_interval=0,
         control_plane_sync_jitter=0,
         egress_require_labels=egress_require_labels or None,
-        **relay_options,
+        **router_options,
     ) as session:
         _emit(
             {
                 "sdk": "python",
                 "peer_id": session.peer_id,
                 "routers": [{"peer_id": r.peer_id, "addr": str(r.addr), "roles": r.credential.roles} for r in session.routers],
-                "relay_addresses": session.relay_addresses,
-                "direct_addresses": [str(a) for a in session.host.get_addrs()],
                 "biscuit": base64.b64encode(mesh.credential.biscuit).decode(),
                 "trusted_keys": [k.hex() for k in mesh.credential.control_plane_keys],
             }

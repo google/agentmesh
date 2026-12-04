@@ -233,7 +233,6 @@ def test_policy_rules_presents_biscuit_and_signs_policies_challenge():
     assert challenges.policies_challenge("peer1", 42) == b"mesh:policies:peer1:42"
     assert challenges.egress_challenge("peer1", 42) == b"mesh:egress:peer1:42"
     assert challenges.revocations_challenge("peer1", 42) == b"mesh:revocations:peer1:42"
-    assert challenges.nodes_catalog_challenge("peer1", 42) == b"mesh:nodes-catalog:peer1:42"
 
 
 def test_clock_skew_retries_once_using_response_date_header_and_does_not_retry_other_401s():

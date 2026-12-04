@@ -1,0 +1,211 @@
+# The A2A agent the SDK canaries and the probes call: a stock A2A server
+# built with the official A2A SDK, published as a2a://agentmesh-canary-echo by the
+# agentmesh-node beside it. The server listens on loopback only, so every
+# request reaches it through the node, which verifies the caller and names
+# it in X-Peer-Id; the agent answers each message with that peer ID and the
+# text. Callers find it by name, so a rollout that gives a pod a new peer ID
+# needs no change on their side.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentmesh-canary-a2a-echo-config-${ENV_NAME}
+  namespace: agentmesh-canary-${ENV_NAME}
+data:
+  agentmesh-node.yaml: |
+    version: "v1alpha1"
+    attenuation:
+      policies: []
+      checks: []
+      rules: []
+    services:
+      - type: a2a
+        name: agentmesh-canary-echo
+        description: "A2A echo agent: answers each message with the caller's peer ID and its text"
+        target_url: "http://127.0.0.1:3001"
+  echo-agent.cjs: |
+    const { randomUUID } = require("node:crypto");
+    const http = require("node:http");
+    const { A2A_PROTOCOL_VERSION, AGENT_CARD_PATH, Role } = require("@a2a-js/sdk");
+    const { AgentEvent, DefaultRequestHandler, InMemoryTaskStore, JsonRpcTransportHandler, ServerCallContext } = require("@a2a-js/sdk/server");
+
+    const port = 3001;
+    // The node rewrites an interface URL under its target to the mesh path callers reach it at.
+    const card = {
+      name: "Echo agent",
+      description: "Answers every message with what it said and who sent it.",
+      version: "1.0.0",
+      supportedInterfaces: [{ url: `http://127.0.0.1:${port}/`, protocolBinding: "JSONRPC", tenant: "", protocolVersion: A2A_PROTOCOL_VERSION }],
+      documentationUrl: "",
+      capabilities: { streaming: false, pushNotifications: false, extendedAgentCard: false, extensions: [] },
+      securitySchemes: {},
+      securityRequirements: [],
+      defaultInputModes: ["text/plain"],
+      defaultOutputModes: ["text/plain"],
+      skills: [{ id: "echo", name: "Echo", description: "Repeats the message.", tags: ["echo"], examples: ["hello"], inputModes: [], outputModes: [], securityRequirements: [] }],
+      signatures: [],
+      iconUrl: "",
+    };
+
+    const echo = {
+      async execute(context, eventBus) {
+        const said = context.userMessage.parts.map((p) => (p.content?.$case === "text" ? p.content.value : "")).join("");
+        const caller = context.context.user.userName;
+        console.log(`${caller} said: ${said}`);
+        eventBus.publish(AgentEvent.message({
+          messageId: randomUUID(),
+          contextId: context.contextId,
+          taskId: "",
+          role: Role.ROLE_AGENT,
+          parts: [{ content: { $case: "text", value: `${caller} said: ${said}` }, filename: "", mediaType: "text/plain", metadata: undefined }],
+          metadata: undefined,
+          extensions: [],
+          referenceTaskIds: [],
+        }));
+        eventBus.finished();
+      },
+      async cancelTask() {},
+    };
+
+    const jsonRpc = new JsonRpcTransportHandler(new DefaultRequestHandler(card, new InMemoryTaskStore(), echo));
+    async function serve(req, res) {
+      if (req.method === "GET" && req.url === `/${AGENT_CARD_PATH}`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(card));
+        return;
+      }
+      if (req.method !== "POST") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      // The node sets X-Peer-Id to the caller it verified, after stripping anything the caller sent under that name.
+      const caller = req.headers["x-peer-id"];
+      if (typeof caller !== "string" || caller === "") {
+        res.writeHead(401, { "content-type": "text/plain" });
+        res.end("Unauthorized: the request carries no X-Peer-Id\n");
+        return;
+      }
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > 1 << 20) {
+          res.writeHead(413, { "content-type": "text/plain", connection: "close" });
+          res.end("Payload Too Large\n");
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      }
+      const body = Buffer.concat(chunks).toString("utf8");
+      const context = new ServerCallContext({ user: { isAuthenticated: true, userName: caller }, requestedVersion: req.headers["a2a-version"] });
+      const answer = JSON.stringify(await jsonRpc.handle(body, context));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(answer);
+    }
+    // An aborted request or a handler error would otherwise be an unhandled rejection, which exits Node.
+    const server = http.createServer((req, res) => {
+      serve(req, res).catch((err) => {
+        console.error(`echo agent: ${req.method} ${req.url}: ${err}`);
+        if (!res.headersSent) {
+          res.writeHead(500, { "content-type": "text/plain" });
+          res.end("Internal Server Error\n");
+        } else {
+          res.destroy();
+        }
+      });
+    });
+    server.listen(port, "127.0.0.1", () => console.log(`echo agent on http://127.0.0.1:${port}`));
+    process.on("SIGTERM", () => process.exit(0));
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: a2a-echo-canary-${ENV_NAME}
+  namespace: agentmesh-canary-${ENV_NAME}
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: a2a-echo-canary-${ENV_NAME}
+  template:
+    metadata:
+      labels:
+        app: a2a-echo-canary-${ENV_NAME}
+        agentmesh-canary: "true"
+    spec:
+      # Bound to the agentmesh-canary role by deploy.yaml's policy seed.
+      serviceAccountName: agentmesh-node-sa
+      terminationGracePeriodSeconds: 10
+      containers:
+      - name: echo-agent
+        # The SDK image ships the A2A SDK; the script is all that is added.
+        image: ghcr.io/google/agentmesh-sdk-js:${IMAGE_TAG}
+        args: ["/etc/agentmesh-echo/echo-agent.cjs"]
+        env:
+        # require() of a script outside /app resolves packages from here.
+        - name: NODE_PATH
+          value: /app/node_modules
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 20m
+            memory: 128Mi
+        volumeMounts:
+        - name: config-volume
+          mountPath: /etc/agentmesh-echo
+          readOnly: true
+      - name: agentmesh-node
+        image: ghcr.io/google/agentmesh-node:${IMAGE_TAG}
+        args:
+          - "run"
+          - "--config=/etc/agentmesh/agentmesh-node.yaml"
+          - "--control-plane=http://agentmesh-control-plane-${ENV_NAME}.${NAMESPACE}.svc.cluster.local:8080"
+          - "--insecure-control-plane"
+          - "--jwt-path=/var/run/secrets/tokens/agentmesh-token"
+          - "--data-dir=/var/run/agentmesh/data"
+          # No TCP listener, so no API token to hand out.
+          - "--bind-addr="
+          - "--metrics-addr=0.0.0.0:9090"
+        ports:
+        - containerPort: 9090
+          name: metrics
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: metrics
+          periodSeconds: 10
+          failureThreshold: 3
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+        volumeMounts:
+        - name: config-volume
+          mountPath: /etc/agentmesh
+          readOnly: true
+        - name: agentmesh-token
+          mountPath: /var/run/secrets/tokens
+          readOnly: true
+        - name: agentmesh-data
+          mountPath: /var/run/agentmesh
+      volumes:
+      - name: config-volume
+        configMap:
+          name: agentmesh-canary-a2a-echo-config-${ENV_NAME}
+      - name: agentmesh-data
+        emptyDir: {}
+      - name: agentmesh-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: agentmesh-token
+              expirationSeconds: 3600
+              audience: "agentmesh-control-plane-audience"

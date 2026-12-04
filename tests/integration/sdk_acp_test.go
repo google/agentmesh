@@ -104,7 +104,6 @@ const goMsg = JSON.parse(await nextLine());
 trace("joining mesh");
 
 const session = await mesh.join({
-  listenAddrs: ["/ip4/127.0.0.1/tcp/0"],
   signal: AbortSignal.timeout(15_000),
   controlPlaneSyncIntervalMs: 0,
   controlPlaneSyncJitterMs: 0,

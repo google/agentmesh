@@ -595,8 +595,8 @@ func (n *AgentMeshNode) preparePeerAddrs(ctx context.Context, targetPeer peer.ID
 	}
 
 	// A peer that announced no circuit is still reachable through the
-	// routers that admitted both of us: an SDK agent publishes no address at
-	// all, and a node's direct addresses may be on a network this one cannot
+	// routers that admitted both of us: a peer may publish no address at
+	// all, and its direct addresses may be on a network this one cannot
 	// reach. Every router relays for the peers it authenticated, so each is
 	// a path worth trying; libp2p dials direct addresses first and these after.
 	if !slices.ContainsFunc(validAddrs, func(ma multiaddr.Multiaddr) bool { return circuitRelay(ma) != "" }) {

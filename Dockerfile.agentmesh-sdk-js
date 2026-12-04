@@ -1,12 +1,12 @@
 # The JavaScript SDK with its example programs, as the testnet canaries run
-# them: `node build/examples/agent.js [url]` joins as an agent that accepts
-# A2A requests, `node build/examples/call.js [peer] <service> <tool|path>
-# [args]` calls a service or an agent, and `a2a-agent.js` and `a2a-call.js`
-# do the same with the official A2A SDK. The examples import "@agentmesh-p2p/sdk"
+# them: `node build/examples/call.js [peer] <service> <tool|path> [args]`
+# calls a service or an agent, and `a2a-call.js` calls an agent with the
+# official A2A SDK. The examples import "@agentmesh-p2p/sdk"
 # by name and resolve it through the package's own exports, so the image
 # keeps the package layout: package.json, dist/, build/examples/ and the
-# production node_modules/ plus the two packages the A2A examples need,
-# which are development dependencies of the SDK, not dependencies.
+# production node_modules/ plus the A2A SDK, which the A2A example and the
+# testnet's echo agent (.github/k8s/agentmesh-node-a2a-echo-template.yaml)
+# need; it is not a dependency of the SDK.
 
 # Stage 1: Build
 FROM node:22-bookworm-slim@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392 AS builder
@@ -15,7 +15,7 @@ COPY sdk/js/package.json sdk/js/package-lock.json sdk/js/.npmrc ./
 RUN npm ci --no-fund --no-audit
 COPY sdk/js/ ./
 RUN npm run build && npm run examples && npm prune --omit=dev --no-fund --no-audit \
-    && npm install --no-save --no-fund --no-audit @a2a-js/sdk express
+    && npm install --no-save --no-fund --no-audit "@a2a-js/sdk@$(node -p 'require("./package-lock.json").packages["node_modules/@a2a-js/sdk"].version')"
 
 # Stage 2: Final
 FROM node:22-bookworm-slim@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392
@@ -27,4 +27,4 @@ COPY --from=builder --chown=node:node /src/node_modules ./node_modules
 USER node
 ENV HOME=/home/node
 ENTRYPOINT ["node"]
-CMD ["build/examples/agent.js"]
+CMD ["build/examples/call.js"]

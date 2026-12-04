@@ -21,7 +21,7 @@
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import { yamux } from "@chainsafe/libp2p-yamux";
-import { circuitRelayServer, circuitRelayTransport } from "@libp2p/circuit-relay-v2";
+import { circuitRelayServer } from "@libp2p/circuit-relay-v2";
 import { privateKeyFromProtobuf } from "@libp2p/crypto/keys";
 import { identify } from "@libp2p/identify";
 import type { Libp2p } from "@libp2p/interface";
@@ -31,12 +31,12 @@ import { tls } from "@libp2p/tls";
 import { createLibp2p } from "libp2p";
 import assert from "node:assert/strict";
 import { after, before, test, type TestContext } from "node:test";
-import { AUTH_PROTOCOL, authenticateWithPeer, authStreamHandler } from "./auth.ts";
+import { AUTH_PROTOCOL } from "./auth.ts";
 import { ROLE_ROUTER, loadBiscuit, verifyPeerBiscuit } from "./biscuit.ts";
 import { ROLE_NODE } from "./controlplane.ts";
 import { credentialPredatesRotation } from "./credential.ts";
+import { authStreamHandler } from "./fake-peer.test-util.ts";
 import {
-  AuthFrameSchema,
   BootstrapEnrollRequestSchema,
   BootstrapEnrollResponseSchema,
   ControlPlaneInfoResponseSchema,
@@ -295,38 +295,44 @@ test("a pull learns a key rotation and refreshes the credential under the new ke
   }
 });
 
-test("a banned peer is hung up on and refused at the gate and the handshake", async () => {
+// A pull lifts only bans stamped in an earlier millisecond, so an unban pull must start in a new one.
+async function nextMillisecond(): Promise<void> {
+  const start = Date.now();
+  while (Date.now() === start) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+test("a banned peer is hung up on and refused at the gate", async () => {
   const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: cp.fetch });
   const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 0 });
   const peerIdentity = Identity.generate();
-  const peerBiscuit = cp.current.mint(peerIdentity.peerId, ROLE_NODE);
   const peer = await createLibp2p({
     privateKey: privateKeyFromProtobuf(peerIdentity.toLibp2pPrivateKey()),
-    transports: [tcp(), circuitRelayTransport()],
+    addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+    transports: [tcp()],
     connectionEncrypters: [tls()],
     streamMuxers: [yamux()],
     services: { identify: identify() },
   });
   try {
-    const relayed = session.relayAddresses[0];
-    assert.ok(relayed !== undefined, "no relayed address");
-    const frame = toBinary(AuthFrameSchema, create(AuthFrameSchema, { biscuit: peerBiscuit }));
-    const conn = await peer.dial(relayed);
-    await authenticateWithPeer(conn, frame, [cp.current.pub]);
-    assert.ok(session.authenticatedPeers.has(peerIdentity.peerId));
+    const direct = peer.getMultiaddrs()[0];
+    assert.ok(direct !== undefined, "the peer listens on nothing");
+    await session.connect(direct);
+    assert.equal(session.node.getConnections(peer.peerId).length, 1, "the member holds no connection to the peer");
 
-    // The control plane bans the peer; the next pull evicts it.
+    // The control plane bans the peer; the next pull hangs up on it.
     cp.banned = [peerIdentity.peerId];
     const result = await session.sync();
     assert.deepEqual(result.errors, []);
     assert.deepEqual(session.banned.peers(), [peerIdentity.peerId]);
-    assert.ok(!session.authenticatedPeers.has(peerIdentity.peerId), "admission survived the ban");
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(session.node.getConnections(peer.peerId).length, 0, "connection survived the ban");
 
-    // Its token still verifies, and it is still refused: a new connection at the gate ...
-    await assert.rejects(peer.dial(relayed).then((c) => authenticateWithPeer(c, frame, [cp.current.pub])));
-    // ... and outbound, before any dial, however the peer is named.
+    // It is refused: at the connection gater ...
+    await assert.rejects(session.node.dial(direct));
+    // ... and before any dial, however the peer is named.
+    await assert.rejects(session.connect(direct), /banned/);
     const cidForm = peerIdFromString(peerIdentity.peerId).toCID().toString();
     await assert.rejects(session.connect(`${routerAddr}/p2p-circuit/p2p/${peerIdentity.peerId}`), /banned/);
     await assert.rejects(session.connect(`${routerAddr}/p2p-circuit/p2p/${cidForm}`), /banned/);
@@ -336,12 +342,14 @@ test("a banned peer is hung up on and refused at the gate and the handshake", as
     // Lifted by the control plane: the next pull unbans it. A ban list that
     // names the peer in its CIDv1 form bans the same peer.
     cp.banned = [];
+    await nextMillisecond();
     await session.sync();
     assert.deepEqual(session.banned.peers(), []);
     cp.banned = [cidForm, "not-a-peer"];
     await session.sync();
     assert.deepEqual(session.banned.peers(), [peerIdentity.peerId]);
     cp.banned = [];
+    await nextMillisecond();
     await session.sync();
   } finally {
     await peer.stop();

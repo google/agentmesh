@@ -3,7 +3,7 @@
 It joins with the native Python SDK and, every poll, pulls the control plane
 (signing keys, routers, bans), checks which listed routers admit it, and looks
 the services up in the DHT. It holds a session with every router that admits
-it and reserves no relay slot, since nothing needs to reach it.
+it.
 
 Env: AGENTMESH_CONTROL_PLANE_URL; AGENTMESH_BOOTSTRAP_TOKEN_PATH or
 AGENTMESH_JWT_PATH (first run only, see the SDK); AGENTMESH_STATE_DIR;
@@ -357,7 +357,7 @@ async def run_agentmesh_cop(enroll, config: AgentMeshCopConfig, channels: List[C
                 # Blocks on HTTP and, without auto-approve, on an operator, so it runs off the trio thread.
                 mesh = await trio.to_thread.run_sync(enroll)
             # The cop drives every pull itself; key rotation events still bring one forward.
-            async with mesh.join(routers=HOLD_EVERY_ROUTER, reserve=False, control_plane_sync_interval=0) as session:
+            async with mesh.join(routers=HOLD_EVERY_ROUTER, control_plane_sync_interval=0) as session:
                 print(f"[+] on the mesh as {session.peer_id}, holding {len(session.routers)} router(s)", flush=True)
                 if join_failed:
                     await alert_all(channels, [Alert("info", "joined the mesh again", "")], session.peer_id)

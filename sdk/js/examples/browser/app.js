@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// A member of the mesh in a browser page: the same Echo agent as
-// a2a-agent.ts, answering with a fetch handler instead of an Express app,
-// and the same caller as a2a-call.ts. Bundle it for the page with
+// A member of the mesh in a browser page: the same caller as a2a-call.ts.
+// Bundle it for the page with
 //
 //   npm run build && node scripts/bundle-browser.mjs examples/browser/app.js <outdir>
 //
@@ -22,9 +21,8 @@
 // credential are kept in IndexedDB, so a reload resumes the same peer
 // without a token.
 
-import { A2A_PROTOCOL_VERSION, AGENT_CARD_PATH, Message, Role } from "@a2a-js/sdk";
+import { Message, Role } from "@a2a-js/sdk";
 import { ClientFactory, DefaultAgentCardResolver, JsonRpcTransportFactory } from "@a2a-js/sdk/client";
-import { AgentEvent, DefaultRequestHandler, InMemoryTaskStore, JsonRpcTransportHandler, ServerCallContext } from "@a2a-js/sdk/server";
 import { AgentMesh, MeshSession } from "@agentmesh-p2p/sdk";
 
 const $ = (id) => document.getElementById(id);
@@ -32,91 +30,9 @@ const params = new URLSearchParams(location.search);
 $("control-plane-url").value = params.get("controlPlaneUrl") ?? location.origin;
 $("bootstrap-token").value = params.get("bootstrapToken") ?? "";
 $("target-peer").value = params.get("peerId") ?? "";
+$("target-service").value = params.get("service") ?? "";
 
 let session;
-
-function log(line) {
-  $("log").textContent += line + "\n";
-}
-
-/** The Echo agent: answers every message with what it said and who sent it. */
-class EchoExecutor {
-  async execute(context, eventBus) {
-    const said = context.userMessage.parts.map((p) => (p.content?.$case === "text" ? p.content.value : "")).join("");
-    const caller = context.context.user?.userName ?? "someone";
-    log(`message from ${caller}: ${said}`);
-    eventBus.publish(
-      AgentEvent.message({
-        messageId: crypto.randomUUID(),
-        contextId: context.contextId,
-        taskId: "",
-        role: Role.ROLE_AGENT,
-        parts: [{ content: { $case: "text", value: `${caller} said: ${said}` }, filename: "", mediaType: "text/plain", metadata: undefined }],
-        metadata: undefined,
-        extensions: [],
-        referenceTaskIds: [],
-      }),
-    );
-    eventBus.finished();
-  }
-
-  async cancelTask() {}
-}
-
-function agentCard(url) {
-  return {
-    name: "Echo agent (browser)",
-    description: "Answers every message with what it said and who sent it.",
-    version: "1.0.0",
-    supportedInterfaces: [{ url, protocolBinding: "JSONRPC", tenant: "", protocolVersion: A2A_PROTOCOL_VERSION }],
-    provider: undefined,
-    documentationUrl: "",
-    capabilities: { streaming: true, pushNotifications: false, extendedAgentCard: false, extensions: [] },
-    securitySchemes: {},
-    securityRequirements: [],
-    defaultInputModes: ["text/plain"],
-    defaultOutputModes: ["text/plain"],
-    skills: [{ id: "echo", name: "Echo", description: "Repeats the message.", tags: ["echo"], examples: ["hello"], inputModes: [], outputModes: [], securityRequirements: [] }],
-    signatures: [],
-    iconUrl: "",
-  };
-}
-
-/**
- * The handler behind a2a://agent. The SDK has already authorized the caller;
- * `caller` is its verified biscuit, so the A2A user is the peer ID it is
- * bound to, never anything the request said about itself.
- */
-function a2aHandler(card) {
-  const transport = new JsonRpcTransportHandler(new DefaultRequestHandler(card, new InMemoryTaskStore(), new EchoExecutor()));
-  return async (request, caller) => {
-    const path = new URL(request.url).pathname;
-    if (request.method === "GET" && path === `/${AGENT_CARD_PATH}`) {
-      return Response.json(card);
-    }
-    if (request.method !== "POST") {
-      return new Response("not found\n", { status: 404 });
-    }
-    const context = new ServerCallContext({ user: { isAuthenticated: true, userName: caller.peerId }, requestedVersion: request.headers.get("a2a-version") ?? undefined });
-    const result = await transport.handle(await request.text(), context);
-    if (Symbol.asyncIterator in result) {
-      // message/stream: one SSE event per JSON-RPC response, as it is produced.
-      const encoder = new TextEncoder();
-      const body = new ReadableStream({
-        async pull(controller) {
-          const next = await result.next();
-          if (next.done) {
-            controller.close();
-          } else {
-            controller.enqueue(encoder.encode(`data: ${JSON.stringify(next.value)}\n\n`));
-          }
-        },
-      });
-      return new Response(body, { headers: { "content-type": "text/event-stream" } });
-    }
-    return Response.json(result);
-  };
-}
 
 async function join(controlPlaneUrl, bootstrapToken) {
   $("status").textContent = "enrolling";
@@ -124,27 +40,25 @@ async function join(controlPlaneUrl, bootstrapToken) {
     controlPlaneUrl,
     // Empty resumes the enrollment saved in IndexedDB under this name.
     ...(bootstrapToken !== "" ? { bootstrapToken } : {}),
-    stateDir: "browser-agent",
+    stateDir: "browser-caller",
     // A plaintext http:// control plane is otherwise accepted only on loopback.
     allowInsecure: params.get("allowInsecure") === "true",
   });
   $("status").textContent = "joining";
   session = await mesh.join();
-  const url = MeshSession.meshURL(session.peerId, "a2a://agent");
-  await session.acceptA2A({ handler: a2aHandler(agentCard(url)) });
   $("peer-id").textContent = session.peerId;
-  $("status").textContent = `on the mesh, accepting a2a://agent`;
+  $("status").textContent = "on the mesh";
   window.addEventListener("pagehide", () => void session.close());
   return session.peerId;
 }
 
-async function call(peerId, text) {
+async function call(peerId, service, text) {
   const fetchImpl = session.fetch();
   const factory = new ClientFactory({
     transports: [new JsonRpcTransportFactory({ fetchImpl })],
     cardResolver: new DefaultAgentCardResolver({ fetchImpl }),
   });
-  const client = await factory.createFromUrl(MeshSession.meshURL(peerId, "a2a://agent") + "/");
+  const client = await factory.createFromUrl(MeshSession.meshURL(peerId, service) + "/");
   const card = await client.getAgentCard();
   const answer = await client.sendMessage({
     tenant: "",
@@ -167,7 +81,7 @@ $("join-form").addEventListener("submit", (event) => {
 
 $("call-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  call($("target-peer").value, $("message").value).catch((err) => {
+  call($("target-peer").value, $("target-service").value, $("message").value).catch((err) => {
     $("answer").textContent = `failed: ${err.message}`;
   });
 });

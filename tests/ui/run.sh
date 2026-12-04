@@ -33,11 +33,10 @@ export AGENTMESH_CONSOLE_URL="${STACK_CONSOLE_URL}"
 stack_start
 
 # The browser SDK test (browser-sdk.spec.js) runs sdk/js in a page against
-# bin/agentmesh-one; the page and the Node examples it talks to are built here.
+# bin/agentmesh-one; the page is built here.
 cd "${REPO_ROOT}/sdk/js"
 npm ci --no-audit --no-fund
 npm run build
-npm run examples
 node scripts/bundle-browser.mjs examples/browser/app.js build/browser-example
 
 cd "${REPO_ROOT}/tests/ui"

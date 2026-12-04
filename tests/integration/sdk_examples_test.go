@@ -15,15 +15,12 @@
 package integration_test
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -64,96 +61,52 @@ var sdkExampleLaunchers = []sdkExampleLauncher{
 					return nil, "python3 is not installed"
 				}
 			}
-			if err := exec.Command(python, "-c", "import agent_mesh.session").Run(); err != nil {
+			probe, _ := agentMeshProbes.LoadOrStore(python, sync.OnceValue(func() bool {
+				return exec.Command(python, "-c", "import agent_mesh.session").Run() == nil
+			}))
+			if !probe.(func() bool)() {
 				return nil, "agent_mesh is not importable with libp2p (pip install -e sdk/python)"
 			}
-			// Python names its files with underscores: a2a-agent is a2a_agent.py.
+			// Python names its files with underscores: a2a-call is a2a_call.py.
 			entry := filepath.Join(root, "sdk", "python", "examples", strings.ReplaceAll(example, "-", "_")+".py")
 			return exec.CommandContext(ctx, python, append([]string{entry}, args...)...), ""
 		},
 	},
 }
 
-// sdkExampleAgent is a running agent example.
-type sdkExampleAgent struct {
-	name   string
-	peerID string
-}
-
-var acceptingLine = regexp.MustCompile(`^accepting (\S+) as (\S+)$`)
+// agentMeshProbes holds, per interpreter, whether it imports agent_mesh with
+// libp2p. Each probe starts Python, about a second, so it runs once.
+var agentMeshProbes sync.Map
 
 // TestNativeSDKExamples runs the programs the SDK READMEs and the Native
-// SDKs guide embed, unchanged, against a real mesh, configured as the
-// testnet canaries are (.github/k8s/agentmesh-sdk-canary-template.yaml). Each
-// SDK's agent example enrolls with an OIDC token through AGENTMESH_JWT_PATH, the
-// way a Kubernetes workload does, and accepts A2A requests for a2a://agent,
-// publishing nothing. Each SDK's call example enrolls with a bootstrap
-// token, reaches the agentmesh-node's mcp://calc by name, and the other language's
-// agent (its own when the other toolchain is missing) by peer ID; the SDK
-// finds the path through the router by itself. The first run spends the
-// token, the later runs resume from the state directory without one.
+// SDKs guide embed, unchanged, against a real mesh. Each SDK's call example
+// enrolls with a bootstrap token and reaches the agentmesh-node's mcp://calc,
+// its A2A agent and its egress destination, each found by name, and the
+// agent's card once more on the node named by its peer ID. The first
+// run spends the token, the later runs resume from the state directory
+// without one, and so do the other SDK's call example and a agentmesh-node
+// after `state import`. TestSDKCanaryScript enrolls both SDKs' examples with
+// an OIDC token through AGENTMESH_JWT_PATH.
 func TestNativeSDKExamples(t *testing.T) {
 	mesh := startSDKMesh(t)
 
 	var launchers []sdkExampleLauncher
-	var cmds []*exec.Cmd
 	for _, l := range sdkExampleLaunchers {
-		cmd, skip := l.cmd(context.Background(), mesh.root, "agent")
-		if skip != "" {
+		if _, skip := l.cmd(context.Background(), mesh.root, "call"); skip != "" {
 			t.Logf("%s SDK skipped: %s", l.name, skip)
 			continue
 		}
 		launchers = append(launchers, l)
-		cmds = append(cmds, cmd)
 	}
 	if len(launchers) == 0 {
 		t.Skip("no SDK toolchain available; see sdk/README.md")
 	}
-	agents := make([]*sdkExampleAgent, len(launchers))
-	errs := make([]error, len(launchers))
-	var wg sync.WaitGroup
-	for i := range launchers {
-		jwtPath := filepath.Join(t.TempDir(), "agentmesh-token")
-		jwt := mesh.mintToken(map[string]interface{}{"sub": "mock-user", "roles": []string{api.RoleNode}})
-		if err := os.WriteFile(jwtPath, []byte(jwt+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		cmds[i].Env = append(os.Environ(),
-			"AGENTMESH_CONTROL_PLANE_URL="+mesh.baseURL,
-			"AGENTMESH_JWT_PATH="+jwtPath,
-			"AGENTMESH_STATE_DIR="+filepath.Join(t.TempDir(), "state"),
-		)
-		cmds[i].Dir = mesh.root
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			agents[i], errs[i] = startExampleAgent(t, launchers[i].name, cmds[i])
-		}(i)
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, a := range agents {
-		waitForPeerOnRouter(t, mesh.cpPort, mesh.adminToken, a.peerID, 5*time.Second)
-	}
-
-	// The agent a caller of one language targets: the other language's, as
-	// the testnet probes do, or its own when it is the only one present.
-	peerAgent := func(name string) *sdkExampleAgent {
-		for _, a := range agents {
-			if a.name != name {
-				return a
-			}
-		}
-		return agents[0]
-	}
+	waitForNodeServices(t, mesh, svcDecl{Type: "mcp", Name: "calc"}, svcDecl{Type: "a2a", Name: sdkMeshAgentName}, svcDecl{Type: "egress", Name: sdkMeshEgressHost})
+	node := mesh.samNode.peerID.String()
+	agentCardPath := "/mesh/" + node + "/a2a/" + sdkMeshAgentName
 
 	for _, l := range launchers {
 		l := l
-		target := peerAgent(l.name)
 		t.Run(l.name+"-calls", func(t *testing.T) {
 			t.Parallel()
 			stateDir := filepath.Join(t.TempDir(), "state")
@@ -168,30 +121,25 @@ func TestNativeSDKExamples(t *testing.T) {
 			// found by name.
 			out := runExample(t, mesh.root, l, withToken, "call", "mcp://calc", "add", `{"a": 1, "b": 2}`)
 			caller := expectLine(t, out, "on the mesh as ")
-			expectLine(t, out, "mcp://calc is served by "+mesh.samNode.peerID.String())
+			expectLine(t, out, "mcp://calc is served by "+node)
 			expectLine(t, out, "tools: add")
 			expectLine(t, out, "fake-result:add")
 
 			// The state directory now holds the identity and credential; the
-			// token file is gone and not needed. The agent, by peer ID: no
-			// lookup, the path goes through the router. The agent sees the
-			// verified caller, never the biscuit.
+			// token file is gone and not needed. The node's A2A agent, found
+			// by name: its card names the agent's address on the mesh.
 			if err := os.Remove(tokenPath); err != nil {
 				t.Fatal(err)
 			}
-			out = runExample(t, mesh.root, l, withoutToken, "call", target.peerID, "a2a://agent", "/card")
+			out = runExample(t, mesh.root, l, withoutToken, "call", "a2a://"+sdkMeshAgentName, "/.well-known/agent-card.json")
 			if got := expectLine(t, out, "on the mesh as "); got != caller {
 				t.Fatalf("second run joined as %s, want the identity of the first run %s", got, caller)
 			}
-			if got := expectLine(t, out, "a2a://agent is served by "); got != target.peerID {
-				t.Fatalf("a2a://agent is served by %s, want the %s agent example %s", got, target.name, target.peerID)
+			if got := expectLine(t, out, "a2a://"+sdkMeshAgentName+" is served by "); got != node {
+				t.Fatalf("a2a://%s is served by %s, want the agentmesh-node %s", sdkMeshAgentName, got, node)
 			}
-			card := expectLine(t, out, "200 ")
-			if !strings.Contains(card, `"path": "/card"`) && !strings.Contains(card, `"path":"/card"`) {
-				t.Fatalf("a2a card %q does not echo the path", card)
-			}
-			if !strings.Contains(card, caller) {
-				t.Fatalf("a2a card %q does not name the verified caller %s", card, caller)
+			if card := expectLine(t, out, "200 "); !strings.Contains(card, agentCardPath) {
+				t.Fatalf("agent card %q does not name the mesh path %s", card, agentCardPath)
 			}
 
 			// An egress destination is a service of the node that serves it,
@@ -199,8 +147,8 @@ func TestNativeSDKExamples(t *testing.T) {
 			// credential and nothing of the caller.
 			egressPath := "/repos/acme/" + l.name
 			out = runExample(t, mesh.root, l, withoutToken, "call", "egress://"+sdkMeshEgressHost, egressPath)
-			if got := expectLine(t, out, "egress://"+sdkMeshEgressHost+" is served by "); got != mesh.samNode.peerID.String() {
-				t.Fatalf("egress://%s is served by %s, want the agentmesh-node %s", sdkMeshEgressHost, got, mesh.samNode.peerID)
+			if got := expectLine(t, out, "egress://"+sdkMeshEgressHost+" is served by "); got != node {
+				t.Fatalf("egress://%s is served by %s, want the agentmesh-node %s", sdkMeshEgressHost, got, node)
 			}
 			expectLine(t, out, "204 ")
 			var reached *http.Request
@@ -224,17 +172,22 @@ func TestNativeSDKExamples(t *testing.T) {
 			// The state directory is the same layout in every implementation:
 			// the other SDK's call example resumes this identity from it, and
 			// so does a agentmesh-node after `state import`. Each proves it by
-			// reaching the agent as the same peer.
+			// reaching the agent as the same peer. The other SDK (this one
+			// when it is the only toolchain) names the node by its peer ID:
+			// no lookup, and the path defaults to the agent card.
 			for _, other := range launchers {
-				if other.name == l.name {
+				if other.name == l.name && len(launchers) > 1 {
 					continue
 				}
-				out := runExample(t, mesh.root, other, withoutToken, "call", target.peerID, "a2a://agent", "/card")
+				out := runExample(t, mesh.root, other, withoutToken, "call", node, "a2a://"+sdkMeshAgentName)
 				if got := expectLine(t, out, "on the mesh as "); got != caller {
 					t.Fatalf("%s resumed %s's state directory as %s, want %s", other.name, l.name, got, caller)
 				}
-				if card := expectLine(t, out, "200 "); !strings.Contains(card, caller) {
-					t.Fatalf("a2a card %q through %s does not name the verified caller %s", card, other.name, caller)
+				if got := expectLine(t, out, "a2a://"+sdkMeshAgentName+" is served by "); got != node {
+					t.Fatalf("a2a://%s on the peer %s is served by %s through %s", sdkMeshAgentName, node, got, other.name)
+				}
+				if card := expectLine(t, out, "200 "); !strings.Contains(card, agentCardPath) {
+					t.Fatalf("agent card %q by peer ID through %s does not name the mesh path %s", card, other.name, agentCardPath)
 				}
 			}
 			importedNode := importStateIntoNode(t, mesh, stateDir)
@@ -243,11 +196,10 @@ func TestNativeSDKExamples(t *testing.T) {
 			}
 			importedAPI := importedNode.waitForAPI(t)
 			waitForPeerOnRouter(t, mesh.cpPort, mesh.adminToken, caller, 10*time.Second)
-			// The node's A2A egress path reaches the agent by peer ID, as the
-			// testnet's node probe does.
-			status, body := egressGet(t, importedAPI, "imported-token", "/mesh/"+target.peerID+"/a2a/agent/card")
-			if status != 200 || !strings.Contains(body, `"caller"`) || !strings.Contains(body, caller) {
-				t.Fatalf("a2a card through the node: %d %s", status, body)
+			// The node's A2A egress path reaches the agent by peer ID.
+			status, body := egressGet(t, importedAPI, "imported-token", agentCardPath+"/.well-known/agent-card.json")
+			if status != 200 || !strings.Contains(body, agentCardPath) {
+				t.Fatalf("agent card through the imported node: got %d %s, want 200 naming %s", status, body, agentCardPath)
 			}
 		})
 	}
@@ -276,61 +228,6 @@ func importStateIntoNode(t *testing.T, mesh *sdkMesh, stateDir string) *backgrou
 		"--discovery-interval", "100ms",
 		"--log-level", "debug",
 	)
-}
-
-// startExampleAgent starts a configured agent example and waits for its
-// "accepting ... as <peer>" line. Safe to call from several goroutines at
-// once, so it reports failures instead of ending the test.
-func startExampleAgent(t *testing.T, name string, cmd *exec.Cmd) (*sdkExampleAgent, error) {
-	stderr := &bytes.Buffer{}
-	cmd.Stderr = stderr
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("failed to start %s agent example: %w", name, err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(os.Interrupt)
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-		if t.Failed() {
-			t.Logf("%s agent example stderr:\n%s", name, stderr.String())
-		}
-	})
-
-	lines := make(chan string, 1)
-	go func() {
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			if m := acceptingLine.FindStringSubmatch(scanner.Text()); m != nil {
-				lines <- scanner.Text()
-				return
-			}
-		}
-		_ = scanner.Err()
-		close(lines)
-	}()
-	select {
-	case line, ok := <-lines:
-		if !ok {
-			return nil, fmt.Errorf("%s agent example exited before accepting\nstderr:\n%s", name, stderr.String())
-		}
-		m := acceptingLine.FindStringSubmatch(line)
-		if m[1] != "a2a://agent" {
-			return nil, fmt.Errorf("%s agent example accepts %q, want a2a://agent", name, m[1])
-		}
-		return &sdkExampleAgent{name: name, peerID: m[2]}, nil
-	case <-time.After(30 * time.Second):
-		return nil, fmt.Errorf("%s agent example did not report accepting within 30s\nstderr:\n%s", name, stderr.String())
-	}
 }
 
 // runExample runs an example that exits on its own to completion and returns its stdout.

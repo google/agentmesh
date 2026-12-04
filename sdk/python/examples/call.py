@@ -1,10 +1,9 @@
 """Calls something on the mesh: a tool of an MCP service or a path of an
-inference or A2A service someone published, found by name, or an agent that
-published nothing, reached by its peer ID.
+inference or A2A service, found by name or on a peer named by its peer ID.
 
     python call.py mcp://everything echo '{"message": "hi"}'
     python call.py inference://ollama /v1/models
-    python call.py 12D3KooW... a2a://agent /card
+    python call.py 12D3KooW... a2a://agent /.well-known/agent-card.json
 
 AGENTMESH_CONTROL_PLANE_URL names the mesh. The first run enrolls with the file
 AGENTMESH_BOOTSTRAP_TOKEN_PATH (a token the mesh operator gave you) or AGENTMESH_JWT_PATH
@@ -21,12 +20,14 @@ import trio
 from agent_mesh import AgentMesh
 
 argv = sys.argv[1:]
-# A first argument that is not a service target is the peer ID of an agent.
+# A first argument that is not a service target is the peer ID of a provider.
 peer_id = None
 if argv and "://" not in argv[0]:
     peer_id, argv = argv[0], argv[1:]
-service = argv[0] if len(argv) > 0 else ("a2a://agent" if peer_id else "mcp://everything")
-tool_or_path = argv[1] if len(argv) > 1 else ("/card" if peer_id else "echo")
+if peer_id and not argv:
+    raise SystemExit("usage: call.py <peer-id> <service> [tool|path] [args]")
+service = argv[0] if argv else "mcp://everything"
+tool_or_path = argv[1] if len(argv) > 1 else ("/.well-known/agent-card.json" if peer_id else "echo")
 args = json.loads(argv[2]) if len(argv) > 2 else {"message": "hi"}
 
 mesh = AgentMesh.enroll(
@@ -44,8 +45,8 @@ async def main() -> None:
         print(f"on the mesh as {session.peer_id}")
 
         if peer_id:
-            # An agent is not in the discovery table; the SDK finds the path
-            # to its peer ID through the routers.
+            # A peer named by its ID needs no lookup; the SDK finds the path
+            # to it through the routers.
             await session.connect(peer_id)
             provider = peer_id
         else:

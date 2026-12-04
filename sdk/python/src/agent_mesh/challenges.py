@@ -56,9 +56,3 @@ def egress_challenge(peer_id: str, ts: int) -> bytes:
 def revocations_challenge(peer_id: str, ts: int) -> bytes:
     """Signed at GET /revocations."""
     return _challenge("revocations", peer_id, ts)
-
-
-def nodes_catalog_challenge(peer_id: str, ts: int) -> bytes:
-    """Signed at POST /nodes/catalog."""
-    return _challenge("nodes-catalog", peer_id, ts)
-

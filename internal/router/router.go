@@ -151,7 +151,7 @@ func (a *relayACL) AllowReserve(p peer.ID, addr multiaddr.Multiaddr) bool {
 // in the peerstore, so a DHT lookup for p that reaches this router gets
 // them. A member tells its other routers about its reservations through
 // identify, but not the router it reserved with: identify ran before the
-// reservation, and an SDK member listens on nothing else. The entries last
+// reservation, and a member may listen on nothing else. The entries last
 // as long as the reservation, which the member renews through here;
 // identify, which rewrites a peer's connected-TTL addresses whenever the
 // peer announces new ones, leaves that TTL alone. forgetPeer drops them.

@@ -1,63 +1,38 @@
-# Two long-lived pairs of SDK members with no agentmesh-node beside them: an agent
-# written with one SDK and the official A2A SDK, and a caller written with the
-# other, in one pod, both example programs (sdk/js/examples,
-# sdk/python/examples) unchanged. The agent joins through a router and accepts
-# A2A requests for a2a://agent; it publishes nothing, so the caller learns its
-# peer ID from the line it prints, through a volume the pod shares, and sends
-# it a message with the A2A SDK's client every few minutes. The caller is Ready
-# while its last call succeeded, so the Deployment's availability is the
-# answer to "can an agent written with one SDK still be reached by the other
-# after hours on the mesh": relay reservations renewed, credentials refreshed,
-# the control plane followed. Both enroll with the pod's projected service
-# account token, the way every other canary does, and keep their identity in
-# an emptyDir, so a container restart resumes and a new pod enrolls afresh.
+# A long-lived caller per SDK, with no agentmesh-node beside it. Every few
+# minutes the SDK's call examples (sdk/js/examples, sdk/python/examples),
+# unchanged, find a2a://agentmesh-canary-echo by name, the echo agent an
+# agentmesh-node serves (agentmesh-node-a2a-echo-template.yaml), and send it
+# a message with the A2A SDK's client. The caller is Ready while its last
+# call succeeded, so
+# each Deployment's availability is the answer to "can a member written with
+# this SDK still reach an agent on the mesh after hours": credentials
+# refreshed, routers held, the control plane followed. The callers share the
+# echo agent and find it again before every call, so an echo rollout counts
+# against them only while no echo pod answers. Each enrolls with the pod's
+# projected service account token, the way every other canary does, and
+# keeps its identity in an emptyDir, so a container restart resumes and a
+# new pod enrolls afresh.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: js-agent-canary-${ENV_NAME}
+  name: js-a2a-canary-${ENV_NAME}
   namespace: agentmesh-canary-${ENV_NAME}
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: js-agent-canary-${ENV_NAME}
+      app: js-a2a-canary-${ENV_NAME}
   template:
     metadata:
       labels:
-        app: js-agent-canary-${ENV_NAME}
+        app: js-a2a-canary-${ENV_NAME}
         agentmesh-canary: "true"
     spec:
       serviceAccountName: agentmesh-node-sa
       terminationGracePeriodSeconds: 10
       containers:
-      - name: agent
-        image: ghcr.io/google/agentmesh-sdk-js:${IMAGE_TAG}
-        command: ["/bin/sh", "-c", "node build/examples/a2a-agent.js 2>&1 | tee /var/run/agentmesh/agent.log"]
-        env:
-        - name: AGENTMESH_CONTROL_PLANE_URL
-          value: "http://agentmesh-control-plane-${ENV_NAME}.${NAMESPACE}.svc.cluster.local:8080"
-        - name: AGENTMESH_INSECURE_CONTROL_PLANE
-          value: "true"
-        - name: AGENTMESH_JWT_PATH
-          value: /var/run/secrets/tokens/agentmesh-token
-        - name: AGENTMESH_STATE_DIR
-          value: /var/run/agentmesh/agent
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop: ["ALL"]
-        resources:
-          requests:
-            cpu: 50m
-            memory: 128Mi
-        volumeMounts:
-        - name: agentmesh-token
-          mountPath: /var/run/secrets/tokens
-          readOnly: true
-        - name: agentmesh-state
-          mountPath: /var/run/agentmesh
       - name: caller
-        image: ghcr.io/google/agentmesh-sdk-python:${IMAGE_TAG}
+        image: ghcr.io/google/agentmesh-sdk-js:${IMAGE_TAG}
         command: ["/bin/sh", "/etc/agentmesh-canary/canary.sh"]
         env:
         - name: AGENTMESH_CONTROL_PLANE_URL
@@ -68,12 +43,12 @@ spec:
           value: /var/run/secrets/tokens/agentmesh-token
         - name: AGENTMESH_STATE_DIR
           value: /var/run/agentmesh/caller
-        - name: PYTHONUNBUFFERED
-          value: "1"
         - name: CANARY
-          value: python-calls-js-agent
+          value: js-calls-the-agent
+        - name: DISCOVER
+          value: "node build/examples/call.js"
         - name: CALL
-          value: "python examples/a2a_call.py"
+          value: "node build/examples/a2a-call.js"
         readinessProbe:
           exec:
             command: ["test", "-f", "/var/run/agentmesh/reachable"]
@@ -114,52 +89,24 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: python-agent-canary-${ENV_NAME}
+  name: python-a2a-canary-${ENV_NAME}
   namespace: agentmesh-canary-${ENV_NAME}
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: python-agent-canary-${ENV_NAME}
+      app: python-a2a-canary-${ENV_NAME}
   template:
     metadata:
       labels:
-        app: python-agent-canary-${ENV_NAME}
+        app: python-a2a-canary-${ENV_NAME}
         agentmesh-canary: "true"
     spec:
       serviceAccountName: agentmesh-node-sa
       terminationGracePeriodSeconds: 10
       containers:
-      - name: agent
-        image: ghcr.io/google/agentmesh-sdk-python:${IMAGE_TAG}
-        command: ["/bin/sh", "-c", "python examples/a2a_agent.py 2>&1 | tee /var/run/agentmesh/agent.log"]
-        env:
-        - name: AGENTMESH_CONTROL_PLANE_URL
-          value: "http://agentmesh-control-plane-${ENV_NAME}.${NAMESPACE}.svc.cluster.local:8080"
-        - name: AGENTMESH_INSECURE_CONTROL_PLANE
-          value: "true"
-        - name: AGENTMESH_JWT_PATH
-          value: /var/run/secrets/tokens/agentmesh-token
-        - name: AGENTMESH_STATE_DIR
-          value: /var/run/agentmesh/agent
-        - name: PYTHONUNBUFFERED
-          value: "1"
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop: ["ALL"]
-        resources:
-          requests:
-            cpu: 50m
-            memory: 128Mi
-        volumeMounts:
-        - name: agentmesh-token
-          mountPath: /var/run/secrets/tokens
-          readOnly: true
-        - name: agentmesh-state
-          mountPath: /var/run/agentmesh
       - name: caller
-        image: ghcr.io/google/agentmesh-sdk-js:${IMAGE_TAG}
+        image: ghcr.io/google/agentmesh-sdk-python:${IMAGE_TAG}
         command: ["/bin/sh", "/etc/agentmesh-canary/canary.sh"]
         env:
         - name: AGENTMESH_CONTROL_PLANE_URL
@@ -170,10 +117,14 @@ spec:
           value: /var/run/secrets/tokens/agentmesh-token
         - name: AGENTMESH_STATE_DIR
           value: /var/run/agentmesh/caller
+        - name: PYTHONUNBUFFERED
+          value: "1"
         - name: CANARY
-          value: js-calls-python-agent
+          value: python-calls-the-agent
+        - name: DISCOVER
+          value: "python examples/call.py"
         - name: CALL
-          value: "node build/examples/a2a-call.js"
+          value: "python examples/a2a_call.py"
         readinessProbe:
           exec:
             command: ["test", "-f", "/var/run/agentmesh/reachable"]
@@ -219,17 +170,19 @@ metadata:
 data:
   canary.sh: |
     #!/bin/sh
-    # Sends the agent beside this container a message with the A2A SDK's
-    # client every INTERVAL seconds, by the peer ID it printed to
-    # $AGENTMESH_CANARY_DIR/agent.log, and keeps $AGENTMESH_CANARY_DIR/reachable present
-    # while the last call succeeded; the readiness probe reads it. One JSON
-    # line per call, for a log-based metric. The first call enrolls with the
-    # projected token; the later ones resume from AGENTMESH_STATE_DIR.
-    # tests/integration runs this script against the example programs.
+    # Finds SERVICE by name with DISCOVER, the call example, and sends
+    # the provider it names a message with CALL, the A2A call example, every
+    # INTERVAL seconds; keeps $AGENTMESH_CANARY_DIR/reachable present while
+    # the last call succeeded, and the readiness probe reads it. The agent is
+    # found again before every call: a rollout of the echo agent gives it a
+    # new peer ID. One JSON line per call, for a log-based metric. The first
+    # call enrolls with the projected token; the later ones resume from
+    # AGENTMESH_STATE_DIR. tests/integration runs this script against the
+    # example programs.
     set -u
     INTERVAL=${INTERVAL:-300}
-    LOG=${AGENTMESH_CANARY_DIR:-/var/run/agentmesh}/agent.log
     REACHABLE=${AGENTMESH_CANARY_DIR:-/var/run/agentmesh}/reachable
+    SERVICE=a2a://agentmesh-canary-echo
 
     verdict() {
       printf '{"canary":"%s","ok":%s,"agent_peer":"%s","call_s":%d,"error":"%s","detail":"%s"}\n' \
@@ -253,14 +206,13 @@ data:
     }
 
     while :; do
-      AGENT_PEER=$(grep -o 'accepting a2a://agent as [^ ]*' "$LOG" 2>/dev/null | tail -1 | cut -d' ' -f4)
-      if [ -z "$AGENT_PEER" ]; then
-        sleep 2
-        continue
-      fi
       start=$(date +%s)
-      out=$($CALL "$AGENT_PEER" "hello from ${CANARY}" 2>&1); rc=$?
-      if [ $rc -eq 0 ] && printf '%s' "$out" | grep -q "said: hello from ${CANARY}"; then
+      out=$($DISCOVER "$SERVICE" /.well-known/agent-card.json 2>&1); rc=$?
+      AGENT_PEER=$(printf '%s' "$out" | grep -o 'is served by [^ ]*' | tail -1 | cut -d' ' -f4)
+      if [ $rc -eq 0 ] && [ -n "$AGENT_PEER" ]; then
+        out=$($CALL "$AGENT_PEER" "$SERVICE" "hello from ${CANARY}" 2>&1); rc=$?
+      fi
+      if [ $rc -eq 0 ] && [ -n "$AGENT_PEER" ] && printf '%s' "$out" | grep -q "said: hello from ${CANARY}"; then
         touch "$REACHABLE"
         verdict true $(( $(date +%s) - start )) ""
         sleep "$INTERVAL"

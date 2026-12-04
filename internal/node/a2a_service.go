@@ -282,10 +282,10 @@ func regenerateAgentCardForMesh(card *a2a.AgentCard, base string) error {
 // meshInterfaceURL is the mesh URL of one agent interface. The provider's
 // node names an interface it can reach by a reference relative to the
 // service root (relativizeAgentCard), which resolves under base; anything
-// else maps to base itself, as a card from an older provider or from an SDK
-// member always has. A reference that could leave the service (a dot
-// segment, a rooted path, a scheme or a host) also maps to base: a provider
-// must not be able to point the caller at another path on this node.
+// else maps to base itself, as a card from an older provider always has. A
+// reference that could leave the service (a dot segment, a rooted path, a
+// scheme or a host) also maps to base: a provider must not be able to point
+// the caller at another path on this node.
 func meshInterfaceURL(base, raw string) string {
 	ref, err := url.Parse(raw)
 	if err != nil || ref.Scheme != "" || ref.Host != "" || ref.User != nil || ref.Opaque != "" ||

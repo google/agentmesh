@@ -46,7 +46,6 @@ export {
   egressChallenge,
   enrollChallenge,
   enrollStatusChallenge,
-  nodesCatalogChallenge,
   policiesChallenge,
   refreshChallenge,
   registerChallenge,
@@ -81,20 +80,14 @@ export {
   effectiveTARExpiration,
   encodeTARBlockFact,
   encodeTARBlockPayload,
-  evaluateTaskRules,
-  matchHTTPPath,
-  matchServicePattern,
-  matchTaskRule,
   parseTARBlockSource,
   validateHTTPGrantPath,
   validateServicePattern,
   validateTaskAuthorizationRule,
   validateTaskRule,
-  type TaskRequestContext,
 } from "./tar.ts";
 export {
   ACP_PROTOCOL,
-  AUTH_HANDLER_OPTIONS,
   AUTH_PROTOCOL,
   GOAWAY_MAX_RETRY_AFTER_MS,
   GOAWAY_PROTOCOL,
@@ -104,14 +97,13 @@ export {
   ROUTER_SHUN_DURATION_MS,
   AuthRejectedError,
   authenticateWithPeer,
-  authStreamHandler,
   clampGoAwayRetryAfterMs,
   goAwayReasonName,
   goAwayStreamHandler,
   type GoAwayServerOptions,
 } from "./auth.ts";
 export { createMeshHost, type MeshHost, type MeshHostOptions } from "./host.ts";
-export { DIRECTORY_PROTOCOL, DirectoryError, isServiceType, parseServiceTarget, peerKey, serviceKey, type ServiceType } from "./discovery.ts";
+export { DIRECTORY_PROTOCOL, DirectoryError, isServiceType, parseServiceTarget, serviceKey, type ServiceType } from "./discovery.ts";
 export { LabelsNotSatisfiedError, StreamTransport, openMCPSession, requireEgressLabels, requireLabels, type MCPSession, type MCPSessionOptions } from "./mcp.ts";
 export {
   ACPStream,
@@ -120,32 +112,19 @@ export {
   openACPStream,
   type ACPStreamOptions,
 } from "./acp.ts";
-export { AuthorizationError, authorizeCaller, type AuthorizeRequest, type ProviderAuthorizerOptions } from "./authorizer.ts";
 export {
-  DEFAULT_A2A_NAME,
   AGENT_CARD_PATH,
-  HTTP_HANDLER_OPTIONS,
   HTTP_PROTOCOL,
   MESH_PATH_PREFIX,
-  a2aEndpoint,
-  admitIngress,
   fetchOverStream,
-  httpIngressHandler,
   httpRequestOverStream,
   meshHTTPTarget,
   meshURL,
   rewriteAgentCard,
   splitMeshURL,
-  type A2AEndpoint,
-  type A2AEndpointSpec,
-  type HTTPHandler,
   type HTTPRequestOptions,
   type HTTPResponse,
   type HTTPStreamOptions,
-  type NodeRequestListener,
-  type ProviderOptions,
 } from "./libp2p-http.ts";
-export { ingressHandler } from "./platform/ingress.ts";
 export type { StateStore } from "./platform/types.ts";
-export { BASELINE_DATALOG } from "./gen/datalog.ts";
 export { BanSet, EVENT_FRESHNESS_MS, GOSSIP_EVENTS_TOPIC, verifyMeshEvent, type VerifiedMeshEvent } from "./sync.ts";

@@ -28,14 +28,13 @@
 //   {"cmd": "call", "addr": "<multiaddr>", "service": "mcp://calc",
 //    "tool": "add", "args": {...}, "required_labels": {...}}
 //                                            call one tool
-//   {"cmd": "accept", "name": "agent", "target": "<url>"}
-//                                            accept A2A requests for this
-//                                            member's agent; without target,
-//                                            a handler in this process answers
 //   {"cmd": "http", "addr": "<multiaddr>", "service": "a2a://agent",
-//    "path": "/card", "method": "GET", "body": "..."}
-//                                            call an HTTP service over the mesh
-//   {"cmd": "peers"}                          peers that authenticated to us
+//    "path": "/.well-known/agent-card.json", "method": "GET", "body": "...",
+//    "task_rules": [{...}], "seal": true}
+//                                            call an HTTP service over the mesh;
+//                                            task_rules (TaskAuthorizationRule
+//                                            protojson) attenuate the credential
+//                                            in order, seal seals it after them
 //   {"cmd": "sync"}                           pull keys, bans and routers from
 //                                            the control plane now
 //   {"cmd": "banned"}                         peers banned by the control plane
@@ -44,9 +43,10 @@
 // Each command gets one JSON line back. Same environment as conformance.ts;
 // the Python SDK ships the same runner (python -m agent_mesh.conformance_join).
 
+import { fromJson, type JsonValue } from "@bufbuild/protobuf";
 import { createInterface } from "node:readline";
 import type { ServiceType } from "./discovery.ts";
-import { DEFAULT_A2A_NAME, type A2AEndpointSpec } from "./libp2p-http.ts";
+import { TaskAuthorizationRuleSchema } from "./gen/agentmesh_pb.ts";
 import { AgentMesh } from "./mesh.ts";
 import type { MeshSession } from "./session.ts";
 
@@ -58,13 +58,14 @@ interface Command {
   service?: string;
   tool?: string;
   args?: Record<string, unknown>;
-  target?: string;
   path?: string;
   method?: string;
   body?: string;
   headers?: Record<string, string>;
   required_labels?: Record<string, string>;
   timeout_ms?: string | number;
+  task_rules?: JsonValue[];
+  seal?: boolean;
 }
 
 function requireEnv(name: string): string {
@@ -136,14 +137,11 @@ async function handle(session: MeshSession, command: Command): Promise<unknown> 
         });
         return { cmd: "call", ok: true, is_error: result.isError, text: result.text };
       }
-      case "peers":
-        return { cmd: "peers", authenticated_peers: [...session.authenticatedPeers.keys()].sort() };
       case "routers":
         return {
           cmd: "routers",
           ok: true,
           routers: session.routers.map((r) => r.peerId),
-          relay_addresses: session.relayAddresses.map((ma) => ma.toString()),
           go_away_received: Object.fromEntries(session.goAwayReceived),
         };
       case "sync": {
@@ -161,23 +159,16 @@ async function handle(session: MeshSession, command: Command): Promise<unknown> 
         };
       }
       case "banned":
-        return { cmd: "banned", ok: true, banned: session.banned.peers(), authenticated_peers: [...session.authenticatedPeers.keys()].sort() };
-      case "accept": {
-        const spec: A2AEndpointSpec =
-          command.target !== undefined
-            ? { url: command.target }
-            : {
-                handler: (request, caller) =>
-                  new Response(JSON.stringify({ sdk: "js", peer: caller.peerId, method: request.method, path: new URL(request.url).pathname }), {
-                    headers: { "content-type": "application/json" },
-                  }),
-              };
-        spec.name = command.name ?? DEFAULT_A2A_NAME;
-        const service = await session.acceptA2A(spec);
-        return { cmd: "accept", ok: true, service };
-      }
+        return { cmd: "banned", ok: true, banned: session.banned.peers() };
       case "http": {
-        const res = await session.request(command.addr ?? "", command.service ?? "", command.path ?? "/", {
+        let caller = session;
+        for (const rule of command.task_rules ?? []) {
+          caller = await caller.attenuate(fromJson(TaskAuthorizationRuleSchema, rule));
+        }
+        if (command.seal === true) {
+          caller = await caller.seal();
+        }
+        const res = await caller.request(command.addr ?? "", command.service ?? "", command.path ?? "/", {
           method: command.method ?? "GET",
           ...(command.headers !== undefined ? { headers: command.headers } : {}),
           ...(command.body !== undefined ? { body: command.body } : {}),
@@ -204,7 +195,6 @@ async function main(): Promise<void> {
   }
   const stateDir = requireEnv("AGENTMESH_SDK_STATE_DIR");
   const allowInsecure = process.env.AGENTMESH_INSECURE_CONTROL_PLANE === "1";
-  const listenAddrs = (process.env.AGENTMESH_SDK_LISTEN_ADDRS ?? "").split(",").filter((a) => a !== "");
   // Labels this member declares at enrollment; the policy's allowed_labels
   // decide whether the control plane attests them. AGENTMESH_SDK_EGRESS_REQUIRE_LABELS
   // is the floor every provider this member calls must attest.
@@ -217,11 +207,11 @@ async function main(): Promise<void> {
     .split(",")
     .filter((s) => s.trim() !== "")
     .map((s) => Number(s.trim()) * 1000);
-  // AGENTMESH_SDK_RELAY_CHECK_SECONDS shortens how often the relay reservation is
+  // AGENTMESH_SDK_ROUTER_CHECK_SECONDS shortens how often the held routers are
   // checked, so a test that moves a router sees the member follow it within
   // its budget.
-  const relayCheck = process.env.AGENTMESH_SDK_RELAY_CHECK_SECONDS;
-  const relayOptions = relayCheck !== undefined && relayCheck !== "" ? { relayCheckIntervalMs: Number(relayCheck) * 1000 } : {};
+  const routerCheck = process.env.AGENTMESH_SDK_ROUTER_CHECK_SECONDS;
+  const routerCheckOptions = routerCheck !== undefined && routerCheck !== "" ? { routerCheckIntervalMs: Number(routerCheck) * 1000 } : {};
 
   const mesh = await AgentMesh.enroll({
     controlPlaneUrl,
@@ -238,14 +228,13 @@ async function main(): Promise<void> {
   const only = new Set((process.env.AGENTMESH_SDK_ROUTERS ?? "").split(",").filter((id) => id !== ""));
   const routerAddresses = only.size === 0 ? undefined : mesh.credential.routerAddresses.filter((a) => [...only].some((id) => a.endsWith(`/p2p/${id}`)));
   const session = await mesh.join({
-    listenAddrs,
     ...(routerAddresses !== undefined ? { routerAddresses } : {}),
     ...(routerCount !== undefined && routerCount !== "" ? { routers: Number(routerCount) } : {}),
     ...(Object.keys(routerSelector).length > 0 ? { routerSelector } : {}),
     ...(Object.keys(routerPrefer).length > 0 ? { routerPrefer } : {}),
     ...(redialBackoffs.length > 0 ? { routerRedialBackoffsMs: redialBackoffs } : {}),
     ...(Object.keys(egressRequireLabels).length > 0 ? { egressRequireLabels } : {}),
-    ...relayOptions,
+    ...routerCheckOptions,
     signal: AbortSignal.timeout(20_000),
     controlPlaneSyncIntervalMs: 0,
     controlPlaneSyncJitterMs: 0,
@@ -255,8 +244,6 @@ async function main(): Promise<void> {
     sdk: "js",
     peer_id: session.peerId,
     routers: session.routers.map((r) => ({ peer_id: r.peerId, addr: r.addr.toString(), roles: r.credential.roles })),
-    relay_addresses: session.relayAddresses.map((ma) => ma.toString()),
-    direct_addresses: session.addresses.filter((ma) => !ma.toString().includes("/p2p-circuit")).map((ma) => ma.toString()),
     biscuit: Buffer.from(mesh.credential.biscuit).toString("base64"),
     trusted_keys: mesh.credential.controlPlaneKeys.map((k) => Buffer.from(k).toString("hex")),
   });

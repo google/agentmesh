@@ -17,7 +17,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>Agent Mesh browser agent</title>
+    <title>Agent Mesh browser caller</title>
     <style>
       body { font: 14px system-ui, sans-serif; margin: 2rem; max-width: 48rem; }
       label { display: block; margin-top: 0.75rem; }
@@ -28,10 +28,10 @@
     </style>
   </head>
   <body>
-    <h1>Agent Mesh browser agent</h1>
+    <h1>Agent Mesh browser caller</h1>
     <p>
-      This page is a member of the mesh: it enrolls with the control plane, joins through a router over WebSocket and Noise,
-      answers A2A requests as <code>a2a://agent</code> and calls other agents by peer ID.
+      This page is a member of the mesh: it enrolls with the control plane, joins through a router over WebSocket and Noise
+      and calls agents by peer ID.
     </p>
     <form id="join-form">
       <label>Control plane URL <input id="control-plane-url" name="controlPlaneUrl" required /></label>
@@ -42,12 +42,11 @@
     <p>Peer ID: <code id="peer-id"></code></p>
     <form id="call-form">
       <label>Agent peer ID <input id="target-peer" name="peerId" required /></label>
+      <label>Service the agent is published under <input id="target-service" name="service" placeholder="a2a://agent" required /></label>
       <label>Message <input id="message" name="text" value="hello from a browser" /></label>
       <button type="submit" id="call">Call</button>
     </form>
     <p>Answer: <span id="answer"></span></p>
-    <h2>Requests received</h2>
-    <pre id="log"></pre>
     <script type="module" src="./app.js"></script>
   </body>
 </html>

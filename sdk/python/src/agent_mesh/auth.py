@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The /mesh/auth/1.0.0 handshake, both sides. Frames are varint-length-prefixed
+"""The client side of the /mesh/auth/1.0.0 handshake. Frames are varint-length-prefixed
 protobufs, go-msgio style."""
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from libp2p.utils.varint import (
 )
 
 from ._proto import agentmesh_pb2 as pb
-from .biscuit import BiscuitVerificationError, VerifiedBiscuit, verify_peer_biscuit
+from .biscuit import VerifiedBiscuit, verify_peer_biscuit
 from .host import open_stream
 
 logger = logging.getLogger("agent_mesh")
@@ -91,43 +91,6 @@ async def authenticate_with_peer(host: IHost, peer_id: ID, frame: bytes, trusted
         raise AuthRejectedError(str(peer_id), "handshake timed out") from err
     finally:
         await stream.close()
-
-
-def auth_stream_handler(
-    own_biscuit: Callable[[], bytes],
-    trusted_keys: Callable[[], Sequence[bytes]],
-    on_authenticated: Optional[Callable[[str, VerifiedBiscuit], None]] = None,
-    is_banned: Optional[Callable[[str], bool]] = None,
-) -> Callable[[INetStream], "trio.lowlevel.Awaitable[None]"]:
-    """Server side of /mesh/auth/1.0.0, mirroring agentmesh-node's HandleAuthHandshake:
-    verify the caller's biscuit against the control plane keys and its
-    connection peer ID, then answer with our own. A failed verification, or a
-    peer the control plane banned, gets no answer, only a closed stream, as on
-    the Go side."""
-
-    async def handle(stream: INetStream) -> None:
-        peer_id = str(stream.muxed_conn.peer_id)
-        try:
-            with trio.fail_after(AUTH_HANDSHAKE_TIMEOUT):
-                frame = pb.AuthFrame.FromString(await _read_frame(stream))
-                if is_banned is not None and is_banned(peer_id):
-                    logger.warning("auth handshake from %s refused: peer is revoked", peer_id)
-                    return
-                try:
-                    verified = verify_peer_biscuit(frame.biscuit, peer_id, trusted_keys())
-                except BiscuitVerificationError as err:
-                    logger.warning("auth handshake from %s refused: %s", peer_id, err)
-                    return
-                if on_authenticated is not None:
-                    on_authenticated(peer_id, verified)
-                resp = pb.AuthResponse(success=True, biscuit=own_biscuit())
-                await stream.write(encode_varint_prefixed(resp.SerializeToString()))
-        except (trio.TooSlowError, ValueError) as err:
-            logger.warning("auth handshake from %s failed: %s", peer_id, err)
-        finally:
-            await stream.close()
-
-    return handle
 
 
 def go_away_reason_name(reason: int) -> str:

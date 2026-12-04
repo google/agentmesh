@@ -25,7 +25,7 @@ from libp2p.utils.varint import encode_varint_prefixed, read_varint_prefixed_byt
 
 from agent_mesh._proto import agentmesh_pb2 as pb
 from agent_mesh import discovery
-from agent_mesh.discovery import DIRECTORY_PROTOCOL, _REQUEST_TIMEOUT, DirectoryError, find_peer, find_providers, peer_key, provide, service_key
+from agent_mesh.discovery import DIRECTORY_PROTOCOL, _REQUEST_TIMEOUT, DirectoryError, find_peer, find_providers, service_key
 
 SELF = ID.from_base58("12D3KooWJoJPhXqLrGAcVsGSzHMzWrmoHCWoTzVSSiT3JfR7RBVo")
 ROUTER = ID.from_base58("12D3KooWG1pA6goegCncqwbZLSr8pnjUZ6JMAAe6SmnHTgUNCk88")
@@ -118,12 +118,11 @@ def test_directory_closes_an_opened_stream_when_cancelled(monkeypatch):
 
 
 def test_keys_are_the_sha256_multihash_of_the_name():
-    """The same bytes api.ServiceKey and api.PeerKey produce, so a record a
-    Go member announced is found from Python and the other way round."""
+    """The same bytes api.ServiceKey produces, so a record a Go member
+    announced is found from Python."""
     want = b"\x12\x20" + hashlib.sha256(b"mesh:service:mcp:calculator").digest()
     assert service_key("mcp", "calculator") == want
     assert service_key("mcp") == b"\x12\x20" + hashlib.sha256(b"mesh:service:mcp").digest()
-    assert peer_key(TARGET) == b"\x12\x20" + hashlib.sha256(f"mesh:peer:{TARGET}".encode()).digest()
     assert service_key("mcp") != service_key("mcp", "calculator")
 
 
@@ -196,28 +195,6 @@ def test_find_peer_returns_the_addresses_the_router_knows_or_nothing():
     trio.run(main)
 
 
-def test_provide_announces_this_member_at_its_addresses():
-    seen = []
-
-    def takes(req):
-        assert req.WhichOneof("request") == "provide"
-        seen.append(req.provide)
-        return pb.DirectoryResponse()
-
-    host = _Host({ROUTER: takes})
-
-    async def main():
-        import multiaddr
-
-        await provide(host, [ROUTER], peer_key(SELF), [multiaddr.Multiaddr("/ip4/10.0.0.1/tcp/1")])
-        assert len(seen) == 1
-        assert seen[0].key == peer_key(SELF)
-        assert list(seen[0].addrs) == ["/ip4/10.0.0.1/tcp/1"]
-        assert seen[0].provider == "", "a member names no provider; it announces itself"
-
-    trio.run(main)
-
-
 def test_read_bounded_varint_prefixed_bytes_rejects_oversized_prefix_before_reading_payload():
     from libp2p.utils.varint import encode_uvarint
 
@@ -246,8 +223,7 @@ def test_read_bounded_varint_prefixed_bytes_rejects_oversized_prefix_before_read
 
 def test_an_empty_answer_is_put_to_the_next_router():
     """A router cut off from the routers closest to the key answers with
-    nothing; the next held router is asked before the lookup is empty. An
-    announcement is not repeated: one router taking it is enough."""
+    nothing; the next held router is asked before the lookup is empty."""
 
     def knows_nothing(req):
         return pb.DirectoryResponse()
@@ -264,9 +240,5 @@ def test_an_empty_answer_is_put_to_the_next_router():
         host = _Host({ROUTER: knows_nothing, ROUTER_B: knows_nothing})
         assert await find_providers(host, [ROUTER, ROUTER_B], service_key("mcp", "calculator")) == []
         assert host.asked == [ROUTER, ROUTER_B]
-
-        host = _Host({ROUTER: knows_nothing, ROUTER_B: answers})
-        await provide(host, [ROUTER, ROUTER_B], service_key("mcp", "calculator"), [])
-        assert host.asked == [ROUTER], "an announcement one router took is not repeated"
 
     trio.run(main)
