@@ -343,7 +343,7 @@ func main() {
 			}
 			managedPolicy, err := node.LoadManagedPolicy(node.DefaultManagedPolicyPath)
 			if err != nil {
-				logger.Fatalf("Failed to load managed enterprise policy %s: %v", node.DefaultManagedPolicyPath, err)
+				logger.Fatalf("Failed to load managed policy %s: %v", node.DefaultManagedPolicyPath, err)
 			}
 			if gatewayModeFlag != "" {
 				parsedMode, mErr := api.ParseGatewayMode(gatewayModeFlag)
@@ -842,7 +842,7 @@ func main() {
 
 			// If a local gateway daemon is already running on operator.sock, run
 			// daemon-assisted hot attach so agent.db never suffers a bbolt lock
-			// collision and running coding agents switch to enterprise live.
+			// collision and running coding agents switch to mesh mode live.
 			opSock := resolveOperatorSocketPath(cmd)
 			if operatorSocketAlive(opSock) {
 				var jwtStr string
@@ -854,7 +854,7 @@ func main() {
 						logger.Fatalf("Failed to join: %v", loginErr)
 					}
 				}
-				initialMode := api.GatewayMode_GATEWAY_MODE_ENTERPRISE
+				initialMode := api.GatewayMode_GATEWAY_MODE_MESH
 				if gatewayModeFlag != "" {
 					m, mErr := api.ParseGatewayMode(gatewayModeFlag)
 					if mErr != nil {
@@ -1057,7 +1057,7 @@ func main() {
 	runCmd.Flags().StringVar(&bindAddrFlag, "bind-addr", "127.0.0.1:8080", "Local TCP address for the HTTP server (MCP and Sidecar API); pass an empty value to serve only on the Unix socket")
 	runCmd.Flags().StringVar(&socketPathFlag, "socket-path", "", "Unix socket serving the same API, where the socket's owner-only permissions replace the API token (defaults to <data-dir>/"+node.DefaultSocketName+"; pass an empty value to disable)")
 	runCmd.Flags().BoolVar(&gatewayFlag, "gateway", false, "Start local-first multi-protocol LLM gateway mode even before joining a mesh")
-	runCmd.Flags().StringVar(&gatewayModeFlag, "mode", "", "Initial gateway trust-zone mode: enterprise, public, both, or offline")
+	runCmd.Flags().StringVar(&gatewayModeFlag, "mode", "", "Initial gateway trust-zone mode: mesh, public, both, or offline")
 	runCmd.Flags().StringVar(&metricsAddrFlag, "metrics-addr", "", "Serve Prometheus /metrics, /healthz and /readyz on this address without authentication (e.g. 0.0.0.0:9090), for scrapers and probes that hold no API token; off by default")
 	runCmd.Flags().StringVar(&pprofAddrFlag, "pprof-addr", "", "Serve Go runtime profiles under /debug/pprof/ on this address (e.g. 127.0.0.1:6060); unauthenticated and a heap profile is a memory dump, so bind it to loopback and reach it through a port-forward; off by default")
 	runCmd.Flags().StringVar(&discoveryIntervalFlag, "discovery-interval", node.DefaultDiscoveryInterval, "Delay before the first announcement of this node's services to the DHT, capped at 5s; they are re-announced every reprovide interval of the mesh after that (agentmesh-control-plane --dht-reprovide-interval)")
@@ -1085,7 +1085,7 @@ func main() {
 	joinCmd.Flags().BoolVar(&offlineAccessFlag, "offline-access", false, "Request OIDC offline access/refresh token for automatic renewal")
 	joinCmd.Flags().StringVar(&bootstrapTokenFlag, "bootstrap-token", "", "Pre-shared bootstrap token for enrollment")
 	joinCmd.Flags().StringVar(&bootstrapTokenPathFlag, "bootstrap-token-path", "", "Path to file containing the bootstrap token (recommended over --bootstrap-token)")
-	joinCmd.Flags().StringVar(&gatewayModeFlag, "mode", "", "Initial gateway mode when hot-attaching a running daemon (defaults to enterprise)")
+	joinCmd.Flags().StringVar(&gatewayModeFlag, "mode", "", "Initial gateway mode when hot-attaching a running daemon (defaults to mesh)")
 	runCmd.Flags().StringVar(&apiTokenPathFlag, "api-token-path", "", "Path to file containing the static Bearer token for API authorization (or env AGENTMESH_API_TOKEN)")
 	runCmd.Flags().StringVar(&tlsCertFlag, "tls-cert", "", "Path to TLS certificate for sidecar API")
 	runCmd.Flags().StringVar(&tlsKeyFlag, "tls-key", "", "Path to TLS key for sidecar API")

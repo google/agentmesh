@@ -366,16 +366,16 @@ credential:
 ## Gateway policy (`gateway_policy`)
 
 `PolicyConfig.gateway_policy` (`GatewayPolicy` in `api/agentmesh.proto`) is an
-optional enterprise guardrail block distributed to enrolled nodes in
+optional mesh guardrail block distributed to enrolled nodes in
 `GET /policies` and refreshed live on every policy update. When an OS-managed
 policy file (`/etc/agentmesh/managed-policy.yaml`) is also present on a node,
-the two are merged with **strictest-wins** semantics—enterprise policy only
+the two are merged with **strictest-wins** semantics—mesh policy only
 tightens local controls and can never loosen them.
 
 ```json
 {
   "gateway_policy": {
-    "locked_mode": "GATEWAY_MODE_ENTERPRISE",
+    "locked_mode": "GATEWAY_MODE_MESH",
     "mandatory_egress_floor": { "jurisdiction": "eu" },
     "forbid_mesh_detach": true,
     "forbid_static_local_api_keys": true,
@@ -387,11 +387,11 @@ tightens local controls and can never loosen them.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `locked_mode` | `GatewayMode` | Hard ceiling on allowed gateway modes (`GATEWAY_MODE_ENTERPRISE` forbids `PUBLIC` and `BOTH`; `GATEWAY_MODE_OFFLINE` permits `OFFLINE` only). |
+| `locked_mode` | `GatewayMode` | Hard ceiling on allowed gateway modes (`GATEWAY_MODE_MESH` forbids `PUBLIC` and `BOTH`; `GATEWAY_MODE_OFFLINE` permits `OFFLINE` only). |
 | `mandatory_egress_floor` | `map<string, string>` | Label requirements AND-merged with any local `egress.require_labels`. |
 | `forbid_mesh_detach` | `bool` | Refuses `agentmesh-node detach` while attached to this mesh. |
 | `forbid_static_local_api_keys` | `bool` | Rejects direct static API keys on managed endpoints; requires OIDC/mesh credentials. |
-| `require_inspected_inference` | `bool` | Forces enterprise inference through attested mesh inference or egress peers. |
+| `require_inspected_inference` | `bool` | Forces private inference through attested mesh inference or egress peers. |
 | `max_session_ttl` | `google.protobuf.Duration` | Positive upper bound on ephemeral `agentmesh-node wrap` session lifetimes. |
 
 ## Task-scoped attenuation (`TaskAuthorizationRule`)

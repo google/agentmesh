@@ -91,7 +91,7 @@ type RequestMeta struct {
 
 type resolvedTarget struct {
 	name       string // provider name or "mesh/<peer>/<svc>"
-	trustZone  string // enterprise | public | on-device
+	trustZone  string // private | public | on-device
 	routeKind  string // local-provider | mesh-peer
 	model      string // final upstream model ID
 	baseURL    string
@@ -158,7 +158,7 @@ func New(ctx context.Context, opts Options) (*Gateway, error) {
 			mode = m
 		}
 	}
-	pref := api.RoutePreference_ROUTE_PREFERENCE_ENTERPRISE_FIRST
+	pref := api.RoutePreference_ROUTE_PREFERENCE_MESH_FIRST
 	if opts.Config.Preference != "" {
 		p, err := api.ParseRoutePreference(opts.Config.Preference)
 		if err != nil {
@@ -232,7 +232,7 @@ func (g *Gateway) addProvider(cfg api.GatewayProviderConfig) error {
 	cp := &configuredProvider{
 		cfg:        cfg,
 		trustZone:  tz,
-		httpClient: HardenedHTTPClient(allowLocal, tz == api.TrustZoneEnterprise),
+		httpClient: HardenedHTTPClient(allowLocal, tz == api.TrustZonePrivate),
 	}
 	g.providers = append(g.providers, cp)
 	g.providersByName[cfg.Name] = cp
@@ -275,7 +275,7 @@ func (g *Gateway) SetRoute(req *api.SetGatewayRouteRequest) error {
 
 	if req.GetMode() != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
 		if locked := g.effectivePolicy.GetLockedMode(); !api.ModeAllowedByLock(req.GetMode(), locked) {
-			return fmt.Errorf("mode %q is forbidden by enterprise policy (locked to %s)",
+			return fmt.Errorf("mode %q is forbidden by mesh policy (locked to %s)",
 				api.GatewayModeString(req.GetMode()), api.GatewayModeString(locked))
 		}
 		g.mode = req.GetMode()
@@ -371,7 +371,7 @@ func (g *Gateway) providerKeyHealthy(cp *configuredProvider) bool {
 }
 
 // ListVisibleModels returns model IDs reachable under mode (filtered strictly
-// to the caller's trust zone so public sessions never see enterprise topology).
+// to the caller's trust zone so public sessions never see private topology).
 func (g *Gateway) ListVisibleModels(ctx context.Context, mode api.GatewayMode) []string {
 	entries := g.ListVisibleModelEntries(ctx, mode)
 	out := make([]string, len(entries))
@@ -404,7 +404,7 @@ func (g *Gateway) ListVisibleModelEntries(ctx context.Context, sessionMode api.G
 			out = append(out, VisibleModel{ID: id, OwnedBy: owner})
 		}
 	}
-	if api.ModeAllowsTrustZone(mode, api.TrustZoneEnterprise) && mesh != nil && mesh.IsConnected() {
+	if api.ModeAllowsTrustZone(mode, api.TrustZonePrivate) && mesh != nil && mesh.IsConnected() {
 		if mModels, err := mesh.ListModels(ctx); err == nil {
 			for _, m := range mModels {
 				owner := m.OwnedBy
@@ -468,8 +468,8 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 		if !api.ModeAllowedByLock(effMode, locked) {
 			return nil, effMode, &CanonicalError{
 				StatusCode: http.StatusForbidden,
-				Code:       "enterprise_policy_locked",
-				Message:    fmt.Sprintf("mode %q blocked by enterprise policy (locked to %s)", api.GatewayModeString(effMode), api.GatewayModeString(locked)),
+				Code:       "gateway_policy_locked",
+				Message:    fmt.Sprintf("mode %q blocked by mesh policy (locked to %s)", api.GatewayModeString(effMode), api.GatewayModeString(locked)),
 			}
 		}
 	}
@@ -485,30 +485,30 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 				Message:    fmt.Sprintf("provider %q (%s) is blocked in %s mode", cp.cfg.Name, cp.trustZone, api.GatewayModeString(effMode)),
 			}
 		}
-		if effMode == api.GatewayMode_GATEWAY_MODE_ENTERPRISE {
-			// Self-declared YAML labels never bypass enterprise cryptographic attestation:
-			// direct cloud providers are only allowed in enterprise mode if backend is
+		if effMode == api.GatewayMode_GATEWAY_MODE_MESH {
+			// Self-declared YAML labels never bypass mesh cryptographic attestation:
+			// direct cloud providers are only allowed in mesh mode if backend is
 			// vertex/bedrock/azure AND require_inspected_inference is false.
 			if effPolicy.GetRequireInspectedInference() {
 				return resolvedTarget{}, &CanonicalError{
 					StatusCode: http.StatusForbidden,
 					Code:       "inspected_inference_required",
-					Message:    "enterprise policy requires inference through attested mesh peers only",
+					Message:    "mesh policy requires inference through attested mesh peers only",
 				}
 			}
 			if cp.cfg.Backend == api.GatewayBackendDirect {
 				return resolvedTarget{}, &CanonicalError{
 					StatusCode: http.StatusForbidden,
 					Code:       "trust_zone_blocked",
-					Message:    fmt.Sprintf("direct provider %q is not permitted in enterprise mode", cp.cfg.Name),
+					Message:    fmt.Sprintf("direct provider %q is not permitted in mesh mode", cp.cfg.Name),
 				}
 			}
 		}
-		if effPolicy.GetForbidStaticLocalApiKeys() && (cp.cfg.APIKeyPath != "" || cp.cfg.APIKeyEnv != "") && cp.trustZone == api.TrustZoneEnterprise {
+		if effPolicy.GetForbidStaticLocalApiKeys() && (cp.cfg.APIKeyPath != "" || cp.cfg.APIKeyEnv != "") && cp.trustZone == api.TrustZonePrivate {
 			return resolvedTarget{}, &CanonicalError{
 				StatusCode: http.StatusForbidden,
 				Code:       "static_keys_forbidden",
-				Message:    fmt.Sprintf("provider %q uses static API keys forbidden by enterprise policy", cp.cfg.Name),
+				Message:    fmt.Sprintf("provider %q uses static API keys forbidden by mesh policy", cp.cfg.Name),
 			}
 		}
 		if len(reqLabels) > 0 && !api.LabelsSatisfy(reqLabels, cp.cfg.Labels) {
@@ -546,7 +546,7 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 
 	// Helper to resolve attested mesh inference:// targets.
 	buildMesh := func(model string) ([]resolvedTarget, error) {
-		if !api.ModeAllowsTrustZone(effMode, api.TrustZoneEnterprise) {
+		if !api.ModeAllowsTrustZone(effMode, api.TrustZonePrivate) {
 			return nil, &CanonicalError{
 				StatusCode: http.StatusServiceUnavailable,
 				Code:       "mesh_disabled_in_mode",
@@ -584,11 +584,11 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 			}
 			out = append(out, resolvedTarget{
 				name:       name,
-				trustZone:  api.TrustZoneEnterprise,
+				trustZone:  api.TrustZonePrivate,
 				routeKind:  "mesh-peer",
 				model:      model,
 				baseURL:    mt.BaseURL,
-				cfg:        api.GatewayProviderConfig{Name: name, Protocol: api.GatewayProtocolOpenAIChat, Backend: api.GatewayBackendMesh, TrustZone: api.TrustZoneEnterprise},
+				cfg:        api.GatewayProviderConfig{Name: name, Protocol: api.GatewayProtocolOpenAIChat, Backend: api.GatewayBackendMesh, TrustZone: api.TrustZonePrivate},
 				meshTarget: &mt,
 			})
 		}
@@ -637,7 +637,7 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 	}
 
 	// Step 5: Automatic discovery/glob routing strictly within permitted trust zones.
-	// IMPORTANT: Never mix enterprise targets and public targets into the same
+	// IMPORTANT: Never mix private targets and public targets into the same
 	// failover slice unless a rule explicitly opts into allow_public_fallback.
 	matchDirect := func(zones ...string) []resolvedTarget {
 		var matched []resolvedTarget
@@ -672,7 +672,7 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 		if local := matchDirect(api.TrustZoneOnDevice); len(local) > 0 {
 			return local, effMode, nil
 		}
-		if blocked := matchBlockedProvider(api.TrustZonePublic, api.TrustZoneEnterprise); blocked != nil {
+		if blocked := matchBlockedProvider(api.TrustZonePublic, api.TrustZonePrivate); blocked != nil {
 			return nil, effMode, &CanonicalError{
 				StatusCode: http.StatusForbidden,
 				Code:       "trust_zone_blocked",
@@ -685,22 +685,22 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 			Message:    fmt.Sprintf("model %q is not available on any on-device provider (offline mode)", bareModel),
 		}
 
-	case api.GatewayMode_GATEWAY_MODE_ENTERPRISE:
-		// Mesh peers first; then enterprise-approved Vertex/Bedrock/Azure backends if allowed.
-		var enterpriseTargets []resolvedTarget
+	case api.GatewayMode_GATEWAY_MODE_MESH:
+		// Mesh peers first; then private cloud Vertex/Bedrock/Azure backends if allowed.
+		var privateTargets []resolvedTarget
 		mt, meshErr := buildMesh(bareModel)
 		if meshErr == nil {
-			enterpriseTargets = append(enterpriseTargets, mt...)
+			privateTargets = append(privateTargets, mt...)
 		}
-		enterpriseTargets = append(enterpriseTargets, matchDirect(api.TrustZoneEnterprise)...)
-		if len(enterpriseTargets) > 0 {
-			return enterpriseTargets, effMode, nil
+		privateTargets = append(privateTargets, matchDirect(api.TrustZonePrivate)...)
+		if len(privateTargets) > 0 {
+			return privateTargets, effMode, nil
 		}
 		if mesh == nil || !mesh.IsConnected() {
 			return nil, effMode, &CanonicalError{
 				StatusCode: http.StatusServiceUnavailable,
 				Code:       "mesh_unavailable",
-				Message:    "enterprise mode requires a connected Agent Mesh or approved enterprise backend",
+				Message:    "mesh mode requires a connected Agent Mesh or configured private backend",
 			}
 		}
 		if ce, ok := meshErr.(*CanonicalError); ok && ce != nil && ce.StatusCode != http.StatusNotFound {
@@ -710,13 +710,13 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 			return nil, effMode, &CanonicalError{
 				StatusCode: http.StatusForbidden,
 				Code:       "trust_zone_blocked",
-				Message:    fmt.Sprintf("model %q is served by public provider %q, which is blocked in enterprise mode", bareModel, blocked.cfg.Name),
+				Message:    fmt.Sprintf("model %q is served by public provider %q, which is blocked in mesh mode", bareModel, blocked.cfg.Name),
 			}
 		}
 		return nil, effMode, &CanonicalError{
 			StatusCode: http.StatusNotFound,
 			Code:       "model_not_found",
-			Message:    fmt.Sprintf("model %q is not served by any eligible enterprise provider", bareModel),
+			Message:    fmt.Sprintf("model %q is not served by any eligible private provider", bareModel),
 		}
 
 	case api.GatewayMode_GATEWAY_MODE_PUBLIC:
@@ -741,7 +741,7 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 
 	case api.GatewayMode_GATEWAY_MODE_BOTH:
 		// In BOTH mode, pick ONE trust zone cleanly based on preference and model
-		// ownership—NEVER silently fail over from enterprise to public!
+		// ownership—NEVER silently fail over from private to public!
 		if pref == api.RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST {
 			if pub := matchDirect(api.TrustZoneOnDevice, api.TrustZonePublic); len(pub) > 0 {
 				return pub, effMode, nil
@@ -749,16 +749,16 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 			if mt, mErr := buildMesh(bareModel); mErr == nil && len(mt) > 0 {
 				return mt, effMode, nil
 			}
-			if ent := matchDirect(api.TrustZoneEnterprise); len(ent) > 0 {
-				return ent, effMode, nil
+			if priv := matchDirect(api.TrustZonePrivate); len(priv) > 0 {
+				return priv, effMode, nil
 			}
 		} else {
-			// enterprise-first default
+			// mesh-first default
 			if mt, mErr := buildMesh(bareModel); mErr == nil && len(mt) > 0 {
 				return mt, effMode, nil
 			}
-			if ent := matchDirect(api.TrustZoneEnterprise); len(ent) > 0 {
-				return ent, effMode, nil
+			if priv := matchDirect(api.TrustZonePrivate); len(priv) > 0 {
+				return priv, effMode, nil
 			}
 			if pub := matchDirect(api.TrustZoneOnDevice, api.TrustZonePublic); len(pub) > 0 {
 				return pub, effMode, nil
@@ -774,7 +774,7 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 		return nil, effMode, &CanonicalError{
 			StatusCode: http.StatusNotFound,
 			Code:       "model_not_found",
-			Message:    fmt.Sprintf("no eligible enterprise or public provider serves model %q", bareModel),
+			Message:    fmt.Sprintf("no eligible private or public provider serves model %q", bareModel),
 		}
 	}
 

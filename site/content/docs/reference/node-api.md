@@ -274,7 +274,7 @@ caller's session is in `public` or `offline` mode):
 
 - **`get_gateway_status`**: returns `GatewayStatusResponse` (active trust-zone
   mode, pinned provider/model, last served backend, and visible providers;
-  enterprise peer IDs and control-plane URL are stripped in `public`/`offline`
+  private peer IDs and control-plane URL are stripped in `public`/`offline`
   modes).
 - **`list_inference_providers`**: returns model IDs reachable in the caller's
   trust zone.

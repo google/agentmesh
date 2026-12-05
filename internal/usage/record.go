@@ -14,7 +14,7 @@
 
 // Package usage provides unified, zero-goroutine token/latency/cost metering,
 // local SQLite persistence, Prometheus metrics, and privacy-firewalled
-// enterprise OTLP export for Agent Mesh gateway and inference traffic.
+// private-zone OTLP export for Agent Mesh gateway and inference traffic.
 package usage
 
 import (
@@ -49,7 +49,7 @@ type Record struct {
 	ActorNode         string
 	MeshRoles         []string
 	MeshTask          string
-	TrustZone         string // enterprise | public | on-device
+	TrustZone         string // private | public | on-device
 	RouteKind         string // local-provider | mesh-peer | inbound-served | egress
 	Provider          string
 	RequestedModel    string

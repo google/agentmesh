@@ -771,7 +771,7 @@ message PolicyConfig {
   // even when not referenced in any PolicyBinding.claims, for node-local
   // attenuation, audit provenance, or outbound STS border JWT propagation.
   repeated string attested_claims = 4;
-  // Optional enterprise gateway guardrails pushed to enrolled nodes.
+  // Optional mesh gateway guardrails pushed to enrolled nodes.
   GatewayPolicy gateway_policy = 5;
 }
 
@@ -786,7 +786,7 @@ message PolicyConfigGetResponse {
   // Keep 2 and 3 reserved so pre-datalog control plane responses carrying
   // PolicyConfig.bindings (field 2) stay unknown and trigger the upgrade error.
   reserved 2, 3;
-  // Optional enterprise gateway guardrails when configured in PolicyConfig.
+  // Optional mesh gateway guardrails when configured in PolicyConfig.
   GatewayPolicy gateway_policy = 4;
 }
 
@@ -1253,10 +1253,10 @@ enum GatewayMode {
   GATEWAY_MODE_UNSPECIFIED = 0;
   // Direct cloud providers (API key or OAuth passthrough) and on-device models.
   GATEWAY_MODE_PUBLIC = 1;
-  // Attested Agent Mesh peers and control-plane-approved enterprise backends only.
-  GATEWAY_MODE_ENTERPRISE = 2;
-  // Enterprise Mesh and Public providers active concurrently with strict
-  // trust-zone isolation and no silent enterprise-to-public failover.
+  // Attested Agent Mesh peers and private cloud backends (Vertex, Bedrock, Azure) only.
+  GATEWAY_MODE_MESH = 2;
+  // Private mesh/cloud and public providers active concurrently with strict
+  // trust-zone isolation and no silent private-to-public failover.
   GATEWAY_MODE_BOTH = 3;
   // Loopback on-device models only; zero external network or mesh egress.
   GATEWAY_MODE_OFFLINE = 4;
@@ -1265,23 +1265,23 @@ enum GatewayMode {
 // RoutePreference controls provider ordering when GatewayMode is BOTH.
 enum RoutePreference {
   ROUTE_PREFERENCE_UNSPECIFIED = 0;
-  ROUTE_PREFERENCE_ENTERPRISE_FIRST = 1;
+  ROUTE_PREFERENCE_MESH_FIRST = 1;
   ROUTE_PREFERENCE_PUBLIC_FIRST = 2;
 }
 
-// GatewayPolicy carries optional enterprise guardrails pushed from the control
-// plane in PolicyConfigGetResponse. All constraints only tighten local rules.
+// GatewayPolicy carries optional mesh gateway guardrails pushed from the
+// control plane in PolicyConfigGetResponse. All constraints only tighten local rules.
 message GatewayPolicy {
-  // When set, nodes may not switch to a looser mode (for example ENTERPRISE
+  // When set, nodes may not switch to a looser mode (for example MESH
   // forbids PUBLIC and BOTH).
   GatewayMode locked_mode = 1;
   // Hard egress label floor AND-merged with any local egress.require_labels.
   map<string, string> mandatory_egress_floor = 2;
   // Prevents operators or scripts from detaching the node from the mesh.
   bool forbid_mesh_detach = 3;
-  // Rejects direct static API keys on enterprise laptops; requires OIDC/mesh.
+  // Rejects direct static API keys for private providers; requires OIDC/mesh/ADC.
   bool forbid_static_local_api_keys = 4;
-  // Forces enterprise inference through attested mesh inference/egress peers.
+  // Forces private inference through attested mesh inference/egress peers only.
   bool require_inspected_inference = 5;
   // Upper bound on ephemeral wrap session token lifetimes.
   google.protobuf.Duration max_session_ttl = 6;
@@ -1293,7 +1293,7 @@ message GatewayProviderStatus {
   string protocol = 2;
   // Transport/auth backend: direct, vertex, bedrock, azure, mesh.
   string backend = 3;
-  // Trust zone: enterprise, public, on-device.
+  // Trust zone: private, public, on-device.
   string trust_zone = 4;
   bool healthy = 5;
   repeated string models = 6;
@@ -1346,7 +1346,7 @@ message GatewayMeshAttachRequest {
   string control_plane_url = 1;
   string jwt = 2;
   string bootstrap_token = 3;
-  // Defaults to GATEWAY_MODE_ENTERPRISE (fail-closed) when unspecified.
+  // Defaults to GATEWAY_MODE_MESH (fail-closed) when unspecified.
   GatewayMode initial_mode = 4;
   OIDCSession oidc_session = 5;
 }

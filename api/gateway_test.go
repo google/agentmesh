@@ -28,9 +28,10 @@ func TestParseGatewayMode(t *testing.T) {
 		wantErr bool
 	}{
 		{"", GatewayMode_GATEWAY_MODE_UNSPECIFIED, false},
-		{"enterprise", GatewayMode_GATEWAY_MODE_ENTERPRISE, false},
-		{"mesh", GatewayMode_GATEWAY_MODE_ENTERPRISE, false},
-		{"work", GatewayMode_GATEWAY_MODE_ENTERPRISE, false},
+		{"mesh", GatewayMode_GATEWAY_MODE_MESH, false},
+		{"private", GatewayMode_GATEWAY_MODE_MESH, false},
+		{"enterprise", GatewayMode_GATEWAY_MODE_MESH, false},
+		{"work", GatewayMode_GATEWAY_MODE_MESH, false},
 		{"public", GatewayMode_GATEWAY_MODE_PUBLIC, false},
 		{"personal", GatewayMode_GATEWAY_MODE_PUBLIC, false},
 		{"both", GatewayMode_GATEWAY_MODE_BOTH, false},
@@ -57,11 +58,11 @@ func TestModeAllowedByLock(t *testing.T) {
 		locked GatewayMode
 		want   bool
 	}{
-		{GatewayMode_GATEWAY_MODE_PUBLIC, GatewayMode_GATEWAY_MODE_ENTERPRISE, false},
-		{GatewayMode_GATEWAY_MODE_BOTH, GatewayMode_GATEWAY_MODE_ENTERPRISE, false},
-		{GatewayMode_GATEWAY_MODE_ENTERPRISE, GatewayMode_GATEWAY_MODE_ENTERPRISE, true},
-		{GatewayMode_GATEWAY_MODE_OFFLINE, GatewayMode_GATEWAY_MODE_ENTERPRISE, true},
-		{GatewayMode_GATEWAY_MODE_ENTERPRISE, GatewayMode_GATEWAY_MODE_OFFLINE, false},
+		{GatewayMode_GATEWAY_MODE_PUBLIC, GatewayMode_GATEWAY_MODE_MESH, false},
+		{GatewayMode_GATEWAY_MODE_BOTH, GatewayMode_GATEWAY_MODE_MESH, false},
+		{GatewayMode_GATEWAY_MODE_MESH, GatewayMode_GATEWAY_MODE_MESH, true},
+		{GatewayMode_GATEWAY_MODE_OFFLINE, GatewayMode_GATEWAY_MODE_MESH, true},
+		{GatewayMode_GATEWAY_MODE_MESH, GatewayMode_GATEWAY_MODE_OFFLINE, false},
 		{GatewayMode_GATEWAY_MODE_OFFLINE, GatewayMode_GATEWAY_MODE_OFFLINE, true},
 		{GatewayMode_GATEWAY_MODE_PUBLIC, GatewayMode_GATEWAY_MODE_UNSPECIFIED, true},
 	}
@@ -118,13 +119,13 @@ func TestValidateGatewayProviderConfig(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "reject passthrough in enterprise trust zone",
+			name: "reject passthrough in private trust zone",
 			cfg: GatewayProviderConfig{
-				Name:      "ent-pass",
+				Name:      "priv-pass",
 				Protocol:  GatewayProtocolAnthropic,
 				BaseURL:   "https://api.anthropic.com",
 				Auth:      GatewayAuthPassthrough,
-				TrustZone: TrustZoneEnterprise,
+				TrustZone: TrustZonePrivate,
 			},
 			wantErr: true,
 		},
@@ -141,13 +142,13 @@ func TestValidateGatewayProviderConfig(t *testing.T) {
 
 func TestMatchWorkspaceRule(t *testing.T) {
 	rules := []WorkspaceRule{
-		{Path: "~/work/**", Mode: "enterprise"},
+		{Path: "~/work/**", Mode: "mesh"},
 		{Path: "~/work/oss-mirror/**", Mode: "both"},
 		{Path: "~/personal/**", Mode: "public"},
 	}
 	r, ok := MatchWorkspaceRule("/home/alice/work/payments/api", "/home/alice", rules)
-	if !ok || r.Mode != "enterprise" {
-		t.Fatalf("got (%+v, %v), want enterprise", r, ok)
+	if !ok || r.Mode != "mesh" {
+		t.Fatalf("got (%+v, %v), want mesh", r, ok)
 	}
 	r, ok = MatchWorkspaceRule("/home/alice/work/oss-mirror/k8s", "/home/alice", rules)
 	if !ok || r.Mode != "both" {
@@ -160,7 +161,7 @@ func TestMatchWorkspaceRule(t *testing.T) {
 
 func TestEffectiveGatewayPolicyStrictestWins(t *testing.T) {
 	managed := &ManagedPolicy{
-		AllowedModes:             []string{"enterprise"},
+		AllowedModes:             []string{"mesh"},
 		ForbidStaticLocalAPIKeys: true,
 		MandatoryEgressFloor:     map[string]string{"residency": "eu"},
 	}
@@ -171,8 +172,8 @@ func TestEffectiveGatewayPolicyStrictestWins(t *testing.T) {
 		MaxSessionTtl:        durationpb.New(4 * time.Hour),
 	}
 	eff := EffectiveGatewayPolicy(managed, cp)
-	if eff.GetLockedMode() != GatewayMode_GATEWAY_MODE_ENTERPRISE {
-		t.Fatalf("locked_mode = %v, want ENTERPRISE", eff.GetLockedMode())
+	if eff.GetLockedMode() != GatewayMode_GATEWAY_MODE_MESH {
+		t.Fatalf("locked_mode = %v, want MESH", eff.GetLockedMode())
 	}
 	if !eff.GetForbidMeshDetach() || !eff.GetForbidStaticLocalApiKeys() {
 		t.Fatalf("expected both boolean locks enabled: %+v", eff)

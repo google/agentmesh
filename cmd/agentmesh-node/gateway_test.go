@@ -128,8 +128,8 @@ func TestBuildWrapEnv(t *testing.T) {
 
 func TestResolveWrapModeFlagsAndHelpers(t *testing.T) {
 	m, err := resolveWrapModeFlags("", true, false, false, false)
-	if err != nil || m != api.GatewayMode_GATEWAY_MODE_ENTERPRISE {
-		t.Fatalf("-e got (%v, %v)", m, err)
+	if err != nil || m != api.GatewayMode_GATEWAY_MODE_MESH {
+		t.Fatalf("-m got (%v, %v)", m, err)
 	}
 	if _, err := resolveWrapModeFlags("public", true, false, false, false); err == nil {
 		t.Fatalf("expected error for conflicting mode flags")

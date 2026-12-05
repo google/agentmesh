@@ -36,7 +36,7 @@ on your `PATH`.
 ### Optional: start immediately as a local LLM gateway (no mesh required)
 
 If you want to wrap coding agents (`agy`, `claude`, `codex`, `gemini`) with
-multi-provider routing, trust-zone switching (`public`, `enterprise`, `both`,
+multi-provider routing, trust-zone switching (`public`, `mesh`, `both`,
 `offline`), and token/spend tracking before joining a control plane, run:
 
 ```bash

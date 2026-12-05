@@ -8,7 +8,7 @@ weight: 3
 agents (**Google Antigravity**, **Claude Code**, **Codex CLI**, **Gemini CLI**,
 and any OpenAI, Anthropic, or Gemini client). Start locally with your own
 provider API keys or Ollama in 30 seconds—no control plane or mesh enrollment
-required—then hot-attach to an enterprise Agent Mesh later with a single command
+required—then hot-attach to a private Agent Mesh later with a single command
 and zero agent restarts.
 
 <video controls playsinline preload="metadata" style="width:100%; border-radius:8px; box-shadow:0 4px 20px rgba(0,0,0,0.4); margin-bottom: 1.5rem;">
@@ -48,35 +48,35 @@ eval "$(agentmesh-node shell-init)"    # add to ~/.bashrc or ~/.zshrc
 
 When a wrapped agent exits, `agentmesh-node wrap` revokes its ephemeral session
 tokens immediately and prints a session receipt showing requests, tokens,
-public cloud spend, and avoided spend on enterprise or on-device models.
+public cloud spend, and avoided spend on private or on-device models.
 
 ## Trust-zone modes
 
-Every provider belongs to one of three trust zones (`enterprise`, `public`, or
+Every provider belongs to one of three trust zones (`private`, `public`, or
 `on-device`), and every gateway default or wrap session runs in one of four
 explicit modes:
 
 | Mode | Aliases | Allowed providers | Mesh MCP tools | Failover rule |
 |---|---|---|---|---|
 | `public` | `personal`, `cloud` | Direct cloud APIs (`public`) + local models (`on-device`) | Hidden (read-only gateway tools only) | Public and on-device only |
-| `enterprise` | `mesh`, `work` | Attested Agent Mesh peers + enterprise cloud backends (`enterprise`) | Visible | **Fail closed** — never falls back to public cloud |
-| `both` | `hybrid` | `enterprise`, `public`, and `on-device` concurrently | Visible (when attached) | Strict zone boundary — enterprise requests never fail over to public |
+| `mesh` | `private`, `enterprise`, `work` | Attested Agent Mesh peers + private cloud backends (`private`) | Visible | **Fail closed** — never falls back to public cloud |
+| `both` | `hybrid` | `private`, `public`, and `on-device` concurrently | Visible (when attached) | Strict zone boundary — private requests never fail over to public |
 | `offline` | `local`, `airgap`, `on-device` | Loopback `on-device` models only (for example Ollama) | Hidden | Zero external network or mesh egress |
 
 Switch modes live from any terminal without restarting running agents:
 
 ```bash
 agentmesh-node mode                           # show active mode, mesh state, and providers
-agentmesh-node mode enterprise                # fail closed to enterprise / mesh only
+agentmesh-node mode mesh                      # fail closed to private mesh / VPC backends only
 agentmesh-node mode public                    # route to public cloud + on-device models
-agentmesh-node mode both --prefer enterprise  # run both concurrently, preferring enterprise
+agentmesh-node mode both --prefer mesh        # run both concurrently, preferring private mesh
 agentmesh-node mode offline                   # air-gap to loopback on-device models only
 ```
 
 Override the mode for a single agent session with short flags:
 
 ```bash
-agentmesh-node wrap -e -- agy                 # enterprise-only session
+agentmesh-node wrap -m -- agy                 # mesh-only (private) session
 agentmesh-node wrap -p -- agy                 # public session
 agentmesh-node wrap -b -- claude              # both zones active
 agentmesh-node wrap -o -- codex               # offline on-device session
@@ -150,7 +150,7 @@ agentmesh-node wrap --proxy-all -- claude
 `HTTP_PROXY` / `HTTPS_PROXY`. Proxy tokens are rejected on `/v1/*`, `/mcp`, and
 `/ui` routes, so a leaked proxy URL cannot call LLM endpoints or MCP tools.
 
-## Hot-attaching an enterprise Agent Mesh
+## Hot-attaching a private Agent Mesh
 
 Start local-first in `public` mode, then attach the running daemon to an Agent
 Mesh control plane at any time without restarting your daemon or wrapped agents:
@@ -163,7 +163,7 @@ agentmesh-node join https://mesh.example.com
 When `agentmesh-node join` detects a running gateway daemon on `operator.sock`,
 it enrolls and hot-attaches the live libp2p host, Biscuit identity, and mesh
 inference/MCP services in place. By default, hot-attach fails closed into
-`enterprise` mode (use `--mode both` to keep public providers available
+`mesh` mode (use `--mode both` to keep public providers available
 alongside the mesh).
 
 To disconnect from the mesh while keeping local and public routing active:
@@ -172,7 +172,7 @@ To disconnect from the mesh while keeping local and public routing active:
 agentmesh-node detach
 ```
 
-If an enterprise policy sets `forbid_mesh_detach: true`, `detach` is refused.
+If mesh policy sets `forbid_mesh_detach: true`, `detach` is refused.
 
 ## Configuration and workspaces
 
@@ -184,7 +184,7 @@ version: "v1alpha1"
 gateway:
   enabled: true
   mode: both
-  preference: enterprise-first
+  preference: mesh-first
   providers:
     - name: anthropic
       protocol: anthropic
@@ -201,7 +201,7 @@ gateway:
     - name: vertex-claude
       protocol: anthropic
       backend: vertex
-      trust_zone: enterprise
+      trust_zone: private
       auth: adc
       project: my-gcp-project
       location: us-east5
@@ -220,7 +220,7 @@ gateway:
 
 workspaces:
   - path: "~/work/**"
-    mode: enterprise
+    mode: mesh
   - path: "~/oss/**"
     mode: public
 ```
@@ -231,10 +231,10 @@ rejected.
 
 With `workspaces:` configured, `agentmesh-node wrap` inspects the current
 working directory and enforces the matching workspace mode automatically. Trying
-to override an `enterprise` workspace with `-p` or `-b` is refused unless
-`--force` is passed (and is always refused when an enterprise lock applies).
+to override a `mesh` workspace with `-p` or `-b` is refused unless
+`--force` is passed (and is always refused when a policy lock applies).
 
-### Enterprise MDM and control-plane governance
+### Managed OS and control-plane governance
 
 Organizations can enforce hard ceilings above user configuration in two ways,
 merged with **strictest-wins** semantics:
@@ -259,7 +259,7 @@ are never stored.
 
 ```bash
 agentmesh-node usage                      # last 24h grouped by provider
-agentmesh-node usage --by zone            # public spend vs. enterprise/on-device avoided spend
+agentmesh-node usage --by zone            # public spend vs. private/on-device avoided spend
 agentmesh-node usage --daily              # last 30 days by calendar day
 agentmesh-node usage --blocks             # 5-hour billing windows
 agentmesh-node usage --by model --json    # machine-readable protojson
@@ -271,8 +271,8 @@ agentmesh-node usage --by model --json    # machine-readable protojson
 and stays silent when the daemon is stopped:
 
 ```bash
-agentmesh-node statusline                 # [ENT] mesh/qwen3-coder | 5h $0.00 pub · 29.8k mesh (~$0.07 saved)
-agentmesh-node statusline --prompt        # [ENT]  (compact badge for shell PS1)
+agentmesh-node statusline                 # [MESH] mesh/qwen3-coder | 5h $0.00 pub · 29.8k mesh (~$0.07 saved)
+agentmesh-node statusline --prompt        # [MESH]  (compact badge for shell PS1)
 agentmesh-node statusline --claude        # reads Claude Code statusLine JSON (adds ctx %)
 ```
 
@@ -291,7 +291,7 @@ avoided spend, active wrap sessions, and recent request events.
 ### Telemetry privacy firewall
 
 When `gateway.usage.otlp.endpoint` is configured, the OTLP metrics exporter
-strictly filters to `trust_zone == "enterprise"` records. Personal `public` and
+strictly filters to `trust_zone == "private"` records. Personal `public` and
 `on-device` usage stays exclusively in the local SQLite database and never
 leaves the workstation.
 
@@ -309,7 +309,7 @@ when they run as your OS user and can invoke shell commands via a Bash tool:
 - **Read-only, zone-scoped MCP**: `/mcp` exposes only read-only gateway tools
   (`get_gateway_status`, `list_inference_providers`, `get_usage_stats`) filtered
   to the session's trust zone. Remote mesh tools are mounted only when the
-  session permits `enterprise` traffic, preventing confused-deputy access from
+  session permits `private` traffic, preventing confused-deputy access from
   `public` or `offline` sessions.
 - **Capability token separation**: wrap sessions mint separate `amw_llm_*`
   (LLM/MCP only) and `amw_proxy_*` (HTTP proxy only) tokens, and scrub all

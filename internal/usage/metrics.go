@@ -51,7 +51,7 @@ var (
 	gatewaySavedUSDTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "agentmesh_gateway_saved_usd_total",
-			Help: "Estimated public-cloud USD spend avoided via enterprise mesh or on-device models",
+			Help: "Estimated public-cloud USD spend avoided via private mesh or on-device models",
 		},
 		[]string{"trust_zone", "provider", "model"},
 	)
@@ -85,7 +85,7 @@ var (
 func SetGatewayModeMetric(active api.GatewayMode) {
 	for _, m := range []api.GatewayMode{
 		api.GatewayMode_GATEWAY_MODE_PUBLIC,
-		api.GatewayMode_GATEWAY_MODE_ENTERPRISE,
+		api.GatewayMode_GATEWAY_MODE_MESH,
 		api.GatewayMode_GATEWAY_MODE_BOTH,
 		api.GatewayMode_GATEWAY_MODE_OFFLINE,
 	} {

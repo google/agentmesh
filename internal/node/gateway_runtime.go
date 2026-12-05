@@ -134,7 +134,7 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 	gwCfg := opts.NodeConfig.Gateway
 	if gwCfg.Mode == "" {
 		if opts.InitialNode != nil {
-			gwCfg.Mode = "enterprise"
+			gwCfg.Mode = "mesh"
 		} else {
 			gwCfg.Mode = "public"
 		}
@@ -285,10 +285,10 @@ func (rt *GatewayRuntime) AttachNode(n *AgentMeshNode, initialMode api.GatewayMo
 }
 
 // DetachMesh tears down the active meshSession safely after draining in-flight
-// calls. Refused when enterprise policy sets forbid_mesh_detach.
+// calls. Refused when mesh policy sets forbid_mesh_detach.
 func (rt *GatewayRuntime) DetachMesh(ctx context.Context) error {
 	if eff := rt.EffectivePolicy(); eff.GetForbidMeshDetach() {
-		return errors.New("mesh detach is forbidden by enterprise policy")
+		return errors.New("mesh detach is forbidden by mesh policy")
 	}
 	rt.meshMu.Lock()
 	old := rt.mesh
@@ -587,21 +587,21 @@ func (rt *GatewayRuntime) CreateWrapSession(req *api.CreateWrapSessionRequest) (
 		effMode = wsMode
 	}
 	if req.GetMode() != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
-		// Workspace enterprise guardrail: reject public override inside an enterprise
+		// Workspace private guardrail: reject public override inside a mesh
 		// workspace unless the user explicitly confirmed (allow_public_override).
-		if wsMode == api.GatewayMode_GATEWAY_MODE_ENTERPRISE &&
+		if wsMode == api.GatewayMode_GATEWAY_MODE_MESH &&
 			(req.GetMode() == api.GatewayMode_GATEWAY_MODE_PUBLIC || req.GetMode() == api.GatewayMode_GATEWAY_MODE_BOTH) &&
 			!req.GetAllowPublicOverride() {
-			return nil, fmt.Errorf("workspace %q is configured as ENTERPRISE; pass --force to override to %s",
+			return nil, fmt.Errorf("workspace %q is configured as MESH; pass --force to override to %s",
 				req.GetCwd(), api.GatewayModeString(req.GetMode()))
 		}
 		effMode = req.GetMode()
 	}
 
-	// Hard enterprise org lock ceiling always wins.
+	// Hard mesh policy lock ceiling always wins.
 	if locked := effPolicy.GetLockedMode(); locked != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
 		if !api.ModeAllowedByLock(effMode, locked) {
-			return nil, fmt.Errorf("mode %q is forbidden by enterprise policy (locked to %s)",
+			return nil, fmt.Errorf("mode %q is forbidden by mesh policy (locked to %s)",
 				api.GatewayModeString(effMode), api.GatewayModeString(locked))
 		}
 	}
@@ -762,7 +762,7 @@ func (rt *GatewayRuntime) isWrappedAgentPID(pid int) bool {
 }
 
 // UpdateSessionRoute updates one active wrap session's mode or provider pin,
-// enforcing enterprise policy lock ceilings.
+// enforcing mesh policy lock ceilings.
 func (rt *GatewayRuntime) UpdateSessionRoute(req *api.SetGatewayRouteRequest) error {
 	if req.GetSessionId() == "" {
 		return rt.gateway.SetRoute(req)
@@ -770,7 +770,7 @@ func (rt *GatewayRuntime) UpdateSessionRoute(req *api.SetGatewayRouteRequest) er
 	effPolicy := rt.EffectivePolicy()
 	if req.GetMode() != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
 		if locked := effPolicy.GetLockedMode(); !api.ModeAllowedByLock(req.GetMode(), locked) {
-			return fmt.Errorf("mode %q is forbidden by enterprise policy (locked to %s)",
+			return fmt.Errorf("mode %q is forbidden by mesh policy (locked to %s)",
 				api.GatewayModeString(req.GetMode()), api.GatewayModeString(locked))
 		}
 	}

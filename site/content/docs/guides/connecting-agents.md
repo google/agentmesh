@@ -38,10 +38,10 @@ agentmesh-node wrap -- gemini         # Gemini ingress (/v1beta/models/*)
 ```
 
 Each wrapped session receives short-lived capability tokens (`amw_llm_*`),
-respects workspace and trust-zone modes (`enterprise`, `public`, `both`,
+respects workspace and trust-zone modes (`mesh`, `public`, `both`,
 `offline`), and prints a token/spend receipt on exit. See the
 [Local-first LLM gateway guide](../llm-gateway/) for switching modes live,
-`--oauth-passthrough`, `--proxy-all`, and hot-attaching to an enterprise mesh.
+`--oauth-passthrough`, `--proxy-all`, and hot-attaching to a private mesh.
 
 ## What every client needs
 
@@ -62,7 +62,7 @@ is safe to put it in a shell profile or to let the agent run it.
 
 ## What the agent gets
 
-When connected to a mesh in `enterprise` or `both` mode, six mesh tools plus
+When connected to a mesh in `mesh` or `both` mode, six mesh tools plus
 three read-only gateway tools:
 
 | Tool | Purpose |
@@ -79,7 +79,7 @@ three read-only gateway tools:
 
 In `public` or `offline` gateway modes (or before joining a mesh), only the
 three read-only gateway tools are exposed so a public session cannot invoke
-enterprise mesh tools.
+private mesh tools.
 
 Inference is not an MCP tool. `discover_remote_services` with
 `{"type":"inference"}` lists providers, and the node exposes OpenAI Chat

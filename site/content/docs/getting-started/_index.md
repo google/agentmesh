@@ -41,7 +41,7 @@ Pick the option that matches what you want to do:
    Agent Mesh skill.
 2. **[Local-first LLM gateway](../guides/llm-gateway/)**: Wrap Claude Code,
    Codex CLI, or Gemini CLI through `agentmesh-node` with `public` /
-   `enterprise` / `both` / `offline` modes, usage telemetry, and live mesh
+   `mesh` / `both` / `offline` modes, usage telemetry, and live mesh
    hot-attach.
 3. **[Your own mesh](your-own-mesh/)**: Start `agentmesh-one` in one command, grab
    the Control Plane URL from the startup banner, publish a local Ollama model,

@@ -65,19 +65,18 @@ func waitForGatewayHTTP(t *testing.T, addr string, timeout time.Duration) {
 	t.Fatalf("gateway at %s did not become healthy within %s", addr, timeout)
 }
 
-// TestGatewayLocalFirstToEnterpriseMeshHotAttachCUJ exercises the full
+// TestGatewayLocalFirstToPrivateMeshHotAttachCUJ exercises the full
 // local-first multi-protocol gateway user journey:
 //  1. Unenrolled consumer starts in local-first PUBLIC mode and serves Anthropic
 //     /v1/messages translated to a public OpenAI Chat provider.
-//  2. `agentmesh-node join` hot-attaches the live consumer daemon to an
-//     enterprise agentmesh-one mesh over operator.sock (no restart), flipping
-//     mode to ENTERPRISE.
+//  2. `agentmesh-node join` hot-attaches the live consumer daemon to a private
+//     agentmesh-one mesh over operator.sock (no restart), flipping mode to MESH.
 //  3. Public provider calls fail closed (403), while Anthropic /v1/messages and
 //     OpenAI Responses /v1/responses route across libp2p to a remote mesh
 //     inference:// peer.
-//  4. Local `usage` tracks both public spend and enterprise avoided spend,
-//     while the enterprise OTLP collector receives ONLY enterprise records.
-func TestGatewayLocalFirstToEnterpriseMeshHotAttachCUJ(t *testing.T) {
+//  4. Local `usage` tracks both public spend and private avoided spend,
+//     while the OTLP collector receives ONLY private-zone records.
+func TestGatewayLocalFirstToPrivateMeshHotAttachCUJ(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
@@ -87,15 +86,15 @@ func TestGatewayLocalFirstToEnterpriseMeshHotAttachCUJ(t *testing.T) {
 		DataDir:     t.TempDir(),
 	})
 
-	// 1. Mock Enterprise Mesh inference backend (OpenAI Chat).
+	// 1. Mock private mesh inference backend (OpenAI Chat).
 	entBackend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/models":
 			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"qwen3-coder"}]}`))
 		case "/v1/chat/completions":
-			_, _ = w.Write([]byte(`{"id":"chatcmpl-ent-1","object":"chat.completion","created":1700000000,"model":"qwen3-coder",` +
-				`"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hello from enterprise mesh"}}],` +
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-priv-1","object":"chat.completion","created":1700000000,"model":"qwen3-coder",` +
+				`"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"hello from private mesh"}}],` +
 				`"usage":{"prompt_tokens":400,"completion_tokens":100,"total_tokens":500}}`))
 		default:
 			http.Error(w, "not found", http.StatusNotFound)
@@ -116,7 +115,7 @@ func TestGatewayLocalFirstToEnterpriseMeshHotAttachCUJ(t *testing.T) {
 	}))
 	defer pubBackend.Close()
 
-	// 3. Mock Enterprise OTLP collector capturing exported payloads.
+	// 3. Mock private OTLP collector capturing exported payloads.
 	var otlpMu sync.Mutex
 	var otlpPayloads []string
 	otlpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -249,7 +248,7 @@ func TestGatewayLocalFirstToEnterpriseMeshHotAttachCUJ(t *testing.T) {
 		t.Fatalf("public /v1/messages = %d body=%s", pubResp.StatusCode, string(pubBody))
 	}
 
-	// Step B: Hot-attach the live consumer daemon to the enterprise mesh via `agentmesh-node join`!
+	// Step B: Hot-attach the live consumer daemon to the private mesh via `agentmesh-node join`!
 	joinCmd := exec.CommandContext(ctx, nodeBin, "join", mesh.PublicURL(),
 		"--bootstrap-token-path", mesh.JoinTokenPath(),
 		"--data-dir", consDir,
@@ -263,7 +262,7 @@ func TestGatewayLocalFirstToEnterpriseMeshHotAttachCUJ(t *testing.T) {
 		t.Fatalf("expected hot-attach output, got: %s", string(joinOut))
 	}
 
-	// Verify mode flipped to ENTERPRISE via `agentmesh-node mode --json`.
+	// Verify mode flipped to MESH via `agentmesh-node mode --json`.
 	modeOut, err := exec.CommandContext(ctx, nodeBin, "mode", "--json", "--data-dir", consDir, "--operator-socket-path", consOpSock).CombinedOutput()
 	if err != nil {
 		t.Fatalf("mode --json: %v (%s)", err, string(modeOut))
@@ -272,11 +271,11 @@ func TestGatewayLocalFirstToEnterpriseMeshHotAttachCUJ(t *testing.T) {
 	if err := (protojson.UnmarshalOptions{DiscardUnknown: false}).Unmarshal(modeOut, &st); err != nil {
 		t.Fatalf("unmarshal mode status: %v (%s)", err, string(modeOut))
 	}
-	if !st.GetMeshAttached() || st.GetMode() != api.GatewayMode_GATEWAY_MODE_ENTERPRISE {
-		t.Fatalf("after hot join: attached=%v mode=%v, want attached=true ENTERPRISE", st.GetMeshAttached(), st.GetMode())
+	if !st.GetMeshAttached() || st.GetMode() != api.GatewayMode_GATEWAY_MODE_MESH {
+		t.Fatalf("after hot join: attached=%v mode=%v, want attached=true MESH", st.GetMeshAttached(), st.GetMode())
 	}
 
-	// Explicit public call in ENTERPRISE mode MUST fail closed with 403!
+	// Explicit public call in MESH mode MUST fail closed with 403!
 	blockReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+consAddr+"/v1/messages",
 		strings.NewReader(`{"model":"openai:gpt-4.1-mini","max_tokens":64,"messages":[{"role":"user","content":"blocked"}]}`))
 	blockReq.Header.Set("Authorization", "Bearer "+consToken)
@@ -287,39 +286,39 @@ func TestGatewayLocalFirstToEnterpriseMeshHotAttachCUJ(t *testing.T) {
 	}
 	_ = blockResp.Body.Close()
 	if blockResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("explicit public call in enterprise mode = %d, want 403", blockResp.StatusCode)
+		t.Fatalf("explicit public call in mesh mode = %d, want 403", blockResp.StatusCode)
 	}
 
-	// Step C: Wait for remote enterprise mesh model `qwen3-coder` on /v1/models,
+	// Step C: Wait for remote mesh model `qwen3-coder` on /v1/models,
 	// then call it via BOTH Anthropic /v1/messages AND OpenAI Responses /v1/responses!
 	waitForFacadeModel(t, consAddr, consToken, "qwen3-coder")
 
-	entAnthroReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+consAddr+"/v1/messages",
+	meshAnthroReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+consAddr+"/v1/messages",
 		strings.NewReader(`{"model":"mesh:qwen3-coder","max_tokens":64,"messages":[{"role":"user","content":"hi mesh"}]}`))
-	entAnthroReq.Header.Set("Authorization", "Bearer "+consToken)
-	entAnthroReq.Header.Set("Content-Type", "application/json")
-	entAnthroResp, err := http.DefaultClient.Do(entAnthroReq)
+	meshAnthroReq.Header.Set("Authorization", "Bearer "+consToken)
+	meshAnthroReq.Header.Set("Content-Type", "application/json")
+	meshAnthroResp, err := http.DefaultClient.Do(meshAnthroReq)
 	if err != nil {
-		t.Fatalf("enterprise /v1/messages: %v", err)
+		t.Fatalf("mesh /v1/messages: %v", err)
 	}
-	entAnthroBody, _ := io.ReadAll(entAnthroResp.Body)
-	_ = entAnthroResp.Body.Close()
-	if entAnthroResp.StatusCode != http.StatusOK || !strings.Contains(string(entAnthroBody), "hello from enterprise mesh") {
-		t.Fatalf("enterprise /v1/messages = %d body=%s", entAnthroResp.StatusCode, string(entAnthroBody))
+	meshAnthroBody, _ := io.ReadAll(meshAnthroResp.Body)
+	_ = meshAnthroResp.Body.Close()
+	if meshAnthroResp.StatusCode != http.StatusOK || !strings.Contains(string(meshAnthroBody), "hello from private mesh") {
+		t.Fatalf("mesh /v1/messages = %d body=%s", meshAnthroResp.StatusCode, string(meshAnthroBody))
 	}
 
-	entRespReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+consAddr+"/v1/responses",
+	meshRespReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+consAddr+"/v1/responses",
 		strings.NewReader(`{"model":"qwen3-coder","input":"hi codex"}`))
-	entRespReq.Header.Set("Authorization", "Bearer "+consToken)
-	entRespReq.Header.Set("Content-Type", "application/json")
-	entRespResp, err := http.DefaultClient.Do(entRespReq)
+	meshRespReq.Header.Set("Authorization", "Bearer "+consToken)
+	meshRespReq.Header.Set("Content-Type", "application/json")
+	meshRespResp, err := http.DefaultClient.Do(meshRespReq)
 	if err != nil {
-		t.Fatalf("enterprise /v1/responses: %v", err)
+		t.Fatalf("mesh /v1/responses: %v", err)
 	}
-	entRespBody, _ := io.ReadAll(entRespResp.Body)
-	_ = entRespResp.Body.Close()
-	if entRespResp.StatusCode != http.StatusOK || !strings.Contains(string(entRespBody), "hello from enterprise mesh") {
-		t.Fatalf("enterprise /v1/responses = %d body=%s", entRespResp.StatusCode, string(entRespBody))
+	meshRespBody, _ := io.ReadAll(meshRespResp.Body)
+	_ = meshRespResp.Body.Close()
+	if meshRespResp.StatusCode != http.StatusOK || !strings.Contains(string(meshRespBody), "hello from private mesh") {
+		t.Fatalf("mesh /v1/responses = %d body=%s", meshRespResp.StatusCode, string(meshRespBody))
 	}
 
 	// Step D: Check local usage stats across trust zones via `agentmesh-node usage --json --by zone`.
@@ -332,12 +331,12 @@ func TestGatewayLocalFirstToEnterpriseMeshHotAttachCUJ(t *testing.T) {
 		t.Fatalf("unmarshal usage: %v (%s)", err, string(usageOut))
 	}
 	pubZone := stats.GetByTrustZone()[api.TrustZonePublic]
-	entZone := stats.GetByTrustZone()[api.TrustZoneEnterprise]
+	privZone := stats.GetByTrustZone()[api.TrustZonePrivate]
 	if pubZone == nil || pubZone.GetRequests() < 1 {
 		t.Fatalf("expected public zone usage >= 1, got %+v", stats.GetByTrustZone())
 	}
-	if entZone == nil || entZone.GetRequests() < 2 || entZone.GetEstimatedSavedUsd() <= 0 {
-		t.Fatalf("expected enterprise zone usage >= 2 with avoided spend > 0, got %+v", entZone)
+	if privZone == nil || privZone.GetRequests() < 2 || privZone.GetEstimatedSavedUsd() <= 0 {
+		t.Fatalf("expected private zone usage >= 2 with avoided spend > 0, got %+v", privZone)
 	}
 
 	// Cleanly shut down consumer to flush OTLP sink and assert strict OTLP privacy firewall.
@@ -346,9 +345,9 @@ func TestGatewayLocalFirstToEnterpriseMeshHotAttachCUJ(t *testing.T) {
 	joinedOTLP := strings.Join(otlpPayloads, "\n")
 	otlpMu.Unlock()
 	if !strings.Contains(joinedOTLP, "qwen3-coder") {
-		t.Fatalf("expected enterprise qwen3-coder telemetry in OTLP export, got: %s", joinedOTLP)
+		t.Fatalf("expected private qwen3-coder telemetry in OTLP export, got: %s", joinedOTLP)
 	}
 	if strings.Contains(joinedOTLP, "gpt-4.1-mini") || strings.Contains(joinedOTLP, `"public"`) {
-		t.Fatalf("OTLP privacy firewall violated: public request leaked to enterprise OTLP collector: %s", joinedOTLP)
+		t.Fatalf("OTLP privacy firewall violated: public request leaked to private OTLP collector: %s", joinedOTLP)
 	}
 }

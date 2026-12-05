@@ -482,7 +482,7 @@ func (g *Gateway) clientForTarget(ctx context.Context, target resolvedTarget) (*
 	if cp != nil && cp.httpClient != nil {
 		httpClient = cp.httpClient
 	} else {
-		httpClient = HardenedHTTPClient(api.IsLoopbackURL(target.baseURL), target.trustZone == api.TrustZoneEnterprise)
+		httpClient = HardenedHTTPClient(api.IsLoopbackURL(target.baseURL), target.trustZone == api.TrustZonePrivate)
 	}
 
 	var gcpCreds *auth.Credentials
@@ -505,7 +505,7 @@ func (g *Gateway) invokeTranslatedUpstream(ctx context.Context, target resolvedT
 		return invokeAnthropic(ctx, client, req)
 	case api.GatewayProtocolOpenAIResponses:
 		client := buildOpenAIClient(target.cfg, target.apiKey, httpClient, target.baseURL)
-		return invokeOpenAIResponses(ctx, client, req, target.trustZone == api.TrustZoneEnterprise)
+		return invokeOpenAIResponses(ctx, client, req, target.trustZone == api.TrustZonePrivate)
 	case api.GatewayProtocolGemini:
 		client, err := buildGeminiClient(ctx, target.cfg, target.apiKey, httpClient, gcpCreds)
 		if err != nil {
@@ -572,8 +572,8 @@ func inferClientName(ua, protocol string) string {
 
 func trustZoneForMode(m api.GatewayMode) string {
 	switch m {
-	case api.GatewayMode_GATEWAY_MODE_ENTERPRISE:
-		return api.TrustZoneEnterprise
+	case api.GatewayMode_GATEWAY_MODE_MESH:
+		return api.TrustZonePrivate
 	case api.GatewayMode_GATEWAY_MODE_OFFLINE:
 		return api.TrustZoneOnDevice
 	default:
