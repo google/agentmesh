@@ -1,0 +1,661 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package acp
+
+import (
+	"database/sql"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/agentmesh/api"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+	_ "modernc.org/sqlite" // pure-Go SQLite driver
+)
+
+const (
+	// StoreFile is the SQLite database name inside the node data directory,
+	// isolated from agent.db and usage.db.
+	StoreFile = "acp.db"
+
+	defaultReplayLimit = 1000
+	pruneEveryNEvents  = 256
+)
+
+var acpStoreErrorsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "agentmesh_acp_store_errors_total",
+	Help: "Total ACP SQLite storage decode or persistence errors by operation.",
+}, []string{"op"})
+
+// Store persists ACP session metadata, ordered session/update event logs, and
+// paired peer grants into a 0600 SQLite WAL database so reconnecting clients
+// can replay missed events from any monotonic after_seq cursor.
+type Store struct {
+	path                string
+	writeDB             *sql.DB
+	readDB              *sql.DB
+	maxEventsPerSession int
+
+	writeMu sync.Mutex
+	closed  bool
+}
+
+// OpenStore opens (or creates) acp.db under dir with 0600 permissions.
+// If dir is empty, a strictly isolated in-memory SQLite store is opened (for tests).
+func OpenStore(dir string, maxEventsPerSession int) (*Store, error) {
+	if maxEventsPerSession <= 0 {
+		maxEventsPerSession = api.DefaultACPMaxEventsPerSession
+	}
+
+	var writeDSN, readDSN, dbPath string
+	if dir == "" {
+		// Plain ":memory:" with a single connection keeps every test store
+		// strictly isolated (unlike file::memory:?cache=shared).
+		writeDSN = ":memory:"
+		readDSN = writeDSN
+	} else {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, fmt.Errorf("creating acp store directory: %w", err)
+		}
+		dbPath = filepath.Join(dir, StoreFile)
+		f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0600) // #nosec G304 -- data dir chosen by operator
+		if err != nil {
+			return nil, fmt.Errorf("creating acp store file: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			return nil, fmt.Errorf("closing acp store file: %w", err)
+		}
+		if err := os.Chmod(dbPath, 0600); err != nil {
+			return nil, fmt.Errorf("securing acp store permissions: %w", err)
+		}
+		writeDSN = sqliteFileDSN(dbPath, "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
+		readDSN = sqliteFileDSN(dbPath, "mode=ro&_pragma=busy_timeout(5000)")
+	}
+
+	writeDB, err := sql.Open("sqlite", writeDSN)
+	if err != nil {
+		return nil, fmt.Errorf("opening acp store writer: %w", err)
+	}
+	writeDB.SetMaxOpenConns(1)
+	writeDB.SetMaxIdleConns(1)
+
+	if err := initACPSchema(writeDB); err != nil {
+		_ = writeDB.Close()
+		return nil, err
+	}
+	if dbPath != "" {
+		tightenSQLiteSidecarPerms(dbPath)
+	}
+
+	var readDB *sql.DB
+	if dir == "" {
+		readDB = writeDB
+	} else {
+		readDB, err = sql.Open("sqlite", readDSN)
+		if err != nil {
+			_ = writeDB.Close()
+			return nil, fmt.Errorf("opening acp store reader: %w", err)
+		}
+		readDB.SetMaxOpenConns(4)
+	}
+
+	return &Store{
+		path:                dbPath,
+		writeDB:             writeDB,
+		readDB:              readDB,
+		maxEventsPerSession: maxEventsPerSession,
+	}, nil
+}
+
+func sqliteFileDSN(dbPath, rawQuery string) string {
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     dbPath,
+		RawQuery: rawQuery,
+	}
+	return u.String()
+}
+
+func tightenSQLiteSidecarPerms(dbPath string) {
+	for _, suffix := range []string{"-wal", "-shm"} {
+		p := dbPath + suffix
+		if _, err := os.Stat(p); err == nil {
+			_ = os.Chmod(p, 0600)
+		}
+	}
+}
+
+func initACPSchema(db *sql.DB) error {
+	const ddl = `
+CREATE TABLE IF NOT EXISTS acp_sessions (
+	session_id TEXT PRIMARY KEY,
+	acp_session_id TEXT NOT NULL DEFAULT '',
+	agent_id TEXT NOT NULL,
+	cwd TEXT NOT NULL,
+	title TEXT NOT NULL DEFAULT '',
+	status INTEGER NOT NULL,
+	gateway_mode INTEGER NOT NULL DEFAULT 0,
+	active_provider TEXT NOT NULL DEFAULT '',
+	active_model TEXT NOT NULL DEFAULT '',
+	last_seq INTEGER NOT NULL DEFAULT 0,
+	exit_code INTEGER NOT NULL DEFAULT 0,
+	error_message TEXT NOT NULL DEFAULT '',
+	initialize_result_json TEXT NOT NULL DEFAULT '',
+	session_new_result_json TEXT NOT NULL DEFAULT '',
+	create_time_ns INTEGER NOT NULL,
+	update_time_ns INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS acp_events (
+	session_id TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	kind INTEGER NOT NULL,
+	event_time_ns INTEGER NOT NULL,
+	jsonrpc_payload BLOB,
+	permission_proto BLOB,
+	status INTEGER NOT NULL DEFAULT 0,
+	stderr_line TEXT NOT NULL DEFAULT '',
+	resolved_option_id TEXT NOT NULL DEFAULT '',
+	resolved_cancelled INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (session_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS acp_paired_peers (
+	service_name TEXT NOT NULL,
+	peer_id TEXT NOT NULL,
+	session_id TEXT NOT NULL DEFAULT '',
+	expire_time_ns INTEGER NOT NULL,
+	PRIMARY KEY (service_name, peer_id, session_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_acp_sessions_update ON acp_sessions(update_time_ns DESC);
+`
+	if _, err := db.Exec(ddl); err != nil {
+		return fmt.Errorf("initializing acp schema: %w", err)
+	}
+	// Idempotent migrations for pre-existing acp.db files.
+	for _, col := range []string{
+		`ALTER TABLE acp_sessions ADD COLUMN initialize_result_json TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE acp_sessions ADD COLUMN session_new_result_json TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := db.Exec(col); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return fmt.Errorf("migrating acp schema: %w", err)
+		}
+	}
+	return nil
+}
+
+// Close closes both writer and reader database handles.
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	var firstErr error
+	if s.readDB != nil && s.readDB != s.writeDB {
+		if err := s.readDB.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	if s.writeDB != nil {
+		if err := s.writeDB.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// MarkActiveSessionsExited marks sessions left in an active state by a prior
+// daemon process as EXITED while preserving their event history for replay.
+func (s *Store) MarkActiveSessionsExited() error {
+	if s == nil {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.closed {
+		return nil
+	}
+	now := time.Now().UTC().UnixNano()
+	_, err := s.writeDB.Exec(
+		`UPDATE acp_sessions SET status = ?, update_time_ns = ?, error_message = CASE WHEN error_message = '' THEN 'supervisor restarted' ELSE error_message END
+		 WHERE status IN (?, ?, ?, ?)`,
+		int(api.ACPSessionStatus_ACP_SESSION_STATUS_EXITED),
+		now,
+		int(api.ACPSessionStatus_ACP_SESSION_STATUS_STARTING),
+		int(api.ACPSessionStatus_ACP_SESSION_STATUS_IDLE),
+		int(api.ACPSessionStatus_ACP_SESSION_STATUS_RUNNING),
+		int(api.ACPSessionStatus_ACP_SESSION_STATUS_WAITING_PERMISSION),
+	)
+	return err
+}
+
+// UpsertSession writes or updates session metadata.
+func (s *Store) UpsertSession(sess *api.ACPSessionSummary) error {
+	if s == nil || sess == nil {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.closed {
+		return nil
+	}
+	createNS := time.Now().UTC().UnixNano()
+	if sess.GetCreateTime().IsValid() {
+		createNS = sess.GetCreateTime().AsTime().UnixNano()
+	}
+	updateNS := time.Now().UTC().UnixNano()
+	if sess.GetUpdateTime().IsValid() {
+		updateNS = sess.GetUpdateTime().AsTime().UnixNano()
+	}
+	_, err := s.writeDB.Exec(`
+		INSERT INTO acp_sessions (
+			session_id, acp_session_id, agent_id, cwd, title, status,
+			gateway_mode, active_provider, active_model, last_seq,
+			exit_code, error_message, create_time_ns, update_time_ns
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(session_id) DO UPDATE SET
+			acp_session_id = excluded.acp_session_id,
+			title = excluded.title,
+			status = excluded.status,
+			gateway_mode = excluded.gateway_mode,
+			active_provider = excluded.active_provider,
+			active_model = excluded.active_model,
+			last_seq = MAX(acp_sessions.last_seq, excluded.last_seq),
+			exit_code = excluded.exit_code,
+			error_message = excluded.error_message,
+			update_time_ns = excluded.update_time_ns
+	`,
+		sess.GetSessionId(),
+		sess.GetAcpSessionId(),
+		sess.GetAgentId(),
+		sess.GetCwd(),
+		sess.GetTitle(),
+		int(sess.GetStatus()),
+		int(sess.GetGatewayMode()),
+		sess.GetActiveProvider(),
+		sess.GetActiveModel(),
+		int64(sess.GetLastSeq()),
+		sess.GetExitCode(),
+		sess.GetErrorMessage(),
+		createNS,
+		updateNS,
+	)
+	if s.path != "" {
+		tightenSQLiteSidecarPerms(s.path)
+	}
+	return err
+}
+
+// UpdateSessionHandshake stores the agent's initialize and session/new JSON
+// results so attaching clients can inspect native modes, models, and capabilities.
+func (s *Store) UpdateSessionHandshake(sessionID, initJSON, newJSON string) error {
+	if s == nil || sessionID == "" {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.closed {
+		return nil
+	}
+	_, err := s.writeDB.Exec(
+		`UPDATE acp_sessions SET initialize_result_json = ?, session_new_result_json = ? WHERE session_id = ?`,
+		initJSON, newJSON, sessionID,
+	)
+	return err
+}
+
+// GetSessionHandshake loads persisted initialize and session/new JSON results.
+func (s *Store) GetSessionHandshake(sessionID string) (initJSON, newJSON string, err error) {
+	if s == nil {
+		return "", "", sql.ErrNoRows
+	}
+	err = s.readDB.QueryRow(
+		`SELECT initialize_result_json, session_new_result_json FROM acp_sessions WHERE session_id = ?`,
+		sessionID,
+	).Scan(&initJSON, &newJSON)
+	return initJSON, newJSON, err
+}
+
+// RecordPairedPeer records a peer-bound pairing grant redeemed from a single-use
+// pairing code. When sessionID is empty, the grant applies to the full service;
+// otherwise it authorizes only that specific session_id.
+func (s *Store) RecordPairedPeer(serviceName, peerID, sessionID string, expiresAt time.Time) error {
+	if s == nil || serviceName == "" || peerID == "" {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.closed {
+		return nil
+	}
+	now := time.Now().UTC().UnixNano()
+	_, _ = s.writeDB.Exec(`DELETE FROM acp_paired_peers WHERE expire_time_ns <= ?`, now)
+	_, err := s.writeDB.Exec(`
+		INSERT INTO acp_paired_peers (service_name, peer_id, session_id, expire_time_ns)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(service_name, peer_id, session_id) DO UPDATE SET
+			expire_time_ns = MAX(acp_paired_peers.expire_time_ns, excluded.expire_time_ns)
+	`, serviceName, peerID, sessionID, expiresAt.UTC().UnixNano())
+	if s.path != "" {
+		tightenSQLiteSidecarPerms(s.path)
+	}
+	return err
+}
+
+// IsPeerPaired reports whether peerID holds a non-expired pairing grant for
+// serviceName covering targetSessionID (empty targetSessionID requires a
+// service-wide grant, i.e., session_id = ”).
+func (s *Store) IsPeerPaired(serviceName, peerID, targetSessionID string) bool {
+	if s == nil || serviceName == "" || peerID == "" {
+		return false
+	}
+	now := time.Now().UTC().UnixNano()
+	var count int
+	var err error
+	if targetSessionID == "" {
+		err = s.readDB.QueryRow(`
+			SELECT COUNT(1) FROM acp_paired_peers
+			WHERE service_name = ? AND peer_id = ? AND session_id = '' AND expire_time_ns > ?
+		`, serviceName, peerID, now).Scan(&count)
+	} else {
+		err = s.readDB.QueryRow(`
+			SELECT COUNT(1) FROM acp_paired_peers
+			WHERE service_name = ? AND peer_id = ? AND (session_id = '' OR session_id = ?) AND expire_time_ns > ?
+		`, serviceName, peerID, targetSessionID, now).Scan(&count)
+	}
+	return err == nil && count > 0
+}
+
+// AppendEvent assigns the next monotonic sequence number for ev.SessionId,
+// persists the event durably, updates acp_sessions.last_seq, and prunes old
+// events beyond maxEventsPerSession.
+func (s *Store) AppendEvent(ev *api.ACPEvent) (uint64, error) {
+	if s == nil {
+		return 0, fmt.Errorf("acp store is nil")
+	}
+	if ev == nil || ev.GetSessionId() == "" {
+		return 0, fmt.Errorf("event session_id is required")
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.closed {
+		return 0, fmt.Errorf("acp store is closed")
+	}
+
+	var permBytes []byte
+	if ev.GetPermission() != nil {
+		var err error
+		permBytes, err = proto.Marshal(ev.GetPermission())
+		if err != nil {
+			return 0, fmt.Errorf("marshaling pending permission: %w", err)
+		}
+	}
+
+	eventNS := time.Now().UTC().UnixNano()
+	if ev.GetEventTime().IsValid() {
+		eventNS = ev.GetEventTime().AsTime().UnixNano()
+	} else {
+		ev.EventTime = timestamppb.New(time.Unix(0, eventNS).UTC())
+	}
+
+	tx, err := s.writeDB.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var lastSeq int64
+	err = tx.QueryRow(`
+		SELECT MAX(
+			COALESCE((SELECT last_seq FROM acp_sessions WHERE session_id = ?), 0),
+			COALESCE((SELECT MAX(seq) FROM acp_events WHERE session_id = ?), 0)
+		)
+	`, ev.GetSessionId(), ev.GetSessionId()).Scan(&lastSeq)
+	if err != nil {
+		return 0, err
+	}
+	nextSeq := uint64(lastSeq) + 1
+
+	var cancelledInt int
+	if ev.GetResolvedCancelled() {
+		cancelledInt = 1
+	}
+
+	if _, err := tx.Exec(`
+		INSERT INTO acp_events (
+			session_id, seq, kind, event_time_ns, jsonrpc_payload,
+			permission_proto, status, stderr_line, resolved_option_id, resolved_cancelled
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		ev.GetSessionId(),
+		int64(nextSeq),
+		int(ev.GetKind()),
+		eventNS,
+		ev.GetJsonrpcPayload(),
+		permBytes,
+		int(ev.GetStatus()),
+		ev.GetStderrLine(),
+		ev.GetResolvedOptionId(),
+		cancelledInt,
+	); err != nil {
+		return 0, err
+	}
+
+	if _, err := tx.Exec(`UPDATE acp_sessions SET last_seq = ?, update_time_ns = ? WHERE session_id = ?`,
+		int64(nextSeq), eventNS, ev.GetSessionId()); err != nil {
+		return 0, err
+	}
+
+	if s.maxEventsPerSession > 0 && nextSeq > uint64(s.maxEventsPerSession) && nextSeq%pruneEveryNEvents == 0 {
+		cutoff := nextSeq - uint64(s.maxEventsPerSession)
+		if _, err := tx.Exec(`DELETE FROM acp_events WHERE session_id = ? AND seq <= ?`, ev.GetSessionId(), int64(cutoff)); err != nil {
+			return 0, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if s.path != "" {
+		tightenSQLiteSidecarPerms(s.path)
+	}
+	ev.Seq = nextSeq
+	return nextSeq, nil
+}
+
+// EventsAfter returns events for sessionID strictly after afterSeq in ascending seq order.
+func (s *Store) EventsAfter(sessionID string, afterSeq uint64, limit int) ([]*api.ACPEvent, error) {
+	evs, _, err := s.EventsAfterPage(sessionID, afterSeq, limit)
+	return evs, err
+}
+
+// EventsAfterPage returns up to limit events strictly after afterSeq in ascending
+// seq order, along with hasMore reporting whether additional events exist.
+func (s *Store) EventsAfterPage(sessionID string, afterSeq uint64, limit int) ([]*api.ACPEvent, bool, error) {
+	if s == nil {
+		return nil, false, nil
+	}
+	if limit <= 0 {
+		limit = defaultReplayLimit
+	}
+	rows, err := s.readDB.Query(`
+		SELECT seq, kind, event_time_ns, jsonrpc_payload, permission_proto,
+		       status, stderr_line, resolved_option_id, resolved_cancelled
+		FROM acp_events
+		WHERE session_id = ? AND seq > ?
+		ORDER BY seq ASC
+		LIMIT ?
+	`, sessionID, int64(afterSeq), limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []*api.ACPEvent
+	for rows.Next() {
+		var (
+			seq               int64
+			kind              int
+			eventNS           int64
+			jsonrpcPayload    []byte
+			permBytes         []byte
+			status            int
+			stderrLine        string
+			resolvedOptionID  string
+			resolvedCancelled int
+		)
+		if err := rows.Scan(&seq, &kind, &eventNS, &jsonrpcPayload, &permBytes, &status, &stderrLine, &resolvedOptionID, &resolvedCancelled); err != nil {
+			return nil, false, err
+		}
+		ev := &api.ACPEvent{
+			Seq:               uint64(seq),
+			SessionId:         sessionID,
+			Kind:              api.ACPEventKind(kind),
+			EventTime:         timestamppb.New(time.Unix(0, eventNS).UTC()),
+			JsonrpcPayload:    jsonrpcPayload,
+			Status:            api.ACPSessionStatus(status),
+			StderrLine:        stderrLine,
+			ResolvedOptionId:  resolvedOptionID,
+			ResolvedCancelled: resolvedCancelled != 0,
+		}
+		if len(permBytes) > 0 {
+			var perm api.ACPPendingPermission
+			if err := proto.Unmarshal(permBytes, &perm); err != nil {
+				acpStoreErrorsTotal.WithLabelValues("unmarshal_permission").Inc()
+				logger.Warnw("ACP failed to decode persisted permission proto",
+					"session_id", sessionID, "seq", seq, "error", err.Error())
+			} else {
+				ev.Permission = &perm
+			}
+		}
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := false
+	if len(out) > limit {
+		hasMore = true
+		out = out[:limit]
+	}
+	return out, hasMore, nil
+}
+
+// ListSessions returns persisted session summaries ordered by most recently updated first.
+func (s *Store) ListSessions(limit int) ([]*api.ACPSessionSummary, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.readDB.Query(`
+		SELECT session_id, acp_session_id, agent_id, cwd, title, status,
+		       gateway_mode, active_provider, active_model, last_seq,
+		       exit_code, error_message, create_time_ns, update_time_ns
+		FROM acp_sessions
+		ORDER BY update_time_ns DESC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []*api.ACPSessionSummary
+	for rows.Next() {
+		sess, err := scanSessionSummary(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+// GetSession loads a single persisted session summary by session ID.
+func (s *Store) GetSession(sessionID string) (*api.ACPSessionSummary, error) {
+	if s == nil {
+		return nil, sql.ErrNoRows
+	}
+	row := s.readDB.QueryRow(`
+		SELECT session_id, acp_session_id, agent_id, cwd, title, status,
+		       gateway_mode, active_provider, active_model, last_seq,
+		       exit_code, error_message, create_time_ns, update_time_ns
+		FROM acp_sessions
+		WHERE session_id = ?
+	`, sessionID)
+	return scanSessionSummary(row)
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSessionSummary(r rowScanner) (*api.ACPSessionSummary, error) {
+	var (
+		sessionID      string
+		acpSessionID   string
+		agentID        string
+		cwd            string
+		title          string
+		status         int
+		gatewayMode    int
+		activeProvider string
+		activeModel    string
+		lastSeq        int64
+		exitCode       int32
+		errMsg         string
+		createNS       int64
+		updateNS       int64
+	)
+	if err := r.Scan(
+		&sessionID, &acpSessionID, &agentID, &cwd, &title, &status,
+		&gatewayMode, &activeProvider, &activeModel, &lastSeq,
+		&exitCode, &errMsg, &createNS, &updateNS,
+	); err != nil {
+		return nil, err
+	}
+	return &api.ACPSessionSummary{
+		SessionId:      sessionID,
+		AcpSessionId:   acpSessionID,
+		AgentId:        agentID,
+		Cwd:            cwd,
+		Title:          title,
+		Status:         api.ACPSessionStatus(status),
+		GatewayMode:    api.GatewayMode(gatewayMode),
+		ActiveProvider: activeProvider,
+		ActiveModel:    activeModel,
+		LastSeq:        uint64(lastSeq),
+		ExitCode:       exitCode,
+		ErrorMessage:   errMsg,
+		CreateTime:     timestamppb.New(time.Unix(0, createNS).UTC()),
+		UpdateTime:     timestamppb.New(time.Unix(0, updateNS).UTC()),
+	}, nil
+}

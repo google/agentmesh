@@ -552,6 +552,308 @@ export function agentCallTarget(tool, input) {
   }
 }
 
+/**
+ * Parses an ACP pairing deep link from a URL fragment:
+ * #server=...&acp=<peer>/<service>[&session=<id>][&pair_code=<code>]
+ * Returns undefined when no valid acp=<peer>/<service> parameter is present.
+ * @param {string} hash
+ * @returns {{ peerId: string, serviceName: string, sessionId?: string, pairCode?: string } | undefined}
+ */
+export function takeACPDeepLink(hash) {
+  if (!hash) return undefined;
+  const params = new URLSearchParams(hash.replace(/^#/, ""));
+  const raw = params.get("acp")?.trim();
+  if (!raw) return undefined;
+  const slash = raw.indexOf("/");
+  if (slash <= 0 || slash === raw.length - 1) return undefined;
+  const peerId = raw.slice(0, slash).trim();
+  const serviceName = raw.slice(slash + 1).trim();
+  if (!peerId || !serviceName || serviceName.includes("/")) return undefined;
+  const sessionId = params.get("session")?.trim() || undefined;
+  const pairCode = params.get("pair_code")?.trim() || undefined;
+  return { peerId, serviceName, ...(sessionId ? { sessionId } : {}), ...(pairCode ? { pairCode } : {}) };
+}
+
+/**
+ * Parses mobile composer slash commands for local ACP/gateway controls:
+ *   /mode mesh | public | both | offline
+ *   /model auto | clear | <provider>[:<model>]
+ *   /usage [window]
+ *   /help
+ * Returns undefined for normal prompts forwarded to the ACP coding agent.
+ * Bare or invalid /mode commands return { kind: "error" } so typos never leak to the LLM.
+ * @param {string} text
+ * @returns {
+ *   | { kind: "route", mode?: string, activeProvider?: string, activeModel?: string, clearOverride?: boolean }
+ *   | { kind: "models" }
+ *   | { kind: "usage", window: string }
+ *   | { kind: "help" }
+ *   | { kind: "error", message: string }
+ *   | undefined
+ * }
+ */
+export function parseACPSlashCommand(text) {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) return undefined;
+  const parts = trimmed.split(/\s+/);
+  const cmd = parts[0]?.toLowerCase();
+  const arg = parts.slice(1).join(" ").trim();
+  if (cmd === "/mode") {
+    const mode = arg.toLowerCase();
+    if (mode === "mesh" || mode === "public" || mode === "both" || mode === "offline") {
+      return { kind: "route", mode };
+    }
+    return { kind: "error", message: "Usage: /mode mesh | public | both | offline" };
+  }
+  if (cmd === "/model") {
+    if (arg === "") {
+      return { kind: "models" };
+    }
+    if (arg.toLowerCase() === "auto" || arg.toLowerCase() === "clear") {
+      return { kind: "route", clearOverride: true };
+    }
+    const colon = arg.indexOf(":");
+    if (colon > 0) {
+      return {
+        kind: "route",
+        activeProvider: arg.slice(0, colon).trim(),
+        activeModel: arg.slice(colon + 1).trim(),
+      };
+    }
+    return { kind: "route", activeProvider: arg };
+  }
+  if (cmd === "/usage" || cmd === "/stats") {
+    return { kind: "usage", window: arg || "24h" };
+  }
+  if (cmd === "/help") {
+    return { kind: "help" };
+  }
+  return undefined;
+}
+
+export const ACP_TIMELINE_MAX_ITEMS = 500;
+
+/**
+ * Creates an empty pure ACP session timeline state.
+ * @returns {{
+ *   items: Array<{
+ *     id: string,
+ *     kind: string,
+ *     seq: number,
+ *     title?: string,
+ *     text: string,
+ *     status?: string,
+ *     toolCallId?: string,
+ *     diffs?: Array<{ path: string, oldText: string, newText: string }>,
+ *   }>,
+ *   toolIndex: Map<string, number>,
+ *   pendingPerms: Map<string, any>,
+ *   lastSeq: bigint,
+ *   seenSeqs: Set<string>,
+ * }}
+ */
+export function createACPTimelineState() {
+  return {
+    items: [],
+    toolIndex: new Map(),
+    pendingPerms: new Map(),
+    lastSeq: 0n,
+    seenSeqs: new Set(),
+  };
+}
+
+/**
+ * Computes total pending approvals across the active session and background sessions.
+ * @param {string} activeSessionId
+ * @param {Map<string, any>} activePendingPerms
+ * @param {Array<{ sessionId?: string, pendingPermissions?: any[] }> | undefined} boxSessions
+ */
+export function computeACPPendingBadge(activeSessionId, activePendingPerms, boxSessions) {
+  let count = activePendingPerms.size;
+  if (Array.isArray(boxSessions)) {
+    for (const s of boxSessions) {
+      if (s.sessionId !== activeSessionId && Array.isArray(s.pendingPermissions)) {
+        count += s.pendingPermissions.length;
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * Applies one ACPEvent to pure timeline state (coalescing chunks, updating tool
+ * calls in place by toolCallId, capturing ACP diffs and stderr, deduplicating by seq,
+ * and bounding history length).
+ * @param {ReturnType<typeof createACPTimelineState>} state
+ * @param {any} ev
+ * @param {TextDecoder} [decoder]
+ * @returns {{ changed: boolean, permissionsChanged: boolean, needsBoxRefresh: boolean, lastItemUpdatedInPlace: boolean }}
+ */
+export function applyACPEventToState(state, ev, decoder = new TextDecoder()) {
+  const result = { changed: false, permissionsChanged: false, needsBoxRefresh: false, lastItemUpdatedInPlace: false };
+  const seqBig = typeof ev?.seq === "bigint" ? ev.seq : BigInt(ev?.seq ?? 0);
+  if (seqBig > 0n) {
+    const key = String(seqBig);
+    if (state.seenSeqs.has(key)) return result;
+    state.seenSeqs.add(key);
+    if (seqBig > state.lastSeq) state.lastSeq = seqBig;
+  }
+  const seqNum = Number(seqBig);
+
+  const pushItem = (item) => {
+    state.items.push(item);
+    result.changed = true;
+    if (state.items.length > ACP_TIMELINE_MAX_ITEMS) {
+      const overflow = state.items.length - ACP_TIMELINE_MAX_ITEMS;
+      state.items.splice(0, overflow);
+      state.toolIndex.clear();
+      for (let i = 0; i < state.items.length; i++) {
+        if (state.items[i].toolCallId) state.toolIndex.set(state.items[i].toolCallId, i);
+      }
+    }
+  };
+
+  const decodeJSON = (bytes) => {
+    if (!bytes || bytes.length === 0) return undefined;
+    try {
+      return JSON.parse(typeof bytes === "string" ? bytes : decoder.decode(bytes));
+    } catch {
+      return undefined;
+    }
+  };
+
+  switch (ev?.kind) {
+    case 1: { // USER_PROMPT
+      const parsed = decodeJSON(ev.jsonrpcPayload);
+      const blocks = parsed?.params?.prompt ?? [];
+      const text = Array.isArray(blocks) ? blocks.map((b) => b?.text ?? "").filter(Boolean).join("\n") : "";
+      if (text) {
+        pushItem({ id: `u_${seqNum}`, kind: "user", seq: seqNum, text });
+      }
+      break;
+    }
+    case 2: { // SESSION_UPDATE
+      const parsed = decodeJSON(ev.jsonrpcPayload);
+      const upd = parsed?.params?.update;
+      if (!upd) break;
+      const uKind = upd.sessionUpdate;
+      if (uKind === "agent_message_chunk" || uKind === "agent_thought_chunk") {
+        const chunkText = upd.content?.text ?? "";
+        if (!chunkText) break;
+        const kind = uKind === "agent_thought_chunk" ? "thought" : "agent";
+        const last = state.items[state.items.length - 1];
+        if (last && last.kind === kind) {
+          last.text += chunkText;
+          last.seq = seqNum;
+          result.changed = true;
+          result.lastItemUpdatedInPlace = true;
+        } else {
+          pushItem({ id: `${kind}_${seqNum}`, kind, seq: seqNum, text: chunkText });
+        }
+      } else if (uKind === "tool_call" || uKind === "tool_call_update") {
+        const toolCallId = typeof upd.toolCallId === "string" && upd.toolCallId !== "" ? upd.toolCallId : `tool_${seqNum}`;
+        const existingIdx = state.toolIndex.get(toolCallId);
+        const diffs = [];
+        const textParts = [];
+        if (Array.isArray(upd.content)) {
+          for (const entry of upd.content) {
+            if (entry?.type === "diff") {
+              diffs.push({
+                path: String(entry.path ?? ""),
+                oldText: String(entry.oldText ?? ""),
+                newText: String(entry.newText ?? ""),
+              });
+            } else if (entry?.type === "content" && typeof entry.content?.text === "string") {
+              textParts.push(entry.content.text);
+            } else if (typeof entry?.text === "string") {
+              textParts.push(entry.text);
+            }
+          }
+        }
+        if (upd.rawInput !== undefined) {
+          textParts.push(typeof upd.rawInput === "string" ? upd.rawInput : JSON.stringify(upd.rawInput, null, 2));
+        }
+        if (upd.rawOutput !== undefined) {
+          textParts.push(typeof upd.rawOutput === "string" ? upd.rawOutput : JSON.stringify(upd.rawOutput, null, 2));
+        }
+        const status = upd.status ? String(upd.status) : undefined;
+        const title = upd.title || upd.kind || undefined;
+        if (existingIdx !== undefined && state.items[existingIdx]) {
+          const item = state.items[existingIdx];
+          if (title) item.title = title;
+          if (status) item.status = status;
+          if (textParts.length > 0) item.text = textParts.join("\n");
+          if (diffs.length > 0) item.diffs = [...(item.diffs ?? []), ...diffs];
+          item.seq = seqNum;
+          result.changed = true;
+        } else {
+          const idx = state.items.length;
+          pushItem({
+            id: `tc_${toolCallId}`,
+            kind: "tool",
+            seq: seqNum,
+            toolCallId,
+            title: title || "Tool call",
+            status: status || "running",
+            text: textParts.join("\n"),
+            ...(diffs.length > 0 ? { diffs } : {}),
+          });
+          if (state.items[idx]?.toolCallId === toolCallId) {
+            state.toolIndex.set(toolCallId, idx);
+          }
+        }
+      } else if (uKind === "plan" && Array.isArray(upd.entries)) {
+        const lines = upd.entries.map((e) => `[${e.status ?? "pending"}] ${e.content ?? ""}`).join("\n");
+        if (lines) pushItem({ id: `plan_${seqNum}`, kind: "thought", seq: seqNum, title: "Plan", text: lines });
+      }
+      break;
+    }
+    case 3: { // PROMPT_RESULT
+      const parsed = decodeJSON(ev.jsonrpcPayload);
+      const stopReason = parsed?.result?.stopReason ?? (parsed?.error ? `error: ${parsed.error.message ?? ""}` : "done");
+      pushItem({ id: `res_${seqNum}`, kind: "meta", seq: seqNum, text: `Turn finished (${stopReason})` });
+      result.needsBoxRefresh = true;
+      break;
+    }
+    case 4: { // PERMISSION_REQUESTED
+      if (ev.permission) {
+        state.pendingPerms.set(ev.permission.permissionId, ev.permission);
+        result.permissionsChanged = true;
+      }
+      break;
+    }
+    case 5: { // PERMISSION_RESOLVED
+      if (ev.permission) {
+        state.pendingPerms.delete(ev.permission.permissionId);
+        result.permissionsChanged = true;
+      }
+      const outcome = ev.resolvedCancelled ? "denied / cancelled" : `approved (${ev.resolvedOptionId || "selected"})`;
+      pushItem({ id: `perm_${seqNum}`, kind: "meta", seq: seqNum, text: `Permission ${outcome}` });
+      break;
+    }
+    case 6: { // STATUS_CHANGED
+      result.needsBoxRefresh = true;
+      break;
+    }
+    case 7: { // STDERR
+      const line = typeof ev.stderrLine === "string" ? ev.stderrLine.trim() : "";
+      if (line) {
+        const last = state.items[state.items.length - 1];
+        if (last && last.kind === "stderr") {
+          last.text += "\n" + line;
+          last.seq = seqNum;
+          result.changed = true;
+          result.lastItemUpdatedInPlace = true;
+        } else {
+          pushItem({ id: `err_${seqNum}`, kind: "stderr", seq: seqNum, title: "Agent stderr", text: line });
+        }
+      }
+      break;
+    }
+  }
+  return result;
+}
+
 export const NODE_TITLE = {
   stopped: "Node is Stopped",
   joining: "Node is Starting…",

@@ -52,6 +52,8 @@ type NodeConfigComplete struct {
 	Gateway api.GatewayConfig
 	// Workspaces holds operator-defined directory-to-mode routing rules.
 	Workspaces []api.WorkspaceRule
+	// ACP configures the local Agent Client Protocol coding-agent supervisor.
+	ACP api.ACPConfig
 }
 
 // LoadNodeConfig loads the node configuration from the specified path.
@@ -108,6 +110,7 @@ func CompleteNodeConfig(config api.NodeConfig) (*NodeConfigComplete, error) {
 		RequireTaskScope: config.Attenuation.RequireTaskScope,
 		Gateway:          config.Gateway,
 		Workspaces:       config.Workspaces,
+		ACP:              config.ACP,
 	}
 
 	if rawTTL := strings.TrimSpace(config.Attenuation.MaxTaskTTL); rawTTL != "" {
@@ -120,6 +123,9 @@ func CompleteNodeConfig(config api.NodeConfig) (*NodeConfigComplete, error) {
 	}
 
 	if err := validateGatewayConfig(config.Gateway); err != nil {
+		return nil, err
+	}
+	if err := api.ValidateACPConfig(config.ACP); err != nil {
 		return nil, err
 	}
 	for i, ws := range config.Workspaces {
@@ -162,6 +168,9 @@ func CompleteNodeConfig(config api.NodeConfig) (*NodeConfigComplete, error) {
 		sType, typeErr := api.ParseServiceType(svc.Type)
 		if typeErr == nil && sType == api.ServiceType_SERVICE_TYPE_EGRESS {
 			return nil, fmt.Errorf("service %q: egress destinations are assigned by the control plane (PolicyConfig.egress), not declared in the node config", svc.Name)
+		}
+		if typeErr == nil && sType == api.ServiceType_SERVICE_TYPE_ACP {
+			return nil, fmt.Errorf("service %q: ACP supervisors must be configured via the top-level acp block (or agentmesh-node acp serve), not under services", svc.Name)
 		}
 		if svc.Ingress != nil {
 			if typeErr != nil {

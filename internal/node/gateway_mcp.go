@@ -54,7 +54,7 @@ func newGatewayMCPHandler(rt *GatewayRuntime) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		meta := llmgateway.RequestMetaFromContext(r.Context())
 		effMode := rt.EffectiveModeForCaller(meta.SessionMode)
-		if api.ModeAllowsTrustZone(effMode, api.TrustZonePrivate) {
+		if api.ModeAllowsTrustZone(effMode, api.TrustZonePrivate) && !meta.RestrictRemoteMCP {
 			if ms := rt.acquireMesh(); ms != nil {
 				defer rt.releaseMesh(ms)
 				if ms.node != nil && ms.node.IsConnected() {

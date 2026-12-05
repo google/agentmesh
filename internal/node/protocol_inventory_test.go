@@ -62,6 +62,7 @@ var (
 	// when it does not verify. Each has its own test of that refusal.
 	credentialProtocols = []protocol.ID{
 		api.MCPProtocolID,
+		api.ACPProtocolID,
 		api.GoAwayProtocolID,
 		"/libp2p-http",
 	}

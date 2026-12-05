@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/node"
 	"github.com/spf13/cobra"
 )
 
@@ -273,125 +274,7 @@ func detectClientName(bin string) string {
 }
 
 func buildWrapEnv(baseEnv []string, client, gwURL, sessionID, llmTok, proxyTok string, oauthPassthrough bool) []string {
-	// Scrub ambient sidecar/enrollment secrets and cross-provider LLM API keys so
-	// wrapped coding agents cannot exfiltrate static daemon tokens or bypass the
-	// gateway with raw provider keys from the parent shell.
-	remove := map[string]bool{
-		"AGENTMESH_API_TOKEN":       true,
-		"AGENTMESH_BOOTSTRAP_TOKEN": true,
-		"AGENTMESH_CLIENT_SECRET":   true,
-		"AGENTMESH_JWT":             true,
-		"OPENAI_API_KEY":            true,
-		"ANTHROPIC_API_KEY":         true,
-		"ANTHROPIC_AUTH_TOKEN":      true,
-		"GEMINI_API_KEY":            true,
-		"GOOGLE_API_KEY":            true,
-		"AZURE_OPENAI_API_KEY":      true,
-	}
-	set := map[string]string{
-		"AGENTMESH_SESSION_ID":    sessionID,
-		"AGENTMESH_GATEWAY_URL":   gwURL,
-		"AGENTMESH_SESSION_TOKEN": llmTok,
-	}
-
-	switch client {
-	case "antigravity":
-		set["AGY_LLM_GATEWAY_URL"] = gwURL
-		set["AGY_LLM_GATEWAY_API_KEY"] = llmTok
-		if envLookup(baseEnv, "AGY_LLM_GATEWAY_WIRE_PROTOCOL") == "" {
-			set["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = "genai"
-		}
-	case "claude":
-		set["ANTHROPIC_BASE_URL"] = gwURL
-		if oauthPassthrough {
-			set["ANTHROPIC_CUSTOM_HEADERS"] = "X-Mesh-Authentication: Bearer " + llmTok
-		} else {
-			set["ANTHROPIC_AUTH_TOKEN"] = llmTok
-		}
-	case "codex":
-		set["OPENAI_BASE_URL"] = gwURL + "/v1"
-		set["OPENAI_API_KEY"] = llmTok
-	case "gemini":
-		set["GOOGLE_GEMINI_BASE_URL"] = gwURL
-		set["GEMINI_API_KEY"] = llmTok
-	default:
-		set["OPENAI_BASE_URL"] = gwURL + "/v1"
-		set["OPENAI_API_KEY"] = llmTok
-		set["ANTHROPIC_BASE_URL"] = gwURL
-		set["ANTHROPIC_AUTH_TOKEN"] = llmTok
-		set["GOOGLE_GEMINI_BASE_URL"] = gwURL
-		set["GEMINI_API_KEY"] = llmTok
-	}
-
-	if proxyTok != "" {
-		hostPort := strings.TrimPrefix(strings.TrimPrefix(gwURL, "http://"), "https://")
-		proxyURL := fmt.Sprintf("http://agentmesh:%s@%s", proxyTok, hostPort)
-		set["HTTP_PROXY"] = proxyURL
-		set["HTTPS_PROXY"] = proxyURL
-		set["http_proxy"] = proxyURL
-		set["https_proxy"] = proxyURL
-		set["NO_PROXY"] = "127.0.0.1,localhost,::1"
-		set["no_proxy"] = "127.0.0.1,localhost,::1"
-	} else {
-		// Ensure ambient HTTP_PROXY/HTTPS_PROXY never hijacks loopback traffic to the local gateway.
-		existingNoProxy := envLookup(baseEnv, "NO_PROXY", "no_proxy")
-		mergedNoProxy := mergeLoopbackNoProxy(existingNoProxy)
-		set["NO_PROXY"] = mergedNoProxy
-		set["no_proxy"] = mergedNoProxy
-	}
-
-	out := make([]string, 0, len(baseEnv)+len(set))
-	for _, kv := range baseEnv {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok {
-			continue
-		}
-		if _, replaced := set[k]; replaced {
-			continue
-		}
-		if remove[k] {
-			continue
-		}
-		out = append(out, kv)
-	}
-	for k, v := range set {
-		out = append(out, k+"="+v)
-	}
-	return out
-}
-
-func envLookup(env []string, keys ...string) string {
-	for _, want := range keys {
-		for _, kv := range env {
-			if k, v, ok := strings.Cut(kv, "="); ok && k == want && strings.TrimSpace(v) != "" {
-				return v
-			}
-		}
-	}
-	return ""
-}
-
-func mergeLoopbackNoProxy(existing string) string {
-	required := []string{"127.0.0.1", "localhost", "::1"}
-	seen := make(map[string]bool)
-	var parts []string
-	for _, item := range strings.Split(existing, ",") {
-		item = strings.TrimSpace(item)
-		if item == "" {
-			continue
-		}
-		lower := strings.ToLower(item)
-		if !seen[lower] {
-			seen[lower] = true
-			parts = append(parts, item)
-		}
-	}
-	for _, req := range required {
-		if !seen[req] {
-			parts = append(parts, req)
-		}
-	}
-	return strings.Join(parts, ",")
+	return node.BuildWrapEnv(baseEnv, client, gwURL, sessionID, llmTok, proxyTok, oauthPassthrough)
 }
 
 func holdWrapSession(ctx context.Context, opSock, sessionID string, ready chan<- error) {

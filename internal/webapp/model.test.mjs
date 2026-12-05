@@ -37,6 +37,12 @@ import {
   retryDelayMs,
   shouldRefreshBeforeJoin,
   signInUrl,
+  takeACPDeepLink,
+  parseACPSlashCommand,
+  createACPTimelineState,
+  applyACPEventToState,
+  computeACPPendingBadge,
+  ACP_TIMELINE_MAX_ITEMS,
   takeFragmentOffer,
   takeSignInReturn,
 } from "./public/model.js";
@@ -455,4 +461,110 @@ test("one pairing token pairs one agent, even when two requests overlap while th
   assert.equal(results[0].value, "Claude Code");
   assert.match(results[1].reason.message, /already used or replaced/);
   await assert.rejects(pairWithToken(pairing, { name: "Cursor", relay_nonce: "c", proof: "p" }, 0, answer), /No pairing is open/);
+});
+
+test("takeACPDeepLink parses #acp=<peer>/<service>&session=&pair_code= fragments safely", () => {
+  assert.deepEqual(
+    takeACPDeepLink("#server=https%3A%2F%2Fhub.sam-mesh.dev&acp=12D3KooWBox/devbox&session=acp_42&pair_code=CODE123"),
+    { peerId: "12D3KooWBox", serviceName: "devbox", sessionId: "acp_42", pairCode: "CODE123" },
+  );
+  assert.deepEqual(takeACPDeepLink("#acp=12D3KooWBox/repo"), { peerId: "12D3KooWBox", serviceName: "repo" });
+  assert.equal(takeACPDeepLink("#server=https://hub.sam-mesh.dev"), undefined);
+  assert.equal(takeACPDeepLink("#acp=missing-slash"), undefined);
+  assert.equal(takeACPDeepLink("#acp=12D3KooWBox/nested/path"), undefined);
+});
+
+test("parseACPSlashCommand parses live gateway controls and traps malformed /mode without leaking to agent", () => {
+  assert.deepEqual(parseACPSlashCommand("/mode mesh"), { kind: "route", mode: "mesh" });
+  assert.deepEqual(parseACPSlashCommand("/mode OFFLINE"), { kind: "route", mode: "offline" });
+  assert.equal(parseACPSlashCommand("/mode invalid")?.kind, "error");
+  assert.equal(parseACPSlashCommand("/mode")?.kind, "error");
+  assert.deepEqual(parseACPSlashCommand("/model"), { kind: "models" });
+  assert.deepEqual(parseACPSlashCommand("/model auto"), { kind: "route", clearOverride: true });
+  assert.deepEqual(parseACPSlashCommand("/model clear"), { kind: "route", clearOverride: true });
+  assert.deepEqual(parseACPSlashCommand("/model gemini:gemini-2.5-pro"), {
+    kind: "route",
+    activeProvider: "gemini",
+    activeModel: "gemini-2.5-pro",
+  });
+  assert.deepEqual(parseACPSlashCommand("/model anthropic"), { kind: "route", activeProvider: "anthropic" });
+  assert.deepEqual(parseACPSlashCommand("/usage"), { kind: "usage", window: "24h" });
+  assert.deepEqual(parseACPSlashCommand("/usage 1h"), { kind: "usage", window: "1h" });
+  assert.deepEqual(parseACPSlashCommand("/help"), { kind: "help" });
+  assert.equal(parseACPSlashCommand("Fix the failing unit test"), undefined);
+});
+
+test("applyACPEventToState coalesces chunks, updates tools+diffs in place, handles stderr, dedups seq, and tracks pending badge", () => {
+  const enc = new TextEncoder();
+  const st = createACPTimelineState();
+
+  applyACPEventToState(st, {
+    seq: 1n,
+    kind: 1,
+    jsonrpcPayload: enc.encode(JSON.stringify({ params: { prompt: [{ type: "text", text: "Fix bug" }] } })),
+  });
+  const dup = applyACPEventToState(st, { seq: 1n, kind: 1, jsonrpcPayload: enc.encode("{}") });
+  assert.equal(dup.changed, false);
+  assert.equal(st.items.length, 1);
+
+  const c1 = applyACPEventToState(st, {
+    seq: 2n,
+    kind: 2,
+    jsonrpcPayload: enc.encode(JSON.stringify({ params: { update: { sessionUpdate: "agent_message_chunk", content: { text: "Hello " } } } })),
+  });
+  const c2 = applyACPEventToState(st, {
+    seq: 3n,
+    kind: 2,
+    jsonrpcPayload: enc.encode(JSON.stringify({ params: { update: { sessionUpdate: "agent_message_chunk", content: { text: "world" } } } })),
+  });
+  assert.equal(c1.lastItemUpdatedInPlace, false);
+  assert.equal(c2.lastItemUpdatedInPlace, true);
+  assert.equal(st.items[1].text, "Hello world");
+
+  applyACPEventToState(st, {
+    seq: 4n,
+    kind: 2,
+    jsonrpcPayload: enc.encode(JSON.stringify({ params: { update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "Edit main.go", status: "running" } } })),
+  });
+  applyACPEventToState(st, {
+    seq: 5n,
+    kind: 2,
+    jsonrpcPayload: enc.encode(
+      JSON.stringify({
+        params: {
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "t1",
+            status: "completed",
+            content: [{ type: "diff", path: "main.go", oldText: "old()", newText: "new()" }],
+          },
+        },
+      }),
+    ),
+  });
+  const toolItems = st.items.filter((i) => i.kind === "tool");
+  assert.equal(toolItems.length, 1);
+  assert.equal(toolItems[0].status, "completed");
+  assert.deepEqual(toolItems[0].diffs, [{ path: "main.go", oldText: "old()", newText: "new()" }]);
+
+  applyACPEventToState(st, { seq: 6n, kind: 7, stderrLine: "warn: retrying" });
+  applyACPEventToState(st, { seq: 7n, kind: 7, stderrLine: "warn: done" });
+  assert.equal(st.items.at(-1)?.kind, "stderr");
+  assert.equal(st.items.at(-1)?.text, "warn: retrying\nwarn: done");
+
+  applyACPEventToState(st, { seq: 8n, kind: 4, permission: { permissionId: "p1", title: "Run tests" } });
+  assert.equal(
+    computeACPPendingBadge("s1", st.pendingPerms, [
+      { sessionId: "s1", pendingPermissions: [{ permissionId: "p1" }] },
+      { sessionId: "s2", pendingPermissions: [{ permissionId: "p2" }, { permissionId: "p3" }] },
+    ]),
+    3,
+  );
+  applyACPEventToState(st, { seq: 9n, kind: 5, permission: { permissionId: "p1" }, resolvedOptionId: "allow_once" });
+  assert.equal(st.pendingPerms.size, 0);
+
+  for (let i = 10; i < 10 + ACP_TIMELINE_MAX_ITEMS + 50; i++) {
+    applyACPEventToState(st, { seq: BigInt(i), kind: 3, jsonrpcPayload: enc.encode(JSON.stringify({ result: { stopReason: "end_turn" } })) });
+  }
+  assert.equal(st.items.length, ACP_TIMELINE_MAX_ITEMS);
 });
