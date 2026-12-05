@@ -225,8 +225,6 @@ jobs:
       TAG: ${{ github.ref_name }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       FORMULA_PR_TOKEN: ${{ secrets.FORMULA_PR_TOKEN }}
-      HOMEBREW_BUMP_TOKEN: ${{ secrets.HOMEBREW_BUMP_TOKEN }}
-      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -266,15 +264,4 @@ jobs:
               --body "Automated Homebrew formula update for release ${TAG}." || true
           else
             echo "Could not push formula update branch (check FORMULA_PR_TOKEN or branch protection); skipping."
-          fi
-      - name: Bump official upstream package registries (optional tokens)
-        run: |
-          set -euo pipefail
-          if [ -n "${HOMEBREW_BUMP_TOKEN}" ]; then
-            GH_TOKEN="${HOMEBREW_BUMP_TOKEN}" ./hack/submit-official-pr.sh \
-              --target homebrew-core --version "${TAG}" --manifests-dir dist-manifests --bump-only || true
-          fi
-          if [ -n "${WINGET_TOKEN}" ]; then
-            GH_TOKEN="${WINGET_TOKEN}" ./hack/submit-official-pr.sh \
-              --target winget --version "${TAG}" --manifests-dir dist-manifests --bump-only || true
           fi

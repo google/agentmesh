@@ -78,9 +78,10 @@ if [ ${#DEB_FILES[@]} -eq 0 ] && [ ${#RPM_FILES[@]} -eq 0 ]; then
 fi
 
 # Isolated temporary GNUPGHOME; cleaned up automatically on exit.
+GNUPG_TMP=""
+trap 'if [ -n "${GNUPG_TMP}" ]; then rm -rf "${GNUPG_TMP}"; fi' EXIT
 GNUPG_TMP="$(mktemp -d)"
 chmod 700 "${GNUPG_TMP}"
-trap 'rm -rf "${GNUPG_TMP}"' EXIT
 export GNUPGHOME="${GNUPG_TMP}"
 
 printf '%s\n' "${REPO_GPG_PRIVATE_KEY}" | gpg --batch --yes --import >/dev/null 2>&1
@@ -154,28 +155,28 @@ fi
 
 # 2. Build signed Fedora/RHEL RPM repository.
 if [ ${#RPM_FILES[@]} -gt 0 ]; then
-    if ! command -v createrepo_c >/dev/null 2>&1; then
-        echo "Error: required tool 'createrepo_c' not found" >&2
-        exit 1
-    fi
+    for tool in createrepo_c rpmsign; do
+        if ! command -v "${tool}" >/dev/null 2>&1; then
+            echo "Error: required tool '${tool}' not found (install createrepo-c and rpm)" >&2
+            exit 1
+        fi
+    done
 
     RPM_ROOT="${OUT_DIR}/rpm"
     rm -rf "${RPM_ROOT}"
     mkdir -p "${RPM_ROOT}/packages"
     cp "${RPM_FILES[@]}" "${RPM_ROOT}/packages/"
 
-    PKG_GPGCHECK=0
-    if command -v rpmsign >/dev/null 2>&1; then
-        RPM_GPG_CMD="gpg --batch --no-armor --pinentry-mode loopback --no-secmem-warning -u ${GPG_KEY_ID}"
-        if [ -n "${REPO_GPG_PASSPHRASE:-}" ]; then
-            RPM_GPG_CMD="${RPM_GPG_CMD} --passphrase-file ${GNUPG_TMP}/passphrase"
-        fi
-        RPM_GPG_CMD="${RPM_GPG_CMD} -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}"
-        if rpmsign --define "_gpg_name ${GPG_KEY_ID}" \
-            --define "__gpg_sign_cmd ${RPM_GPG_CMD}" \
-            --addsign "${RPM_ROOT}"/packages/*.rpm >/dev/null 2>&1; then
-            PKG_GPGCHECK=1
-        fi
+    RPM_GPG_CMD="gpg --batch --no-armor --pinentry-mode loopback --no-secmem-warning -u ${GPG_KEY_ID}"
+    if [ -n "${REPO_GPG_PASSPHRASE:-}" ]; then
+        RPM_GPG_CMD="${RPM_GPG_CMD} --passphrase-file ${GNUPG_TMP}/passphrase"
+    fi
+    RPM_GPG_CMD="${RPM_GPG_CMD} -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}"
+    if ! rpmsign --define "_gpg_name ${GPG_KEY_ID}" \
+        --define "__gpg_sign_cmd ${RPM_GPG_CMD}" \
+        --addsign "${RPM_ROOT}"/packages/*.rpm; then
+        echo "Error: rpmsign failed to sign RPM packages" >&2
+        exit 1
     fi
 
     createrepo_c --database "${RPM_ROOT}" >/dev/null
@@ -186,10 +187,10 @@ if [ ${#RPM_FILES[@]} -gt 0 ]; then
 name=Agent Mesh
 baseurl=${BASE_URL}/rpm
 enabled=1
-gpgcheck=${PKG_GPGCHECK}
+gpgcheck=1
 repo_gpgcheck=1
 gpgkey=${BASE_URL}/gpg.key
 EOF
 
-    echo "Built signed RPM repository (${#RPM_FILES[@]} .rpm packages, pkg_gpgcheck=${PKG_GPGCHECK}) at ${RPM_ROOT}"
+    echo "Built signed RPM repository (${#RPM_FILES[@]} .rpm packages, gpgcheck=1) at ${RPM_ROOT}"
 fi
