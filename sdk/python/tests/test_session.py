@@ -17,8 +17,15 @@ fake router (py-libp2p with the auth handshake and a hop handler) and a peer
 that dials the member directly. The real router and control plane are
 exercised by tests/integration/sdk_join_test.go."""
 
+import asyncio
+import base64
+import json
+import socket
+import threading
 import time
+import types
 import urllib.parse
+from contextlib import contextmanager, suppress
 
 import biscuit_auth as ba
 import httpx
@@ -26,6 +33,7 @@ import multiaddr
 import pytest
 import trio
 import trio.testing
+import uvicorn
 from libp2p import new_host
 from libp2p.crypto.ed25519 import create_new_key_pair
 from libp2p.custom_types import TProtocol
@@ -38,11 +46,16 @@ from libp2p.stream_muxer.yamux.yamux import PROTOCOL_ID as YAMUX_PROTOCOL_ID
 from libp2p.stream_muxer.yamux.yamux import Yamux
 from libp2p.utils.varint import encode_varint_prefixed, read_varint_prefixed_bytes
 
+from mcp import types as mcp_types
+from mcp.server.mcpserver import MCPServer
+from mcp.shared.exceptions import MCPError
+
 from agent_mesh._proto import circuit_pb2 as circuit
 from agent_mesh._proto import agentmesh_pb2 as pb
 from agent_mesh.auth import (
     AUTH_PROTOCOL,
     GOAWAY_MAX_RETRY_AFTER,
+    AuthRejectedError,
     GOAWAY_PROTOCOL,
     ROUTER_SHUN_DURATION,
     auth_stream_handler,
@@ -51,12 +64,14 @@ from agent_mesh.auth import (
 )
 from agent_mesh.authorizer import ProviderAuthorizerOptions
 from agent_mesh.biscuit import ROLE_ROUTER, BiscuitVerificationError
-from agent_mesh.controlplane import ROLE_NODE
-from agent_mesh.discovery import DIRECTORY_PROTOCOL, DiscoveredProvider, peer_key
+from agent_mesh.controlplane import ROLE_NODE, ControlPlaneError
+from agent_mesh.challenges import nodes_catalog_challenge
+from agent_mesh.credential import encode_auth_frame
+from agent_mesh.discovery import DIRECTORY_PROTOCOL, DiscoveredProvider, peer_key, service_key
 from agent_mesh.httpx_transport import MeshTransport
-from agent_mesh.identity import Identity
+from agent_mesh.identity import Identity, verify_ed25519
 from agent_mesh.libp2p_http import HTTP_PROTOCOL, A2AEndpoint, HTTPResponse, ProviderOptions, http_ingress_handler
-from agent_mesh.mcp_client import LabelsNotSatisfiedError
+from agent_mesh.mcp_client import LabelsNotSatisfiedError, open_mcp_session
 from agent_mesh.mesh import AgentMesh
 from agent_mesh.relay import HOP_PROTOCOL as RELAY_HOP_PROTOCOL
 from agent_mesh.session import AdmittedRouter, MeshSession, candidates_from_router_infos, select_routers
@@ -96,12 +111,24 @@ def mint(peer_id: str, role: str, expiration: str = "2035-01-01T00:00:00Z", labe
 
 
 # What the control plane renders for a policy granting the node role every
-# A2A service on any target, and nothing else.
+# A2A service, mcp://calc and the catalog on any target, and nothing else.
 POLICY_RULES = [
     'granted_service_all("a2a") <- role("mesh:role:node")',
     'granted_service_all("mesh:system") <- role("mesh:role:node")',
+    'granted_service_exact("mcp", "calc") <- role("mesh:role:node")',
+    'granted_service_exact("system", "mesh.catalog") <- role("mesh:role:node")',
     'target_unrestricted(true) <- role("mesh:role:node")',
 ]
+
+# Every POST /nodes/catalog the fake control plane took: its headers and report.
+CATALOG_REPORTS: list[tuple[dict, pb.NodeCatalogReport]] = []
+# One entry per GET /policies the fake control plane answered.
+POLICY_READS: list[float] = []
+# How many GET /policies the fake control plane answers with 500 before it answers again.
+POLICY_FAILURES = [0]
+# When it holds a namespace(gate=threading.Event, arrived=False), the next POST /nodes/catalog is held until the
+# gate is set; a report that arrives while it is held overtook it, is taken first and sets the gate.
+HELD_REPORT: list = []
 
 
 def fake_control_plane(router_addresses, routers=None):
@@ -128,6 +155,22 @@ def fake_control_plane(router_addresses, routers=None):
                 router_addresses=list(router_addresses),
                 routers=list(routers) if routers is not None else [],
             ).SerializeToString()
+        if (method, path) == ("GET", "/policies"):
+            POLICY_READS.append(time.monotonic())
+            if POLICY_FAILURES[0] > 0:
+                POLICY_FAILURES[0] -= 1
+                return 500, b"policy store unavailable"
+            return 200, pb.PolicyConfigGetResponse(datalog_rules=POLICY_RULES).SerializeToString()
+        if (method, path) == ("POST", "/nodes/catalog"):
+            hold = HELD_REPORT[0] if HELD_REPORT else None
+            first = hold is not None and not hold.arrived
+            if first:
+                hold.arrived = True
+                hold.gate.wait(10)
+            CATALOG_REPORTS.append((dict(headers), pb.NodeCatalogReport.FromString(body)))
+            if hold is not None and not first:
+                hold.gate.set()
+            return 204, b""
         return 404, f"no route for {method} {path}".encode()
 
     return transport
@@ -1079,6 +1122,378 @@ def test_a_member_announces_where_it_is_reached_and_withdraws_it_on_leaving():
             nursery.cancel_scope.cancel()
 
     trio.run(with_timeout, 30, main)
+
+
+def test_a_peer_record_the_router_refuses_is_retried_at_the_next_announcement_not_at_every_relay_check():
+    async def main():
+        async with trio.open_nursery() as nursery:
+            router, router_addr = await start_router(nursery)
+            requests = []
+            mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([router_addr]))
+            own_key = peer_key(ID.from_base58(mesh.peer_id))
+            recording_directory(router, requests, {f"provide:{own_key.hex()}"})
+            async with mesh.join(refresh_lead=0) as session:
+                assert requests == [("provide", own_key, "")]
+                del requests[:]
+                await session._announce_if_moved()  # noqa: SLF001
+                assert requests == [], "a relay check with unchanged addresses announced again"
+                with pytest.raises(Exception, match="does not grant"):
+                    await session.announce()
+                assert requests == [("provide", own_key, "")], "the next announcement did not try the peer record again"
+            nursery.cancel_scope.cancel()
+
+    trio.run(with_timeout, 30, main)
+
+
+@contextmanager
+def calc_backend():
+    """A stateless Streamable HTTP MCP server on loopback with add and sub, as
+    a phone's sensor server or any third-party one: it answers only requests
+    that carry its bearer token. Yields its url, stop(), and hold(), which
+    makes requests wait until the function it returns is called; held()
+    counts the requests that arrived while held."""
+    server = MCPServer("calc")
+
+    @server.tool()
+    def add(a: int, b: int) -> str:
+        return str(a + b)
+
+    @server.tool()
+    def sub(a: int, b: int) -> str:
+        return str(a - b)
+
+    app = server.streamable_http_app(stateless_http=True, json_response=True)
+
+    gate = threading.Event()
+    gate.set()
+    held = [0]
+
+    async def guarded(scope, receive, send):
+        if scope["type"] == "http" and dict(scope["headers"]).get(b"authorization") != b"Bearer secret":
+            await send({"type": "http.response.start", "status": 401, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+            return
+        if scope["type"] == "http" and not gate.is_set():
+            held[0] += 1
+            await asyncio.to_thread(gate.wait)
+        await app(scope, receive, send)
+
+    def hold():
+        held[0] = 0
+        gate.clear()
+        return gate.set
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    http = uvicorn.Server(uvicorn.Config(guarded, log_level="warning", lifespan="on"))
+    thread = threading.Thread(target=http.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not http.started:
+        assert time.monotonic() < deadline, "the MCP server did not start"
+        time.sleep(0.01)
+
+    def stop():
+        http.should_exit = True
+        thread.join(10)
+        sock.close()
+
+    try:
+        yield types.SimpleNamespace(url=f"http://127.0.0.1:{port}/mcp", stop=stop, hold=hold, held=lambda: held[0])
+    finally:
+        gate.set()
+        stop()
+
+
+def leaf_exceptions(err):
+    if isinstance(err, BaseExceptionGroup):
+        return [leaf for inner in err.exceptions for leaf in leaf_exceptions(inner)]
+    return [err]
+
+
+def recording_directory(router, requests, refused=frozenset(), hold=None):
+    """Records every directory request the router takes as (operation, key,
+    service). A provide naming a service in refused, or a request named
+    "<op>:<key hex>" in it, is answered with the error a router gives a
+    member the policy does not let publish it. hold.gate, a trio.Event when
+    set, holds the next service provide until it is set."""
+
+    def handler(stream):
+        async def run():
+            req = pb.DirectoryRequest.FromString(await read_varint_prefixed_bytes(stream))
+            op = req.WhichOneof("request")
+            value = getattr(req, op)
+            service = getattr(value, "service", "")
+            requests.append((op, value.key, service))
+            if hold is not None and hold.gate is not None and op == "provide" and service:
+                gate, hold.gate = hold.gate, None
+                hold.held += 1
+                await gate.wait()
+            error = f"credential does not grant serving {service}" if service in refused or f"{op}:{value.key.hex()}" in refused else ""
+            await stream.write(encode_varint_prefixed(pb.DirectoryResponse(error=error).SerializeToString()))
+            await stream.close()
+
+        return run()
+
+    router.set_stream_handler(DIRECTORY_PROTOCOL, handler)
+
+
+def test_publish_mcp_announces_once_the_server_answers_and_the_router_accepts_and_withdraws_on_unpublish_and_leaving():
+    # Started outside trio: a thread started under trio.run inherits trio as its async library.
+    with calc_backend() as calc, calc_backend() as restarted:
+        trio.run(with_timeout, 60, lambda: publish_and_withdraw(calc, restarted))
+
+
+async def wait_for(cond, what):
+    with trio.move_on_after(5):
+        while not cond():
+            await trio.sleep(0.01)
+    assert cond(), what
+
+
+async def publish_and_withdraw(calc, restarted):
+    url = calc.url
+    requests, refused, hold = [], set(), types.SimpleNamespace(gate=None, held=0)
+    calc_key, calc2_key, type_key = service_key("mcp", "calc"), service_key("mcp", "calc2"), service_key("mcp")
+    auth = {"Authorization": "Bearer secret"}
+    async with trio.open_nursery() as nursery:
+        router, router_addr = await start_router(nursery)
+        recording_directory(router, requests, refused, hold)
+        mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([router_addr]))
+        # No background pull: the test counts the policy reads.
+        async with mesh.join(refresh_lead=0, control_plane_sync_interval=0) as session:
+            own_key = peer_key(session.host.get_id())
+            del requests[:]
+
+            # A bad name or URL is refused; a URL with credentials would be logged with them.
+            with pytest.raises(ValueError, match="service name"):
+                await session.publish_mcp("mesh.catalog", url, headers=auth)
+            with pytest.raises(ValueError, match="carries credentials"):
+                await session.publish_mcp("calc", "http://user:secret@127.0.0.1:1/mcp")
+            with pytest.raises(ValueError, match="catalog_report_interval must be positive"):
+                async with mesh.join(catalog_report_interval=0):
+                    pass
+
+            # Without its token the server refuses initialize: kept, not announced. Two publishes at once both are,
+            # and start serving once.
+            reads_before, published = len(POLICY_READS), []
+
+            async def publish(name):
+                published.append(await session.publish_mcp(name, url))
+
+            async with trio.open_nursery() as both:
+                both.start_soon(publish, "calc")
+                both.start_soon(publish, "calc2")
+            assert sorted(published) == ["mcp://calc", "mcp://calc2"]
+            assert len(POLICY_READS) - reads_before == 1
+            assert requests == []
+
+            # A router that refuses the record leaves the service kept; the policy change that grants it announces it.
+            refused.add("mcp://calc")
+            assert await session.publish_mcp("calc", url, headers=auth) == "mcp://calc"
+            assert requests == [("provide", calc_key, "mcp://calc")]
+            # A router that refuses the peer record does not hold back the services: it is provided last.
+            refused.clear()
+            refused.add(f"provide:{own_key.hex()}")
+            del requests[:]
+            POLICY_RULES.append('granted_service_exact("mcp", "calc2") <- role("mesh:role:node")')
+            try:
+                await session.sync_policy()
+            finally:
+                POLICY_RULES.pop()
+            await wait_for(lambda: len(requests) >= 3, "the policy change announced too little")
+            assert requests == [("provide", calc_key, "mcp://calc"), ("provide", type_key, "mcp://calc"), ("provide", own_key, "")]
+            refused.clear()
+
+            # The record by type stays while another service of the type is published.
+            await session.publish_mcp("calc2", url, headers=auth)
+            del requests[:]
+            await session.unpublish_mcp("calc")
+            assert requests == [("withdraw", calc_key, "")]
+
+            # An unpublish while an announcement probes the server is not undone by that announcement.
+            del requests[:]
+            release = calc.hold()
+            announced = trio.Event()
+
+            async def announce_then_signal():
+                await session.announce()
+                announced.set()
+
+            nursery.start_soon(announce_then_signal)
+            await wait_for(lambda: calc.held() > 0, "the announcement never probed calc2")
+            await session.unpublish_mcp("calc2")
+            release()
+            await announced.wait()
+            # The peer record is provided after the services, so it may land between or after the withdrawals.
+            assert [r for r in requests if r[1] != own_key] == [("withdraw", calc2_key, ""), ("withdraw", type_key, "")]
+
+            # An unpublish while an announcement writes the records lands after them, so the records end withdrawn.
+            await session.publish_mcp("calc2", url, headers=auth)
+            del requests[:]
+            hold.gate, hold.held = trio.Event(), 0
+            release_provide = hold.gate.set
+            both_done = trio.Event()
+
+            async def announce_and_unpublish():
+                async with trio.open_nursery() as pair:
+                    pair.start_soon(session.announce)
+                    await wait_for(lambda: hold.held > 0, "the announcement never provided calc2")
+                    pair.start_soon(session.unpublish_mcp, "calc2")
+                    await trio.sleep(0)
+                    release_provide()
+                both_done.set()
+
+            nursery.start_soon(announce_and_unpublish)
+            await both_done.wait()
+            assert [r for r in requests if r[1] != own_key] == [
+                ("provide", calc2_key, "mcp://calc2"),
+                ("provide", type_key, "mcp://calc2"),
+                ("withdraw", calc2_key, ""),
+                ("withdraw", type_key, ""),
+            ]
+
+            # A server that stops answering is withheld at the next announcement; the member's own record is not.
+            await session.publish_mcp("calc2", url, headers=auth)
+            del requests[:]
+            await trio.to_thread.run_sync(calc.stop)
+            await session.announce()
+            assert requests == [("provide", own_key, "")]
+
+            # A withdrawal the router fails is logged, and the record by type is still withdrawn.
+            del requests[:]
+            refused.add(f"withdraw:{calc2_key.hex()}")
+            await session.unpublish_mcp("calc2")
+            refused.clear()
+            assert requests == [("withdraw", calc2_key, ""), ("withdraw", type_key, "")]
+
+        # Leaving withdraws every record and tells the control plane the member serves nothing, after a report in
+        # flight, so the control plane keeps no stale list.
+        hold_report = types.SimpleNamespace(gate=threading.Event(), arrived=False)
+        HELD_REPORT.append(hold_report)
+        reports_before = len(CATALOG_REPORTS)
+        leaving = trio.Event()
+        try:
+            async with mesh.join(refresh_lead=0, catalog_report_interval=0.05) as session:
+
+                async def release_once_the_empty_report_waits():
+                    # Released once the empty report waits for the held one, or by a report that overtook it.
+                    await leaving.wait()
+                    await wait_for(lambda: session._report_lock.statistics().tasks_waiting > 0 or hold_report.gate.is_set(), "nothing waited on the report")  # noqa: SLF001
+                    hold_report.gate.set()
+
+                nursery.start_soon(release_once_the_empty_report_waits)
+                await session.publish_mcp("calc", restarted.url, headers=auth)
+                await wait_for(lambda: hold_report.arrived, "no catalog report reached the control plane")
+                del requests[:]
+                own_key = peer_key(session.host.get_id())
+                leaving.set()
+            await wait_for(lambda: len(CATALOG_REPORTS) - reports_before >= 2, "the empty catalog report never arrived")
+        finally:
+            HELD_REPORT.clear()
+        assert sorted((op, key) for op, key, _ in requests) == sorted([("withdraw", calc_key), ("withdraw", type_key), ("withdraw", own_key)])
+        assert [len(report.services) for _, report in CATALOG_REPORTS[reports_before:]] == [1, 0]
+
+        # Leaving while a router holds an announcement's provide still withdraws the member's own record.
+        async def announce_quietly(session):
+            with suppress(Exception):
+                await session.announce()
+
+        async with mesh.join(refresh_lead=0) as session:
+            await session.publish_mcp("calc", restarted.url, headers=auth)
+            held_provide = trio.Event()
+            hold.gate, hold.held = held_provide, 0
+            nursery.start_soon(announce_quietly, session)
+            await wait_for(lambda: hold.held > 0, "the announcement never provided calc")
+            del requests[:]
+            own_key = peer_key(session.host.get_id())
+        held_provide.set()
+        assert ("withdraw", own_key, "") in requests, requests
+
+        # A catalog report the control plane never answers does not hold leaving past the 2 s withdraw bound.
+        hold_report = types.SimpleNamespace(gate=threading.Event(), arrived=False)
+        HELD_REPORT.append(hold_report)
+        try:
+            async with mesh.join(refresh_lead=0, catalog_report_interval=0.05) as session:
+                await session.publish_mcp("calc", restarted.url, headers=auth)
+                await wait_for(lambda: hold_report.arrived, "no catalog report reached the control plane")
+                leaving_at = time.monotonic()
+            left_after = time.monotonic() - leaving_at
+        finally:
+            hold_report.gate.set()
+            HELD_REPORT.clear()
+        assert left_after < 5, f"leaving took {left_after:.1f} s behind a catalog report held for 10 s"
+        nursery.cancel_scope.cancel()
+
+
+def test_a_published_mcp_server_answers_authorized_callers_its_catalog_and_the_control_plane():
+    async def main(url):
+        async with trio.open_nursery() as nursery:
+            router, router_addr = await start_router(nursery)
+            recording_directory(router, [])
+            mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([router_addr]))
+            caller_mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([router_addr]))
+            # No background pull: the test decides which policy read fails.
+            async with mesh.join(
+                listen_addrs=["/ip4/127.0.0.1/tcp/0"], refresh_lead=0, catalog_report_interval=0.05, control_plane_sync_interval=0
+            ) as member:
+                member_addr = str(member.host.get_addrs()[0])
+                # A first publish whose policy read fails raises and leaves nothing behind: the next one serves.
+                POLICY_FAILURES[0] = 1
+                with pytest.raises(ControlPlaneError, match="HTTP 500"):
+                    await member.publish_mcp("calc", url, headers={"Authorization": "Bearer secret"})
+                await member.publish_mcp("calc", url, headers={"Authorization": "Bearer secret"}, description="adds and subtracts")
+                async with caller_mesh.join(reserve=False, refresh_lead=0) as caller:
+                    assert (await caller.call_tool(member_addr, "mcp://calc", "add", {"a": 2, "b": 3})).text == ["5"]
+
+                    # agentmesh-node reads the catalog as encoding/json of []*api.ServiceInfo: the type is a number.
+                    listed = await caller.call_tool(member_addr, "system://mesh.catalog", "list_local_services", {"type": "MCP"})
+                    assert json.loads(listed.text[0]) == [{"type": 1, "name": "calc", "description": "adds and subtracts"}]
+
+                    # A task that allows add is refused sub, and the server never sees it.
+                    task = caller.attenuate(
+                        pb.TaskAuthorizationRule(
+                            name="tasks/add-only",
+                            rules=[pb.TaskRule(allowed_services=["mcp://calc"], operation=pb.TaskOperation(allowed_tools=["add"]))],
+                        )
+                    )
+                    assert (await task.call_tool(member_addr, "mcp://calc", "add", {"a": 1, "b": 1})).text == ["2"]
+                    with pytest.raises(BaseException) as refused:
+                        await task.call_tool(member_addr, "mcp://calc", "sub", {"a": 1, "b": 1})
+                    # The MCP error reaches the caller inside the session's exception group.
+                    assert any('task authorization denied tool "sub"' in str(e) for e in leaf_exceptions(refused.value)), refused.value
+                    # A "Name" member names sub to a case-insensitive server, so the call is refused, as api.MCPToolCallName refuses it.
+                    aliased = mcp_types.Request[dict, str](method="tools/call", params={"name": "add", "Name": "sub", "arguments": {"a": 1, "b": 1}})
+                    with pytest.raises(BaseException) as refused:
+                        async with task.open_mcp(member_addr, "mcp://calc") as (mcp, _):
+                            await mcp.send_request(aliased, mcp_types.CallToolResult)
+                    assert any(isinstance(e, MCPError) and e.error.code == mcp_types.INVALID_PARAMS for e in leaf_exceptions(refused.value)), refused.value
+
+                # A caller the policy grants nothing is refused at the handshake.
+                outsider = Identity.generate()
+                peer = libp2p_host(outsider)
+                async with peer.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")]):
+                    info = info_from_p2p_addr(multiaddr.Multiaddr(member_addr))
+                    await peer.connect(info)
+                    frame = encode_auth_frame(mint(outsider.peer_id, "mesh:role:viewer"), "mcp://calc")
+                    with pytest.raises(AuthRejectedError, match="not authorized"):
+                        async with open_mcp_session(peer, info.peer_id, frame, [CP_KEY]):
+                            pass
+
+                # The control plane gets the catalog, signed by the member.
+                bearer = "Bearer " + base64.b64encode(mesh.credential.biscuit).decode()
+                with trio.fail_after(5):
+                    while not any(h.get("Authorization") == bearer for h, _ in CATALOG_REPORTS):
+                        await trio.sleep(0.02)
+                headers, report = next((h, r) for h, r in CATALOG_REPORTS if h.get("Authorization") == bearer)
+                sig = base64.urlsafe_b64decode(headers["X-Mesh-Challenge-Sig"] + "==")
+                assert verify_ed25519(mesh.identity.public_key_raw, nodes_catalog_challenge(mesh.peer_id, int(headers["X-Mesh-Challenge-Ts"])), sig)
+                assert [(s.type, s.name, s.description) for s in report.services] == [(pb.SERVICE_TYPE_MCP, "calc", "adds and subtracts")]
+            nursery.cancel_scope.cancel()
+
+    with calc_backend() as calc:
+        trio.run(with_timeout, 60, lambda: main(calc.url))
 
 
 def test_go_away_replaces_draining_router_immediately_even_when_connection_closes():

@@ -349,6 +349,29 @@ class ControlPlaneClient:
         resp = pb.PolicyConfigGetResponse.FromString(body)
         return list(resp.datalog_rules)
 
+    def report_catalog(self, identity: Identity, biscuit: bytes, services: Sequence[pb.ServiceInfo]) -> None:
+        """POST /nodes/catalog: the services this member serves, as
+        agentmesh-node reports its own (ReportCatalog), so the control plane
+        can list them."""
+        body = pb.NodeCatalogReport(services=services).SerializeToString()
+        auth_header = "Bearer " + base64.b64encode(biscuit).decode()
+        self._request_with_challenge(
+            "POST",
+            "/nodes/catalog",
+            lambda ts: (
+                body,
+                {
+                    "Authorization": auth_header,
+                    HEADER_CHALLENGE_TIMESTAMP: str(ts),
+                    HEADER_CHALLENGE_SIGNATURE: base64.urlsafe_b64encode(
+                        identity.sign(challenges.nodes_catalog_challenge(identity.peer_id, ts))
+                    )
+                    .rstrip(b"=")
+                    .decode(),
+                },
+            ),
+        )
+
     def _request_with_challenge(
         self,
         method: str,

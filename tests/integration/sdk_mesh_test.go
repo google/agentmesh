@@ -119,6 +119,10 @@ var sdkMeshLabelRequirements = []struct {
 
 const sdkMeshAdminToken = "test-admin-token"
 
+// sdkMeshPublishToken is the bearer token the MCP server an SDK member
+// publishes requires, as a phone's loopback server requires its own.
+const sdkMeshPublishToken = "sdk-published-server-token"
+
 func startSDKMesh(t *testing.T) *sdkMesh {
 	t.Helper()
 	root := repoRoot(t)
@@ -386,10 +390,11 @@ var sdkMemberLaunchers = []sdkRunner{
 // each SDK member accepts A2A requests for its
 // agent: the agentmesh-node reaches it by peer ID through its egress proxy
 // (/mesh/<peer>/a2a/agent/...), the other SDK member does the same over the
-// mesh, the agent is in no discovery table, the member speaks no
-// /mesh/mcp/1.0.0, and a Go peer holding a role the policy grants nothing is
-// refused with 403. Any SDK whose toolchain is missing is skipped, and the
-// matrix shrinks to the members present.
+// mesh, the agent is in no discovery table, and a Go peer holding a role the
+// policy grants nothing is refused with 403. Last, each SDK member publishes
+// an MCP server: the agentmesh-node finds its tools with find_remote_tools and
+// calls one through the member. Any SDK whose toolchain is missing is
+// skipped, and the matrix shrinks to the members present.
 func TestNativeSDKsMesh(t *testing.T) {
 	mesh := startSDKMesh(t)
 	root, baseURL, adminToken, cpPort := mesh.root, mesh.baseURL, mesh.adminToken, mesh.cpPort
@@ -648,8 +653,8 @@ func TestNativeSDKsMesh(t *testing.T) {
 
 	// Every SDK member is an agent: it accepts A2A requests for a2a://agent,
 	// answered in the runner's process, reachable by peer ID through the
-	// router. It publishes nothing; the policy rules it evaluates are the
-	// ones the control plane renders.
+	// router. The agent is not announced; the policy rules it evaluates are
+	// the ones the control plane renders.
 	for _, m := range members {
 		m.accept(t, "agent")
 	}
@@ -709,12 +714,6 @@ func TestNativeSDKsMesh(t *testing.T) {
 				}
 			}
 
-			// An SDK member serves no MCP: the stream is refused at the
-			// protocol negotiation, before any frame is read.
-			if err := tryMCPStream(ctx, guest, sdkPeer, multiaddr.StringCast(m.report.RelayAddresses[0])); err == nil {
-				t.Fatalf("%s accepted a /mesh/mcp/1.0.0 stream; an SDK member serves no MCP", m.name)
-			}
-
 			// A peer the control plane vouches for, but whose role the policy
 			// grants nothing, is refused with 403 on the HTTP path.
 			dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -728,6 +727,70 @@ func TestNativeSDKsMesh(t *testing.T) {
 			// The same peer with a node-role token is answered: the refusal was the policy, not the peer.
 			if status, body := libp2pHTTPGet(t, ctx, guest, sdkPeer, goHostBiscuit(t, cpPriv, guest.ID()), "/a2a/agent/card"); status != 200 || !strings.Contains(body, guest.ID().String()) {
 				t.Fatalf("%s answered a node-role HTTP request with %d %s", m.name, status, body)
+			}
+		})
+	}
+
+	// Every SDK member publishes an MCP server of its own, as agentmesh-node
+	// publishes calc: the node finds its tools with find_remote_tools and
+	// calls one through the member, which passes the call on to the server
+	// with the header the server requires.
+	calc := newBoundaryMCPHandler(t)
+	published := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+sdkMeshPublishToken {
+			http.Error(w, "missing the server's token", http.StatusUnauthorized)
+			return
+		}
+		calc.ServeHTTP(w, r)
+	}))
+	t.Cleanup(published.Close)
+	publishHeaders := map[string]string{"Authorization": "Bearer " + sdkMeshPublishToken}
+	for _, m := range members {
+		m := m
+		t.Run(m.name+"-publishes", func(t *testing.T) {
+			service := m.name + "-calc"
+			if res := m.publish(t, service, published.URL, publishHeaders); !res.OK || res.Service != "mcp://"+service {
+				t.Fatalf("%s publishing mcp://%s: %+v", m.name, service, res)
+			}
+			tool := "mcp://" + service + "/add"
+			deadline := time.Now().Add(20 * time.Second)
+			for {
+				found, err := callMCPAllowError(t, nodeAPI, "node-token", "find_remote_tools", map[string]any{"service_name": service})
+				if err == nil && strings.Contains(found, tool) && strings.Contains(found, m.report.PeerID) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("agentmesh-node never found %s on %s; last answer %q, %v", tool, m.name, found, err)
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			res, err := callMCPAllowError(t, nodeAPI, "node-token", "call_remote_tool", map[string]any{
+				"peer_id":   m.report.PeerID,
+				"tool_name": tool,
+				"arguments": map[string]any{"a": 1, "b": 2},
+			})
+			if err != nil || !strings.Contains(res, "fake-result:add") {
+				t.Fatalf("agentmesh-node calling %s on %s: %q, %v", tool, m.name, res, err)
+			}
+
+			// Every other member finds it by name first, so the check after the unpublish can fail.
+			for _, other := range members {
+				for other != m && !slices.ContainsFunc(other.discoverOnce(t, "mcp", service), func(p sdkProvider) bool { return p.PeerID == m.report.PeerID }) {
+					if time.Now().After(deadline) {
+						t.Fatalf("%s never found %s publishing mcp://%s", other.name, m.name, service)
+					}
+					time.Sleep(200 * time.Millisecond)
+				}
+			}
+
+			// Unpublished, the service leaves the directory.
+			m.unpublish(t, service)
+			for _, other := range members {
+				for _, p := range other.discoverOnce(t, "mcp", service) {
+					if p.PeerID == m.report.PeerID {
+						t.Fatalf("%s still finds %s publishing mcp://%s after it stopped", other.name, m.name, service)
+					}
+				}
 			}
 		})
 	}
@@ -1476,6 +1539,44 @@ func (m *sdkMember) accept(t *testing.T, name string) {
 	}
 }
 
+// sdkPublishResult answers a {"cmd":"publish"} command.
+type sdkPublishResult struct {
+	OK      bool   `json:"ok"`
+	Error   string `json:"error"`
+	Service string `json:"service"`
+}
+
+// publish asks the member to publish the MCP server at target as
+// mcp://<name>, sending headers on every request to it, and reports a
+// refusal instead of failing.
+func (m *sdkMember) publish(t *testing.T, name, target string, headers map[string]string) sdkPublishResult {
+	t.Helper()
+	line, err := json.Marshal(map[string]any{"cmd": "publish", "name": name, "target": target, "headers": headers})
+	if err != nil {
+		t.Fatalf("%s member: encode publish: %v", m.name, err)
+	}
+	if _, err := m.stdin.Write(append(line, '\n')); err != nil {
+		t.Fatalf("%s member: write command: %v", m.name, err)
+	}
+	var res sdkPublishResult
+	if answer := m.readLine(t, 20*time.Second); json.Unmarshal(answer, &res) != nil {
+		t.Fatalf("%s member: publish answered %q", m.name, answer)
+	}
+	return res
+}
+
+// unpublish asks the member to stop publishing mcp://<name>.
+func (m *sdkMember) unpublish(t *testing.T, name string) {
+	t.Helper()
+	var res struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if line := m.send(t, map[string]string{"cmd": "unpublish", "name": name}); json.Unmarshal(line, &res) != nil || !res.OK {
+		t.Fatalf("%s member could not unpublish mcp://%s: %q", m.name, name, line)
+	}
+}
+
 // sdkHTTPResult answers an {"cmd":"http"} command.
 type sdkHTTPResult struct {
 	OK     bool   `json:"ok"`
@@ -1642,22 +1743,6 @@ func guestHostBiscuit(t *testing.T, cpPriv ed25519.PrivateKey, id peer.ID) []byt
 func newGuestGoPeer(t *testing.T, ctx context.Context, cpPriv ed25519.PrivateKey, routerAddrs []string) host.Host {
 	t.Helper()
 	return newAdmittedGoPeer(t, ctx, cpPriv, routerAddrs)
-}
-
-// tryMCPStream opens /mesh/mcp/1.0.0 to target through addr and reports
-// whether the peer speaks it at all.
-func tryMCPStream(ctx context.Context, h host.Host, target peer.ID, addr multiaddr.Multiaddr) error {
-	ctx, cancel := context.WithTimeout(network.WithAllowLimitedConn(ctx, "mcp"), 10*time.Second)
-	defer cancel()
-	if err := h.Connect(ctx, peer.AddrInfo{ID: target, Addrs: []multiaddr.Multiaddr{addr}}); err != nil {
-		return err
-	}
-	s, err := h.NewStream(ctx, target, api.MCPProtocolID)
-	if err != nil {
-		return err
-	}
-	_ = s.Close()
-	return nil
 }
 
 // libp2pHTTPGet is one GET over /libp2p-http with the biscuit in

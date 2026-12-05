@@ -6,8 +6,8 @@ or running in a browser page:
 the agent enrolls with the control plane, joins the mesh through a router,
 finds services and calls them, answers A2A requests for the agent itself,
 and follows the control plane's keys, bans and policy while it runs. It
-publishes no service; a tool or a model others should find by name runs
-behind a `agentmesh-node`.
+publishes MCP servers that run beside it with `publishMCP`; a model or a
+named agent others should find by name runs behind a `agentmesh-node`.
 
 Guide: [google.github.io/agentmesh/docs/guides/native-sdks](https://google.github.io/agentmesh/docs/guides/native-sdks/),
 from an empty machine to two programs on a mesh.
@@ -29,8 +29,9 @@ section has the details and an example page.
 The package's `agentmesh` executable joins as its own mesh member and exposes
 five MCP tools: `get_mesh_info`, `discover_remote_services`, `find_remote_tools`,
 `describe_remote_tool` and `call_remote_tool`. A stdio-capable MCP client starts
-and stops the process; no node daemon is needed for this caller. Providers still
-publish their services through `agentmesh-node`.
+and stops the process; no node daemon is needed for this caller. Providers
+publish their services through `agentmesh-node`, or MCP servers through the
+SDK's `publishMCP`.
 
 To try the executable from a source checkout:
 

@@ -147,10 +147,11 @@ export async function request(routers: DirectoryRouter[], req: DirectoryRequest,
 /**
  * Announces this member as a provider of key, reached at addrs, to a held
  * router; the router keeps the record and places it on the routers closest
- * to the key.
+ * to the key. A service record names its service ("mcp://<name>"), which
+ * the router checks against the member's publish grant; a peer record names none.
  */
-export async function provide(routers: DirectoryRouter[], key: Uint8Array, addrs: string[], signal?: AbortSignal): Promise<void> {
-  await request(routers, create(DirectoryRequestSchema, { request: { case: "provide", value: { key, addrs } } }), signal);
+export async function provide(routers: DirectoryRouter[], key: Uint8Array, addrs: string[], signal?: AbortSignal, service = ""): Promise<void> {
+  await request(routers, create(DirectoryRequestSchema, { request: { case: "provide", value: { key, addrs, service } } }), signal);
 }
 
 /**

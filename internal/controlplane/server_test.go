@@ -3380,7 +3380,7 @@ func TestMeshSurfaceCORS(t *testing.T) {
 	defer ts.Close()
 	client := &http.Client{Timeout: 5 * time.Second}
 
-	for _, path := range []string{"/info", "/keys", "/enroll", "/enroll/status", "/register", "/refresh", "/policies"} {
+	for _, path := range []string{"/info", "/keys", "/enroll", "/enroll/status", "/register", "/refresh", "/policies", "/nodes/catalog"} {
 		req, _ := http.NewRequest(http.MethodOptions, ts.URL+path, nil)
 		req.Header.Set("Origin", "https://agent.example")
 		req.Header.Set("Access-Control-Request-Method", "POST")

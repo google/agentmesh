@@ -23,12 +23,13 @@ and
 and the repository's tests run them against a real mesh, so what you read
 here is what runs.
 
-An SDK member calls what the mesh offers and accepts A2A requests for its
-own agent. It does not publish services. A tool, a model or an agent that
-others should find by name runs behind a `agentmesh-node`, which publishes it and
-enforces the policy; see [Your own mesh](../../getting-started/your-own-mesh/).
+An SDK member calls what the mesh offers, accepts A2A requests for its own
+agent, and publishes MCP servers that run beside it; see
+[Publish an MCP server](#publish-an-mcp-server). A model or an agent that
+others should find by name runs behind a `agentmesh-node`, which publishes it
+and enforces the policy; see [Your own mesh](../../getting-started/your-own-mesh/).
 The reasons are in the
-[SDK README](https://github.com/google/agentmesh/blob/main/sdk/README.md#agents-not-services).
+[SDK README](https://github.com/google/agentmesh/blob/main/sdk/README.md#agents-and-mcp-servers).
 
 ## 1. Get a mesh
 
@@ -940,6 +941,45 @@ request, and refuses an agent that lacks it; see
 - **Reading the policy.** `session.policyRules` (`session.policy_rules`)
   holds the Datalog the session enforces, for logging or tests.
 
+## Publish an MCP server
+
+A member publishes a Streamable HTTP MCP server that runs beside it, so
+other members find its tools by name. The mesh policy must let the
+member's role publish the service (`allowed_publish`).
+
+```js
+const service = await session.publishMCP("sensors", "http://127.0.0.1:8080/mcp", {
+  headers: { Authorization: `Bearer ${process.env.SENSORS_TOKEN}` },
+  description: "battery and coarse location",
+});
+// service is "mcp://sensors"
+```
+
+```python
+service = await session.publish_mcp(
+    "sensors",
+    "http://127.0.0.1:8080/mcp",
+    headers={"Authorization": f"Bearer {os.environ['SENSORS_TOKEN']}"},
+    description="battery and coarse location",
+)
+```
+
+The member announces `mcp://sensors` once the server answers an MCP
+`initialize` and the router accepts the record. Until then it tries again
+at every announcement, so a server that starts later, or a grant the
+operator adds later, takes effect by itself. A caller's request is checked
+against the mesh policy before it reaches the server. Pass the server's
+token in `headers`: a URL with credentials is refused.
+
+The member logs a server it withholds, a record the router refuses and a
+caller it refuses. The Python SDK logs them on the `agent_mesh` logger at
+WARNING. The JS SDK logs them only when debug logging is on: set
+`DEBUG=agentmesh:*` in Node, or `localStorage.debug = "agentmesh:*"` in a
+browser.
+
+`unpublishMCP("sensors")` (`unpublish_mcp("sensors")`) stops publishing it.
+Closing the session withdraws every record.
+
 ## In a browser
 
 The JS SDK is the same package in a page. `AgentMesh.enroll`, `join`,
@@ -986,9 +1026,11 @@ a TLS-terminating edge, with Node members calling it and being called.
 
 ## What the SDKs do not do
 
-- They do not publish services. An MCP server, a model or an agent that
-  others should find by name runs behind a `agentmesh-node`, which publishes it
-  to the discovery table and reports it to the console.
+- They do not publish models or named agents. An inference service or an
+  agent that others should find by name runs behind a `agentmesh-node`,
+  which publishes it to the discovery table and reports it to the console.
+  MCP servers are the exception; see
+  [Publish an MCP server](#publish-an-mcp-server).
 - They do not run a local HTTP/gRPC gateway or credential broker. A workload
   that needs `ext_authz`, `ext_proc`, RFC 8693 `/oauth/token`, or cloud egress
   credential brokering runs beside a `agentmesh-node`.
