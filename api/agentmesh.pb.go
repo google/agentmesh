@@ -101,6 +101,10 @@ const (
 	// reads egress://api.github.com and the request fact
 	// service("egress", "api.github.com").
 	ServiceType_SERVICE_TYPE_EGRESS ServiceType = 4
+	// An Agent Client Protocol (ACP) service passed through the mesh over
+	// /mesh/acp/1.0.0 (command stdio pass-through) or /libp2p-http (URL backend).
+	// Mesh-internal only; never exposed on external router HTTP ingress.
+	ServiceType_SERVICE_TYPE_ACP ServiceType = 5
 )
 
 // Enum value maps for ServiceType.
@@ -111,6 +115,7 @@ var (
 		2: "SERVICE_TYPE_INFERENCE",
 		3: "SERVICE_TYPE_A2A",
 		4: "SERVICE_TYPE_EGRESS",
+		5: "SERVICE_TYPE_ACP",
 	}
 	ServiceType_value = map[string]int32{
 		"SERVICE_TYPE_UNSPECIFIED": 0,
@@ -118,6 +123,7 @@ var (
 		"SERVICE_TYPE_INFERENCE":   2,
 		"SERVICE_TYPE_A2A":         3,
 		"SERVICE_TYPE_EGRESS":      4,
+		"SERVICE_TYPE_ACP":         5,
 	}
 )
 
@@ -8055,8 +8061,11 @@ type CreateWrapSessionRequest struct {
 	PinnedModel         string                 `protobuf:"bytes,6,opt,name=pinned_model,json=pinnedModel,proto3" json:"pinned_model,omitempty"`
 	EnableProxy         bool                   `protobuf:"varint,7,opt,name=enable_proxy,json=enableProxy,proto3" json:"enable_proxy,omitempty"`
 	AllowPublicOverride bool                   `protobuf:"varint,8,opt,name=allow_public_override,json=allowPublicOverride,proto3" json:"allow_public_override,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Restrict local /mcp endpoint to read-only gateway observability tools
+	// (hiding remote mesh tools like call_remote_tool from wrapped agents).
+	RestrictRemoteMcp bool `protobuf:"varint,9,opt,name=restrict_remote_mcp,json=restrictRemoteMcp,proto3" json:"restrict_remote_mcp,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *CreateWrapSessionRequest) Reset() {
@@ -8141,6 +8150,13 @@ func (x *CreateWrapSessionRequest) GetEnableProxy() bool {
 func (x *CreateWrapSessionRequest) GetAllowPublicOverride() bool {
 	if x != nil {
 		return x.AllowPublicOverride
+	}
+	return false
+}
+
+func (x *CreateWrapSessionRequest) GetRestrictRemoteMcp() bool {
+	if x != nil {
+		return x.RestrictRemoteMcp
 	}
 	return false
 }
@@ -8621,6 +8637,546 @@ func (x *GatewayUISessionResponse) GetUrl() string {
 func (x *GatewayUISessionResponse) GetExpireTime() *timestamppb.Timestamp {
 	if x != nil {
 		return x.ExpireTime
+	}
+	return nil
+}
+
+type ACPOperatorSessionSummary struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	SessionId          string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	AgentId            string                 `protobuf:"bytes,2,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
+	Cwd                string                 `protobuf:"bytes,3,opt,name=cwd,proto3" json:"cwd,omitempty"`
+	Status             string                 `protobuf:"bytes,4,opt,name=status,proto3" json:"status,omitempty"`
+	PendingPermissions int32                  `protobuf:"varint,5,opt,name=pending_permissions,json=pendingPermissions,proto3" json:"pending_permissions,omitempty"`
+	LastSeq            uint64                 `protobuf:"varint,6,opt,name=last_seq,json=lastSeq,proto3" json:"last_seq,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *ACPOperatorSessionSummary) Reset() {
+	*x = ACPOperatorSessionSummary{}
+	mi := &file_api_agentmesh_proto_msgTypes[100]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ACPOperatorSessionSummary) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ACPOperatorSessionSummary) ProtoMessage() {}
+
+func (x *ACPOperatorSessionSummary) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[100]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ACPOperatorSessionSummary.ProtoReflect.Descriptor instead.
+func (*ACPOperatorSessionSummary) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{100}
+}
+
+func (x *ACPOperatorSessionSummary) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *ACPOperatorSessionSummary) GetAgentId() string {
+	if x != nil {
+		return x.AgentId
+	}
+	return ""
+}
+
+func (x *ACPOperatorSessionSummary) GetCwd() string {
+	if x != nil {
+		return x.Cwd
+	}
+	return ""
+}
+
+func (x *ACPOperatorSessionSummary) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *ACPOperatorSessionSummary) GetPendingPermissions() int32 {
+	if x != nil {
+		return x.PendingPermissions
+	}
+	return 0
+}
+
+func (x *ACPOperatorSessionSummary) GetLastSeq() uint64 {
+	if x != nil {
+		return x.LastSeq
+	}
+	return 0
+}
+
+type ACPOperatorServiceInfo struct {
+	state          protoimpl.MessageState       `protogen:"open.v1"`
+	ServiceName    string                       `protobuf:"bytes,1,opt,name=service_name,json=serviceName,proto3" json:"service_name,omitempty"`
+	PeerId         string                       `protobuf:"bytes,2,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
+	AllowedRoots   []string                     `protobuf:"bytes,3,rep,name=allowed_roots,json=allowedRoots,proto3" json:"allowed_roots,omitempty"`
+	DetectedAgents []string                     `protobuf:"bytes,4,rep,name=detected_agents,json=detectedAgents,proto3" json:"detected_agents,omitempty"`
+	Sessions       []*ACPOperatorSessionSummary `protobuf:"bytes,5,rep,name=sessions,proto3" json:"sessions,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ACPOperatorServiceInfo) Reset() {
+	*x = ACPOperatorServiceInfo{}
+	mi := &file_api_agentmesh_proto_msgTypes[101]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ACPOperatorServiceInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ACPOperatorServiceInfo) ProtoMessage() {}
+
+func (x *ACPOperatorServiceInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[101]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ACPOperatorServiceInfo.ProtoReflect.Descriptor instead.
+func (*ACPOperatorServiceInfo) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{101}
+}
+
+func (x *ACPOperatorServiceInfo) GetServiceName() string {
+	if x != nil {
+		return x.ServiceName
+	}
+	return ""
+}
+
+func (x *ACPOperatorServiceInfo) GetPeerId() string {
+	if x != nil {
+		return x.PeerId
+	}
+	return ""
+}
+
+func (x *ACPOperatorServiceInfo) GetAllowedRoots() []string {
+	if x != nil {
+		return x.AllowedRoots
+	}
+	return nil
+}
+
+func (x *ACPOperatorServiceInfo) GetDetectedAgents() []string {
+	if x != nil {
+		return x.DetectedAgents
+	}
+	return nil
+}
+
+func (x *ACPOperatorServiceInfo) GetSessions() []*ACPOperatorSessionSummary {
+	if x != nil {
+		return x.Sessions
+	}
+	return nil
+}
+
+type ACPServeRequest struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	ServiceName         string                 `protobuf:"bytes,1,opt,name=service_name,json=serviceName,proto3" json:"service_name,omitempty"`
+	Dir                 string                 `protobuf:"bytes,2,opt,name=dir,proto3" json:"dir,omitempty"`
+	Agents              []string               `protobuf:"bytes,3,rep,name=agents,proto3" json:"agents,omitempty"`
+	GatewayMode         GatewayMode            `protobuf:"varint,4,opt,name=gateway_mode,json=gatewayMode,proto3,enum=agentmesh.v1.GatewayMode" json:"gateway_mode,omitempty"`
+	NtfyUrl             string                 `protobuf:"bytes,5,opt,name=ntfy_url,json=ntfyUrl,proto3" json:"ntfy_url,omitempty"`
+	NtfyTokenPath       string                 `protobuf:"bytes,6,opt,name=ntfy_token_path,json=ntfyTokenPath,proto3" json:"ntfy_token_path,omitempty"`
+	RequirePairCode     bool                   `protobuf:"varint,7,opt,name=require_pair_code,json=requirePairCode,proto3" json:"require_pair_code,omitempty"`
+	AllowRemoteMcpTools bool                   `protobuf:"varint,8,opt,name=allow_remote_mcp_tools,json=allowRemoteMcpTools,proto3" json:"allow_remote_mcp_tools,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *ACPServeRequest) Reset() {
+	*x = ACPServeRequest{}
+	mi := &file_api_agentmesh_proto_msgTypes[102]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ACPServeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ACPServeRequest) ProtoMessage() {}
+
+func (x *ACPServeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[102]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ACPServeRequest.ProtoReflect.Descriptor instead.
+func (*ACPServeRequest) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{102}
+}
+
+func (x *ACPServeRequest) GetServiceName() string {
+	if x != nil {
+		return x.ServiceName
+	}
+	return ""
+}
+
+func (x *ACPServeRequest) GetDir() string {
+	if x != nil {
+		return x.Dir
+	}
+	return ""
+}
+
+func (x *ACPServeRequest) GetAgents() []string {
+	if x != nil {
+		return x.Agents
+	}
+	return nil
+}
+
+func (x *ACPServeRequest) GetGatewayMode() GatewayMode {
+	if x != nil {
+		return x.GatewayMode
+	}
+	return GatewayMode_GATEWAY_MODE_UNSPECIFIED
+}
+
+func (x *ACPServeRequest) GetNtfyUrl() string {
+	if x != nil {
+		return x.NtfyUrl
+	}
+	return ""
+}
+
+func (x *ACPServeRequest) GetNtfyTokenPath() string {
+	if x != nil {
+		return x.NtfyTokenPath
+	}
+	return ""
+}
+
+func (x *ACPServeRequest) GetRequirePairCode() bool {
+	if x != nil {
+		return x.RequirePairCode
+	}
+	return false
+}
+
+func (x *ACPServeRequest) GetAllowRemoteMcpTools() bool {
+	if x != nil {
+		return x.AllowRemoteMcpTools
+	}
+	return false
+}
+
+type ACPServeResponse struct {
+	state         protoimpl.MessageState  `protogen:"open.v1"`
+	ServiceName   string                  `protobuf:"bytes,1,opt,name=service_name,json=serviceName,proto3" json:"service_name,omitempty"`
+	PeerId        string                  `protobuf:"bytes,2,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
+	Info          *ACPOperatorServiceInfo `protobuf:"bytes,3,opt,name=info,proto3" json:"info,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ACPServeResponse) Reset() {
+	*x = ACPServeResponse{}
+	mi := &file_api_agentmesh_proto_msgTypes[103]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ACPServeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ACPServeResponse) ProtoMessage() {}
+
+func (x *ACPServeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[103]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ACPServeResponse.ProtoReflect.Descriptor instead.
+func (*ACPServeResponse) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{103}
+}
+
+func (x *ACPServeResponse) GetServiceName() string {
+	if x != nil {
+		return x.ServiceName
+	}
+	return ""
+}
+
+func (x *ACPServeResponse) GetPeerId() string {
+	if x != nil {
+		return x.PeerId
+	}
+	return ""
+}
+
+func (x *ACPServeResponse) GetInfo() *ACPOperatorServiceInfo {
+	if x != nil {
+		return x.Info
+	}
+	return nil
+}
+
+type ACPPairRequest struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	ServiceName     string                 `protobuf:"bytes,1,opt,name=service_name,json=serviceName,proto3" json:"service_name,omitempty"`
+	SessionId       string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	RequirePairCode bool                   `protobuf:"varint,3,opt,name=require_pair_code,json=requirePairCode,proto3" json:"require_pair_code,omitempty"`
+	TtlSeconds      int32                  `protobuf:"varint,4,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
+	WebappUrl       string                 `protobuf:"bytes,5,opt,name=webapp_url,json=webappUrl,proto3" json:"webapp_url,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ACPPairRequest) Reset() {
+	*x = ACPPairRequest{}
+	mi := &file_api_agentmesh_proto_msgTypes[104]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ACPPairRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ACPPairRequest) ProtoMessage() {}
+
+func (x *ACPPairRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[104]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ACPPairRequest.ProtoReflect.Descriptor instead.
+func (*ACPPairRequest) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{104}
+}
+
+func (x *ACPPairRequest) GetServiceName() string {
+	if x != nil {
+		return x.ServiceName
+	}
+	return ""
+}
+
+func (x *ACPPairRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *ACPPairRequest) GetRequirePairCode() bool {
+	if x != nil {
+		return x.RequirePairCode
+	}
+	return false
+}
+
+func (x *ACPPairRequest) GetTtlSeconds() int32 {
+	if x != nil {
+		return x.TtlSeconds
+	}
+	return 0
+}
+
+func (x *ACPPairRequest) GetWebappUrl() string {
+	if x != nil {
+		return x.WebappUrl
+	}
+	return ""
+}
+
+type ACPPairResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	ServiceName     string                 `protobuf:"bytes,1,opt,name=service_name,json=serviceName,proto3" json:"service_name,omitempty"`
+	PeerId          string                 `protobuf:"bytes,2,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
+	ControlPlaneUrl string                 `protobuf:"bytes,3,opt,name=control_plane_url,json=controlPlaneUrl,proto3" json:"control_plane_url,omitempty"`
+	SessionId       string                 `protobuf:"bytes,4,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	PairCode        string                 `protobuf:"bytes,5,opt,name=pair_code,json=pairCode,proto3" json:"pair_code,omitempty"`
+	DeepLinkUrl     string                 `protobuf:"bytes,6,opt,name=deep_link_url,json=deepLinkUrl,proto3" json:"deep_link_url,omitempty"`
+	ExpireTime      *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ACPPairResponse) Reset() {
+	*x = ACPPairResponse{}
+	mi := &file_api_agentmesh_proto_msgTypes[105]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ACPPairResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ACPPairResponse) ProtoMessage() {}
+
+func (x *ACPPairResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[105]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ACPPairResponse.ProtoReflect.Descriptor instead.
+func (*ACPPairResponse) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{105}
+}
+
+func (x *ACPPairResponse) GetServiceName() string {
+	if x != nil {
+		return x.ServiceName
+	}
+	return ""
+}
+
+func (x *ACPPairResponse) GetPeerId() string {
+	if x != nil {
+		return x.PeerId
+	}
+	return ""
+}
+
+func (x *ACPPairResponse) GetControlPlaneUrl() string {
+	if x != nil {
+		return x.ControlPlaneUrl
+	}
+	return ""
+}
+
+func (x *ACPPairResponse) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *ACPPairResponse) GetPairCode() string {
+	if x != nil {
+		return x.PairCode
+	}
+	return ""
+}
+
+func (x *ACPPairResponse) GetDeepLinkUrl() string {
+	if x != nil {
+		return x.DeepLinkUrl
+	}
+	return ""
+}
+
+func (x *ACPPairResponse) GetExpireTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpireTime
+	}
+	return nil
+}
+
+type ACPStatusResponse struct {
+	state         protoimpl.MessageState    `protogen:"open.v1"`
+	Enabled       bool                      `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	Services      []*ACPOperatorServiceInfo `protobuf:"bytes,2,rep,name=services,proto3" json:"services,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ACPStatusResponse) Reset() {
+	*x = ACPStatusResponse{}
+	mi := &file_api_agentmesh_proto_msgTypes[106]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ACPStatusResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ACPStatusResponse) ProtoMessage() {}
+
+func (x *ACPStatusResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[106]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ACPStatusResponse.ProtoReflect.Descriptor instead.
+func (*ACPStatusResponse) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{106}
+}
+
+func (x *ACPStatusResponse) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *ACPStatusResponse) GetServices() []*ACPOperatorServiceInfo {
+	if x != nil {
+		return x.Services
 	}
 	return nil
 }
@@ -9304,7 +9860,7 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\rby_trust_zone\x18\x06 \x03(\v23.agentmesh.v1.GatewayStatsResponse.ByTrustZoneEntryR\vbyTrustZone\x1a`\n" +
 	"\x10ByTrustZoneEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x126\n" +
-	"\x05value\x18\x02 \x01(\v2 .agentmesh.v1.GatewayUsageBucketR\x05value:\x028\x01\"\xa8\x02\n" +
+	"\x05value\x18\x02 \x01(\v2 .agentmesh.v1.GatewayUsageBucketR\x05value:\x028\x01\"\xd8\x02\n" +
 	"\x18CreateWrapSessionRequest\x12\x16\n" +
 	"\x06client\x18\x01 \x01(\tR\x06client\x12\x10\n" +
 	"\x03cwd\x18\x02 \x01(\tR\x03cwd\x12\x10\n" +
@@ -9313,7 +9869,8 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x0fpinned_provider\x18\x05 \x01(\tR\x0epinnedProvider\x12!\n" +
 	"\fpinned_model\x18\x06 \x01(\tR\vpinnedModel\x12!\n" +
 	"\fenable_proxy\x18\a \x01(\bR\venableProxy\x122\n" +
-	"\x15allow_public_override\x18\b \x01(\bR\x13allowPublicOverride\"\xf7\x01\n" +
+	"\x15allow_public_override\x18\b \x01(\bR\x13allowPublicOverride\x12.\n" +
+	"\x13restrict_remote_mcp\x18\t \x01(\bR\x11restrictRemoteMcp\"\xf7\x01\n" +
 	"\x19CreateWrapSessionResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
@@ -9366,18 +9923,68 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x05token\x18\x01 \x01(\tR\x05token\x12\x10\n" +
 	"\x03url\x18\x02 \x01(\tR\x03url\x12;\n" +
 	"\vexpire_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"expireTime*\x94\x01\n" +
+	"expireTime\"\xcb\x01\n" +
+	"\x19ACPOperatorSessionSummary\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x19\n" +
+	"\bagent_id\x18\x02 \x01(\tR\aagentId\x12\x10\n" +
+	"\x03cwd\x18\x03 \x01(\tR\x03cwd\x12\x16\n" +
+	"\x06status\x18\x04 \x01(\tR\x06status\x12/\n" +
+	"\x13pending_permissions\x18\x05 \x01(\x05R\x12pendingPermissions\x12\x19\n" +
+	"\blast_seq\x18\x06 \x01(\x04R\alastSeq\"\xe7\x01\n" +
+	"\x16ACPOperatorServiceInfo\x12!\n" +
+	"\fservice_name\x18\x01 \x01(\tR\vserviceName\x12\x17\n" +
+	"\apeer_id\x18\x02 \x01(\tR\x06peerId\x12#\n" +
+	"\rallowed_roots\x18\x03 \x03(\tR\fallowedRoots\x12'\n" +
+	"\x0fdetected_agents\x18\x04 \x03(\tR\x0edetectedAgents\x12C\n" +
+	"\bsessions\x18\x05 \x03(\v2'.agentmesh.v1.ACPOperatorSessionSummaryR\bsessions\"\xc0\x02\n" +
+	"\x0fACPServeRequest\x12!\n" +
+	"\fservice_name\x18\x01 \x01(\tR\vserviceName\x12\x10\n" +
+	"\x03dir\x18\x02 \x01(\tR\x03dir\x12\x16\n" +
+	"\x06agents\x18\x03 \x03(\tR\x06agents\x12<\n" +
+	"\fgateway_mode\x18\x04 \x01(\x0e2\x19.agentmesh.v1.GatewayModeR\vgatewayMode\x12\x19\n" +
+	"\bntfy_url\x18\x05 \x01(\tR\antfyUrl\x12&\n" +
+	"\x0fntfy_token_path\x18\x06 \x01(\tR\rntfyTokenPath\x12*\n" +
+	"\x11require_pair_code\x18\a \x01(\bR\x0frequirePairCode\x123\n" +
+	"\x16allow_remote_mcp_tools\x18\b \x01(\bR\x13allowRemoteMcpTools\"\x88\x01\n" +
+	"\x10ACPServeResponse\x12!\n" +
+	"\fservice_name\x18\x01 \x01(\tR\vserviceName\x12\x17\n" +
+	"\apeer_id\x18\x02 \x01(\tR\x06peerId\x128\n" +
+	"\x04info\x18\x03 \x01(\v2$.agentmesh.v1.ACPOperatorServiceInfoR\x04info\"\xbe\x01\n" +
+	"\x0eACPPairRequest\x12!\n" +
+	"\fservice_name\x18\x01 \x01(\tR\vserviceName\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\x12*\n" +
+	"\x11require_pair_code\x18\x03 \x01(\bR\x0frequirePairCode\x12\x1f\n" +
+	"\vttl_seconds\x18\x04 \x01(\x05R\n" +
+	"ttlSeconds\x12\x1d\n" +
+	"\n" +
+	"webapp_url\x18\x05 \x01(\tR\twebappUrl\"\x96\x02\n" +
+	"\x0fACPPairResponse\x12!\n" +
+	"\fservice_name\x18\x01 \x01(\tR\vserviceName\x12\x17\n" +
+	"\apeer_id\x18\x02 \x01(\tR\x06peerId\x12*\n" +
+	"\x11control_plane_url\x18\x03 \x01(\tR\x0fcontrolPlaneUrl\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x04 \x01(\tR\tsessionId\x12\x1b\n" +
+	"\tpair_code\x18\x05 \x01(\tR\bpairCode\x12\"\n" +
+	"\rdeep_link_url\x18\x06 \x01(\tR\vdeepLinkUrl\x12;\n" +
+	"\vexpire_time\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"expireTime\"o\n" +
+	"\x11ACPStatusResponse\x12\x18\n" +
+	"\aenabled\x18\x01 \x01(\bR\aenabled\x12@\n" +
+	"\bservices\x18\x02 \x03(\v2$.agentmesh.v1.ACPOperatorServiceInfoR\bservices*\x94\x01\n" +
 	"\x10EnrollmentStatus\x12!\n" +
 	"\x1dENROLLMENT_STATUS_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19ENROLLMENT_STATUS_PENDING\x10\x01\x12\x1e\n" +
 	"\x1aENROLLMENT_STATUS_APPROVED\x10\x02\x12\x1e\n" +
-	"\x1aENROLLMENT_STATUS_REJECTED\x10\x03*\x8c\x01\n" +
+	"\x1aENROLLMENT_STATUS_REJECTED\x10\x03*\xa2\x01\n" +
 	"\vServiceType\x12\x1c\n" +
 	"\x18SERVICE_TYPE_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10SERVICE_TYPE_MCP\x10\x01\x12\x1a\n" +
 	"\x16SERVICE_TYPE_INFERENCE\x10\x02\x12\x14\n" +
 	"\x10SERVICE_TYPE_A2A\x10\x03\x12\x17\n" +
-	"\x13SERVICE_TYPE_EGRESS\x10\x04*s\n" +
+	"\x13SERVICE_TYPE_EGRESS\x10\x04\x12\x14\n" +
+	"\x10SERVICE_TYPE_ACP\x10\x05*s\n" +
 	"\x0fIngressAuthMode\x12!\n" +
 	"\x1dINGRESS_AUTH_MODE_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16INGRESS_AUTH_MODE_EDGE\x10\x01\x12!\n" +
@@ -9413,7 +10020,7 @@ func file_api_agentmesh_proto_rawDescGZIP() []byte {
 }
 
 var file_api_agentmesh_proto_enumTypes = make([]protoimpl.EnumInfo, 11)
-var file_api_agentmesh_proto_msgTypes = make([]protoimpl.MessageInfo, 117)
+var file_api_agentmesh_proto_msgTypes = make([]protoimpl.MessageInfo, 124)
 var file_api_agentmesh_proto_goTypes = []any{
 	(EnrollmentStatus)(0),                 // 0: agentmesh.v1.EnrollmentStatus
 	(ServiceType)(0),                      // 1: agentmesh.v1.ServiceType
@@ -9526,46 +10133,53 @@ var file_api_agentmesh_proto_goTypes = []any{
 	(*GatewayRecentEvent)(nil),            // 108: agentmesh.v1.GatewayRecentEvent
 	(*GatewayRecentEventsResponse)(nil),   // 109: agentmesh.v1.GatewayRecentEventsResponse
 	(*GatewayUISessionResponse)(nil),      // 110: agentmesh.v1.GatewayUISessionResponse
-	nil,                                   // 111: agentmesh.v1.EnrollRequest.LabelsEntry
-	nil,                                   // 112: agentmesh.v1.BootstrapEnrollRequest.LabelsEntry
-	nil,                                   // 113: agentmesh.v1.CommandBackend.EnvEntry
-	nil,                                   // 114: agentmesh.v1.IngressDocument.HeadersEntry
-	nil,                                   // 115: agentmesh.v1.RouterInfo.LabelsEntry
-	nil,                                   // 116: agentmesh.v1.EgressTransform.SetHeadersEntry
-	nil,                                   // 117: agentmesh.v1.EgressTransform.DefaultHeadersEntry
-	nil,                                   // 118: agentmesh.v1.EgressTransformMatch.JsonEqualsEntry
-	nil,                                   // 119: agentmesh.v1.EgressIngressDocument.HeadersEntry
-	nil,                                   // 120: agentmesh.v1.PolicyBinding.ClaimsEntry
-	nil,                                   // 121: agentmesh.v1.EnrollmentRequest.LabelsEntry
-	nil,                                   // 122: agentmesh.v1.EnrolledNode.LabelsEntry
-	nil,                                   // 123: agentmesh.v1.AdminStatusResponse.NodeCatalogEntry
-	nil,                                   // 124: agentmesh.v1.PeerEvidenceResponse.LabelsEntry
-	nil,                                   // 125: agentmesh.v1.GatewayPolicy.MandatoryEgressFloorEntry
-	nil,                                   // 126: agentmesh.v1.GatewayProviderStatus.LabelsEntry
-	nil,                                   // 127: agentmesh.v1.GatewayStatsResponse.ByTrustZoneEntry
-	(*durationpb.Duration)(nil),           // 128: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil),         // 129: google.protobuf.Timestamp
+	(*ACPOperatorSessionSummary)(nil),     // 111: agentmesh.v1.ACPOperatorSessionSummary
+	(*ACPOperatorServiceInfo)(nil),        // 112: agentmesh.v1.ACPOperatorServiceInfo
+	(*ACPServeRequest)(nil),               // 113: agentmesh.v1.ACPServeRequest
+	(*ACPServeResponse)(nil),              // 114: agentmesh.v1.ACPServeResponse
+	(*ACPPairRequest)(nil),                // 115: agentmesh.v1.ACPPairRequest
+	(*ACPPairResponse)(nil),               // 116: agentmesh.v1.ACPPairResponse
+	(*ACPStatusResponse)(nil),             // 117: agentmesh.v1.ACPStatusResponse
+	nil,                                   // 118: agentmesh.v1.EnrollRequest.LabelsEntry
+	nil,                                   // 119: agentmesh.v1.BootstrapEnrollRequest.LabelsEntry
+	nil,                                   // 120: agentmesh.v1.CommandBackend.EnvEntry
+	nil,                                   // 121: agentmesh.v1.IngressDocument.HeadersEntry
+	nil,                                   // 122: agentmesh.v1.RouterInfo.LabelsEntry
+	nil,                                   // 123: agentmesh.v1.EgressTransform.SetHeadersEntry
+	nil,                                   // 124: agentmesh.v1.EgressTransform.DefaultHeadersEntry
+	nil,                                   // 125: agentmesh.v1.EgressTransformMatch.JsonEqualsEntry
+	nil,                                   // 126: agentmesh.v1.EgressIngressDocument.HeadersEntry
+	nil,                                   // 127: agentmesh.v1.PolicyBinding.ClaimsEntry
+	nil,                                   // 128: agentmesh.v1.EnrollmentRequest.LabelsEntry
+	nil,                                   // 129: agentmesh.v1.EnrolledNode.LabelsEntry
+	nil,                                   // 130: agentmesh.v1.AdminStatusResponse.NodeCatalogEntry
+	nil,                                   // 131: agentmesh.v1.PeerEvidenceResponse.LabelsEntry
+	nil,                                   // 132: agentmesh.v1.GatewayPolicy.MandatoryEgressFloorEntry
+	nil,                                   // 133: agentmesh.v1.GatewayProviderStatus.LabelsEntry
+	nil,                                   // 134: agentmesh.v1.GatewayStatsResponse.ByTrustZoneEntry
+	(*durationpb.Duration)(nil),           // 135: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil),         // 136: google.protobuf.Timestamp
 }
 var file_api_agentmesh_proto_depIdxs = []int32{
 	7,   // 0: agentmesh.v1.RouterGoAway.reason:type_name -> agentmesh.v1.RouterGoAway.Reason
-	128, // 1: agentmesh.v1.RouterGoAway.retry_after:type_name -> google.protobuf.Duration
+	135, // 1: agentmesh.v1.RouterGoAway.retry_after:type_name -> google.protobuf.Duration
 	8,   // 2: agentmesh.v1.MeshEvent.type:type_name -> agentmesh.v1.MeshEvent.Type
-	129, // 3: agentmesh.v1.MeshEvent.event_time:type_name -> google.protobuf.Timestamp
-	111, // 4: agentmesh.v1.EnrollRequest.labels:type_name -> agentmesh.v1.EnrollRequest.LabelsEntry
-	129, // 5: agentmesh.v1.EnrollResponse.expire_time:type_name -> google.protobuf.Timestamp
-	112, // 6: agentmesh.v1.BootstrapEnrollRequest.labels:type_name -> agentmesh.v1.BootstrapEnrollRequest.LabelsEntry
+	136, // 3: agentmesh.v1.MeshEvent.event_time:type_name -> google.protobuf.Timestamp
+	118, // 4: agentmesh.v1.EnrollRequest.labels:type_name -> agentmesh.v1.EnrollRequest.LabelsEntry
+	136, // 5: agentmesh.v1.EnrollResponse.expire_time:type_name -> google.protobuf.Timestamp
+	119, // 6: agentmesh.v1.BootstrapEnrollRequest.labels:type_name -> agentmesh.v1.BootstrapEnrollRequest.LabelsEntry
 	0,   // 7: agentmesh.v1.BootstrapEnrollResponse.status:type_name -> agentmesh.v1.EnrollmentStatus
-	129, // 8: agentmesh.v1.BootstrapEnrollResponse.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 8: agentmesh.v1.BootstrapEnrollResponse.expire_time:type_name -> google.protobuf.Timestamp
 	2,   // 9: agentmesh.v1.ServiceIngress.auth_mode:type_name -> agentmesh.v1.IngressAuthMode
 	1,   // 10: agentmesh.v1.ServiceInfo.type:type_name -> agentmesh.v1.ServiceType
 	19,  // 11: agentmesh.v1.ServiceInfo.ingress:type_name -> agentmesh.v1.ServiceIngress
-	113, // 12: agentmesh.v1.CommandBackend.env:type_name -> agentmesh.v1.CommandBackend.EnvEntry
+	120, // 12: agentmesh.v1.CommandBackend.env:type_name -> agentmesh.v1.CommandBackend.EnvEntry
 	20,  // 13: agentmesh.v1.RegisterServiceRequest.service:type_name -> agentmesh.v1.ServiceInfo
 	21,  // 14: agentmesh.v1.RegisterServiceRequest.command:type_name -> agentmesh.v1.CommandBackend
 	36,  // 15: agentmesh.v1.ControlPlaneInfoResponse.routers:type_name -> agentmesh.v1.RouterInfo
 	25,  // 16: agentmesh.v1.ControlPlaneInfoResponse.directory:type_name -> agentmesh.v1.DirectoryParameters
-	128, // 17: agentmesh.v1.DirectoryParameters.reprovide_interval:type_name -> google.protobuf.Duration
-	128, // 18: agentmesh.v1.DirectoryParameters.record_ttl:type_name -> google.protobuf.Duration
+	135, // 17: agentmesh.v1.DirectoryParameters.reprovide_interval:type_name -> google.protobuf.Duration
+	135, // 18: agentmesh.v1.DirectoryParameters.record_ttl:type_name -> google.protobuf.Duration
 	27,  // 19: agentmesh.v1.DirectoryRequest.provide:type_name -> agentmesh.v1.DirectoryProvide
 	29,  // 20: agentmesh.v1.DirectoryRequest.find_providers:type_name -> agentmesh.v1.DirectoryFindProviders
 	30,  // 21: agentmesh.v1.DirectoryRequest.find_peer:type_name -> agentmesh.v1.DirectoryFindPeer
@@ -9576,13 +10190,13 @@ var file_api_agentmesh_proto_depIdxs = []int32{
 	32,  // 26: agentmesh.v1.DirectoryResponse.peer:type_name -> agentmesh.v1.PeerRecord
 	19,  // 27: agentmesh.v1.PeerRecord.ingress:type_name -> agentmesh.v1.ServiceIngress
 	35,  // 28: agentmesh.v1.PeerRecord.documents:type_name -> agentmesh.v1.SignedIngressDocuments
-	114, // 29: agentmesh.v1.IngressDocument.headers:type_name -> agentmesh.v1.IngressDocument.HeadersEntry
+	121, // 29: agentmesh.v1.IngressDocument.headers:type_name -> agentmesh.v1.IngressDocument.HeadersEntry
 	33,  // 30: agentmesh.v1.IngressDocumentBundle.documents:type_name -> agentmesh.v1.IngressDocument
-	129, // 31: agentmesh.v1.IngressDocumentBundle.sign_time:type_name -> google.protobuf.Timestamp
-	129, // 32: agentmesh.v1.IngressDocumentBundle.expire_time:type_name -> google.protobuf.Timestamp
-	115, // 33: agentmesh.v1.RouterInfo.labels:type_name -> agentmesh.v1.RouterInfo.LabelsEntry
-	128, // 34: agentmesh.v1.RouterLeaseRequest.ttl:type_name -> google.protobuf.Duration
-	129, // 35: agentmesh.v1.RouterLeaseResponse.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 31: agentmesh.v1.IngressDocumentBundle.sign_time:type_name -> google.protobuf.Timestamp
+	136, // 32: agentmesh.v1.IngressDocumentBundle.expire_time:type_name -> google.protobuf.Timestamp
+	122, // 33: agentmesh.v1.RouterInfo.labels:type_name -> agentmesh.v1.RouterInfo.LabelsEntry
+	135, // 34: agentmesh.v1.RouterLeaseRequest.ttl:type_name -> google.protobuf.Duration
+	136, // 35: agentmesh.v1.RouterLeaseResponse.expire_time:type_name -> google.protobuf.Timestamp
 	41,  // 36: agentmesh.v1.PolicyRole.http:type_name -> agentmesh.v1.HTTPGrant
 	40,  // 37: agentmesh.v1.PolicyRole.allowed_ingress:type_name -> agentmesh.v1.IngressGrant
 	2,   // 38: agentmesh.v1.IngressGrant.allowed_auth_modes:type_name -> agentmesh.v1.IngressAuthMode
@@ -9593,18 +10207,18 @@ var file_api_agentmesh_proto_depIdxs = []int32{
 	44,  // 43: agentmesh.v1.EgressDestination.transforms:type_name -> agentmesh.v1.EgressTransform
 	47,  // 44: agentmesh.v1.EgressDestination.ingress_documents:type_name -> agentmesh.v1.EgressIngressDocument
 	45,  // 45: agentmesh.v1.EgressTransform.match:type_name -> agentmesh.v1.EgressTransformMatch
-	116, // 46: agentmesh.v1.EgressTransform.set_headers:type_name -> agentmesh.v1.EgressTransform.SetHeadersEntry
-	117, // 47: agentmesh.v1.EgressTransform.default_headers:type_name -> agentmesh.v1.EgressTransform.DefaultHeadersEntry
+	123, // 46: agentmesh.v1.EgressTransform.set_headers:type_name -> agentmesh.v1.EgressTransform.SetHeadersEntry
+	124, // 47: agentmesh.v1.EgressTransform.default_headers:type_name -> agentmesh.v1.EgressTransform.DefaultHeadersEntry
 	46,  // 48: agentmesh.v1.EgressTransform.set_json:type_name -> agentmesh.v1.EgressJSONMutation
-	118, // 49: agentmesh.v1.EgressTransformMatch.json_equals:type_name -> agentmesh.v1.EgressTransformMatch.JsonEqualsEntry
-	119, // 50: agentmesh.v1.EgressIngressDocument.headers:type_name -> agentmesh.v1.EgressIngressDocument.HeadersEntry
+	125, // 49: agentmesh.v1.EgressTransformMatch.json_equals:type_name -> agentmesh.v1.EgressTransformMatch.JsonEqualsEntry
+	126, // 50: agentmesh.v1.EgressIngressDocument.headers:type_name -> agentmesh.v1.EgressIngressDocument.HeadersEntry
 	49,  // 51: agentmesh.v1.Inspection.inspectors:type_name -> agentmesh.v1.Inspector
 	50,  // 52: agentmesh.v1.Inspector.model_armor:type_name -> agentmesh.v1.ModelArmor
 	51,  // 53: agentmesh.v1.Inspector.ext_proc:type_name -> agentmesh.v1.ExtProc
 	4,   // 54: agentmesh.v1.ModelArmor.response:type_name -> agentmesh.v1.ResponseInspection
-	128, // 55: agentmesh.v1.ModelArmor.timeout:type_name -> google.protobuf.Duration
+	135, // 55: agentmesh.v1.ModelArmor.timeout:type_name -> google.protobuf.Duration
 	52,  // 56: agentmesh.v1.ExtProc.processing_mode:type_name -> agentmesh.v1.ExtProcProcessingMode
-	128, // 57: agentmesh.v1.ExtProc.message_timeout:type_name -> google.protobuf.Duration
+	135, // 57: agentmesh.v1.ExtProc.message_timeout:type_name -> google.protobuf.Duration
 	9,   // 58: agentmesh.v1.ExtProcProcessingMode.request_header_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
 	9,   // 59: agentmesh.v1.ExtProcProcessingMode.response_header_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
 	10,  // 60: agentmesh.v1.ExtProcProcessingMode.request_body_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.BodyMode
@@ -9614,69 +10228,69 @@ var file_api_agentmesh_proto_depIdxs = []int32{
 	54,  // 64: agentmesh.v1.CredentialBroker.oidc_federation:type_name -> agentmesh.v1.OIDCFederation
 	55,  // 65: agentmesh.v1.CredentialBroker.aws_assume_role:type_name -> agentmesh.v1.AWSAssumeRole
 	56,  // 66: agentmesh.v1.CredentialBroker.platform_identity:type_name -> agentmesh.v1.PlatformIdentity
-	120, // 67: agentmesh.v1.PolicyBinding.claims:type_name -> agentmesh.v1.PolicyBinding.ClaimsEntry
+	127, // 67: agentmesh.v1.PolicyBinding.claims:type_name -> agentmesh.v1.PolicyBinding.ClaimsEntry
 	39,  // 68: agentmesh.v1.PolicyConfig.roles:type_name -> agentmesh.v1.PolicyRole
 	57,  // 69: agentmesh.v1.PolicyConfig.bindings:type_name -> agentmesh.v1.PolicyBinding
 	42,  // 70: agentmesh.v1.PolicyConfig.egress:type_name -> agentmesh.v1.EgressDestination
 	96,  // 71: agentmesh.v1.PolicyConfig.gateway_policy:type_name -> agentmesh.v1.GatewayPolicy
 	96,  // 72: agentmesh.v1.PolicyConfigGetResponse.gateway_policy:type_name -> agentmesh.v1.GatewayPolicy
 	42,  // 73: agentmesh.v1.EgressAssignmentsResponse.egress:type_name -> agentmesh.v1.EgressDestination
-	129, // 74: agentmesh.v1.KeysResponse.sign_time:type_name -> google.protobuf.Timestamp
-	129, // 75: agentmesh.v1.TokenRefreshResponse.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 74: agentmesh.v1.KeysResponse.sign_time:type_name -> google.protobuf.Timestamp
+	136, // 75: agentmesh.v1.TokenRefreshResponse.expire_time:type_name -> google.protobuf.Timestamp
 	20,  // 76: agentmesh.v1.NodeCatalogReport.services:type_name -> agentmesh.v1.ServiceInfo
-	129, // 77: agentmesh.v1.BootstrapTokenCreateResponse.expire_time:type_name -> google.protobuf.Timestamp
-	129, // 78: agentmesh.v1.BootstrapToken.create_time:type_name -> google.protobuf.Timestamp
-	129, // 79: agentmesh.v1.BootstrapToken.expire_time:type_name -> google.protobuf.Timestamp
-	129, // 80: agentmesh.v1.BootstrapToken.revoke_time:type_name -> google.protobuf.Timestamp
+	136, // 77: agentmesh.v1.BootstrapTokenCreateResponse.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 78: agentmesh.v1.BootstrapToken.create_time:type_name -> google.protobuf.Timestamp
+	136, // 79: agentmesh.v1.BootstrapToken.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 80: agentmesh.v1.BootstrapToken.revoke_time:type_name -> google.protobuf.Timestamp
 	72,  // 81: agentmesh.v1.BootstrapTokenListResponse.tokens:type_name -> agentmesh.v1.BootstrapToken
 	0,   // 82: agentmesh.v1.EnrollmentRequest.status:type_name -> agentmesh.v1.EnrollmentStatus
-	121, // 83: agentmesh.v1.EnrollmentRequest.labels:type_name -> agentmesh.v1.EnrollmentRequest.LabelsEntry
-	129, // 84: agentmesh.v1.EnrollmentRequest.create_time:type_name -> google.protobuf.Timestamp
-	129, // 85: agentmesh.v1.EnrollmentRequest.resolve_time:type_name -> google.protobuf.Timestamp
+	128, // 83: agentmesh.v1.EnrollmentRequest.labels:type_name -> agentmesh.v1.EnrollmentRequest.LabelsEntry
+	136, // 84: agentmesh.v1.EnrollmentRequest.create_time:type_name -> google.protobuf.Timestamp
+	136, // 85: agentmesh.v1.EnrollmentRequest.resolve_time:type_name -> google.protobuf.Timestamp
 	74,  // 86: agentmesh.v1.EnrollmentRequestListResponse.requests:type_name -> agentmesh.v1.EnrollmentRequest
-	129, // 87: agentmesh.v1.User.create_time:type_name -> google.protobuf.Timestamp
-	122, // 88: agentmesh.v1.EnrolledNode.labels:type_name -> agentmesh.v1.EnrolledNode.LabelsEntry
-	129, // 89: agentmesh.v1.EnrolledNode.enroll_time:type_name -> google.protobuf.Timestamp
-	129, // 90: agentmesh.v1.EnrolledNode.expire_time:type_name -> google.protobuf.Timestamp
-	129, // 91: agentmesh.v1.RouterLease.last_renewal_time:type_name -> google.protobuf.Timestamp
-	129, // 92: agentmesh.v1.RouterLease.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 87: agentmesh.v1.User.create_time:type_name -> google.protobuf.Timestamp
+	129, // 88: agentmesh.v1.EnrolledNode.labels:type_name -> agentmesh.v1.EnrolledNode.LabelsEntry
+	136, // 89: agentmesh.v1.EnrolledNode.enroll_time:type_name -> google.protobuf.Timestamp
+	136, // 90: agentmesh.v1.EnrolledNode.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 91: agentmesh.v1.RouterLease.last_renewal_time:type_name -> google.protobuf.Timestamp
+	136, // 92: agentmesh.v1.RouterLease.expire_time:type_name -> google.protobuf.Timestamp
 	20,  // 93: agentmesh.v1.NodeServices.services:type_name -> agentmesh.v1.ServiceInfo
-	129, // 94: agentmesh.v1.NodeServices.report_time:type_name -> google.protobuf.Timestamp
+	136, // 94: agentmesh.v1.NodeServices.report_time:type_name -> google.protobuf.Timestamp
 	76,  // 95: agentmesh.v1.AdminStatusResponse.users:type_name -> agentmesh.v1.User
 	78,  // 96: agentmesh.v1.AdminStatusResponse.active_routers:type_name -> agentmesh.v1.RouterLease
 	77,  // 97: agentmesh.v1.AdminStatusResponse.enrolled_nodes:type_name -> agentmesh.v1.EnrolledNode
 	74,  // 98: agentmesh.v1.AdminStatusResponse.enrollment_requests:type_name -> agentmesh.v1.EnrollmentRequest
 	72,  // 99: agentmesh.v1.AdminStatusResponse.bootstrap_tokens:type_name -> agentmesh.v1.BootstrapToken
 	58,  // 100: agentmesh.v1.AdminStatusResponse.policy:type_name -> agentmesh.v1.PolicyConfig
-	123, // 101: agentmesh.v1.AdminStatusResponse.node_catalog:type_name -> agentmesh.v1.AdminStatusResponse.NodeCatalogEntry
+	130, // 101: agentmesh.v1.AdminStatusResponse.node_catalog:type_name -> agentmesh.v1.AdminStatusResponse.NodeCatalogEntry
 	76,  // 102: agentmesh.v1.UserStatusResponse.user:type_name -> agentmesh.v1.User
 	77,  // 103: agentmesh.v1.UserStatusResponse.enrolled_nodes:type_name -> agentmesh.v1.EnrolledNode
 	72,  // 104: agentmesh.v1.UserStatusResponse.bootstrap_tokens:type_name -> agentmesh.v1.BootstrapToken
 	78,  // 105: agentmesh.v1.UserStatusResponse.active_routers:type_name -> agentmesh.v1.RouterLease
 	58,  // 106: agentmesh.v1.UserStatusResponse.policy:type_name -> agentmesh.v1.PolicyConfig
 	77,  // 107: agentmesh.v1.NodeListResponse.nodes:type_name -> agentmesh.v1.EnrolledNode
-	129, // 108: agentmesh.v1.IdentityEvidenceResponse.biscuit_expire_time:type_name -> google.protobuf.Timestamp
-	129, // 109: agentmesh.v1.IdentityEvidenceResponse.check_time:type_name -> google.protobuf.Timestamp
-	124, // 110: agentmesh.v1.PeerEvidenceResponse.labels:type_name -> agentmesh.v1.PeerEvidenceResponse.LabelsEntry
-	129, // 111: agentmesh.v1.PeerEvidenceResponse.expire_time:type_name -> google.protobuf.Timestamp
-	129, // 112: agentmesh.v1.PeerEvidenceResponse.check_time:type_name -> google.protobuf.Timestamp
-	129, // 113: agentmesh.v1.MemberCredential.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 108: agentmesh.v1.IdentityEvidenceResponse.biscuit_expire_time:type_name -> google.protobuf.Timestamp
+	136, // 109: agentmesh.v1.IdentityEvidenceResponse.check_time:type_name -> google.protobuf.Timestamp
+	131, // 110: agentmesh.v1.PeerEvidenceResponse.labels:type_name -> agentmesh.v1.PeerEvidenceResponse.LabelsEntry
+	136, // 111: agentmesh.v1.PeerEvidenceResponse.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 112: agentmesh.v1.PeerEvidenceResponse.check_time:type_name -> google.protobuf.Timestamp
+	136, // 113: agentmesh.v1.MemberCredential.expire_time:type_name -> google.protobuf.Timestamp
 	86,  // 114: agentmesh.v1.MemberCredential.trusted_keys:type_name -> agentmesh.v1.TrustedSigningKey
 	87,  // 115: agentmesh.v1.MemberCredential.oidc_session:type_name -> agentmesh.v1.OIDCSession
-	129, // 116: agentmesh.v1.TrustedSigningKey.receive_time:type_name -> google.protobuf.Timestamp
+	136, // 116: agentmesh.v1.TrustedSigningKey.receive_time:type_name -> google.protobuf.Timestamp
 	89,  // 117: agentmesh.v1.TaskAuthorizationRule.rules:type_name -> agentmesh.v1.TaskRule
-	129, // 118: agentmesh.v1.TaskAuthorizationRule.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 118: agentmesh.v1.TaskAuthorizationRule.expire_time:type_name -> google.protobuf.Timestamp
 	90,  // 119: agentmesh.v1.TaskRule.operation:type_name -> agentmesh.v1.TaskOperation
 	88,  // 120: agentmesh.v1.TokenExchangeRequest.task_rule:type_name -> agentmesh.v1.TaskAuthorizationRule
-	129, // 121: agentmesh.v1.TokenExchangeResponse.expire_time:type_name -> google.protobuf.Timestamp
-	129, // 122: agentmesh.v1.STSTokenResponse.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 121: agentmesh.v1.TokenExchangeResponse.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 122: agentmesh.v1.STSTokenResponse.expire_time:type_name -> google.protobuf.Timestamp
 	5,   // 123: agentmesh.v1.GatewayPolicy.locked_mode:type_name -> agentmesh.v1.GatewayMode
-	125, // 124: agentmesh.v1.GatewayPolicy.mandatory_egress_floor:type_name -> agentmesh.v1.GatewayPolicy.MandatoryEgressFloorEntry
-	128, // 125: agentmesh.v1.GatewayPolicy.max_session_ttl:type_name -> google.protobuf.Duration
-	126, // 126: agentmesh.v1.GatewayProviderStatus.labels:type_name -> agentmesh.v1.GatewayProviderStatus.LabelsEntry
+	132, // 124: agentmesh.v1.GatewayPolicy.mandatory_egress_floor:type_name -> agentmesh.v1.GatewayPolicy.MandatoryEgressFloorEntry
+	135, // 125: agentmesh.v1.GatewayPolicy.max_session_ttl:type_name -> google.protobuf.Duration
+	133, // 126: agentmesh.v1.GatewayProviderStatus.labels:type_name -> agentmesh.v1.GatewayProviderStatus.LabelsEntry
 	5,   // 127: agentmesh.v1.GatewayWrapSessionInfo.mode:type_name -> agentmesh.v1.GatewayMode
-	129, // 128: agentmesh.v1.GatewayWrapSessionInfo.create_time:type_name -> google.protobuf.Timestamp
-	129, // 129: agentmesh.v1.GatewayWrapSessionInfo.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 128: agentmesh.v1.GatewayWrapSessionInfo.create_time:type_name -> google.protobuf.Timestamp
+	136, // 129: agentmesh.v1.GatewayWrapSessionInfo.expire_time:type_name -> google.protobuf.Timestamp
 	5,   // 130: agentmesh.v1.GatewayStatusResponse.mode:type_name -> agentmesh.v1.GatewayMode
 	6,   // 131: agentmesh.v1.GatewayStatusResponse.preference:type_name -> agentmesh.v1.RoutePreference
 	96,  // 132: agentmesh.v1.GatewayStatusResponse.effective_policy:type_name -> agentmesh.v1.GatewayPolicy
@@ -9686,25 +10300,30 @@ var file_api_agentmesh_proto_depIdxs = []int32{
 	6,   // 136: agentmesh.v1.SetGatewayRouteRequest.preference:type_name -> agentmesh.v1.RoutePreference
 	5,   // 137: agentmesh.v1.GatewayMeshAttachRequest.initial_mode:type_name -> agentmesh.v1.GatewayMode
 	87,  // 138: agentmesh.v1.GatewayMeshAttachRequest.oidc_session:type_name -> agentmesh.v1.OIDCSession
-	129, // 139: agentmesh.v1.GatewayStatsResponse.start_time:type_name -> google.protobuf.Timestamp
-	129, // 140: agentmesh.v1.GatewayStatsResponse.end_time:type_name -> google.protobuf.Timestamp
+	136, // 139: agentmesh.v1.GatewayStatsResponse.start_time:type_name -> google.protobuf.Timestamp
+	136, // 140: agentmesh.v1.GatewayStatsResponse.end_time:type_name -> google.protobuf.Timestamp
 	102, // 141: agentmesh.v1.GatewayStatsResponse.totals:type_name -> agentmesh.v1.GatewayUsageBucket
 	102, // 142: agentmesh.v1.GatewayStatsResponse.buckets:type_name -> agentmesh.v1.GatewayUsageBucket
-	127, // 143: agentmesh.v1.GatewayStatsResponse.by_trust_zone:type_name -> agentmesh.v1.GatewayStatsResponse.ByTrustZoneEntry
+	134, // 143: agentmesh.v1.GatewayStatsResponse.by_trust_zone:type_name -> agentmesh.v1.GatewayStatsResponse.ByTrustZoneEntry
 	5,   // 144: agentmesh.v1.CreateWrapSessionRequest.mode:type_name -> agentmesh.v1.GatewayMode
 	5,   // 145: agentmesh.v1.CreateWrapSessionResponse.effective_mode:type_name -> agentmesh.v1.GatewayMode
-	129, // 146: agentmesh.v1.CreateWrapSessionResponse.expire_time:type_name -> google.protobuf.Timestamp
+	136, // 146: agentmesh.v1.CreateWrapSessionResponse.expire_time:type_name -> google.protobuf.Timestamp
 	5,   // 147: agentmesh.v1.GatewayVisibleModelsResponse.mode:type_name -> agentmesh.v1.GatewayMode
-	129, // 148: agentmesh.v1.GatewayRecentEvent.event_time:type_name -> google.protobuf.Timestamp
+	136, // 148: agentmesh.v1.GatewayRecentEvent.event_time:type_name -> google.protobuf.Timestamp
 	108, // 149: agentmesh.v1.GatewayRecentEventsResponse.events:type_name -> agentmesh.v1.GatewayRecentEvent
-	129, // 150: agentmesh.v1.GatewayUISessionResponse.expire_time:type_name -> google.protobuf.Timestamp
-	79,  // 151: agentmesh.v1.AdminStatusResponse.NodeCatalogEntry.value:type_name -> agentmesh.v1.NodeServices
-	102, // 152: agentmesh.v1.GatewayStatsResponse.ByTrustZoneEntry.value:type_name -> agentmesh.v1.GatewayUsageBucket
-	153, // [153:153] is the sub-list for method output_type
-	153, // [153:153] is the sub-list for method input_type
-	153, // [153:153] is the sub-list for extension type_name
-	153, // [153:153] is the sub-list for extension extendee
-	0,   // [0:153] is the sub-list for field type_name
+	136, // 150: agentmesh.v1.GatewayUISessionResponse.expire_time:type_name -> google.protobuf.Timestamp
+	111, // 151: agentmesh.v1.ACPOperatorServiceInfo.sessions:type_name -> agentmesh.v1.ACPOperatorSessionSummary
+	5,   // 152: agentmesh.v1.ACPServeRequest.gateway_mode:type_name -> agentmesh.v1.GatewayMode
+	112, // 153: agentmesh.v1.ACPServeResponse.info:type_name -> agentmesh.v1.ACPOperatorServiceInfo
+	136, // 154: agentmesh.v1.ACPPairResponse.expire_time:type_name -> google.protobuf.Timestamp
+	112, // 155: agentmesh.v1.ACPStatusResponse.services:type_name -> agentmesh.v1.ACPOperatorServiceInfo
+	79,  // 156: agentmesh.v1.AdminStatusResponse.NodeCatalogEntry.value:type_name -> agentmesh.v1.NodeServices
+	102, // 157: agentmesh.v1.GatewayStatsResponse.ByTrustZoneEntry.value:type_name -> agentmesh.v1.GatewayUsageBucket
+	158, // [158:158] is the sub-list for method output_type
+	158, // [158:158] is the sub-list for method input_type
+	158, // [158:158] is the sub-list for extension type_name
+	158, // [158:158] is the sub-list for extension extendee
+	0,   // [0:158] is the sub-list for field type_name
 }
 
 func init() { file_api_agentmesh_proto_init() }
@@ -9738,7 +10357,7 @@ func file_api_agentmesh_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_agentmesh_proto_rawDesc), len(file_api_agentmesh_proto_rawDesc)),
 			NumEnums:      11,
-			NumMessages:   117,
+			NumMessages:   124,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

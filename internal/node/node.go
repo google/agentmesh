@@ -855,8 +855,9 @@ func (n *AgentMeshNode) Start(ctx context.Context) error {
 	n.Host.SetStreamHandler(api.AuthProtocolID, recoverStreamHandler("AuthHandshake", n.HandleAuthHandshake))
 	n.Host.SetStreamHandler(api.GoAwayProtocolID, recoverStreamHandler("GoAway", func(s network.Stream) { n.HandleGoAway(ctx, s) }))
 
-	// Layer 3: Wire up MCP handler wrapped in middleware
+	// Layer 3: Wire up MCP and ACP handlers wrapped in Biscuit auth middleware
 	n.Host.SetStreamHandler(api.MCPProtocolID, recoverStreamHandler("MCP", n.WithBiscuitAuth(n.HandleMCPStream)))
+	n.Host.SetStreamHandler(api.ACPProtocolID, recoverStreamHandler("ACP", n.WithBiscuitAuth(n.HandleACPStream)))
 
 	// Start key pruning
 	n.startKeyPruning(ctx, n.config.KeyGracePeriod)
@@ -2751,7 +2752,8 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 			}
 
 			// Verify authorization
-			if err := n.VerifyBiscuitToken(biscuitBytes, reqCtx); err != nil {
+			verified, err := n.verifyBiscuitTokenDetailed(biscuitBytes, reqCtx)
+			if err != nil {
 				logger.Warnf("[Ingress] AuthZ Denied for %s: %v", remotePeer, err)
 				if serviceType == api.ServiceType_SERVICE_TYPE_EGRESS {
 					recordEgressDecision(serviceName, egressOutcomeDeny)
@@ -2773,7 +2775,15 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 			}
 			r.Header.Set(api.HeaderPeerID, remotePeer.String())
 			r.Header.Set(api.HeaderMeshOrigin, api.MeshOriginRemote)
-			if claims, cErr := n.VerifyLocalBiscuit(biscuitBytes); cErr == nil && claims != nil {
+			reqCtxWithCaller := WithCallerBiscuit(r.Context(), biscuitBytes)
+			claims, cErr := n.VerifyLocalBiscuit(biscuitBytes)
+			if cErr != nil {
+				logger.Warnf("[Ingress] VerifyLocalBiscuit failed for %s (%s): %v", remotePeer, truncateForLog(target), cErr)
+				if serviceType == api.ServiceType_SERVICE_TYPE_ACP {
+					refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
+					return
+				}
+			} else if claims != nil {
 				if p := claims.Principal(); p != "" {
 					r.Header.Set(api.HeaderMeshPrincipal, p)
 				}
@@ -2797,6 +2807,20 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 				if t := claims.InnermostTaskName(); t != "" {
 					r.Header.Set(api.HeaderMeshTask, t)
 				}
+			}
+			if verified != nil {
+				actorNode := verified.actorNode
+				reqCtxWithCaller = WithVerifiedCaller(reqCtxWithCaller, VerifiedCaller{
+					PeerID:    remotePeer.String(),
+					User:      verified.user,
+					Email:     verified.email,
+					Roles:     slices.Clone(verified.roles),
+					Claims:    verified.claims,
+					ExpiresAt: verified.effectiveExp,
+					CheckRevoked: func() error {
+						return n.checkPeerRevoked(remotePeer, actorNode)
+					},
+				})
 			}
 
 			// Under the type the policy was evaluated on: a same-named service
@@ -2824,7 +2848,7 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 			}
 			r.URL.RawPath = ""
 
-			svc.Handler().ServeHTTP(w, r.WithContext(WithCallerBiscuit(r.Context(), biscuitBytes)))
+			svc.Handler().ServeHTTP(w, r.WithContext(reqCtxWithCaller))
 		}),
 	}
 

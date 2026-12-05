@@ -52,6 +52,8 @@ type NodeConfigComplete struct {
 	Gateway api.GatewayConfig
 	// Workspaces holds operator-defined directory-to-mode routing rules.
 	Workspaces []api.WorkspaceRule
+	// ACP holds optional daemon-mode ACP supervisor configuration.
+	ACP api.ACPConfig
 }
 
 // LoadNodeConfig loads the node configuration from the specified path.
@@ -108,6 +110,7 @@ func CompleteNodeConfig(config api.NodeConfig) (*NodeConfigComplete, error) {
 		RequireTaskScope: config.Attenuation.RequireTaskScope,
 		Gateway:          config.Gateway,
 		Workspaces:       config.Workspaces,
+		ACP:              config.ACP,
 	}
 
 	if rawTTL := strings.TrimSpace(config.Attenuation.MaxTaskTTL); rawTTL != "" {
@@ -120,6 +123,9 @@ func CompleteNodeConfig(config api.NodeConfig) (*NodeConfigComplete, error) {
 	}
 
 	if err := validateGatewayConfig(config.Gateway); err != nil {
+		return nil, err
+	}
+	if err := api.ValidateACPConfig(config.ACP); err != nil {
 		return nil, err
 	}
 	for i, ws := range config.Workspaces {

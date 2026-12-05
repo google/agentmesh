@@ -43,7 +43,7 @@ logger = logging.getLogger("agent_mesh")
 # api.DirectoryProtocolID.
 DIRECTORY_PROTOCOL = TProtocol("/mesh/directory/1.0.0")
 
-ServiceType = Literal["mcp", "inference", "a2a", "egress"]
+ServiceType = Literal["mcp", "inference", "a2a", "egress", "acp"]
 
 _REQUEST_TIMEOUT = 10.0
 MAX_DIRECTORY_MESSAGE_BYTES = 64 * 1024
@@ -86,7 +86,7 @@ def parse_service_target(target: str) -> tuple[str, str]:
     if target == "":
         return "", ""
     scheme, sep, name = target.partition("://")
-    if not sep or scheme not in ("mcp", "inference", "a2a", "egress") or not name:
+    if not sep or scheme not in ("mcp", "inference", "a2a", "egress", "acp") or not name:
         raise ValueError(f"service target must look like mcp://<name>, got {target!r}")
     return scheme, name
 

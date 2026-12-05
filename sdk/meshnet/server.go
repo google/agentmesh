@@ -178,6 +178,7 @@ type Server struct {
 // after Up may list one router before reaching Server.Routers.
 type Status struct {
 	PeerID           string
+	Principal        string
 	ControlPlaneURL  string
 	AttachedRouters  []string
 	IngressURLs      []string
@@ -400,6 +401,7 @@ func (s *Server) statusLocked() Status {
 
 	var routerStrs []string
 	var ingressURLs []string
+	var principal string
 	if s.node != nil && !s.closed {
 		if s.node.Host != nil {
 			routers := s.node.AttachedRouterIDs()
@@ -410,10 +412,16 @@ func (s *Server) statusLocked() Status {
 			sort.Strings(routerStrs)
 		}
 		ingressURLs = s.node.RouterIngressURLs()
+		if raw := s.node.GetIdentity(); len(raw) > 0 {
+			if claims, err := s.node.VerifyLocalBiscuit(raw); err == nil && claims != nil {
+				principal = claims.Principal()
+			}
+		}
 	}
 
 	return Status{
 		PeerID:           peerIDStr,
+		Principal:        principal,
 		ControlPlaneURL:  s.cpURL,
 		AttachedRouters:  routerStrs,
 		IngressURLs:      ingressURLs,

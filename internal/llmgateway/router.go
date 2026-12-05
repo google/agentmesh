@@ -79,19 +79,20 @@ type MeshBackend interface {
 // RequestMeta carries per-request session and identity context injected by the
 // sidecar auth middleware (never trusted from raw client JSON).
 type RequestMeta struct {
-	RequestID       string
-	SessionID       string
-	Client          string
-	Principal       string
-	ActorNode       string
-	MeshRoles       []string
-	MeshTask        string
-	SessionMode     api.GatewayMode // optional immutable session mode override
-	PinnedProvider  string          // optional operator session pin
-	PinnedModel     string          // optional operator session pin
-	RequiredLabels  map[string]string
-	CallerBiscuit   []byte
-	PassthroughAuth string // captured only for public auth=passthrough
+	RequestID         string
+	SessionID         string
+	Client            string
+	Principal         string
+	ActorNode         string
+	MeshRoles         []string
+	MeshTask          string
+	SessionMode       api.GatewayMode // optional immutable session mode override
+	PinnedProvider    string          // optional operator session pin
+	PinnedModel       string          // optional operator session pin
+	RequiredLabels    map[string]string
+	CallerBiscuit     []byte
+	PassthroughAuth   string // captured only for public auth=passthrough
+	RestrictRemoteMCP bool   // true for ACP child sessions unless operator opts into remote mesh MCP tools
 }
 
 type resolvedTarget struct {

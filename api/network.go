@@ -35,6 +35,10 @@ const (
 	// MCPProtocolID is the libp2p protocol identifier for Model Context Protocol streams.
 	MCPProtocolID protocol.ID = "/mesh/mcp/1.0.0"
 
+	// ACPProtocolID is the libp2p protocol identifier for Agent Client Protocol
+	// remote supervision streams.
+	ACPProtocolID protocol.ID = "/mesh/acp/1.0.0"
+
 	// AuthProtocolID is the libp2p protocol identifier for the zero-trust auth handshake.
 	AuthProtocolID protocol.ID = "/mesh/auth/1.0.0"
 
@@ -351,6 +355,10 @@ const (
 	// mesh, served by a node that enforces policy on them. The name is the
 	// destination hostname: egress://api.github.com
 	EgressServicePrefix = "egress://"
+
+	// ACPServicePrefix is the scheme prefix for Agent Client Protocol
+	// supervisor services hosted on remote dev boxes: acp://<service-name>
+	ACPServicePrefix = "acp://"
 )
 
 // ============================================================================
@@ -369,6 +377,9 @@ const (
 
 	// ServiceTypeStringEgress is the string identifier for egress destinations.
 	ServiceTypeStringEgress = "egress"
+
+	// ServiceTypeStringACP is the string identifier for ACP supervisor services.
+	ServiceTypeStringACP = "acp"
 )
 
 // ParseServiceType converts a string identifier (e.g. from JSON or REST) to the ServiceType protobuf enum.
@@ -382,6 +393,8 @@ func ParseServiceType(s string) (ServiceType, error) {
 		return ServiceType_SERVICE_TYPE_A2A, nil
 	case ServiceTypeStringEgress:
 		return ServiceType_SERVICE_TYPE_EGRESS, nil
+	case ServiceTypeStringACP:
+		return ServiceType_SERVICE_TYPE_ACP, nil
 	default:
 		return ServiceType_SERVICE_TYPE_UNSPECIFIED, fmt.Errorf("invalid service type: %s", s)
 	}
@@ -398,6 +411,8 @@ func ServiceTypeToString(t ServiceType) (string, error) {
 		return ServiceTypeStringA2A, nil
 	case ServiceType_SERVICE_TYPE_EGRESS:
 		return ServiceTypeStringEgress, nil
+	case ServiceType_SERVICE_TYPE_ACP:
+		return ServiceTypeStringACP, nil
 	default:
 		return "", fmt.Errorf("invalid or unspecified service type")
 	}

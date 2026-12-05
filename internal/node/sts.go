@@ -849,7 +849,7 @@ func handleOAuthProtectedResource(node *AgentMeshNode, w http.ResponseWriter, r 
 		Resource:               nodeBaseURL(node, r) + "/mcp",
 		AuthorizationServers:   authServers,
 		BearerMethodsSupported: []string{"header"},
-		ScopesSupported:        []string{"mcp", "inference", "egress", "a2a"},
+		ScopesSupported:        []string{"mcp", "inference", "egress", "a2a", "acp"},
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(meta)

@@ -15,6 +15,7 @@
 package node
 
 import (
+	"context"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
@@ -35,7 +36,10 @@ import (
 type RequestContext struct {
 	PeerID   peer.ID
 	User     string
+	Email    string
 	Group    string
+	Roles    []string
+	Claims   map[string][]string
 	Protocol string
 	Target   string
 
@@ -67,6 +71,12 @@ type RequestContext struct {
 	// the caller's Biscuit during stream authentication so downstream stream
 	// handlers (such as MCP pass-through) can enforce tool-level constraints.
 	TaskRules []*api.TaskAuthorizationRule
+
+	// EffectiveExp is the earliest expiration among the caller's Biscuit
+	// authority expiration and any appended tar_block rules.
+	EffectiveExp time.Time
+	// ActorNode is the verified actor_node peer ID claim, when present.
+	ActorNode string
 }
 
 // HTTPRequestFacts is what an HTTP request contributes to policy.
@@ -173,7 +183,7 @@ func (n *AgentMeshNode) WithBiscuitAuth(next func(network.Stream, RequestContext
 
 		writer := msgio.NewVarintWriter(ts)
 
-		taskRules, err := n.verifyBiscuitTokenWithRules(authFrame.Biscuit, reqCtx)
+		verified, err := n.verifyBiscuitTokenDetailed(authFrame.Biscuit, reqCtx)
 		if err != nil {
 			logger.Warnf("[Auth] AuthZ Denied %s: %v", remotePeer, err)
 			resp := &api.AuthResponse{Success: false, Error: err.Error()}
@@ -181,7 +191,13 @@ func (n *AgentMeshNode) WithBiscuitAuth(next func(network.Stream, RequestContext
 			_ = writer.WriteMsg(respBytes)
 			return
 		}
-		reqCtx.TaskRules = taskRules
+		reqCtx.User = verified.user
+		reqCtx.Email = verified.email
+		reqCtx.Roles = verified.roles
+		reqCtx.Claims = verified.claims
+		reqCtx.TaskRules = verified.taskRules
+		reqCtx.EffectiveExp = verified.effectiveExp
+		reqCtx.ActorNode = verified.actorNode
 
 		// Valid. Mutual auth: return our control-plane-minted identity so the
 		// caller can verify this node's attested facts (e.g. region) before
@@ -203,13 +219,50 @@ func (n *AgentMeshNode) WithBiscuitAuth(next func(network.Stream, RequestContext
 	}
 }
 
+type verifiedStreamAuth struct {
+	user         string
+	email        string
+	roles        []string
+	claims       map[string][]string
+	taskRules    []*api.TaskAuthorizationRule
+	effectiveExp time.Time
+	actorNode    string
+}
+
+func (n *AgentMeshNode) checkPeerRevoked(peerID peer.ID, actorNode string) error {
+	if n == nil || n.revokedPeers == nil {
+		return nil
+	}
+	if peerID != "" {
+		if _, isRevoked := n.revokedPeers.Get(peerID.String()); isRevoked {
+			return fmt.Errorf("peer %s is revoked", peerID.String())
+		}
+	}
+	if actorNode != "" {
+		if actorPID, err := peer.Decode(actorNode); err == nil {
+			if _, isRevoked := n.revokedPeers.Get(actorPID.String()); isRevoked {
+				return fmt.Errorf("actor_node %s is revoked", actorPID.String())
+			}
+		}
+	}
+	return nil
+}
+
 // VerifyBiscuitToken checks revocation, cache, and evaluates the token against trusted keys and local policies.
 func (n *AgentMeshNode) VerifyBiscuitToken(biscuitBytes []byte, reqCtx RequestContext) error {
-	_, err := n.verifyBiscuitTokenWithRules(biscuitBytes, reqCtx)
+	_, err := n.verifyBiscuitTokenDetailed(biscuitBytes, reqCtx)
 	return err
 }
 
 func (n *AgentMeshNode) verifyBiscuitTokenWithRules(biscuitBytes []byte, reqCtx RequestContext) ([]*api.TaskAuthorizationRule, error) {
+	res, err := n.verifyBiscuitTokenDetailed(biscuitBytes, reqCtx)
+	if err != nil {
+		return nil, err
+	}
+	return res.taskRules, nil
+}
+
+func (n *AgentMeshNode) verifyBiscuitTokenDetailed(biscuitBytes []byte, reqCtx RequestContext) (*verifiedStreamAuth, error) {
 	remotePeer := reqCtx.PeerID
 
 	// Check revocation cache
@@ -225,13 +278,13 @@ func (n *AgentMeshNode) verifyBiscuitTokenWithRules(biscuitBytes []byte, reqCtx 
 	n.keysMu.RUnlock()
 
 	var authorized bool
-	var taskRules []*api.TaskAuthorizationRule
+	var result *verifiedStreamAuth
 	var lastErr error
 	for _, pubKey := range keys {
 		logger.Infof("[Auth] Trying key: %x", pubKey.Key)
-		if rules, err := n.authorizeWithRules(biscuitBytes, reqCtx, pubKey.Key); err == nil {
+		if res, err := n.authorizeDetailed(biscuitBytes, reqCtx, pubKey.Key); err == nil {
 			authorized = true
-			taskRules = rules
+			result = res
 			break
 		} else {
 			lastErr = err
@@ -248,15 +301,15 @@ func (n *AgentMeshNode) verifyBiscuitTokenWithRules(biscuitBytes []byte, reqCtx 
 		return nil, fmt.Errorf("authorization failed")
 	}
 
-	return taskRules, nil
+	return result, nil
 }
 
 func (n *AgentMeshNode) Authorize(rawToken []byte, req RequestContext, pubKey ed25519.PublicKey) error {
-	_, err := n.authorizeWithRules(rawToken, req, pubKey)
+	_, err := n.authorizeDetailed(rawToken, req, pubKey)
 	return err
 }
 
-func (n *AgentMeshNode) authorizeWithRules(rawToken []byte, req RequestContext, pubKey ed25519.PublicKey) ([]*api.TaskAuthorizationRule, error) {
+func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, pubKey ed25519.PublicKey) (*verifiedStreamAuth, error) {
 	if len(pubKey) != ed25519.PublicKeySize {
 		return nil, fmt.Errorf("invalid public key size: %d", len(pubKey))
 	}
@@ -367,12 +420,52 @@ func (n *AgentMeshNode) authorizeWithRules(rawToken []byte, req RequestContext, 
 		}
 	}
 
+	var roles []string
 	if facts, _ := authorizer.Query(biscuit.Rule{
 		Head: biscuit.Predicate{Name: "get_role", IDs: []biscuit.Term{biscuit.Variable("r")}},
 		Body: []biscuit.Predicate{{Name: api.FactRole, IDs: []biscuit.Term{biscuit.Variable("r")}}},
-	}); len(facts) > 0 && len(facts[0].IDs) > 0 {
-		if s, ok := facts[0].IDs[0].(biscuit.String); ok {
-			roleStr = string(s)
+	}); len(facts) > 0 {
+		for _, f := range facts {
+			if len(f.IDs) > 0 {
+				if s, ok := f.IDs[0].(biscuit.String); ok {
+					roles = append(roles, string(s))
+					if roleStr == "" {
+						roleStr = string(s)
+					}
+				}
+			}
+		}
+	}
+
+	idClaims := make(map[string][]string)
+	if userStr != "" {
+		idClaims[api.FactUser] = []string{userStr}
+	}
+	if emailStr != "" {
+		idClaims[api.FactEmail] = []string{emailStr}
+	}
+	if facts, _ := authorizer.Query(biscuit.Rule{
+		Head: biscuit.Predicate{Name: "get_group", IDs: []biscuit.Term{biscuit.Variable("g")}},
+		Body: []biscuit.Predicate{{Name: api.FactGroup, IDs: []biscuit.Term{biscuit.Variable("g")}}},
+	}); len(facts) > 0 {
+		for _, f := range facts {
+			if len(f.IDs) > 0 {
+				if s, ok := f.IDs[0].(biscuit.String); ok {
+					idClaims[api.FactGroup] = append(idClaims[api.FactGroup], string(s))
+				}
+			}
+		}
+	}
+	if facts, _ := authorizer.Query(biscuit.Rule{
+		Head: biscuit.Predicate{Name: "get_idp_role", IDs: []biscuit.Term{biscuit.Variable("r")}},
+		Body: []biscuit.Predicate{{Name: api.FactIdpRole, IDs: []biscuit.Term{biscuit.Variable("r")}}},
+	}); len(facts) > 0 {
+		for _, f := range facts {
+			if len(f.IDs) > 0 {
+				if s, ok := f.IDs[0].(biscuit.String); ok {
+					idClaims[api.FactIdpRole] = append(idClaims[api.FactIdpRole], string(s))
+				}
+			}
 		}
 	}
 
@@ -413,7 +506,20 @@ func (n *AgentMeshNode) authorizeWithRules(rawToken []byte, req RequestContext, 
 	}
 	logger.Infow("Audit Traceability", auditFields...)
 
-	return taskRules, nil
+	var effectiveExp time.Time
+	if authExp, expErr := queryExpiration(authorizer); expErr == nil {
+		effectiveExp = api.EffectiveTARExpiration(authExp, taskRules)
+	}
+
+	return &verifiedStreamAuth{
+		user:         userStr,
+		email:        emailStr,
+		roles:        roles,
+		claims:       idClaims,
+		taskRules:    taskRules,
+		effectiveExp: effectiveExp,
+		actorNode:    actorNodeStr,
+	}, nil
 }
 
 // auditFields is what every authorization decision logs about the request:
@@ -480,4 +586,29 @@ func (n *AgentMeshNode) ownTargetFacts() ([]biscuit.Fact, error) {
 		return nil, fmt.Errorf("failed to inject target facts: %w", err)
 	}
 	return facts, nil
+}
+
+// VerifiedCaller carries the cryptographically verified mesh caller identity
+// attached to inbound /libp2p-http request contexts by StartIngressServer.
+type VerifiedCaller struct {
+	PeerID       string
+	User         string
+	Email        string
+	Roles        []string
+	Claims       map[string][]string
+	ExpiresAt    time.Time
+	CheckRevoked func() error
+}
+
+type verifiedCallerContextKey struct{}
+
+// WithVerifiedCaller attaches a cryptographically verified mesh caller to ctx.
+func WithVerifiedCaller(ctx context.Context, caller VerifiedCaller) context.Context {
+	return context.WithValue(ctx, verifiedCallerContextKey{}, caller)
+}
+
+// VerifiedCallerFromContext extracts the verified mesh caller from ctx.
+func VerifiedCallerFromContext(ctx context.Context) (VerifiedCaller, bool) {
+	c, ok := ctx.Value(verifiedCallerContextKey{}).(VerifiedCaller)
+	return c, ok
 }

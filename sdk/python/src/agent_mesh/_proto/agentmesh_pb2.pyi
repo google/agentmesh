@@ -27,10 +27,111 @@ ROUTE_PREFERENCE_MESH_FIRST: RoutePreference
 ROUTE_PREFERENCE_PUBLIC_FIRST: RoutePreference
 ROUTE_PREFERENCE_UNSPECIFIED: RoutePreference
 SERVICE_TYPE_A2A: ServiceType
+SERVICE_TYPE_ACP: ServiceType
 SERVICE_TYPE_EGRESS: ServiceType
 SERVICE_TYPE_INFERENCE: ServiceType
 SERVICE_TYPE_MCP: ServiceType
 SERVICE_TYPE_UNSPECIFIED: ServiceType
+
+class ACPOperatorServiceInfo(_message.Message):
+    __slots__ = ["allowed_roots", "detected_agents", "peer_id", "service_name", "sessions"]
+    ALLOWED_ROOTS_FIELD_NUMBER: _ClassVar[int]
+    DETECTED_AGENTS_FIELD_NUMBER: _ClassVar[int]
+    PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SERVICE_NAME_FIELD_NUMBER: _ClassVar[int]
+    SESSIONS_FIELD_NUMBER: _ClassVar[int]
+    allowed_roots: _containers.RepeatedScalarFieldContainer[str]
+    detected_agents: _containers.RepeatedScalarFieldContainer[str]
+    peer_id: str
+    service_name: str
+    sessions: _containers.RepeatedCompositeFieldContainer[ACPOperatorSessionSummary]
+    def __init__(self, service_name: _Optional[str] = ..., peer_id: _Optional[str] = ..., allowed_roots: _Optional[_Iterable[str]] = ..., detected_agents: _Optional[_Iterable[str]] = ..., sessions: _Optional[_Iterable[_Union[ACPOperatorSessionSummary, _Mapping]]] = ...) -> None: ...
+
+class ACPOperatorSessionSummary(_message.Message):
+    __slots__ = ["agent_id", "cwd", "last_seq", "pending_permissions", "session_id", "status"]
+    AGENT_ID_FIELD_NUMBER: _ClassVar[int]
+    CWD_FIELD_NUMBER: _ClassVar[int]
+    LAST_SEQ_FIELD_NUMBER: _ClassVar[int]
+    PENDING_PERMISSIONS_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    agent_id: str
+    cwd: str
+    last_seq: int
+    pending_permissions: int
+    session_id: str
+    status: str
+    def __init__(self, session_id: _Optional[str] = ..., agent_id: _Optional[str] = ..., cwd: _Optional[str] = ..., status: _Optional[str] = ..., pending_permissions: _Optional[int] = ..., last_seq: _Optional[int] = ...) -> None: ...
+
+class ACPPairRequest(_message.Message):
+    __slots__ = ["require_pair_code", "service_name", "session_id", "ttl_seconds", "webapp_url"]
+    REQUIRE_PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    SERVICE_NAME_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    TTL_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    WEBAPP_URL_FIELD_NUMBER: _ClassVar[int]
+    require_pair_code: bool
+    service_name: str
+    session_id: str
+    ttl_seconds: int
+    webapp_url: str
+    def __init__(self, service_name: _Optional[str] = ..., session_id: _Optional[str] = ..., require_pair_code: bool = ..., ttl_seconds: _Optional[int] = ..., webapp_url: _Optional[str] = ...) -> None: ...
+
+class ACPPairResponse(_message.Message):
+    __slots__ = ["control_plane_url", "deep_link_url", "expire_time", "pair_code", "peer_id", "service_name", "session_id"]
+    CONTROL_PLANE_URL_FIELD_NUMBER: _ClassVar[int]
+    DEEP_LINK_URL_FIELD_NUMBER: _ClassVar[int]
+    EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SERVICE_NAME_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    control_plane_url: str
+    deep_link_url: str
+    expire_time: _timestamp_pb2.Timestamp
+    pair_code: str
+    peer_id: str
+    service_name: str
+    session_id: str
+    def __init__(self, service_name: _Optional[str] = ..., peer_id: _Optional[str] = ..., control_plane_url: _Optional[str] = ..., session_id: _Optional[str] = ..., pair_code: _Optional[str] = ..., deep_link_url: _Optional[str] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class ACPServeRequest(_message.Message):
+    __slots__ = ["agents", "allow_remote_mcp_tools", "dir", "gateway_mode", "ntfy_token_path", "ntfy_url", "require_pair_code", "service_name"]
+    AGENTS_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_REMOTE_MCP_TOOLS_FIELD_NUMBER: _ClassVar[int]
+    DIR_FIELD_NUMBER: _ClassVar[int]
+    GATEWAY_MODE_FIELD_NUMBER: _ClassVar[int]
+    NTFY_TOKEN_PATH_FIELD_NUMBER: _ClassVar[int]
+    NTFY_URL_FIELD_NUMBER: _ClassVar[int]
+    REQUIRE_PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    SERVICE_NAME_FIELD_NUMBER: _ClassVar[int]
+    agents: _containers.RepeatedScalarFieldContainer[str]
+    allow_remote_mcp_tools: bool
+    dir: str
+    gateway_mode: GatewayMode
+    ntfy_token_path: str
+    ntfy_url: str
+    require_pair_code: bool
+    service_name: str
+    def __init__(self, service_name: _Optional[str] = ..., dir: _Optional[str] = ..., agents: _Optional[_Iterable[str]] = ..., gateway_mode: _Optional[_Union[GatewayMode, str]] = ..., ntfy_url: _Optional[str] = ..., ntfy_token_path: _Optional[str] = ..., require_pair_code: bool = ..., allow_remote_mcp_tools: bool = ...) -> None: ...
+
+class ACPServeResponse(_message.Message):
+    __slots__ = ["info", "peer_id", "service_name"]
+    INFO_FIELD_NUMBER: _ClassVar[int]
+    PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SERVICE_NAME_FIELD_NUMBER: _ClassVar[int]
+    info: ACPOperatorServiceInfo
+    peer_id: str
+    service_name: str
+    def __init__(self, service_name: _Optional[str] = ..., peer_id: _Optional[str] = ..., info: _Optional[_Union[ACPOperatorServiceInfo, _Mapping]] = ...) -> None: ...
+
+class ACPStatusResponse(_message.Message):
+    __slots__ = ["enabled", "services"]
+    ENABLED_FIELD_NUMBER: _ClassVar[int]
+    SERVICES_FIELD_NUMBER: _ClassVar[int]
+    enabled: bool
+    services: _containers.RepeatedCompositeFieldContainer[ACPOperatorServiceInfo]
+    def __init__(self, enabled: bool = ..., services: _Optional[_Iterable[_Union[ACPOperatorServiceInfo, _Mapping]]] = ...) -> None: ...
 
 class AWSAssumeRole(_message.Message):
     __slots__ = ["role_arn", "session_policy"]
@@ -230,7 +331,7 @@ class ControlPlaneInfoResponse(_message.Message):
     def __init__(self, oidc_issuer: _Optional[str] = ..., client_id: _Optional[str] = ..., audience: _Optional[str] = ..., router_addresses: _Optional[_Iterable[str]] = ..., banned_peer_ids: _Optional[_Iterable[str]] = ..., routers: _Optional[_Iterable[_Union[RouterInfo, _Mapping]]] = ..., directory: _Optional[_Union[DirectoryParameters, _Mapping]] = ...) -> None: ...
 
 class CreateWrapSessionRequest(_message.Message):
-    __slots__ = ["allow_public_override", "client", "cwd", "enable_proxy", "mode", "pid", "pinned_model", "pinned_provider"]
+    __slots__ = ["allow_public_override", "client", "cwd", "enable_proxy", "mode", "pid", "pinned_model", "pinned_provider", "restrict_remote_mcp"]
     ALLOW_PUBLIC_OVERRIDE_FIELD_NUMBER: _ClassVar[int]
     CLIENT_FIELD_NUMBER: _ClassVar[int]
     CWD_FIELD_NUMBER: _ClassVar[int]
@@ -239,6 +340,7 @@ class CreateWrapSessionRequest(_message.Message):
     PID_FIELD_NUMBER: _ClassVar[int]
     PINNED_MODEL_FIELD_NUMBER: _ClassVar[int]
     PINNED_PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    RESTRICT_REMOTE_MCP_FIELD_NUMBER: _ClassVar[int]
     allow_public_override: bool
     client: str
     cwd: str
@@ -247,7 +349,8 @@ class CreateWrapSessionRequest(_message.Message):
     pid: int
     pinned_model: str
     pinned_provider: str
-    def __init__(self, client: _Optional[str] = ..., cwd: _Optional[str] = ..., pid: _Optional[int] = ..., mode: _Optional[_Union[GatewayMode, str]] = ..., pinned_provider: _Optional[str] = ..., pinned_model: _Optional[str] = ..., enable_proxy: bool = ..., allow_public_override: bool = ...) -> None: ...
+    restrict_remote_mcp: bool
+    def __init__(self, client: _Optional[str] = ..., cwd: _Optional[str] = ..., pid: _Optional[int] = ..., mode: _Optional[_Union[GatewayMode, str]] = ..., pinned_provider: _Optional[str] = ..., pinned_model: _Optional[str] = ..., enable_proxy: bool = ..., allow_public_override: bool = ..., restrict_remote_mcp: bool = ...) -> None: ...
 
 class CreateWrapSessionResponse(_message.Message):
     __slots__ = ["effective_mode", "expire_time", "llm_token", "proxy_token", "session_id"]

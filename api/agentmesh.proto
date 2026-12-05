@@ -148,6 +148,10 @@ enum ServiceType {
   // reads egress://api.github.com and the request fact
   // service("egress", "api.github.com").
   SERVICE_TYPE_EGRESS = 4;
+  // An Agent Client Protocol (ACP) service passed through the mesh over
+  // /mesh/acp/1.0.0 (command stdio pass-through) or /libp2p-http (URL backend).
+  // Mesh-internal only; never exposed on external router HTTP ingress.
+  SERVICE_TYPE_ACP = 5;
 }
 
 enum IngressAuthMode {
@@ -1385,6 +1389,9 @@ message CreateWrapSessionRequest {
   string pinned_model = 6;
   bool enable_proxy = 7;
   bool allow_public_override = 8;
+  // Restrict local /mcp endpoint to read-only gateway observability tools
+  // (hiding remote mesh tools like call_remote_tool from wrapped agents).
+  bool restrict_remote_mcp = 9;
 }
 
 message CreateWrapSessionResponse {
@@ -1437,4 +1444,67 @@ message GatewayUISessionResponse {
   string url = 2;
   google.protobuf.Timestamp expire_time = 3;
 }
+
+// ============================================================================
+// Local Operator-Socket ACP Control Messages (operator.sock only; never on mesh)
+// ============================================================================
+
+message ACPOperatorSessionSummary {
+  string session_id = 1;
+  string agent_id = 2;
+  string cwd = 3;
+  string status = 4;
+  int32 pending_permissions = 5;
+  uint64 last_seq = 6;
+}
+
+message ACPOperatorServiceInfo {
+  string service_name = 1;
+  string peer_id = 2;
+  repeated string allowed_roots = 3;
+  repeated string detected_agents = 4;
+  repeated ACPOperatorSessionSummary sessions = 5;
+}
+
+message ACPServeRequest {
+  string service_name = 1;
+  string dir = 2;
+  repeated string agents = 3;
+  GatewayMode gateway_mode = 4;
+  string ntfy_url = 5;
+  string ntfy_token_path = 6;
+  bool require_pair_code = 7;
+  bool allow_remote_mcp_tools = 8;
+}
+
+message ACPServeResponse {
+  string service_name = 1;
+  string peer_id = 2;
+  ACPOperatorServiceInfo info = 3;
+}
+
+message ACPPairRequest {
+  string service_name = 1;
+  string session_id = 2;
+  bool require_pair_code = 3;
+  int32 ttl_seconds = 4;
+  string webapp_url = 5;
+}
+
+message ACPPairResponse {
+  string service_name = 1;
+  string peer_id = 2;
+  string control_plane_url = 3;
+  string session_id = 4;
+  string pair_code = 5;
+  string deep_link_url = 6;
+  google.protobuf.Timestamp expire_time = 7;
+}
+
+message ACPStatusResponse {
+  bool enabled = 1;
+  repeated ACPOperatorServiceInfo services = 2;
+}
+
+
 
