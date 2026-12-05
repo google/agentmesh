@@ -6,6 +6,21 @@ from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
 from typing import ClassVar as _ClassVar, Iterable as _Iterable, Mapping as _Mapping, Optional as _Optional, Union as _Union
 
+ACP_EVENT_KIND_PERMISSION_REQUESTED: ACPEventKind
+ACP_EVENT_KIND_PERMISSION_RESOLVED: ACPEventKind
+ACP_EVENT_KIND_PROMPT_RESULT: ACPEventKind
+ACP_EVENT_KIND_SESSION_UPDATE: ACPEventKind
+ACP_EVENT_KIND_STATUS_CHANGED: ACPEventKind
+ACP_EVENT_KIND_STDERR: ACPEventKind
+ACP_EVENT_KIND_UNSPECIFIED: ACPEventKind
+ACP_EVENT_KIND_USER_PROMPT: ACPEventKind
+ACP_SESSION_STATUS_ERROR: ACPSessionStatus
+ACP_SESSION_STATUS_EXITED: ACPSessionStatus
+ACP_SESSION_STATUS_IDLE: ACPSessionStatus
+ACP_SESSION_STATUS_RUNNING: ACPSessionStatus
+ACP_SESSION_STATUS_STARTING: ACPSessionStatus
+ACP_SESSION_STATUS_UNSPECIFIED: ACPSessionStatus
+ACP_SESSION_STATUS_WAITING_PERMISSION: ACPSessionStatus
 DESCRIPTOR: _descriptor.FileDescriptor
 EGRESS_MODE_HTTP: EgressMode
 EGRESS_MODE_TCP: EgressMode
@@ -27,10 +42,431 @@ ROUTE_PREFERENCE_MESH_FIRST: RoutePreference
 ROUTE_PREFERENCE_PUBLIC_FIRST: RoutePreference
 ROUTE_PREFERENCE_UNSPECIFIED: RoutePreference
 SERVICE_TYPE_A2A: ServiceType
+SERVICE_TYPE_ACP: ServiceType
 SERVICE_TYPE_EGRESS: ServiceType
 SERVICE_TYPE_INFERENCE: ServiceType
 SERVICE_TYPE_MCP: ServiceType
 SERVICE_TYPE_UNSPECIFIED: ServiceType
+
+class ACPAgentInfo(_message.Message):
+    __slots__ = ["args", "command", "detected", "id", "name", "supports_http_mcp", "version"]
+    ARGS_FIELD_NUMBER: _ClassVar[int]
+    COMMAND_FIELD_NUMBER: _ClassVar[int]
+    DETECTED_FIELD_NUMBER: _ClassVar[int]
+    ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    SUPPORTS_HTTP_MCP_FIELD_NUMBER: _ClassVar[int]
+    VERSION_FIELD_NUMBER: _ClassVar[int]
+    args: _containers.RepeatedScalarFieldContainer[str]
+    command: str
+    detected: bool
+    id: str
+    name: str
+    supports_http_mcp: bool
+    version: str
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., command: _Optional[str] = ..., args: _Optional[_Iterable[str]] = ..., detected: bool = ..., version: _Optional[str] = ..., supports_http_mcp: bool = ...) -> None: ...
+
+class ACPAttachAck(_message.Message):
+    __slots__ = ["has_more", "initialize_result_json", "replayed_through_seq", "session", "session_new_result_json"]
+    HAS_MORE_FIELD_NUMBER: _ClassVar[int]
+    INITIALIZE_RESULT_JSON_FIELD_NUMBER: _ClassVar[int]
+    REPLAYED_THROUGH_SEQ_FIELD_NUMBER: _ClassVar[int]
+    SESSION_FIELD_NUMBER: _ClassVar[int]
+    SESSION_NEW_RESULT_JSON_FIELD_NUMBER: _ClassVar[int]
+    has_more: bool
+    initialize_result_json: str
+    replayed_through_seq: int
+    session: ACPSessionSummary
+    session_new_result_json: str
+    def __init__(self, session: _Optional[_Union[ACPSessionSummary, _Mapping]] = ..., replayed_through_seq: _Optional[int] = ..., has_more: bool = ..., initialize_result_json: _Optional[str] = ..., session_new_result_json: _Optional[str] = ...) -> None: ...
+
+class ACPAttachRequest(_message.Message):
+    __slots__ = ["after_seq", "pair_code", "session_id"]
+    AFTER_SEQ_FIELD_NUMBER: _ClassVar[int]
+    PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    after_seq: int
+    pair_code: str
+    session_id: str
+    def __init__(self, session_id: _Optional[str] = ..., after_seq: _Optional[int] = ..., pair_code: _Optional[str] = ...) -> None: ...
+
+class ACPCancelTurnRequest(_message.Message):
+    __slots__ = ["pair_code", "session_id"]
+    PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    pair_code: str
+    session_id: str
+    def __init__(self, session_id: _Optional[str] = ..., pair_code: _Optional[str] = ...) -> None: ...
+
+class ACPCloseSessionRequest(_message.Message):
+    __slots__ = ["pair_code", "session_id"]
+    PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    pair_code: str
+    session_id: str
+    def __init__(self, session_id: _Optional[str] = ..., pair_code: _Optional[str] = ...) -> None: ...
+
+class ACPCreateSessionRequest(_message.Message):
+    __slots__ = ["agent_id", "cwd", "gateway_mode", "pair_code", "pinned_model", "pinned_provider", "title"]
+    AGENT_ID_FIELD_NUMBER: _ClassVar[int]
+    CWD_FIELD_NUMBER: _ClassVar[int]
+    GATEWAY_MODE_FIELD_NUMBER: _ClassVar[int]
+    PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    PINNED_MODEL_FIELD_NUMBER: _ClassVar[int]
+    PINNED_PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    TITLE_FIELD_NUMBER: _ClassVar[int]
+    agent_id: str
+    cwd: str
+    gateway_mode: GatewayMode
+    pair_code: str
+    pinned_model: str
+    pinned_provider: str
+    title: str
+    def __init__(self, agent_id: _Optional[str] = ..., cwd: _Optional[str] = ..., title: _Optional[str] = ..., gateway_mode: _Optional[_Union[GatewayMode, str]] = ..., pinned_provider: _Optional[str] = ..., pinned_model: _Optional[str] = ..., pair_code: _Optional[str] = ...) -> None: ...
+
+class ACPCreateSessionResponse(_message.Message):
+    __slots__ = ["initialize_result_json", "session", "session_new_result_json"]
+    INITIALIZE_RESULT_JSON_FIELD_NUMBER: _ClassVar[int]
+    SESSION_FIELD_NUMBER: _ClassVar[int]
+    SESSION_NEW_RESULT_JSON_FIELD_NUMBER: _ClassVar[int]
+    initialize_result_json: str
+    session: ACPSessionSummary
+    session_new_result_json: str
+    def __init__(self, session: _Optional[_Union[ACPSessionSummary, _Mapping]] = ..., initialize_result_json: _Optional[str] = ..., session_new_result_json: _Optional[str] = ...) -> None: ...
+
+class ACPError(_message.Message):
+    __slots__ = ["code", "message"]
+    CODE_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    code: str
+    message: str
+    def __init__(self, code: _Optional[str] = ..., message: _Optional[str] = ...) -> None: ...
+
+class ACPEvent(_message.Message):
+    __slots__ = ["event_time", "jsonrpc_payload", "kind", "permission", "resolved_cancelled", "resolved_option_id", "seq", "session_id", "status", "stderr_line"]
+    EVENT_TIME_FIELD_NUMBER: _ClassVar[int]
+    JSONRPC_PAYLOAD_FIELD_NUMBER: _ClassVar[int]
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    PERMISSION_FIELD_NUMBER: _ClassVar[int]
+    RESOLVED_CANCELLED_FIELD_NUMBER: _ClassVar[int]
+    RESOLVED_OPTION_ID_FIELD_NUMBER: _ClassVar[int]
+    SEQ_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    STDERR_LINE_FIELD_NUMBER: _ClassVar[int]
+    event_time: _timestamp_pb2.Timestamp
+    jsonrpc_payload: bytes
+    kind: ACPEventKind
+    permission: ACPPendingPermission
+    resolved_cancelled: bool
+    resolved_option_id: str
+    seq: int
+    session_id: str
+    status: ACPSessionStatus
+    stderr_line: str
+    def __init__(self, seq: _Optional[int] = ..., session_id: _Optional[str] = ..., kind: _Optional[_Union[ACPEventKind, str]] = ..., event_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., jsonrpc_payload: _Optional[bytes] = ..., permission: _Optional[_Union[ACPPendingPermission, _Mapping]] = ..., status: _Optional[_Union[ACPSessionStatus, str]] = ..., stderr_line: _Optional[str] = ..., resolved_option_id: _Optional[str] = ..., resolved_cancelled: bool = ...) -> None: ...
+
+class ACPGetInfoRequest(_message.Message):
+    __slots__ = []
+    def __init__(self) -> None: ...
+
+class ACPGetUsageRequest(_message.Message):
+    __slots__ = ["pair_code", "session_id", "window"]
+    PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    WINDOW_FIELD_NUMBER: _ClassVar[int]
+    pair_code: str
+    session_id: str
+    window: str
+    def __init__(self, session_id: _Optional[str] = ..., window: _Optional[str] = ..., pair_code: _Optional[str] = ...) -> None: ...
+
+class ACPListSessionsResponse(_message.Message):
+    __slots__ = ["sessions"]
+    SESSIONS_FIELD_NUMBER: _ClassVar[int]
+    sessions: _containers.RepeatedCompositeFieldContainer[ACPSessionSummary]
+    def __init__(self, sessions: _Optional[_Iterable[_Union[ACPSessionSummary, _Mapping]]] = ...) -> None: ...
+
+class ACPPairRequest(_message.Message):
+    __slots__ = ["require_pair_code", "service_name", "session_id", "ttl_seconds", "webapp_url"]
+    REQUIRE_PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    SERVICE_NAME_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    TTL_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    WEBAPP_URL_FIELD_NUMBER: _ClassVar[int]
+    require_pair_code: bool
+    service_name: str
+    session_id: str
+    ttl_seconds: int
+    webapp_url: str
+    def __init__(self, service_name: _Optional[str] = ..., session_id: _Optional[str] = ..., require_pair_code: bool = ..., ttl_seconds: _Optional[int] = ..., webapp_url: _Optional[str] = ...) -> None: ...
+
+class ACPPairResponse(_message.Message):
+    __slots__ = ["control_plane_url", "deep_link_url", "expire_time", "pair_code", "peer_id", "service_name", "session_id"]
+    CONTROL_PLANE_URL_FIELD_NUMBER: _ClassVar[int]
+    DEEP_LINK_URL_FIELD_NUMBER: _ClassVar[int]
+    EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SERVICE_NAME_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    control_plane_url: str
+    deep_link_url: str
+    expire_time: _timestamp_pb2.Timestamp
+    pair_code: str
+    peer_id: str
+    service_name: str
+    session_id: str
+    def __init__(self, service_name: _Optional[str] = ..., peer_id: _Optional[str] = ..., control_plane_url: _Optional[str] = ..., session_id: _Optional[str] = ..., pair_code: _Optional[str] = ..., deep_link_url: _Optional[str] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class ACPPendingPermission(_message.Message):
+    __slots__ = ["create_time", "options_json", "permission_id", "raw_params_json", "session_id", "title", "tool_call_json"]
+    CREATE_TIME_FIELD_NUMBER: _ClassVar[int]
+    OPTIONS_JSON_FIELD_NUMBER: _ClassVar[int]
+    PERMISSION_ID_FIELD_NUMBER: _ClassVar[int]
+    RAW_PARAMS_JSON_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    TITLE_FIELD_NUMBER: _ClassVar[int]
+    TOOL_CALL_JSON_FIELD_NUMBER: _ClassVar[int]
+    create_time: _timestamp_pb2.Timestamp
+    options_json: str
+    permission_id: str
+    raw_params_json: str
+    session_id: str
+    title: str
+    tool_call_json: str
+    def __init__(self, permission_id: _Optional[str] = ..., session_id: _Optional[str] = ..., title: _Optional[str] = ..., tool_call_json: _Optional[str] = ..., options_json: _Optional[str] = ..., create_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., raw_params_json: _Optional[str] = ...) -> None: ...
+
+class ACPPermissionResolved(_message.Message):
+    __slots__ = ["cancelled", "option_id", "permission_id", "session_id"]
+    CANCELLED_FIELD_NUMBER: _ClassVar[int]
+    OPTION_ID_FIELD_NUMBER: _ClassVar[int]
+    PERMISSION_ID_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    cancelled: bool
+    option_id: str
+    permission_id: str
+    session_id: str
+    def __init__(self, session_id: _Optional[str] = ..., permission_id: _Optional[str] = ..., option_id: _Optional[str] = ..., cancelled: bool = ...) -> None: ...
+
+class ACPPing(_message.Message):
+    __slots__ = ["ping_time"]
+    PING_TIME_FIELD_NUMBER: _ClassVar[int]
+    ping_time: _timestamp_pb2.Timestamp
+    def __init__(self, ping_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class ACPPong(_message.Message):
+    __slots__ = ["pong_time"]
+    PONG_TIME_FIELD_NUMBER: _ClassVar[int]
+    pong_time: _timestamp_pb2.Timestamp
+    def __init__(self, pong_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class ACPRPCRequest(_message.Message):
+    __slots__ = ["jsonrpc_payload", "pair_code", "request_id", "session_id"]
+    JSONRPC_PAYLOAD_FIELD_NUMBER: _ClassVar[int]
+    PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    jsonrpc_payload: bytes
+    pair_code: str
+    request_id: str
+    session_id: str
+    def __init__(self, request_id: _Optional[str] = ..., session_id: _Optional[str] = ..., jsonrpc_payload: _Optional[bytes] = ..., pair_code: _Optional[str] = ...) -> None: ...
+
+class ACPRPCResponse(_message.Message):
+    __slots__ = ["error_message", "jsonrpc_payload", "request_id", "session_id"]
+    ERROR_MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    JSONRPC_PAYLOAD_FIELD_NUMBER: _ClassVar[int]
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    error_message: str
+    jsonrpc_payload: bytes
+    request_id: str
+    session_id: str
+    def __init__(self, request_id: _Optional[str] = ..., session_id: _Optional[str] = ..., jsonrpc_payload: _Optional[bytes] = ..., error_message: _Optional[str] = ...) -> None: ...
+
+class ACPResolvePermissionRequest(_message.Message):
+    __slots__ = ["cancelled", "option_id", "pair_code", "permission_id", "session_id"]
+    CANCELLED_FIELD_NUMBER: _ClassVar[int]
+    OPTION_ID_FIELD_NUMBER: _ClassVar[int]
+    PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    PERMISSION_ID_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    cancelled: bool
+    option_id: str
+    pair_code: str
+    permission_id: str
+    session_id: str
+    def __init__(self, session_id: _Optional[str] = ..., permission_id: _Optional[str] = ..., option_id: _Optional[str] = ..., cancelled: bool = ..., pair_code: _Optional[str] = ...) -> None: ...
+
+class ACPServeRequest(_message.Message):
+    __slots__ = ["agents", "allow_remote_mcp_tools", "dir", "gateway_mode", "ntfy_token_path", "ntfy_url", "require_pair_code", "service_name"]
+    AGENTS_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_REMOTE_MCP_TOOLS_FIELD_NUMBER: _ClassVar[int]
+    DIR_FIELD_NUMBER: _ClassVar[int]
+    GATEWAY_MODE_FIELD_NUMBER: _ClassVar[int]
+    NTFY_TOKEN_PATH_FIELD_NUMBER: _ClassVar[int]
+    NTFY_URL_FIELD_NUMBER: _ClassVar[int]
+    REQUIRE_PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    SERVICE_NAME_FIELD_NUMBER: _ClassVar[int]
+    agents: _containers.RepeatedScalarFieldContainer[str]
+    allow_remote_mcp_tools: bool
+    dir: str
+    gateway_mode: GatewayMode
+    ntfy_token_path: str
+    ntfy_url: str
+    require_pair_code: bool
+    service_name: str
+    def __init__(self, service_name: _Optional[str] = ..., dir: _Optional[str] = ..., agents: _Optional[_Iterable[str]] = ..., gateway_mode: _Optional[_Union[GatewayMode, str]] = ..., ntfy_url: _Optional[str] = ..., ntfy_token_path: _Optional[str] = ..., require_pair_code: bool = ..., allow_remote_mcp_tools: bool = ...) -> None: ...
+
+class ACPServeResponse(_message.Message):
+    __slots__ = ["info", "peer_id", "service_name"]
+    INFO_FIELD_NUMBER: _ClassVar[int]
+    PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SERVICE_NAME_FIELD_NUMBER: _ClassVar[int]
+    info: ACPServiceInfoResponse
+    peer_id: str
+    service_name: str
+    def __init__(self, service_name: _Optional[str] = ..., peer_id: _Optional[str] = ..., info: _Optional[_Union[ACPServiceInfoResponse, _Mapping]] = ...) -> None: ...
+
+class ACPServiceInfoResponse(_message.Message):
+    __slots__ = ["agents", "allowed_roots", "gateway_mode", "gateway_providers", "hostname", "mesh_models", "pair_code_required", "peer_id", "service_name", "sessions", "workspaces"]
+    AGENTS_FIELD_NUMBER: _ClassVar[int]
+    ALLOWED_ROOTS_FIELD_NUMBER: _ClassVar[int]
+    GATEWAY_MODE_FIELD_NUMBER: _ClassVar[int]
+    GATEWAY_PROVIDERS_FIELD_NUMBER: _ClassVar[int]
+    HOSTNAME_FIELD_NUMBER: _ClassVar[int]
+    MESH_MODELS_FIELD_NUMBER: _ClassVar[int]
+    PAIR_CODE_REQUIRED_FIELD_NUMBER: _ClassVar[int]
+    PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SERVICE_NAME_FIELD_NUMBER: _ClassVar[int]
+    SESSIONS_FIELD_NUMBER: _ClassVar[int]
+    WORKSPACES_FIELD_NUMBER: _ClassVar[int]
+    agents: _containers.RepeatedCompositeFieldContainer[ACPAgentInfo]
+    allowed_roots: _containers.RepeatedScalarFieldContainer[str]
+    gateway_mode: GatewayMode
+    gateway_providers: _containers.RepeatedScalarFieldContainer[str]
+    hostname: str
+    mesh_models: _containers.RepeatedScalarFieldContainer[str]
+    pair_code_required: bool
+    peer_id: str
+    service_name: str
+    sessions: _containers.RepeatedCompositeFieldContainer[ACPSessionSummary]
+    workspaces: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, service_name: _Optional[str] = ..., peer_id: _Optional[str] = ..., hostname: _Optional[str] = ..., agents: _Optional[_Iterable[_Union[ACPAgentInfo, _Mapping]]] = ..., allowed_roots: _Optional[_Iterable[str]] = ..., sessions: _Optional[_Iterable[_Union[ACPSessionSummary, _Mapping]]] = ..., gateway_mode: _Optional[_Union[GatewayMode, str]] = ..., gateway_providers: _Optional[_Iterable[str]] = ..., mesh_models: _Optional[_Iterable[str]] = ..., pair_code_required: bool = ..., workspaces: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class ACPSessionSummary(_message.Message):
+    __slots__ = ["acp_session_id", "active_model", "active_provider", "agent_id", "create_time", "cwd", "error_message", "exit_code", "gateway_mode", "last_seq", "pending_permissions", "session_id", "status", "title", "update_time", "wrap_session_id"]
+    ACP_SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_MODEL_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    AGENT_ID_FIELD_NUMBER: _ClassVar[int]
+    CREATE_TIME_FIELD_NUMBER: _ClassVar[int]
+    CWD_FIELD_NUMBER: _ClassVar[int]
+    ERROR_MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    EXIT_CODE_FIELD_NUMBER: _ClassVar[int]
+    GATEWAY_MODE_FIELD_NUMBER: _ClassVar[int]
+    LAST_SEQ_FIELD_NUMBER: _ClassVar[int]
+    PENDING_PERMISSIONS_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    TITLE_FIELD_NUMBER: _ClassVar[int]
+    UPDATE_TIME_FIELD_NUMBER: _ClassVar[int]
+    WRAP_SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    acp_session_id: str
+    active_model: str
+    active_provider: str
+    agent_id: str
+    create_time: _timestamp_pb2.Timestamp
+    cwd: str
+    error_message: str
+    exit_code: int
+    gateway_mode: GatewayMode
+    last_seq: int
+    pending_permissions: _containers.RepeatedCompositeFieldContainer[ACPPendingPermission]
+    session_id: str
+    status: ACPSessionStatus
+    title: str
+    update_time: _timestamp_pb2.Timestamp
+    wrap_session_id: str
+    def __init__(self, session_id: _Optional[str] = ..., acp_session_id: _Optional[str] = ..., agent_id: _Optional[str] = ..., cwd: _Optional[str] = ..., title: _Optional[str] = ..., status: _Optional[_Union[ACPSessionStatus, str]] = ..., gateway_mode: _Optional[_Union[GatewayMode, str]] = ..., active_provider: _Optional[str] = ..., active_model: _Optional[str] = ..., last_seq: _Optional[int] = ..., pending_permissions: _Optional[_Iterable[_Union[ACPPendingPermission, _Mapping]]] = ..., create_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., update_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., exit_code: _Optional[int] = ..., error_message: _Optional[str] = ..., wrap_session_id: _Optional[str] = ...) -> None: ...
+
+class ACPSetSessionRouteRequest(_message.Message):
+    __slots__ = ["active_model", "active_provider", "clear_override", "mode", "pair_code", "session_id"]
+    ACTIVE_MODEL_FIELD_NUMBER: _ClassVar[int]
+    ACTIVE_PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    CLEAR_OVERRIDE_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    active_model: str
+    active_provider: str
+    clear_override: bool
+    mode: GatewayMode
+    pair_code: str
+    session_id: str
+    def __init__(self, session_id: _Optional[str] = ..., mode: _Optional[_Union[GatewayMode, str]] = ..., active_provider: _Optional[str] = ..., active_model: _Optional[str] = ..., clear_override: bool = ..., pair_code: _Optional[str] = ...) -> None: ...
+
+class ACPStatusResponse(_message.Message):
+    __slots__ = ["enabled", "services"]
+    ENABLED_FIELD_NUMBER: _ClassVar[int]
+    SERVICES_FIELD_NUMBER: _ClassVar[int]
+    enabled: bool
+    services: _containers.RepeatedCompositeFieldContainer[ACPServiceInfoResponse]
+    def __init__(self, enabled: bool = ..., services: _Optional[_Iterable[_Union[ACPServiceInfoResponse, _Mapping]]] = ...) -> None: ...
+
+class ACPStreamClientFrame(_message.Message):
+    __slots__ = ["attach", "cancel_turn", "close_session", "create_session", "get_info", "get_usage", "pair_code", "ping", "request_id", "resolve_permission", "rpc", "set_route"]
+    ATTACH_FIELD_NUMBER: _ClassVar[int]
+    CANCEL_TURN_FIELD_NUMBER: _ClassVar[int]
+    CLOSE_SESSION_FIELD_NUMBER: _ClassVar[int]
+    CREATE_SESSION_FIELD_NUMBER: _ClassVar[int]
+    GET_INFO_FIELD_NUMBER: _ClassVar[int]
+    GET_USAGE_FIELD_NUMBER: _ClassVar[int]
+    PAIR_CODE_FIELD_NUMBER: _ClassVar[int]
+    PING_FIELD_NUMBER: _ClassVar[int]
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    RESOLVE_PERMISSION_FIELD_NUMBER: _ClassVar[int]
+    RPC_FIELD_NUMBER: _ClassVar[int]
+    SET_ROUTE_FIELD_NUMBER: _ClassVar[int]
+    attach: ACPAttachRequest
+    cancel_turn: ACPCancelTurnRequest
+    close_session: ACPCloseSessionRequest
+    create_session: ACPCreateSessionRequest
+    get_info: ACPGetInfoRequest
+    get_usage: ACPGetUsageRequest
+    pair_code: str
+    ping: ACPPing
+    request_id: str
+    resolve_permission: ACPResolvePermissionRequest
+    rpc: ACPRPCRequest
+    set_route: ACPSetSessionRouteRequest
+    def __init__(self, request_id: _Optional[str] = ..., pair_code: _Optional[str] = ..., get_info: _Optional[_Union[ACPGetInfoRequest, _Mapping]] = ..., create_session: _Optional[_Union[ACPCreateSessionRequest, _Mapping]] = ..., attach: _Optional[_Union[ACPAttachRequest, _Mapping]] = ..., rpc: _Optional[_Union[ACPRPCRequest, _Mapping]] = ..., resolve_permission: _Optional[_Union[ACPResolvePermissionRequest, _Mapping]] = ..., cancel_turn: _Optional[_Union[ACPCancelTurnRequest, _Mapping]] = ..., close_session: _Optional[_Union[ACPCloseSessionRequest, _Mapping]] = ..., set_route: _Optional[_Union[ACPSetSessionRouteRequest, _Mapping]] = ..., ping: _Optional[_Union[ACPPing, _Mapping]] = ..., get_usage: _Optional[_Union[ACPGetUsageRequest, _Mapping]] = ...) -> None: ...
+
+class ACPStreamServerFrame(_message.Message):
+    __slots__ = ["attached", "error", "event", "info", "permission_resolved", "pong", "request_id", "rpc_response", "session_created", "session_updated", "usage"]
+    ATTACHED_FIELD_NUMBER: _ClassVar[int]
+    ERROR_FIELD_NUMBER: _ClassVar[int]
+    EVENT_FIELD_NUMBER: _ClassVar[int]
+    INFO_FIELD_NUMBER: _ClassVar[int]
+    PERMISSION_RESOLVED_FIELD_NUMBER: _ClassVar[int]
+    PONG_FIELD_NUMBER: _ClassVar[int]
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    RPC_RESPONSE_FIELD_NUMBER: _ClassVar[int]
+    SESSION_CREATED_FIELD_NUMBER: _ClassVar[int]
+    SESSION_UPDATED_FIELD_NUMBER: _ClassVar[int]
+    USAGE_FIELD_NUMBER: _ClassVar[int]
+    attached: ACPAttachAck
+    error: ACPError
+    event: ACPEvent
+    info: ACPServiceInfoResponse
+    permission_resolved: ACPPermissionResolved
+    pong: ACPPong
+    request_id: str
+    rpc_response: ACPRPCResponse
+    session_created: ACPCreateSessionResponse
+    session_updated: ACPSessionSummary
+    usage: GatewayStatsResponse
+    def __init__(self, request_id: _Optional[str] = ..., info: _Optional[_Union[ACPServiceInfoResponse, _Mapping]] = ..., session_created: _Optional[_Union[ACPCreateSessionResponse, _Mapping]] = ..., attached: _Optional[_Union[ACPAttachAck, _Mapping]] = ..., event: _Optional[_Union[ACPEvent, _Mapping]] = ..., rpc_response: _Optional[_Union[ACPRPCResponse, _Mapping]] = ..., permission_resolved: _Optional[_Union[ACPPermissionResolved, _Mapping]] = ..., session_updated: _Optional[_Union[ACPSessionSummary, _Mapping]] = ..., error: _Optional[_Union[ACPError, _Mapping]] = ..., pong: _Optional[_Union[ACPPong, _Mapping]] = ..., usage: _Optional[_Union[GatewayStatsResponse, _Mapping]] = ...) -> None: ...
 
 class AWSAssumeRole(_message.Message):
     __slots__ = ["role_arn", "session_policy"]
@@ -1532,4 +1968,10 @@ class GatewayMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = []
 
 class RoutePreference(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = []
+
+class ACPSessionStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = []
+
+class ACPEventKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = []

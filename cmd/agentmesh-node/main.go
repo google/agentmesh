@@ -1140,6 +1140,8 @@ func main() {
 	rootCmd.AddCommand(newSkillCmd())
 	rootCmd.AddCommand(newDebugCmd())
 	rootCmd.AddCommand(newForwardCmd())
+	rootCmd.AddCommand(newPairCmd())
+	rootCmd.AddCommand(newACPCmd())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1148,7 +1150,7 @@ func main() {
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigChan
-		fmt.Println("\n[Signal] Received interrupt, shutting down...")
+		_, _ = fmt.Fprintln(os.Stderr, "\n[Signal] Received interrupt, shutting down...")
 		cancel()
 		signal.Stop(sigChan)
 	}()

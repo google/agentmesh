@@ -31,6 +31,7 @@ func testFiles() fstest.MapFS {
 	return fstest.MapFS{
 		"index.html":              {Data: []byte(`<html><footer>Agent Mesh __AGENTMESH_VERSION__</footer></html>`)},
 		"app.js":                  {Data: []byte(`import "./model.js";`)},
+		"acp.js":                  {Data: []byte(`export {};`)},
 		"model.js":                {Data: []byte(`export {};`)},
 		"style.css":               {Data: []byte(`body {}`)},
 		"manifest.json":           {Data: []byte(`{}`)},
@@ -165,7 +166,7 @@ func TestHandlerRejectsOtherMethods(t *testing.T) {
 
 func TestEmbeddedAppIsComplete(t *testing.T) {
 	files := public()
-	for _, name := range []string{"index.html", "app.js", "model.js", "style.css", "manifest.json", "apple-touch-icon.png", "favicon.png"} {
+	for _, name := range []string{"index.html", "app.js", "acp.js", "model.js", "style.css", "manifest.json", "apple-touch-icon.png", "favicon.png"} {
 		if _, err := fs.Stat(files, name); err != nil {
 			t.Errorf("embedded app lacks %s: %v", name, err)
 		}

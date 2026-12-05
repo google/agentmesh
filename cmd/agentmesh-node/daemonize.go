@@ -319,6 +319,9 @@ func nodeStateFiles() []string {
 		"usage.db",
 		"usage.db-wal",
 		"usage.db-shm",
+		"acp.db",
+		"acp.db-wal",
+		"acp.db-shm",
 		node.DefaultOperatorSocketName,
 	}
 }

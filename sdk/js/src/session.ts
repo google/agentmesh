@@ -21,6 +21,7 @@ import { isMultiaddr, multiaddr, type Multiaddr } from "@multiformats/multiaddr"
 import {
   AUTH_HANDLER_OPTIONS,
   AUTH_PROTOCOL,
+  AuthRejectedError,
   GOAWAY_PROTOCOL,
   ROUTER_SHUN_DURATION_MS,
   authenticateWithPeer,
@@ -28,14 +29,22 @@ import {
   goAwayReasonName,
   goAwayStreamHandler,
 } from "./auth.ts";
-import { ROLE_ROUTER, attenuateBiscuit, requirePublish, requireRole, sealBiscuit, type VerifiedBiscuit } from "./biscuit.ts";
+import {
+  ACPClient,
+  ACPHTTPTransport,
+  isUnsupportedProtocolError,
+  normalizeACPServiceTarget,
+  openACPStream,
+  type ACPOptions,
+} from "./acp.ts";
+import { BiscuitVerificationError, ROLE_ROUTER, attenuateBiscuit, requirePublish, requireRole, sealBiscuit, type VerifiedBiscuit } from "./biscuit.ts";
 import { ROLE_NODE } from "./controlplane.ts";
 import { encodeAuthFrame } from "./credential.ts";
 import { canonicalPeerId } from "./identity.ts";
 import { findPeer, findProviders, isServiceType, parseServiceTarget, peerKey, provide, serviceKey, withdraw, type DirectoryRouter } from "./discovery.ts";
 import type { PeerRecord, RouterGoAway, RouterInfo, TaskAuthorizationRuleSchema } from "./gen/agentmesh_pb.ts";
 import { createMeshHost, listenThroughRelay, type MeshHost, type MeshHostOptions, type RelayListener } from "./host.ts";
-import { listMCPTools, openMCPSession, requireEgressLabels, type MCPSession, type MCPSessionOptions } from "./mcp.ts";
+import { LabelsNotSatisfiedError, listMCPTools, openMCPSession, requireEgressLabels, requireLabels, type MCPSession, type MCPSessionOptions } from "./mcp.ts";
 import type { AgentMesh, ControlPlaneSync } from "./mesh.ts";
 import {
   HTTP_HANDLER_OPTIONS,
@@ -923,7 +932,7 @@ export class MeshSession {
   async discover(service: string, name?: string, options: { timeoutMs?: number; limit?: number } = {}): Promise<DiscoveredProvider[]> {
     const target = service.includes("://") ? parseServiceTarget(service) : { type: service, name };
     if (!isServiceType(target.type)) {
-      throw new Error(`service type must be mcp, inference, a2a or egress, got ${JSON.stringify(target.type)}`);
+      throw new Error(`service type must be mcp, inference, a2a, egress or acp, got ${JSON.stringify(target.type)}`);
     }
     const key = await serviceKey(target.type, target.name);
     const signal = AbortSignal.timeout(options.timeoutMs ?? DISCOVERY_TIMEOUT_MS);
@@ -951,6 +960,54 @@ export class MeshSession {
   async openMCP(peer: Peer, targetService: string, options: MCPSessionOptions = {}): Promise<MCPSession> {
     const conn = await this.connect(peer, options.signal);
     return openMCPSession(conn, encodeAuthFrame(this.biscuit, targetService), this.mesh.credential.controlPlaneKeys, { ...options, policyRules: this.policyRules }, this.#egressRequireLabels);
+  }
+
+  /**
+   * Opens a native ACP remote supervision client to a peer hosting acp://<name>.
+   * Uses the dedicated /mesh/acp/1.0.0 bidirectional protobuf stream by default
+   * and falls back automatically to HTTP+SSE over /libp2p-http when the peer
+   * does not negotiate /mesh/acp/1.0.0.
+   */
+  async openACP(peer: Peer, serviceNameOrURI: string, options: ACPOptions = {}): Promise<ACPClient> {
+    const targetService = normalizeACPServiceTarget(serviceNameOrURI);
+    const conn = await this.connect(peer, options.signal);
+    const peerId = conn.remotePeer.toString();
+    const mode = options.transport ?? "auto";
+    if (mode !== "http") {
+      try {
+        const streamTransport = await openACPStream(
+          conn,
+          encodeAuthFrame(this.biscuit, targetService),
+          this.mesh.credential.controlPlaneKeys,
+          { ...options, policyRules: this.policyRules },
+          this.#egressRequireLabels,
+        );
+        return new ACPClient(streamTransport, peerId, targetService);
+      } catch (err) {
+        // Strictly restrict HTTP fallback to unsupported-protocol negotiation errors;
+        // never silently downgrade auth, label floor, verification, or abort errors.
+        if (
+          mode === "stream" ||
+          err instanceof AuthRejectedError ||
+          err instanceof LabelsNotSatisfiedError ||
+          err instanceof BiscuitVerificationError ||
+          (err instanceof Error && err.name === "AbortError") ||
+          !isUnsupportedProtocolError(err)
+        ) {
+          throw err;
+        }
+      }
+    }
+    // Enforce provider identity, publish grant, egress floor, AND caller requiredLabels
+    // before opening HTTP+SSE transport so HTTP fallback has identical Zero-Trust guarantees.
+    const provider = await authenticateWithPeer(conn, this.mesh.authFrame(), this.mesh.credential.controlPlaneKeys, options.signal);
+    requireRole(provider, ROLE_NODE);
+    await requirePublish(provider, targetService, this.policyRules);
+    requireLabels(provider, options.requiredLabels);
+    requireEgressLabels(provider, this.#egressRequireLabels);
+
+    const httpTransport = new ACPHTTPTransport(this.fetch(), peerId, targetService, options.pairCode ?? "", provider);
+    return new ACPClient(httpTransport, peerId, targetService);
   }
 
   /** Lists the tools a provider serves for a service. */

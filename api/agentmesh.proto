@@ -148,6 +148,9 @@ enum ServiceType {
   // reads egress://api.github.com and the request fact
   // service("egress", "api.github.com").
   SERVICE_TYPE_EGRESS = 4;
+  // A local Agent Client Protocol (ACP) coding-agent supervisor exposed over
+  // /mesh/acp/1.0.0 (and /libp2p-http fallback) inside the mesh only.
+  SERVICE_TYPE_ACP = 5;
 }
 
 enum IngressAuthMode {
@@ -1436,5 +1439,277 @@ message GatewayUISessionResponse {
   string token = 1;
   string url = 2;
   google.protobuf.Timestamp expire_time = 3;
+}
+
+// ============================================================================
+// Native ACP (Agent Client Protocol) Remote Supervision
+// ============================================================================
+
+enum ACPSessionStatus {
+  ACP_SESSION_STATUS_UNSPECIFIED = 0;
+  ACP_SESSION_STATUS_STARTING = 1;
+  ACP_SESSION_STATUS_IDLE = 2;
+  ACP_SESSION_STATUS_RUNNING = 3;
+  ACP_SESSION_STATUS_WAITING_PERMISSION = 4;
+  ACP_SESSION_STATUS_EXITED = 5;
+  ACP_SESSION_STATUS_ERROR = 6;
+}
+
+enum ACPEventKind {
+  ACP_EVENT_KIND_UNSPECIFIED = 0;
+  ACP_EVENT_KIND_SESSION_UPDATE = 1;
+  ACP_EVENT_KIND_USER_PROMPT = 2;
+  ACP_EVENT_KIND_PROMPT_RESULT = 3;
+  ACP_EVENT_KIND_PERMISSION_REQUESTED = 4;
+  ACP_EVENT_KIND_PERMISSION_RESOLVED = 5;
+  ACP_EVENT_KIND_STATUS_CHANGED = 6;
+  ACP_EVENT_KIND_STDERR = 7;
+}
+
+message ACPAgentInfo {
+  string id = 1;
+  string name = 2;
+  string command = 3;
+  repeated string args = 4;
+  bool detected = 5;
+  string version = 6;
+  bool supports_http_mcp = 7;
+}
+
+message ACPPendingPermission {
+  string permission_id = 1;
+  string session_id = 2;
+  string title = 3;
+  string tool_call_json = 4;
+  string options_json = 5;
+  google.protobuf.Timestamp create_time = 6;
+  string raw_params_json = 7;
+}
+
+message ACPSessionSummary {
+  string session_id = 1;
+  string acp_session_id = 2;
+  string agent_id = 3;
+  string cwd = 4;
+  string title = 5;
+  ACPSessionStatus status = 6;
+  GatewayMode gateway_mode = 7;
+  string active_provider = 8;
+  string active_model = 9;
+  uint64 last_seq = 10;
+  repeated ACPPendingPermission pending_permissions = 11;
+  google.protobuf.Timestamp create_time = 12;
+  google.protobuf.Timestamp update_time = 13;
+  int32 exit_code = 14;
+  string error_message = 15;
+  string wrap_session_id = 16;
+}
+
+message ACPEvent {
+  uint64 seq = 1;
+  string session_id = 2;
+  ACPEventKind kind = 3;
+  google.protobuf.Timestamp event_time = 4;
+  bytes jsonrpc_payload = 5;
+  ACPPendingPermission permission = 6;
+  ACPSessionStatus status = 7;
+  string stderr_line = 8;
+  string resolved_option_id = 9;
+  bool resolved_cancelled = 10;
+}
+
+message ACPGetInfoRequest {}
+
+message ACPServiceInfoResponse {
+  string service_name = 1;
+  string peer_id = 2;
+  string hostname = 3;
+  repeated ACPAgentInfo agents = 4;
+  repeated string allowed_roots = 5;
+  repeated ACPSessionSummary sessions = 6;
+  GatewayMode gateway_mode = 7;
+  repeated string gateway_providers = 8;
+  repeated string mesh_models = 9;
+  bool pair_code_required = 10;
+  repeated string workspaces = 11;
+}
+
+message ACPListSessionsResponse {
+  repeated ACPSessionSummary sessions = 1;
+}
+
+message ACPCreateSessionRequest {
+  string agent_id = 1;
+  string cwd = 2;
+  string title = 3;
+  GatewayMode gateway_mode = 4;
+  string pinned_provider = 5;
+  string pinned_model = 6;
+  string pair_code = 7;
+}
+
+message ACPCreateSessionResponse {
+  ACPSessionSummary session = 1;
+  string initialize_result_json = 2;
+  string session_new_result_json = 3;
+}
+
+message ACPAttachRequest {
+  string session_id = 1;
+  uint64 after_seq = 2;
+  string pair_code = 3;
+}
+
+message ACPAttachAck {
+  ACPSessionSummary session = 1;
+  uint64 replayed_through_seq = 2;
+  bool has_more = 3;
+  string initialize_result_json = 4;
+  string session_new_result_json = 5;
+}
+
+message ACPGetUsageRequest {
+  string session_id = 1;
+  string window = 2;
+  string pair_code = 3;
+}
+
+message ACPRPCRequest {
+  string request_id = 1;
+  string session_id = 2;
+  bytes jsonrpc_payload = 3;
+  string pair_code = 4;
+}
+
+message ACPRPCResponse {
+  string request_id = 1;
+  string session_id = 2;
+  bytes jsonrpc_payload = 3;
+  string error_message = 4;
+}
+
+message ACPResolvePermissionRequest {
+  string session_id = 1;
+  string permission_id = 2;
+  string option_id = 3;
+  bool cancelled = 4;
+  string pair_code = 5;
+}
+
+message ACPPermissionResolved {
+  string session_id = 1;
+  string permission_id = 2;
+  string option_id = 3;
+  bool cancelled = 4;
+}
+
+message ACPCancelTurnRequest {
+  string session_id = 1;
+  string pair_code = 2;
+}
+
+message ACPCloseSessionRequest {
+  string session_id = 1;
+  string pair_code = 2;
+}
+
+message ACPSetSessionRouteRequest {
+  string session_id = 1;
+  GatewayMode mode = 2;
+  string active_provider = 3;
+  string active_model = 4;
+  bool clear_override = 5;
+  string pair_code = 6;
+}
+
+message ACPPing {
+  google.protobuf.Timestamp ping_time = 1;
+}
+
+message ACPPong {
+  google.protobuf.Timestamp pong_time = 1;
+}
+
+message ACPError {
+  string code = 1;
+  string message = 2;
+}
+
+// ACPStreamClientFrame is sent from a remote controller (phone PWA, laptop IDE
+// bridge) to agentmesh-node over /mesh/acp/1.0.0 after the AuthFrame handshake.
+message ACPStreamClientFrame {
+  string request_id = 1;
+  string pair_code = 2;
+  oneof payload {
+    ACPGetInfoRequest get_info = 3;
+    ACPCreateSessionRequest create_session = 4;
+    ACPAttachRequest attach = 5;
+    ACPRPCRequest rpc = 6;
+    ACPResolvePermissionRequest resolve_permission = 7;
+    ACPCancelTurnRequest cancel_turn = 8;
+    ACPCloseSessionRequest close_session = 9;
+    ACPSetSessionRouteRequest set_route = 10;
+    ACPPing ping = 11;
+    ACPGetUsageRequest get_usage = 12;
+  }
+}
+
+// ACPStreamServerFrame is sent from agentmesh-node back to a connected ACP
+// client over /mesh/acp/1.0.0.
+message ACPStreamServerFrame {
+  string request_id = 1;
+  oneof payload {
+    ACPServiceInfoResponse info = 2;
+    ACPCreateSessionResponse session_created = 3;
+    ACPAttachAck attached = 4;
+    ACPEvent event = 5;
+    ACPRPCResponse rpc_response = 6;
+    ACPPermissionResolved permission_resolved = 7;
+    ACPSessionSummary session_updated = 8;
+    ACPError error = 9;
+    ACPPong pong = 10;
+    GatewayStatsResponse usage = 11;
+  }
+}
+
+// Operator-socket ACP pairing and ad-hoc serve control messages.
+message ACPPairRequest {
+  string service_name = 1;
+  string session_id = 2;
+  bool require_pair_code = 3;
+  int32 ttl_seconds = 4;
+  string webapp_url = 5;
+}
+
+message ACPPairResponse {
+  string service_name = 1;
+  string peer_id = 2;
+  string control_plane_url = 3;
+  string session_id = 4;
+  string pair_code = 5;
+  string deep_link_url = 6;
+  google.protobuf.Timestamp expire_time = 7;
+}
+
+message ACPServeRequest {
+  string service_name = 1;
+  string dir = 2;
+  repeated string agents = 3;
+  GatewayMode gateway_mode = 4;
+  string ntfy_url = 5;
+  string ntfy_token_path = 6;
+  bool require_pair_code = 7;
+  bool allow_remote_mcp_tools = 8;
+}
+
+message ACPServeResponse {
+  string service_name = 1;
+  string peer_id = 2;
+  ACPServiceInfoResponse info = 3;
+}
+
+message ACPStatusResponse {
+  bool enabled = 1;
+  repeated ACPServiceInfoResponse services = 2;
 }
 

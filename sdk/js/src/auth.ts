@@ -31,6 +31,7 @@ import {
 
 export const AUTH_PROTOCOL = "/mesh/auth/1.0.0";
 export const MCP_PROTOCOL = "/mesh/mcp/1.0.0";
+export const ACP_PROTOCOL = "/mesh/acp/1.0.0";
 export const GOAWAY_PROTOCOL = "/mesh/goaway/1.0.0";
 
 /** The first frame on a stream is capped, as msgio.NewVarintReaderSize(s, 64 KiB). */

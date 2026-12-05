@@ -34,6 +34,7 @@ import (
 
 	"cloud.google.com/go/auth"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/acp"
 	"github.com/google/agentmesh/internal/llmgateway"
 	"github.com/google/agentmesh/internal/usage"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -78,28 +79,33 @@ type meshSession struct {
 }
 
 type wrapSession struct {
-	id             string
-	client         string
-	cwd            string
-	pid            int
-	mode           api.GatewayMode
-	pinnedProvider string
-	pinnedModel    string
-	llmTokenHash   [32]byte
-	proxyTokenHash [32]byte
-	hasProxyToken  bool
-	createdAt      time.Time
-	expiresAt      time.Time
+	id                string
+	client            string
+	cwd               string
+	pid               int
+	mode              api.GatewayMode
+	pinnedProvider    string
+	pinnedModel       string
+	llmTokenHash      [32]byte
+	proxyTokenHash    [32]byte
+	hasProxyToken     bool
+	restrictRemoteMCP bool
+	autoRenew         bool
+	renewTTL          time.Duration
+	hardExpireAt      time.Time
+	createdAt         time.Time
+	expiresAt         time.Time
 }
 
 // wrapSessionSnapshot is an immutable value copy of a wrapSession's routing
 // metadata, returned outside sessMu so callers never race with UpdateSessionRoute.
 type wrapSessionSnapshot struct {
-	id             string
-	client         string
-	mode           api.GatewayMode
-	pinnedProvider string
-	pinnedModel    string
+	id                string
+	client            string
+	mode              api.GatewayMode
+	pinnedProvider    string
+	pinnedModel       string
+	restrictRemoteMCP bool
 }
 
 // GatewayRuntime owns the local-first LLM gateway, usage ledger, capability-scoped
@@ -132,15 +138,20 @@ type GatewayRuntime struct {
 	meshMu   sync.RWMutex
 	mesh     *meshSession
 
-	sessMu      sync.RWMutex
-	sessions    map[string]*wrapSession
-	llmTokens   map[[32]byte]*wrapSession
-	proxyTokens map[[32]byte]*wrapSession
-	wrappedPIDs map[int]int // pid -> refcount
+	sessMu        sync.RWMutex
+	sessions      map[string]*wrapSession
+	llmTokens     map[[32]byte]*wrapSession
+	proxyTokens   map[[32]byte]*wrapSession
+	wrappedPIDs   map[int]int // pid -> refcount
+	spawnInFlight int         // count of ACP children between cmd.Start and BindPID
 
 	uiMu       sync.Mutex
 	uiHandoffs map[[32]byte]time.Time
 	uiCookies  map[[32]byte]time.Time
+
+	acpMu       sync.RWMutex
+	acpServices map[string]*ACPService
+	acpStore    *acp.Store
 
 	metricsOnce     sync.Once
 	metricsRegistry *prometheus.Registry
@@ -253,6 +264,7 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 		wrappedPIDs: map[int]int{},
 		uiHandoffs:  map[[32]byte]time.Time{},
 		uiCookies:   map[[32]byte]time.Time{},
+		acpServices: map[string]*ACPService{},
 	}
 
 	gw, err := llmgateway.New(ctx, llmgateway.Options{
@@ -274,6 +286,11 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 
 	if opts.InitialNode != nil {
 		rt.AttachNode(opts.InitialNode, api.GatewayMode_GATEWAY_MODE_UNSPECIFIED)
+	} else if opts.NodeConfig.ACP.Enabled {
+		if _, err := rt.RegisterACPService(ctx, opts.NodeConfig.ACP, nil); err != nil {
+			_ = rt.Close(context.Background())
+			return nil, fmt.Errorf("initializing configured ACP service: %w", err)
+		}
 	}
 	return rt, nil
 }
@@ -446,6 +463,7 @@ func (rt *GatewayRuntime) attachNodeWithCancel(n *AgentMeshNode, initialMode api
 		peerID = n.Host.ID().String()
 	}
 	logger.Infow("Gateway Mesh Attached", "peer_id", peerID, "mode", api.GatewayModeString(rt.gateway.Mode()))
+	rt.attachACPServicesToNode(n)
 }
 
 // HotAttach serializes mesh attachment with DetachMesh, enforces forbid_mesh_detach
@@ -548,6 +566,7 @@ func (rt *GatewayRuntime) drainAndTeardown(ms *meshSession) {
 
 // Close drains and tears down the mesh session and flushes usage telemetry.
 func (rt *GatewayRuntime) Close(ctx context.Context) error {
+	rt.closeACPServices()
 	rt.attachMu.Lock()
 	rt.meshMu.Lock()
 	old := rt.mesh
@@ -869,32 +888,61 @@ func runLocalHandlerRoundTrip(req *http.Request, handler http.Handler, peerID st
 
 // --- Ephemeral Capability-Scoped Wrap Sessions ---
 
+func (rt *GatewayRuntime) workspaceModeForCWD(cwd string, mp *api.ManagedPolicy) (wsMode api.GatewayMode, managed bool) {
+	if mp != nil {
+		if r, ok := api.MatchWorkspaceRule(cwd, rt.homeDir, mp.Workspaces); ok {
+			if m, err := api.ParseGatewayMode(r.Mode); err == nil {
+				return m, true
+			}
+		}
+	}
+	if rt.nodeConfig != nil {
+		if r, ok := api.MatchWorkspaceRule(cwd, rt.homeDir, rt.nodeConfig.Workspaces); ok {
+			if m, err := api.ParseGatewayMode(r.Mode); err == nil {
+				return m, false
+			}
+		}
+	}
+	return api.GatewayMode_GATEWAY_MODE_UNSPECIFIED, false
+}
+
+func (rt *GatewayRuntime) beginWrapSpawn() func() {
+	rt.sessMu.Lock()
+	rt.spawnInFlight++
+	rt.sessMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			rt.sessMu.Lock()
+			if rt.spawnInFlight > 0 {
+				rt.spawnInFlight--
+			}
+			rt.sessMu.Unlock()
+		})
+	}
+}
+
+func (rt *GatewayRuntime) hasSpawnInFlight() bool {
+	rt.sessMu.RLock()
+	v := rt.spawnInFlight > 0
+	rt.sessMu.RUnlock()
+	return v
+}
+
 // CreateWrapSession resolves workspace/policy mode and mints capability-scoped
 // tokens (amw_llm_ for LLM routes, optional amw_proxy_ for CONNECT/HTTP proxy).
 // Plaintext tokens are returned once; only SHA-256 hashes are stored in RAM.
 func (rt *GatewayRuntime) CreateWrapSession(req *api.CreateWrapSessionRequest) (*api.CreateWrapSessionResponse, error) {
+	return rt.createWrapSessionWithOptions(req, false, false)
+}
+
+func (rt *GatewayRuntime) createWrapSessionWithOptions(req *api.CreateWrapSessionRequest, restrictRemoteMCP, autoRenew bool) (*api.CreateWrapSessionResponse, error) {
 	effPolicy := rt.EffectivePolicy()
 	mp := rt.getManagedPolicy()
 
 	// Resolve workspace rules: root-owned managed OS rules take precedence over
 	// user config rules and cannot be loosened with --force.
-	var wsMode api.GatewayMode
-	managedWorkspace := false
-	if mp != nil {
-		if r, ok := api.MatchWorkspaceRule(req.GetCwd(), rt.homeDir, mp.Workspaces); ok {
-			if m, err := api.ParseGatewayMode(r.Mode); err == nil {
-				wsMode = m
-				managedWorkspace = true
-			}
-		}
-	}
-	if wsMode == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED && rt.nodeConfig != nil {
-		if r, ok := api.MatchWorkspaceRule(req.GetCwd(), rt.homeDir, rt.nodeConfig.Workspaces); ok {
-			if m, err := api.ParseGatewayMode(r.Mode); err == nil {
-				wsMode = m
-			}
-		}
-	}
+	wsMode, managedWorkspace := rt.workspaceModeForCWD(req.GetCwd(), mp)
 
 	effMode := rt.gateway.Mode()
 	if wsMode != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
@@ -936,8 +984,13 @@ func (rt *GatewayRuntime) CreateWrapSession(req *api.CreateWrapSessionRequest) (
 	}
 
 	ttl := defaultWrapTTL
-	if maxTTL := effPolicy.GetMaxSessionTtl(); maxTTL != nil && maxTTL.IsValid() && maxTTL.AsDuration() > 0 && maxTTL.AsDuration() < ttl {
-		ttl = maxTTL.AsDuration()
+	var hardExpireAt time.Time
+	now := time.Now().UTC()
+	if maxTTL := effPolicy.GetMaxSessionTtl(); maxTTL != nil && maxTTL.IsValid() && maxTTL.AsDuration() > 0 {
+		if maxTTL.AsDuration() < ttl {
+			ttl = maxTTL.AsDuration()
+		}
+		hardExpireAt = now.Add(maxTTL.AsDuration())
 	}
 
 	sessID := "ws_" + randomHex(8)
@@ -951,20 +1004,23 @@ func (rt *GatewayRuntime) CreateWrapSession(req *api.CreateWrapSessionRequest) (
 		proxyHash = sha256.Sum256([]byte(proxyTok))
 	}
 
-	now := time.Now().UTC()
 	ws := &wrapSession{
-		id:             sessID,
-		client:         strings.TrimSpace(req.GetClient()),
-		cwd:            strings.TrimSpace(req.GetCwd()),
-		pid:            int(req.GetPid()),
-		mode:           effMode,
-		pinnedProvider: pinnedProv,
-		pinnedModel:    pinnedModel,
-		llmTokenHash:   llmHash,
-		proxyTokenHash: proxyHash,
-		hasProxyToken:  req.GetEnableProxy(),
-		createdAt:      now,
-		expiresAt:      now.Add(ttl),
+		id:                sessID,
+		client:            strings.TrimSpace(req.GetClient()),
+		cwd:               strings.TrimSpace(req.GetCwd()),
+		pid:               int(req.GetPid()),
+		mode:              effMode,
+		pinnedProvider:    pinnedProv,
+		pinnedModel:       pinnedModel,
+		llmTokenHash:      llmHash,
+		proxyTokenHash:    proxyHash,
+		hasProxyToken:     req.GetEnableProxy(),
+		restrictRemoteMCP: restrictRemoteMCP,
+		autoRenew:         autoRenew,
+		renewTTL:          ttl,
+		hardExpireAt:      hardExpireAt,
+		createdAt:         now,
+		expiresAt:         now.Add(ttl),
 	}
 
 	rt.sessMu.Lock()
@@ -1002,7 +1058,8 @@ func (rt *GatewayRuntime) CreateWrapSession(req *api.CreateWrapSessionRequest) (
 func (rt *GatewayRuntime) purgeExpiredSessionsLocked(now time.Time) []string {
 	var evicted []string
 	for id, ws := range rt.sessions {
-		if now.After(ws.expiresAt) {
+		expired := (!ws.hardExpireAt.IsZero() && now.After(ws.hardExpireAt)) || (!ws.autoRenew && now.After(ws.expiresAt))
+		if expired {
 			delete(rt.sessions, id)
 			delete(rt.llmTokens, ws.llmTokenHash)
 			if ws.hasProxyToken {
@@ -1090,26 +1147,47 @@ func (rt *GatewayRuntime) lookupLLMToken(raw string) (wrapSessionSnapshot, bool)
 	}
 	h := sha256.Sum256([]byte(raw))
 	now := time.Now().UTC()
-	rt.sessMu.RLock()
+	rt.sessMu.Lock()
 	ws, ok := rt.llmTokens[h]
 	if !ok {
-		rt.sessMu.RUnlock()
+		rt.sessMu.Unlock()
 		return wrapSessionSnapshot{}, false
 	}
-	if now.After(ws.expiresAt) {
+	if !ws.hardExpireAt.IsZero() && now.After(ws.hardExpireAt) {
 		expiredID := ws.id
-		rt.sessMu.RUnlock()
+		rt.sessMu.Unlock()
 		rt.RevokeWrapSession(expiredID)
 		return wrapSessionSnapshot{}, false
 	}
-	snap := wrapSessionSnapshot{
-		id:             ws.id,
-		client:         ws.client,
-		mode:           ws.mode,
-		pinnedProvider: ws.pinnedProvider,
-		pinnedModel:    ws.pinnedModel,
+	if now.After(ws.expiresAt) {
+		if ws.autoRenew {
+			nextExp := now.Add(ws.renewTTL)
+			if !ws.hardExpireAt.IsZero() && nextExp.After(ws.hardExpireAt) {
+				nextExp = ws.hardExpireAt
+			}
+			ws.expiresAt = nextExp
+		} else {
+			expiredID := ws.id
+			rt.sessMu.Unlock()
+			rt.RevokeWrapSession(expiredID)
+			return wrapSessionSnapshot{}, false
+		}
+	} else if ws.autoRenew && ws.expiresAt.Sub(now) < ws.renewTTL/2 {
+		nextExp := now.Add(ws.renewTTL)
+		if !ws.hardExpireAt.IsZero() && nextExp.After(ws.hardExpireAt) {
+			nextExp = ws.hardExpireAt
+		}
+		ws.expiresAt = nextExp
 	}
-	rt.sessMu.RUnlock()
+	snap := wrapSessionSnapshot{
+		id:                ws.id,
+		client:            ws.client,
+		mode:              ws.mode,
+		pinnedProvider:    ws.pinnedProvider,
+		pinnedModel:       ws.pinnedModel,
+		restrictRemoteMCP: ws.restrictRemoteMCP,
+	}
+	rt.sessMu.Unlock()
 	return snap, true
 }
 
@@ -1119,26 +1197,41 @@ func (rt *GatewayRuntime) lookupProxyToken(raw string) (wrapSessionSnapshot, boo
 	}
 	h := sha256.Sum256([]byte(raw))
 	now := time.Now().UTC()
-	rt.sessMu.RLock()
+	rt.sessMu.Lock()
 	ws, ok := rt.proxyTokens[h]
 	if !ok {
-		rt.sessMu.RUnlock()
+		rt.sessMu.Unlock()
 		return wrapSessionSnapshot{}, false
 	}
-	if now.After(ws.expiresAt) {
+	if !ws.hardExpireAt.IsZero() && now.After(ws.hardExpireAt) {
 		expiredID := ws.id
-		rt.sessMu.RUnlock()
+		rt.sessMu.Unlock()
 		rt.RevokeWrapSession(expiredID)
 		return wrapSessionSnapshot{}, false
 	}
-	snap := wrapSessionSnapshot{
-		id:             ws.id,
-		client:         ws.client,
-		mode:           ws.mode,
-		pinnedProvider: ws.pinnedProvider,
-		pinnedModel:    ws.pinnedModel,
+	if now.After(ws.expiresAt) {
+		if ws.autoRenew {
+			nextExp := now.Add(ws.renewTTL)
+			if !ws.hardExpireAt.IsZero() && nextExp.After(ws.hardExpireAt) {
+				nextExp = ws.hardExpireAt
+			}
+			ws.expiresAt = nextExp
+		} else {
+			expiredID := ws.id
+			rt.sessMu.Unlock()
+			rt.RevokeWrapSession(expiredID)
+			return wrapSessionSnapshot{}, false
+		}
 	}
-	rt.sessMu.RUnlock()
+	snap := wrapSessionSnapshot{
+		id:                ws.id,
+		client:            ws.client,
+		mode:              ws.mode,
+		pinnedProvider:    ws.pinnedProvider,
+		pinnedModel:       ws.pinnedModel,
+		restrictRemoteMCP: ws.restrictRemoteMCP,
+	}
+	rt.sessMu.Unlock()
 	return snap, true
 }
 
@@ -1208,6 +1301,28 @@ func (rt *GatewayRuntime) UpdateSessionRoute(req *api.SetGatewayRouteRequest) er
 
 	newMode := ws.mode
 	if req.GetMode() != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+		// Re-evaluate OS managed and user workspace trust-zone rules against ws.cwd
+		// so a mid-session route switch (e.g. /mode public) can never escape a
+		// mesh- or offline-locked repository.
+		if wsMode, managedWS := rt.workspaceModeForCWD(ws.cwd, mp); wsMode != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+			if managedWS && !api.ModeAllowedByLock(req.GetMode(), wsMode) {
+				rt.sessMu.Unlock()
+				for _, id := range evicted {
+					rt.gateway.EvictSession(id)
+				}
+				return fmt.Errorf("workspace %q is locked to %s by OS managed policy and cannot be overridden to %s",
+					ws.cwd, api.GatewayModeString(wsMode), api.GatewayModeString(req.GetMode()))
+			}
+			if (wsMode == api.GatewayMode_GATEWAY_MODE_MESH || wsMode == api.GatewayMode_GATEWAY_MODE_OFFLINE) &&
+				!api.ModeAllowedByLock(req.GetMode(), wsMode) {
+				rt.sessMu.Unlock()
+				for _, id := range evicted {
+					rt.gateway.EvictSession(id)
+				}
+				return fmt.Errorf("workspace %q is locked to %s and cannot be loosened to %s",
+					ws.cwd, api.GatewayModeString(wsMode), api.GatewayModeString(req.GetMode()))
+			}
+		}
 		newMode = req.GetMode()
 	}
 	prov := strings.TrimSpace(req.GetActiveProvider())

@@ -31,6 +31,7 @@
       <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 7.9v.1"/></symbol>
       <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5M12 16v.1"/></symbol>
       <symbol id="i-windows" viewBox="0 0 24 24"><rect x="3.5" y="7.5" width="13" height="12" rx="2.5"/><path d="M7.5 4.5h10a3 3 0 0 1 3 3v9"/><path d="M3.5 11h13"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="m7.5 9.5 3 2.5-3 2.5M12.5 14.5h4"/></symbol>
     </svg>
 
     <header class="app-bar">
@@ -139,6 +140,100 @@
         </div>
       </section>
 
+      <section id="tab-agents" hidden>
+        <div class="acp-stack">
+          <div id="acp-offline-note" class="card">
+            <h3>Remote Coding Agents (ACP)</h3>
+            <p class="help">Start your mesh connection on the Dashboard tab to discover and steer supervised coding agents (Antigravity, Claude Code, Codex, Gemini) running on your remote dev boxes.</p>
+          </div>
+
+          <div id="acp-controls" hidden>
+            <div id="acp-deeplink-banner" class="card acp-confirm-card" hidden>
+              <h3>Confirm Remote Dev Box</h3>
+              <p id="acp-deeplink-text" class="help"></p>
+              <div class="acp-perm-actions">
+                <button id="acp-deeplink-accept" class="btn primary" type="button">Connect to box</button>
+                <button id="acp-deeplink-dismiss" class="btn quiet" type="button">Dismiss</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="acp-row-between">
+                <h3>Connect to a Dev Box</h3>
+                <button id="acp-discover-btn" class="btn secondary" type="button">Discover boxes</button>
+              </div>
+              <p id="acp-discovered-empty" class="hint">Scan a QR code from <code class="mono">agentmesh-node pair</code>, tap Discover boxes, or enter <code class="mono">&lt;peer-id&gt;/&lt;service&gt;</code>.</p>
+              <div id="acp-discovered-list" class="acp-chips"></div>
+              <form id="acp-connect-form" class="acp-form" autocomplete="off">
+                <label class="field">
+                  <span>Remote box (<code class="mono">peer-id/service</code>)</span>
+                  <input id="acp-target-input" class="mono" type="text" placeholder="12D3KooW…/devbox" autocapitalize="off" autocorrect="off" spellcheck="false">
+                </label>
+                <label class="field">
+                  <span>Pair code (only if required by box)</span>
+                  <input id="acp-pair-code-input" class="mono" type="password" placeholder="Optional" autocapitalize="off" autocorrect="off" spellcheck="false">
+                </label>
+                <button class="btn primary wide" type="submit">Connect</button>
+              </form>
+              <p id="acp-busy" class="hint" hidden></p>
+              <p id="acp-error" class="field-error" hidden></p>
+            </div>
+
+            <div id="acp-box-card" class="card" hidden>
+              <div class="acp-row-between">
+                <div>
+                  <h3 id="acp-box-title"></h3>
+                  <p id="acp-box-meta" class="hint"></p>
+                </div>
+                <div class="acp-inline-actions">
+                  <button id="acp-refresh-btn" class="btn quiet" type="button">Refresh</button>
+                  <button id="acp-disconnect-btn" class="btn quiet" type="button">Disconnect</button>
+                </div>
+              </div>
+
+              <form id="acp-spawn-form" class="acp-spawn-grid" autocomplete="off">
+                <label class="field">
+                  <span>Agent</span>
+                  <select id="acp-agent-select"></select>
+                </label>
+                <label class="field">
+                  <span>Repository / workspace folder</span>
+                  <div id="acp-workspace-chips" class="acp-chips" hidden></div>
+                  <input id="acp-cwd-input" class="mono" type="text" list="acp-roots-datalist" placeholder="/home/dev/src/repo" autocapitalize="off" autocorrect="off" spellcheck="false">
+                  <datalist id="acp-roots-datalist"></datalist>
+                </label>
+                <button class="btn primary" type="submit">Start session</button>
+              </form>
+
+              <h4 class="acp-subhead">Sessions</h4>
+              <p id="acp-sessions-empty" class="hint">No sessions yet. Pick an agent and repo folder above to spawn one on demand.</p>
+              <div id="acp-sessions-list" class="acp-sessions-list"></div>
+            </div>
+
+            <div id="acp-session-card" class="card acp-session-card" hidden>
+              <div class="acp-row-between">
+                <div>
+                  <h3 id="acp-session-heading"></h3>
+                  <p id="acp-session-subhead" class="hint mono"></p>
+                </div>
+                <div class="acp-inline-actions">
+                  <button id="acp-cancel-turn-btn" class="btn secondary" type="button">Stop turn</button>
+                  <button id="acp-close-session-btn" class="btn danger-soft" type="button">End</button>
+                </div>
+              </div>
+
+              <div id="acp-permissions" class="acp-permissions" hidden></div>
+              <div id="acp-timeline" class="acp-timeline" aria-live="polite"></div>
+
+              <form id="acp-prompt-form" class="acp-composer" autocomplete="off">
+                <textarea id="acp-prompt-input" rows="2" placeholder="Steer your agent… or /mode, /model, /usage, /help (Cmd/Ctrl+Enter to send)"></textarea>
+                <button id="acp-send-btn" class="btn primary" type="submit">Send</button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section id="tab-config" hidden>
         <div class="config-grid">
           <div class="card">
@@ -187,6 +282,7 @@
 
     <nav id="nav" class="navigation-bar" aria-label="Sections" hidden>
       <button type="button" data-tab="dashboard"><span class="nav-icon"><svg class="icon"><use href="#i-dashboard"/></svg><span class="nav-dot"></span></span><span>Dashboard</span></button>
+      <button type="button" data-tab="agents"><span class="nav-icon"><svg class="icon"><use href="#i-terminal"/></svg><span id="agents-nav-dot" class="nav-dot acp-alert-dot" hidden></span></span><span>Agents</span></button>
       <button type="button" data-tab="config"><span class="nav-icon"><svg class="icon"><use href="#i-settings"/></svg></span><span>Config</span></button>
     </nav>
 

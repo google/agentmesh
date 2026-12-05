@@ -39,10 +39,10 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_DIRECTORY_MESSAGE_BYTES = 64 * 1024;
 export const DEFAULT_LIMIT = 20;
 
-export type ServiceType = "mcp" | "inference" | "a2a" | "egress";
+export type ServiceType = "mcp" | "inference" | "a2a" | "egress" | "acp";
 
 export function isServiceType(value: unknown): value is ServiceType {
-  return value === "mcp" || value === "inference" || value === "a2a" || value === "egress";
+  return value === "mcp" || value === "inference" || value === "a2a" || value === "egress" || value === "acp";
 }
 
 /** The sha256 multihash of a name: the two-byte header and the digest. */
@@ -65,7 +65,7 @@ export function parseServiceTarget(target: string): { type: ServiceType | ""; na
   if (target === "") {
     return { type: "", name: "" };
   }
-  const m = /^(mcp|inference|a2a|egress):\/\/(.+)$/.exec(target);
+  const m = /^(mcp|inference|a2a|egress|acp):\/\/(.+)$/.exec(target);
   if (!m) {
     throw new Error(`service target must look like mcp://<name>, got ${JSON.stringify(target)}`);
   }

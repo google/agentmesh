@@ -717,8 +717,8 @@ class MeshSession:
         every service of that type, or (type, name). A router this member
         holds answers."""
         service_type, service_name = parse_service_target(service) if "://" in service else (service, name)
-        if service_type not in ("mcp", "inference", "a2a", "egress"):
-            raise ValueError(f"service type must be mcp, inference, a2a or egress, got {service_type!r}")
+        if service_type not in ("mcp", "inference", "a2a", "egress", "acp"):
+            raise ValueError(f"service type must be mcp, inference, a2a, egress or acp, got {service_type!r}")
         return await find_providers(self.host, self._directory_routers(), service_key(service_type, service_name), limit)
 
     def open_mcp(

@@ -93,6 +93,7 @@ export {
   type TaskRequestContext,
 } from "./tar.ts";
 export {
+  ACP_PROTOCOL,
   AUTH_HANDLER_OPTIONS,
   AUTH_PROTOCOL,
   GOAWAY_MAX_RETRY_AFTER_MS,
@@ -112,6 +113,23 @@ export {
 export { createMeshHost, type MeshHost, type MeshHostOptions } from "./host.ts";
 export { DIRECTORY_PROTOCOL, DirectoryError, isServiceType, parseServiceTarget, peerKey, serviceKey, type ServiceType } from "./discovery.ts";
 export { LabelsNotSatisfiedError, StreamTransport, openMCPSession, requireEgressLabels, requireLabels, type MCPSession, type MCPSessionOptions } from "./mcp.ts";
+export {
+  ACPClient,
+  ACPHTTPTransport,
+  ACPStreamTransport,
+  HEADER_ACP_PAIR_CODE,
+  MAX_ACP_FRAME_BYTES,
+  createACPUITransport,
+  normalizeACPServiceTarget,
+  openACPStream,
+  type ACPAttachHandle,
+  type ACPOptions,
+  type ACPTransport,
+  type ACPUITransport,
+  type CreateACPSessionOptions,
+  type SetACPRouteOptions,
+} from "./acp.ts";
+export { ACPEventKind, ACPSessionStatus, GatewayMode } from "./gen/agentmesh_pb.ts";
 export { AuthorizationError, authorizeCaller, type AuthorizeRequest, type ProviderAuthorizerOptions } from "./authorizer.ts";
 export {
   DEFAULT_A2A_NAME,

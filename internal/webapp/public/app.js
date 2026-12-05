@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // Strings from the network reach the DOM through textContent only.
-import { NODE_SHORT_TITLE, NODE_TITLE, classify, createMachine, lockRefusal, parseLabels, parseOffer, parseServer, agentCallTarget, agentPrompt, pairWithToken, relayInstallCommand, relayServerConfig, withPairedAgent, retryDelayMs, shouldRefreshBeforeJoin, signInUrl, takeFragmentOffer, takeSignInReturn } from "./model.js";
+import { NODE_SHORT_TITLE, NODE_TITLE, classify, createMachine, lockRefusal, parseLabels, parseOffer, parseServer, agentCallTarget, agentPrompt, pairWithToken, relayInstallCommand, relayServerConfig, withPairedAgent, retryDelayMs, shouldRefreshBeforeJoin, signInUrl, takeACPDeepLink, takeFragmentOffer, takeSignInReturn } from "./model.js";
+import { createACPController } from "./acp.js";
 
 // The provider's answer to a sign-in arrives in the query; strip it as the token below.
 let signInReturn = takeSignInReturn(location.search);
@@ -81,6 +82,17 @@ let signInLookup;
 let signInError;
 let selectedTab = "dashboard";
 
+const acpController = createACPController({
+  getSession: () => session,
+  onSelectAgentsTab: () => {
+    selectedTab = "agents";
+    render(machine.state);
+  },
+  onPendingCountChange: (count) => {
+    $("agents-nav-dot").hidden = count <= 0;
+  },
+});
+
 const machine = createMachine({ kind: "boot" }, { enter, leave, changed });
 /** @param {import("./model.js").AppEvent} event */
 const dispatch = (event) => machine.dispatch(event);
@@ -120,6 +132,7 @@ async function leave(prev, next) {
     const closing = session;
     session = undefined;
     syncAgentTools();
+    acpController.onSessionOffline();
     await closing?.close();
   }
   if (!("peerId" in next)) mesh = undefined;
@@ -150,8 +163,10 @@ async function boot(steal, send) {
     // The saved credential names its control plane, so the lock follows it, and a link is checked against it below.
     writePrefs({ keyKept: true, server: loaded.credential.controlPlaneUrl });
   }
+  const acpLink = takeACPDeepLink(fragment);
   let offer = linkOffer(fragment);
   fragment = "";
+  if (acpLink !== undefined) acpController.applyDeepLink(acpLink);
   if (signInReturn !== undefined) {
     const returned = signInReturn;
     signInReturn = undefined;
@@ -350,6 +365,7 @@ async function join(attempt, signal, send) {
     session = joined;
     syncAgentTools();
     send({ type: "joined", stats: statsOf(joined) });
+    acpController.onSessionOnline();
   } catch (err) {
     send({ type: "failed", failure: classify(err), message: messageOf(err) });
   }
@@ -616,7 +632,7 @@ function render(s) {
   // Before enrollment the welcome view is the whole app, labels included.
   const tab = enrolled ? selectedTab : "dashboard";
 
-  for (const name of ["dashboard", "config"]) {
+  for (const name of ["dashboard", "agents", "config"]) {
     $(`tab-${name}`).hidden = name !== tab;
   }
   $("nav").hidden = !enrolled;
@@ -758,6 +774,7 @@ function render(s) {
   if (s.kind === "online") {
     $("credential-line").textContent = `Credential renews automatically; valid until ${clock(s.stats.expires)}.`;
   }
+  acpController.render();
 }
 
 /** @param {Extract<import("./model.js").AppState, { peerId: string }>} s */
@@ -924,6 +941,8 @@ addEventListener("hashchange", () => {
   const hash = takeFragment();
   if (hash === "") return;
   if (machine.state.kind === "boot" || machine.state.kind === "blocked") return void (fragment = hash);
+  const acpLink = takeACPDeepLink(hash);
+  if (acpLink !== undefined) acpController.applyDeepLink(acpLink);
   const offer = linkOffer(hash);
   if (offer !== undefined) dispatch({ type: "offer", offer });
   else if (machine.state.kind === "welcome") {
@@ -939,6 +958,7 @@ document.addEventListener("visibilitychange", () => {
     // A frozen page's relay check is overdue; run the SDK's own recovery now.
     session?.keepRelay().catch(() => {});
     report();
+    acpController.onSessionOnline();
   }
   if (machine.state.kind === "reconnecting") dispatch({ type: "retry" });
 });

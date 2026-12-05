@@ -573,6 +573,67 @@ func buildOperatorServer(rt *GatewayRuntime) *http.Server {
 		})
 	})
 
+	// Native ACP supervisor operator controls (never mounted on TCP).
+	mux.HandleFunc("GET /acp/status", func(w http.ResponseWriter, r *http.Request) {
+		writeProtoJSONResponse(w, rt.ACPStatus(r.Context()))
+	})
+
+	mux.HandleFunc("POST /acp/pair", func(w http.ResponseWriter, r *http.Request) {
+		var req api.ACPPairRequest
+		if err := decodeStrictProtoJSON(w, r, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		resp, err := rt.ACPPair(r.Context(), &req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		writeProtoJSONResponse(w, resp)
+	})
+
+	mux.HandleFunc("POST /acp/serve", func(w http.ResponseWriter, r *http.Request) {
+		var req api.ACPServeRequest
+		if err := decodeStrictProtoJSON(w, r, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		resp, err := rt.ACPServe(r.Context(), &req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeProtoJSONResponse(w, resp)
+	})
+
+	mux.HandleFunc("GET /acp/serve/{name}/hold", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		rt.acpMu.RLock()
+		_, exists := rt.acpServices[name]
+		rt.acpMu.RUnlock()
+		if !exists {
+			http.Error(w, "ACP service not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			_, _ = w.Write([]byte("held\n"))
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+		_ = rt.UnregisterACPService(context.Background(), name)
+	})
+
+	mux.HandleFunc("DELETE /acp/serve/{name}", func(w http.ResponseWriter, r *http.Request) {
+		if err := rt.UnregisterACPService(r.Context(), r.PathValue("name")); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+
 	mux.HandleFunc("/debug/", func(w http.ResponseWriter, r *http.Request) {
 		ms := rt.acquireMesh()
 		if ms == nil || ms.node == nil {
@@ -622,7 +683,7 @@ func withOperatorGuard(rt *GatewayRuntime, next http.Handler) http.Handler {
 			http.Error(w, "Forbidden: operator socket owner mismatch", http.StatusForbidden)
 			return
 		}
-		if rt.isWrappedAgentPID(creds.pid) {
+		if rt.hasSpawnInFlight() || rt.isWrappedAgentPID(creds.pid) {
 			gatewayAuthRejectionsTotal.WithLabelValues("operator_socket", "wrapped_agent_pid").Inc()
 			logger.Warnw("Operator Socket Rejected Wrapped Agent Process", "peer_pid", creds.pid, "path", r.URL.Path)
 			http.Error(w, "Forbidden: wrapped coding agent processes cannot access operator.sock", http.StatusForbidden)
@@ -750,6 +811,7 @@ func withGatewayAuth(rt *GatewayRuntime, staticToken string, next http.Handler) 
 				meta.SessionMode = ws.mode
 				meta.PinnedProvider = ws.pinnedProvider
 				meta.PinnedModel = ws.pinnedModel
+				meta.RestrictRemoteMCP = ws.restrictRemoteMCP
 				authenticated = true
 				usedLocalToken = true
 				matchedHeader = c.header

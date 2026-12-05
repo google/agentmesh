@@ -111,6 +111,40 @@ func (n *AgentMeshNode) HandleMCPStream(s network.Stream, reqCtx RequestContext)
 	}
 }
 
+// HandleACPStream routes an authenticated /mesh/acp/1.0.0 stream to the
+// matching local ACPService, refusing any non-ACP service type to prevent
+// protocol/type confusion.
+func (n *AgentMeshNode) HandleACPStream(s network.Stream, reqCtx RequestContext) {
+	target := reqCtx.Target
+	targetType, targetName := api.ParseServiceTarget(target)
+	if n.services == nil {
+		logger.Errorf("[ACP] Service registry is not initialized")
+		_ = s.Reset()
+		return
+	}
+	t, err := api.ParseServiceType(targetType)
+	if err != nil || t != api.ServiceType_SERVICE_TYPE_ACP || targetName == "" {
+		logger.Warnf("[ACP] Refusing non-ACP target %q from peer %s on %s", truncateForLog(target), reqCtx.PeerID, api.ACPProtocolID)
+		_ = s.Reset()
+		return
+	}
+	svc, ok := n.services.GetTyped(api.ServiceType_SERVICE_TYPE_ACP, targetName)
+	if !ok {
+		logger.Warnf("[ACP] Unknown ACP service %q requested by peer %s", truncateForLog(targetName), reqCtx.PeerID)
+		_ = s.Reset()
+		return
+	}
+	acpSvc, ok := svc.(*ACPService)
+	if !ok {
+		logger.Warnf("[ACP] Registered service %q is not an ACPService", truncateForLog(targetName))
+		_ = s.Reset()
+		return
+	}
+	acpSvc.HandleStream(s, reqCtx, func() error {
+		return n.checkPeerRevoked(reqCtx.PeerID, reqCtx.ActorNode)
+	})
+}
+
 func (n *AgentMeshNode) catalogServer() *mcp.Server {
 	n.catalogOnce.Do(func() {
 		srv := mcp.NewServer(&mcp.Implementation{

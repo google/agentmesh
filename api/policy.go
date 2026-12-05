@@ -57,6 +57,45 @@ type NodeConfig struct {
 	Egress     Egress            `yaml:"egress"`
 	Gateway    GatewayConfig     `yaml:"gateway,omitempty"`
 	Workspaces []WorkspaceRule   `yaml:"workspaces,omitempty"`
+	ACP        ACPConfig         `yaml:"acp,omitempty"`
+}
+
+// ACPConfig configures the local Agent Client Protocol (ACP) coding-agent
+// supervisor hosted by agentmesh-node. Deny by default: AllowedRoots must be
+// explicitly configured before remote sessions can spawn.
+type ACPConfig struct {
+	Enabled             bool                   `yaml:"enabled,omitempty"`
+	ServiceName         string                 `yaml:"service_name,omitempty"`
+	AllowedRoots        []string               `yaml:"allowed_roots,omitempty"`
+	AllowedPrincipals   []string               `yaml:"allowed_principals,omitempty"`
+	RequirePairCode     bool                   `yaml:"require_pair_code,omitempty"`
+	DefaultGatewayMode  string                 `yaml:"default_gateway_mode,omitempty"`
+	AllowRemoteMCPTools bool                   `yaml:"allow_remote_mcp_tools,omitempty"`
+	WebAppURL           string                 `yaml:"webapp_url,omitempty"`
+	AutoDetectAgents    *bool                  `yaml:"auto_detect_agents,omitempty"`
+	Agents              []ACPAgentConfig       `yaml:"agents,omitempty"`
+	MaxSessions         int                    `yaml:"max_sessions,omitempty"`
+	MaxEventsPerSession int                    `yaml:"max_events_per_session,omitempty"`
+	Notifications       ACPNotificationsConfig `yaml:"notifications,omitempty"`
+}
+
+// ACPAgentConfig declares a custom or overridden ACP coding-agent command.
+type ACPAgentConfig struct {
+	ID      string            `yaml:"id"`
+	Name    string            `yaml:"name,omitempty"`
+	Command []string          `yaml:"command"`
+	Env     map[string]string `yaml:"env,omitempty"`
+}
+
+// ACPNotificationsConfig configures strictly content-free wake-up push
+// notifications when an ACP agent pauses on session/request_permission.
+// Auth tokens are referenced by file path only, never stored inline in YAML.
+type ACPNotificationsConfig struct {
+	NtfyURL          string `yaml:"ntfy_url,omitempty"`
+	NtfyTokenPath    string `yaml:"ntfy_token_path,omitempty"`
+	WebhookURL       string `yaml:"webhook_url,omitempty"`
+	WebhookTokenPath string `yaml:"webhook_token_path,omitempty"`
+	MinInterval      string `yaml:"min_interval,omitempty"`
 }
 
 // WorkspaceRule binds a directory path glob (for example "~/work/**") to a
