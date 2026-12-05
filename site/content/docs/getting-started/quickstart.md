@@ -15,37 +15,97 @@ the same for any mesh: replace the URL with your own control plane.
 
 ## 1. Install
 
-On **macOS and Linux**, the install script downloads the checksum-verified
-release (`agentmesh-node`, `agentmesh-tray`, `mcp-client`, and friends) into
-`/usr/local/bin`:
+All official install scripts verify SHA-256 checksums against `checksums.txt`
+before installing.
+
+### macOS
 
 ```bash
 curl -sL https://google.github.io/agentmesh/install.sh | bash
 ```
 
-On **Debian/Ubuntu, Fedora/RHEL, and Alpine Linux**, `.deb`, `.rpm`, and `.apk`
-packages on the [releases page](https://github.com/google/agentmesh/releases)
-install the binaries together with the `systemd --user` service unit
-(`/usr/lib/systemd/user/agentmesh-node.service`) and the portable Agent Plugins
-v1.0.0 package (`/usr/share/agentmesh/plugin/`).
+Installs `agentmesh-node`, `agentmesh-tray` (native macOS Menu Bar app),
+`agentmesh-one`, `mcp-client`, and friends into `/usr/local/bin` (override with
+`AGENTMESH_INSTALL_DIR`). To keep the gateway running automatically at login via
+`launchd`:
 
-On **Windows** (PowerShell), install with SHA-256 verification and automatic
-user `PATH` setup:
+```bash
+agentmesh-node init --service
+agentmesh-tray &
+```
+
+A Homebrew formula template (with `brew services` integration) is also included
+at `packaging/homebrew/agentmesh.rb.tmpl`.
+
+### Linux
+
+**Option A — Native distro package (recommended for Debian, Ubuntu, Fedora, RHEL, Alpine):**
+
+Download the `.deb`, `.rpm`, or `.apk` package for `amd64` or `arm64` from the
+[releases page](https://github.com/google/agentmesh/releases):
+
+```bash
+# Debian / Ubuntu:
+sudo apt install ./agentmesh_*_amd64.deb
+
+# Fedora / RHEL:
+sudo dnf install ./agentmesh-*.x86_64.rpm
+
+# Alpine:
+sudo apk add --allow-untrusted ./agentmesh_*_x86_64.apk
+```
+
+The package installs `agentmesh-node` and `agentmesh-tray` in `/usr/bin`, the
+`systemd --user` service unit at `/usr/lib/systemd/user/agentmesh-node.service`,
+and the portable Agent Plugins v1.0.0 package at `/usr/share/agentmesh/plugin/`.
+Enable the user service and launch the tray:
+
+```bash
+systemctl --user enable --now agentmesh-node.service
+agentmesh-tray &
+```
+
+*(On GNOME desktops, ensure the AppIndicator / StatusNotifierItem extension is
+enabled so system tray icons appear in the top bar.)*
+
+**Option B — Shell installer (any Linux distro):**
+
+```bash
+curl -sL https://google.github.io/agentmesh/install.sh | bash
+agentmesh-node init --service      # installs ~/.config/systemd/user/agentmesh-node.service
+agentmesh-tray &
+```
+
+### Windows
+
+Run in PowerShell (5.1+ or PowerShell 7+):
 
 ```powershell
 irm https://google.github.io/agentmesh/install.ps1 | iex
 ```
 
-With a Go toolchain, you can build from source instead:
+Installs `agentmesh-node.exe`, `agentmesh-tray.exe`, and companion tools into
+`%LOCALAPPDATA%\AgentMesh\bin` and adds that folder to your user `PATH`
+(override with `$env:AGENTMESH_INSTALL_DIR`). Then register the user-level logon
+service (no administrator elevation required) and launch the system tray:
+
+```powershell
+agentmesh-node init --service
+agentmesh-tray
+```
+
+Packaging templates for Scoop (`packaging/scoop/agentmesh.json.tmpl`) and Winget
+(`packaging/winget/Google.AgentMesh.yaml.tmpl`) are also provided.
+
+### Build from source
+
+With Go 1.26+:
 
 ```bash
 go install github.com/google/agentmesh/cmd/agentmesh-node@latest
 go install github.com/google/agentmesh/cmd/agentmesh-tray@latest
 go install github.com/google/agentmesh/cmd/mcp-client@latest
 ```
-
-Packaging templates for Homebrew (`brew services`), Scoop, and Winget live under
-`packaging/`.
 
 ### Optional: start immediately as a local LLM gateway (no mesh required)
 

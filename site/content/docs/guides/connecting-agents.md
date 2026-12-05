@@ -156,6 +156,14 @@ afterwards so that it loads both the skill and the tools.
 
 ## Claude Code
 
+**Recommended (zero hardcoded tokens, live mode/mesh refresh):**
+
+```bash
+claude mcp add --transport stdio agentmesh -- agentmesh-node mcp-stdio
+```
+
+Or connect directly over Streamable HTTP:
+
 ```bash
 claude mcp add --transport http agentmesh http://127.0.0.1:8080/mcp \
   --header "X-Mesh-Authentication: Bearer <token>"
@@ -197,14 +205,30 @@ in `~/.codex/config.toml`.
 
 ## Google Antigravity
 
-Add to `~/.gemini/config/mcp_config.json`:
+**Recommended (zero hardcoded tokens, auto-starts gateway, live tool refresh):**
+
+Add to `~/.gemini/config/mcp_config.json` (or install the portable Agent Plugins
+v1.0.0 package from `agents/`):
+
+```json
+{
+  "mcpServers": {
+    "agentmesh": {
+      "command": "agentmesh-node",
+      "args": ["mcp-stdio"]
+    }
+  }
+}
+```
+
+Or connect over Streamable HTTP directly:
 
 ```json
 {
   "mcpServers": {
     "agentmesh": {
       "serverUrl": "http://127.0.0.1:8080/mcp",
-      "headers": { "X-Mesh-Authentication": "Bearer <token>" }
+      "headers": { "X-Mesh-Authentication: Bearer <token>" }
     }
   }
 }
@@ -247,30 +271,27 @@ reads `~/.claude/skills/`, so the default skill install applies.
 
 ## Claude Desktop
 
-Claude Desktop launches stdio servers only, so it needs a bridge.
-[`mcp-remote`](https://www.npmjs.com/package/mcp-remote) is a small
-stdio-to-HTTP proxy that Claude Desktop can launch. Add it to
-`claude_desktop_config.json` (`~/Library/Application Support/Claude/` on
-macOS, `%APPDATA%\Claude\` on Windows):
+Claude Desktop launches stdio servers directly. Use the built-in
+`agentmesh-node mcp-stdio` bridge—no npm packages or hardcoded tokens required.
+Add it to `claude_desktop_config.json` (`~/Library/Application Support/Claude/`
+on macOS, `%APPDATA%\Claude\` on Windows):
 
 ```json
 {
   "mcpServers": {
     "agentmesh": {
-      "command": "npx",
-      "args": [
-        "mcp-remote", "http://127.0.0.1:8080/mcp", "--allow-http",
-        "--header", "X-Mesh-Authentication: Bearer <token>"
-      ]
+      "command": "agentmesh-node",
+      "args": ["mcp-stdio"]
     }
   }
 }
 ```
 
-`--allow-http` is needed because the node serves plain HTTP on loopback. Quit
-and reopen Claude Desktop. The tools appear under the connectors icon. On
-Windows the command may need to be `npx.cmd`. Claude's cloud-hosted "custom
-connectors" cannot reach a node on your machine, so use the bridge.
+Quit and reopen Claude Desktop. `agentmesh-node mcp-stdio` authenticates over
+`agentmesh.sock` (or `<data-dir>\api-token` on Windows), starts the gateway if
+stopped, and updates the exposed tool list live whenever you switch modes in
+`agentmesh-tray` or `agentmesh-node mode`. Claude's cloud-hosted "custom
+connectors" cannot reach a node on your machine, so always use the local bridge.
 
 ## OpenClaw
 

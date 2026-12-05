@@ -194,6 +194,26 @@ Plugins v1.0.0 manifest (`agents/mcp.json`).
 | `--auto-start` | `true` | Auto-start the local gateway daemon if not running. |
 | `--watch-interval` | `2s` | Poll interval for emitting live `notifications/tools/list_changed` when gateway mode or mesh state changes (`0` disables). |
 
+### Desktop companion: `agentmesh-tray`
+
+`agentmesh-tray` is a separate lightweight desktop menu bar / system tray
+switcher packaged alongside `agentmesh-node`. It communicates exclusively over
+`operator.sock` (protojson) and `/v1/models`, keeping `agentmesh-node` free of
+GUI dependencies.
+
+| Platform | Tray integration | Notes |
+|---|---|---|
+| **macOS** | Native Menu Bar (AppKit) | Shows color-coded icon + short mode badge (`MESH`, `BOTH`, `PUB`, `OFF`, `STOP`). |
+| **Linux** | StatusNotifierItem / DBusMenu | Pure Go (`CGO_ENABLED=0`) over session D-Bus; works with KDE, XFCE, Waybar, and GNOME (with AppIndicator extension). |
+| **Windows** | Native System Tray (Win32) | Pure Go (`CGO_ENABLED=0`), built with `-H=windowsgui` (no console window). |
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--data-dir` | `$AGENTMESH_DATA_DIR` or OS user config dir | Override `agentmesh-node` data directory. |
+| `--operator-socket-path` | `<data-dir>/operator.sock` | Override the operator Unix socket path. |
+| `--poll-interval` | `2s` | Polling interval for live mode, mesh, model catalog, and 5h spend updates (minimum `500ms`). |
+| `--version` | `false` | Print version and exit. |
+
 ### `wrap`
 
 Launches a coding agent or CLI process routed through the local gateway with

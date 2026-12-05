@@ -28,30 +28,49 @@ Two properties hold everywhere:
 ### Local LLM gateway for coding agents (no mesh required)
 
 Use `agentmesh-node` immediately as a local multi-protocol LLM gateway for
-Google Antigravity (`agy`), Claude Code, Codex CLI, and Gemini CLI—with live
-trust-zone switching (`public`, `mesh`, `both`, `offline`), token and cost
-tracking, and a local `/ui` dashboard:
+Google Antigravity (`agy`), Claude Code, Codex CLI, and Gemini CLI—with a
+desktop menu bar / system tray switcher (`agentmesh-tray`), OS background
+service management (`launchd` / `systemd --user` / Windows Task Scheduler),
+live trust-zone switching (`public`, `mesh`, `both`, `offline`), and token/cost
+tracking.
+
+**Install on your OS:**
+
+- **macOS / Linux:**
+  ```bash
+  curl -sL https://google.github.io/agentmesh/install.sh | bash
+  ```
+- **Debian / Ubuntu (`.deb`), Fedora / RHEL (`.rpm`), Alpine (`.apk`):** download
+  the package for `amd64` or `arm64` from
+  [GitHub Releases](https://github.com/google/agentmesh/releases) (bundles
+  `agentmesh-node`, `agentmesh-tray`, the `systemd --user` unit, and the
+  portable Agent Plugin at `/usr/share/agentmesh/plugin/`).
+- **Windows (PowerShell):**
+  ```powershell
+  irm https://google.github.io/agentmesh/install.ps1 | iex
+  ```
+
+**Start the background service, desktop tray, and wrap your coding agent:**
 
 ```bash
-# macOS / Linux (also available as .deb, .rpm, .apk on GitHub Releases):
-curl -sL https://google.github.io/agentmesh/install.sh | bash
-# Windows (PowerShell):
-# irm https://google.github.io/agentmesh/install.ps1 | iex
-
 agentmesh-node init --service                 # detect CLIs/keys/Ollama, install skills, enable OS service
-agentmesh-tray &                              # optional: macOS menu bar / Linux & Windows system tray switcher
+agentmesh-tray &                              # macOS menu bar / Linux & Windows system tray switcher
 agentmesh-node wrap -- agy                    # or claude, codex, gemini — injects ephemeral session tokens
 agentmesh-node usage --by zone                # view tokens, public spend, and avoided spend
 ```
 
-Switch providers or trust zones live from the desktop tray (`agentmesh-tray`),
-CLI (`agentmesh-node mode mesh|public|both|offline`, `agentmesh-node use <provider>:<model>`),
-or local web dashboard (`agentmesh-node ui`), and hot-attach to a private Agent
-Mesh at any time with `agentmesh-node join <control-plane-url>`. Install the
-portable [Agent Plugins v1.0.0](agents/plugin.json) package (`agents/`) to
-expose live gateway & private mesh MCP tools across Antigravity, Claude Code,
-Codex, Cursor, and VS Code with zero hardcoded tokens. See the
-[LLM gateway guide & recorded demo](https://google.github.io/agentmesh/docs/guides/llm-gateway/).
+<p align="center">
+  <img alt="Agent Mesh desktop menu bar and system tray switcher showing live trust-zone modes and active model pinning across private mesh, local Ollama, and cloud models" src="site/static/images/agentmesh-tray-models.png" width="760" />
+</p>
+
+Switch providers or trust zones live from `agentmesh-tray`, the CLI
+(`agentmesh-node mode mesh|public|both|offline`, `agentmesh-node use <provider>:<model>`),
+or the local web dashboard (`agentmesh-node ui`), and hot-attach to a private
+Agent Mesh at any time with `agentmesh-node join <control-plane-url>`. Install
+the portable [Agent Plugins v1.0.0](agents/plugin.json) package (`agents/`) to
+expose live gateway & private mesh MCP tools (`agentmesh-node mcp-stdio`) across
+Antigravity, Claude Code, Codex, Cursor, and VS Code with zero hardcoded tokens.
+See the [LLM gateway guide & recorded demo](https://google.github.io/agentmesh/docs/guides/llm-gateway/).
 
 ### Join an Agent Mesh
 

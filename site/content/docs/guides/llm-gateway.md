@@ -17,15 +17,21 @@ and zero agent restarts.
 
 ## Quick start
 
-Install the binaries (macOS/Linux script, `.deb`/`.rpm`/`.apk` packages on
-GitHub Releases, or Windows `install.ps1`) and run the zero-config setup:
+Install `agentmesh-node` and `agentmesh-tray` for your OS (see
+[Quick start](../../getting-started/quickstart/#1-install) for `.deb`, `.rpm`,
+`.apk`, Homebrew, Scoop, and Winget options):
 
 ```bash
 # macOS / Linux:
 curl -sL https://google.github.io/agentmesh/install.sh | bash
+
 # Windows (PowerShell):
 # irm https://google.github.io/agentmesh/install.ps1 | iex
+```
 
+Run zero-config setup and install the persistent background service:
+
+```bash
 agentmesh-node init --service
 ```
 
@@ -35,36 +41,58 @@ Agent Mesh skill across `~/.claude/skills/`, `~/.gemini/config/skills/`, and
 `~/.codex/skills/`, configures the Claude Code status line without touching
 existing settings, and starts the local gateway daemon. Passing `--service`
 registers it as a persistent user-level OS background service (`launchd` on
-macOS, `systemd --user` on Linux, or logon Task Scheduler on Windows) so the
-gateway is always running before any agent starts.
+macOS, `systemd --user` on Linux, or a limited-privilege logon task in Windows
+Task Scheduler) so the gateway is always running before any agent starts.
 
 ### Desktop menu bar / system tray (`agentmesh-tray`)
 
-Launch `agentmesh-tray` to put a live mode badge in your macOS menu bar, Linux
-status bar (StatusNotifierItem/D-Bus), or Windows system tray:
+Launch `agentmesh-tray` to place a live status badge and switcher in your macOS
+menu bar, Linux status bar (StatusNotifierItem / AppIndicator over D-Bus), or
+Windows system tray:
 
 ```bash
 agentmesh-tray
 ```
 
-`agentmesh-tray` talks strictly over `operator.sock` (protojson) and gives you:
+{{< figure src="../../../images/agentmesh-tray-mesh.png" alt="Agent Mesh desktop tray in MESH mode showing Private Mesh connected with 2 models and MCP active" caption="agentmesh-tray in MESH (Private) mode: emerald badge, live private mesh & MCP status, 5-hour spend readout, and 1-click trust-zone switching." width="680" >}}
 
-- **One-click trust-zone switching** between `Mesh (Private)`, `Both (Hybrid)`,
-  `Public`, and `Offline` (respecting `ORG LOCKED` policies automatically).
+{{< figure src="../../../images/agentmesh-tray-models.png" alt="Agent Mesh desktop tray in BOTH hybrid mode with the Active Model / Provider submenu expanded showing private mesh models, local Ollama, and cloud Gemini" caption="Switching live to BOTH (Hybrid) mode updates the tray badge to indigo and populates Active Model / Provider with discovered mesh:*, local on-device, and cloud models." width="740" >}}
+
+`agentmesh-tray` talks strictly over `operator.sock` (protojson) and `/v1/models`:
+
+| Badge color | Label | Active trust-zone state |
+|---|---|---|
+| Emerald | `MESH` | Private Agent Mesh models and remote MCP tools only (fails closed) |
+| Indigo | `BOTH` | Hybrid mode: private Agent Mesh plus public cloud and local models |
+| Sky blue | `PUB` | Public cloud providers and local on-device models (private mesh MCP hidden) |
+| Amber | `OFF` | Air-gapped on-device local models only (for example Ollama) |
+| Slate | `STOP` | Local gateway stopped (click **Start / Restart Gateway Service**) |
+
+Key tray capabilities:
+
+- **One-click trust-zone switching** between `Mesh`, `Both`, `Public`, and
+  `Offline` (automatically disables disallowed modes under `ORG LOCKED` MDM or
+  control-plane policies).
 - **Live model & provider pinning** across discovered private `mesh:*` models,
-  local on-device Ollama models, and cloud providers.
+  local on-device Ollama models, and cloud providers (or **Auto** to route by
+  mode).
 - **Rolling 5-hour spend and avoided-spend readout** plus private mesh / MCP
-  connection state.
-- **One-click `Open Web Dashboard (/ui)`**, **`Detach` / `Reconnect Private Mesh`**,
-  and **`Start / Restart Gateway Service`**.
+  connection status.
+- **One-click controls** for **Open Web Dashboard (`/ui`)**, **Detach / Reconnect
+  Private Mesh**, and **Start / Restart Gateway Service**.
 
 ### Managing the OS background service
 
+Manage the user-level gateway service at any time on macOS (`launchd`), Linux
+(`systemd --user`), or Windows (Task Scheduler):
+
 ```bash
-agentmesh-node service install        # install and start launchd / systemd --user / Windows task
-agentmesh-node service status         # check service state and operator.sock reachability
-agentmesh-node service start|stop     # start or stop the background service
-agentmesh-node service uninstall      # stop and remove the user service unit
+agentmesh-node service install                    # write user service definition and start it
+agentmesh-node service install --mode mesh        # start with a specific default mode
+agentmesh-node service status                     # show service manager state and operator.sock health
+agentmesh-node service start                      # start the installed service
+agentmesh-node service stop                       # stop the service without uninstalling
+agentmesh-node service uninstall                  # stop and remove the user service unit
 ```
 
 Launch any coding agent through the gateway with `wrap`:
