@@ -113,6 +113,7 @@ func nodeLimits(conns int) rcmgr.ConcreteLimitConfig {
 		overrides.Protocol[p] = p2plimits.Streams(conns)
 	}
 	overrides.Protocol[api.MCPProtocolID] = p2plimits.Streams(streamsPerConn * conns)
+	overrides.Protocol[api.ACPProtocolID] = p2plimits.Streams(streamsPerConn * conns)
 	overrides.Protocol[api.IngressProtocolID] = p2plimits.Streams(streamsPerConn * conns)
 
 	// A caller that arrives through a router is one relay stop stream, and

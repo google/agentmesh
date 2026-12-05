@@ -54,6 +54,7 @@ var (
 
 	credentialProtocols = []protocol.ID{
 		api.MCPProtocolID,
+		api.ACPProtocolID,
 		api.GoAwayProtocolID,
 		"/libp2p-http",
 	}

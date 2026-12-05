@@ -772,6 +772,7 @@ func createEgressProxy(node *AgentMeshNode) http.Handler {
 	transport := newLibp2pHTTPTransport(node.Host)
 
 	proxy := &httputil.ReverseProxy{
+		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			req := pr.Out.WithContext(allowLimitedEgressConn(pr.Out.Context()))
 			pr.Out = req

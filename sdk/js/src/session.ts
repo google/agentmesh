@@ -28,6 +28,7 @@ import {
   goAwayReasonName,
   goAwayStreamHandler,
 } from "./auth.ts";
+import { normalizeACPServiceTarget, openACPStream, type ACPStream, type ACPStreamOptions } from "./acp.ts";
 import { ROLE_ROUTER, attenuateBiscuit, requirePublish, requireRole, sealBiscuit, type VerifiedBiscuit } from "./biscuit.ts";
 import { ROLE_NODE } from "./controlplane.ts";
 import { encodeAuthFrame } from "./credential.ts";
@@ -923,7 +924,7 @@ export class MeshSession {
   async discover(service: string, name?: string, options: { timeoutMs?: number; limit?: number } = {}): Promise<DiscoveredProvider[]> {
     const target = service.includes("://") ? parseServiceTarget(service) : { type: service, name };
     if (!isServiceType(target.type)) {
-      throw new Error(`service type must be mcp, inference, a2a or egress, got ${JSON.stringify(target.type)}`);
+      throw new Error(`service type must be mcp, inference, a2a, egress or acp, got ${JSON.stringify(target.type)}`);
     }
     const key = await serviceKey(target.type, target.name);
     const signal = AbortSignal.timeout(options.timeoutMs ?? DISCOVERY_TIMEOUT_MS);
@@ -951,6 +952,24 @@ export class MeshSession {
   async openMCP(peer: Peer, targetService: string, options: MCPSessionOptions = {}): Promise<MCPSession> {
     const conn = await this.connect(peer, options.signal);
     return openMCPSession(conn, encodeAuthFrame(this.biscuit, targetService), this.mesh.credential.controlPlaneKeys, { ...options, policyRules: this.policyRules }, this.#egressRequireLabels);
+  }
+
+  /**
+   * Opens a raw authenticated /mesh/acp/1.0.0 bidirectional pass-through stream
+   * to a command-backed ACP service (acp://<name>). For HTTP+SSE ACP services
+   * (such as agentmesh-node acp serve or meshnet.ListenACP), use session.fetch()
+   * directly against http://agentmesh.local/mesh/<peer_id>/acp/<name>/...
+   */
+  async openACPStream(peer: Peer, serviceNameOrURI: string, options: ACPStreamOptions = {}): Promise<ACPStream> {
+    const targetService = normalizeACPServiceTarget(serviceNameOrURI);
+    const conn = await this.connect(peer, options.signal);
+    return openACPStream(
+      conn,
+      encodeAuthFrame(this.biscuit, targetService),
+      this.mesh.credential.controlPlaneKeys,
+      { ...options, policyRules: this.policyRules },
+      this.#egressRequireLabels,
+    );
   }
 
   /** Lists the tools a provider serves for a service. */

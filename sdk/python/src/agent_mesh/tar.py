@@ -34,7 +34,7 @@ _HTTP_METHOD_RE = re.compile(_DATALOG["http_method_syntax"])
 _DNS_NAME_RE = re.compile(
     r"^(?:(?:\*\.)?[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?(?:\.[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?)*(?:\.\*)?|\*)$"
 )
-_VALID_SERVICE_TYPES = frozenset({"mcp", "a2a", "inference", "http", "egress", "system"})
+_VALID_SERVICE_TYPES = frozenset({"mcp", "a2a", "inference", "http", "egress", "acp", "system"})
 
 
 def _is_printable_ascii(s: str) -> bool:

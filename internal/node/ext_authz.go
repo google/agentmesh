@@ -358,7 +358,7 @@ func sortedHeaderKeys(headers map[string]string) []string {
 
 func isExtAuthzServiceScheme(scheme string) bool {
 	switch scheme {
-	case api.ServiceTypeStringMCP, api.ServiceTypeStringInference, api.ServiceTypeStringA2A, api.ServiceTypeStringEgress, "http":
+	case api.ServiceTypeStringMCP, api.ServiceTypeStringInference, api.ServiceTypeStringA2A, api.ServiceTypeStringEgress, api.ServiceTypeStringACP, "http":
 		return true
 	default:
 		return false

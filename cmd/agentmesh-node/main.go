@@ -595,6 +595,12 @@ func main() {
 						if rtErr != nil {
 							logger.Fatalf("Failed to initialize local gateway runtime: %v", rtErr)
 						}
+						acpCtrl, acpErr := newACPController(rt)
+						if acpErr != nil {
+							_ = rt.Close(context.Background())
+							logger.Fatalf("Failed to initialize ACP supervisor controller: %v", acpErr)
+						}
+						rt.SetACPController(acpCtrl)
 						agentSrv, opSrv, srvErr := node.StartGatewaySidecarServer(rt, bindAddrFlag, resolveSocketPath(cmd), resolveOperatorSocketPath(cmd), apiTokenFlag, tlsCertFlag, tlsKeyFlag, tlsCAFlag)
 						if srvErr != nil {
 							_ = rt.Close(context.Background())
@@ -788,6 +794,12 @@ func main() {
 			if err != nil {
 				logger.Fatalf("Failed to initialize gateway runtime: %v", err)
 			}
+			acpCtrl, err := newACPController(rt)
+			if err != nil {
+				_ = rt.Close(context.Background())
+				logger.Fatalf("Failed to initialize ACP supervisor controller: %v", err)
+			}
+			rt.SetACPController(acpCtrl)
 
 			sidecarSrv, opSrv, err := node.StartGatewaySidecarServer(rt, bindAddrFlag, resolveSocketPath(cmd), resolveOperatorSocketPath(cmd), apiTokenFlag, tlsCertFlag, tlsKeyFlag, tlsCAFlag)
 			if err != nil {
@@ -1140,6 +1152,8 @@ func main() {
 	rootCmd.AddCommand(newSkillCmd())
 	rootCmd.AddCommand(newDebugCmd())
 	rootCmd.AddCommand(newForwardCmd())
+	rootCmd.AddCommand(newPairCmd())
+	rootCmd.AddCommand(newACPCmd())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1148,7 +1162,7 @@ func main() {
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigChan
-		fmt.Println("\n[Signal] Received interrupt, shutting down...")
+		_, _ = fmt.Fprintln(os.Stderr, "\n[Signal] Received interrupt, shutting down...")
 		cancel()
 		signal.Stop(sigChan)
 	}()
