@@ -320,3 +320,8 @@ echo "Generated package manifests for ${TAG} in ${OUT_DIR}:"
 echo "  Homebrew Core: ${OUT_DIR}/homebrew-core/Formula/a/agentmesh.rb"
 echo "  Winget:        ${WINGET_DIR}/"
 echo "  Scoop:         ${OUT_DIR}/scoop/bucket/agentmesh.json"
+
+if [ "${UPDATE_IN_REPO}" = "true" ]; then
+    mkdir -p "${REPO_ROOT}/bucket"
+    cp "${OUT_DIR}/scoop/bucket/agentmesh.json" "${REPO_ROOT}/bucket/agentmesh.json"
+fi

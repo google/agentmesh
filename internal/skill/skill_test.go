@@ -201,3 +201,49 @@ func TestInRepoHomebrewFormulaPresent(t *testing.T) {
 		}
 	}
 }
+
+func TestInRepoScoopBucketManifestValid(t *testing.T) {
+	manifestPath := filepath.Join("..", "..", "bucket", "agentmesh.json")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("reading bucket/agentmesh.json: %v", err)
+	}
+	var m struct {
+		Version      string `json:"version"`
+		License      string `json:"license"`
+		Architecture map[string]struct {
+			URL  string `json:"url"`
+			Hash string `json:"hash"`
+		} `json:"architecture"`
+		Bin []string `json:"bin"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("parsing bucket/agentmesh.json: %v", err)
+	}
+	if m.Version == "" {
+		t.Errorf("bucket/agentmesh.json version is empty")
+	}
+	if m.License != "Apache-2.0" {
+		t.Errorf("bucket/agentmesh.json license = %q, want Apache-2.0", m.License)
+	}
+	for _, arch := range []string{"64bit", "arm64"} {
+		entry, ok := m.Architecture[arch]
+		if !ok || entry.URL == "" || len(entry.Hash) != 64 {
+			t.Errorf("bucket/agentmesh.json architecture[%q] = %+v, want non-empty URL and 64-char sha256", arch, entry)
+		}
+	}
+	wantBin := map[string]bool{"agentmesh-node.exe": false, "agentmesh-one.exe": false}
+	for _, b := range m.Bin {
+		if b == "mcp-client.exe" {
+			t.Errorf("bucket/agentmesh.json should not expose debug helper mcp-client.exe on PATH")
+		}
+		if _, ok := wantBin[b]; ok {
+			wantBin[b] = true
+		}
+	}
+	for b, found := range wantBin {
+		if !found {
+			t.Errorf("bucket/agentmesh.json bin missing %q", b)
+		}
+	}
+}
