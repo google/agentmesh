@@ -185,7 +185,6 @@ nfpms:
       - agentmesh-router
       - agentmesh-one
       - agentmesh-console
-      - mcp-client
     contents:
       - src: packaging/systemd/agentmesh-node.service
         dst: /usr/lib/systemd/user/agentmesh-node.service
