@@ -447,3 +447,24 @@ egress:
 		}
 	})
 }
+
+func TestMDMManagedPolicyTemplate(t *testing.T) {
+	path := filepath.Join("..", "..", "deploy", "mdm", "managed-policy.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading %s: %v", path, err)
+	}
+	mp, err := ParseManagedPolicy(raw, path)
+	if err != nil {
+		t.Fatalf("ParseManagedPolicy(%s) failed: %v", path, err)
+	}
+	if mp == nil {
+		t.Fatal("expected non-nil ManagedPolicy from deploy/mdm/managed-policy.yaml")
+	}
+	if mp.LockedMode != "mesh" {
+		t.Errorf("LockedMode = %q, want mesh", mp.LockedMode)
+	}
+	if !mp.ForbidMeshDetach || !mp.ForbidStaticLocalAPIKeys {
+		t.Errorf("expected ForbidMeshDetach and ForbidStaticLocalAPIKeys enabled in MDM template: %+v", mp)
+	}
+}

@@ -33,16 +33,24 @@ trust-zone switching (`public`, `mesh`, `both`, `offline`), token and cost
 tracking, and a local `/ui` dashboard:
 
 ```bash
+# macOS / Linux (also available as .deb, .rpm, .apk on GitHub Releases):
 curl -sL https://google.github.io/agentmesh/install.sh | bash
-agentmesh-node init                           # detect CLIs/keys/Ollama, install skills, start gateway
+# Windows (PowerShell):
+# irm https://google.github.io/agentmesh/install.ps1 | iex
+
+agentmesh-node init --service                 # detect CLIs/keys/Ollama, install skills, enable OS service
+agentmesh-tray &                              # optional: macOS menu bar / Linux & Windows system tray switcher
 agentmesh-node wrap -- agy                    # or claude, codex, gemini — injects ephemeral session tokens
 agentmesh-node usage --by zone                # view tokens, public spend, and avoided spend
 ```
 
-Switch providers or trust zones live without restarting your agent
-(`agentmesh-node mode mesh|public|both|offline`, `agentmesh-node use <provider>:<model>`,
-`agentmesh-node ui`), and hot-attach to a private Agent Mesh at any time
-with `agentmesh-node join <control-plane-url>`. See the
+Switch providers or trust zones live from the desktop tray (`agentmesh-tray`),
+CLI (`agentmesh-node mode mesh|public|both|offline`, `agentmesh-node use <provider>:<model>`),
+or local web dashboard (`agentmesh-node ui`), and hot-attach to a private Agent
+Mesh at any time with `agentmesh-node join <control-plane-url>`. Install the
+portable [Agent Plugins v1.0.0](agents/plugin.json) package (`agents/`) to
+expose live gateway & private mesh MCP tools across Antigravity, Claude Code,
+Codex, Cursor, and VS Code with zero hardcoded tokens. See the
 [LLM gateway guide & recorded demo](https://google.github.io/agentmesh/docs/guides/llm-gateway/).
 
 ### Join an Agent Mesh
@@ -77,7 +85,8 @@ steps, what persists and what stops.
 |---|---|
 | `agentmesh-control-plane` | Verifies who is joining, issues each node a signed credential, and holds the policy that says who may call what. |
 | `agentmesh-router` | A well-known peer that nodes connect to first. Relays traffic between nodes that cannot reach each other and hosts the discovery table. |
-| `agentmesh-node` | Runs next to your agent or service. Works standalone as a local-first multi-protocol LLM gateway (`init`, `wrap`, `mode`, `usage`, `ui`) and hot-attaches to a mesh to serve local backends and expose remote MCP tools, A2A agents, and inference models. |
+| `agentmesh-node` | Runs next to your agent or service. Works standalone as a local-first multi-protocol LLM gateway (`init`, `service`, `wrap`, `mode`, `usage`, `ui`, `mcp-stdio`) and hot-attaches to a mesh to serve local backends and expose remote MCP tools, A2A agents, and inference models. |
+| `agentmesh-tray` | Optional desktop menu bar / system tray switcher for macOS, Linux, and Windows. Switches trust-zone modes, pins `mesh:*` or local models, shows 5h spend/savings, and opens `/ui` over `operator.sock`. |
 | `agentmesh-one` | The control plane, a router and a web console in one binary, for laptops and small deployments. |
 
 ## Documentation

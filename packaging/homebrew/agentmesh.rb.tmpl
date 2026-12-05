@@ -1,0 +1,66 @@
+# Homebrew formula template for google/agentmesh.
+# Update VERSION and SHA256 values from checksums.txt on each GitHub Release.
+class Agentmesh < Formula
+  desc "Zero-trust local LLM gateway and P2P mesh for AI agents"
+  homepage "https://google.github.io/agentmesh/"
+  version "{{VERSION}}"
+  license "Apache-2.0"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/google/agentmesh/releases/download/v{{VERSION}}/agentmesh_Darwin_arm64.tar.gz"
+      sha256 "{{SHA256_DARWIN_ARM64}}"
+    end
+    on_intel do
+      url "https://github.com/google/agentmesh/releases/download/v{{VERSION}}/agentmesh_Darwin_x86_64.tar.gz"
+      sha256 "{{SHA256_DARWIN_AMD64}}"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/google/agentmesh/releases/download/v{{VERSION}}/agentmesh_Linux_arm64.tar.gz"
+      sha256 "{{SHA256_LINUX_ARM64}}"
+    end
+    on_intel do
+      url "https://github.com/google/agentmesh/releases/download/v{{VERSION}}/agentmesh_Linux_x86_64.tar.gz"
+      sha256 "{{SHA256_LINUX_AMD64}}"
+    end
+  end
+
+  def install
+    bin.install "agentmesh-node"
+    bin.install "agentmesh-one" if File.exist?("agentmesh-one")
+    bin.install "agentmesh-tray" if File.exist?("agentmesh-tray")
+    bin.install "agentmesh-control-plane" if File.exist?("agentmesh-control-plane")
+    bin.install "agentmesh-router" if File.exist?("agentmesh-router")
+    bin.install "agentmesh-console" if File.exist?("agentmesh-console")
+    bin.install "mcp-client" if File.exist?("mcp-client")
+
+    if Dir.exist?("agents")
+      (pkgshare/"plugin").install Dir["agents/*"]
+    end
+  end
+
+  service do
+    run [opt_bin/"agentmesh-node", "run", "--gateway", "--bind-addr", "127.0.0.1:8080"]
+    keep_alive true
+    log_path var/"log/agentmesh-node.log"
+    error_log_path var/"log/agentmesh-node.log"
+  end
+
+  def caveats
+    <<~EOS
+      To run the Agent Mesh local LLM gateway continuously at login:
+        brew services start agentmesh
+      (or run: agentmesh-node service install)
+
+      Portable Agent Plugins v1.0.0 manifest installed at:
+        #{opt_pkgshare}/plugin
+    EOS
+  end
+
+  test do
+    assert_match "agentmesh-node", shell_output("#{bin}/agentmesh-node --help")
+  end
+end

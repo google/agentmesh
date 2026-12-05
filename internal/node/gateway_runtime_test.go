@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/mcpbridge"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -772,5 +773,42 @@ func TestLoopbackHostCheckAllowsEnvoyClusterAuthority(t *testing.T) {
 				t.Fatalf("Host=%q Path=%q status = %d, want %d", tc.host, tc.path, rec.Code, tc.want)
 			}
 		})
+	}
+}
+
+func TestGatewayMCPStdioBridgeEndToEnd(t *testing.T) {
+	rt, _, _, _ := startTestGatewayServer(t, GatewayRuntimeOptions{})
+
+	bridge, err := mcpbridge.New(mcpbridge.Options{
+		Client:   unixHTTPClient(rt.BoundSocketPath),
+		Endpoint: "http://localhost/mcp",
+	})
+	if err != nil {
+		t.Fatalf("mcpbridge.New: %v", err)
+	}
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0.0"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_gateway_status","arguments":{}}}`,
+	}, "\n") + "\n"
+
+	var stdout bytes.Buffer
+	if err := bridge.Run(t.Context(), strings.NewReader(input), &stdout); err != nil {
+		t.Fatalf("bridge.Run: %v", err)
+	}
+
+	out := stdout.String()
+	for _, want := range []string{
+		`"agentmesh-gateway-mcp"`,
+		`"get_gateway_status"`,
+		`"list_inference_providers"`,
+		`"get_usage_stats"`,
+		`GATEWAY_MODE_PUBLIC`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("mcp-stdio bridge output missing %q:\n%s", want, out)
+		}
 	}
 }

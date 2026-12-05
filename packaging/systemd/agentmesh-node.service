@@ -1,0 +1,15 @@
+[Unit]
+Description=Agent Mesh Local LLM Gateway and Mesh Node
+Documentation=https://google.github.io/agentmesh/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/agentmesh-node run --gateway --bind-addr 127.0.0.1:8080
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

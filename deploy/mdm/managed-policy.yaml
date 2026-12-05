@@ -1,0 +1,40 @@
+# Agent Mesh OS Managed Policy (/etc/agentmesh/managed-policy.yaml)
+#
+# Deploy root-owned (mode 0644, owned by root:root / root:wheel) via MDM
+# (Jamf, Fleet, Kandji, Intune, Ansible, or Puppet).
+#
+# Settings here form a hard security ceiling above user-writable node configs
+# and combine with control-plane GatewayPolicy using strictest-wins (AND) rules.
+version: v1alpha1
+
+# Pre-pin the organization's Agent Mesh control plane URL.
+control_plane_url: https://mesh.example.com
+
+# Lock the gateway to private mesh mode (permits 'mesh' and 'offline' only;
+# blocks 'public' and 'both' in the CLI, web dashboard, and desktop tray).
+locked_mode: mesh
+
+# Explicitly enumerate allowed modes (optional additional belt-and-suspenders check).
+allowed_modes:
+  - mesh
+  - offline
+
+# Refuse ambient personal API keys (OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY)
+# so inference always uses attested mesh peers or enterprise cloud credentials.
+forbid_static_local_api_keys: true
+
+# Prevent users from detaching the workstation from the organization's mesh.
+forbid_mesh_detach: true
+
+# Require inspected inference paths where supported by the mesh policy.
+require_inspected_inference: false
+
+# Optional attested-label floor required on every remote mesh provider.
+mandatory_egress_floor:
+  tier: approved
+
+# Optional workspace-specific trust-zone bindings (highest specificity wins).
+workspaces:
+  - path: "~/work/**"
+    mode: mesh
+    mesh: mesh.example.com
