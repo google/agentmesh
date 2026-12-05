@@ -25,11 +25,11 @@ import (
 )
 
 func TestDetectAndFilterAgents_FallbacksAndOverrides(t *testing.T) {
-	// Simulate a Cloudtop where `jetski` and `claude-code-acp` are present as fallbacks.
+	// Simulate a workstation where `agy` and the legacy `claude-code-acp` fallback are present.
 	fakeLookPath := func(bin string) (string, error) {
 		switch bin {
-		case "jetski":
-			return "/usr/bin/jetski", nil
+		case "agy":
+			return "/usr/bin/agy", nil
 		case "claude-code-acp":
 			return "/usr/local/bin/claude-code-acp", nil
 		case "custom-acp":
@@ -53,8 +53,8 @@ func TestDetectAndFilterAgents_FallbacksAndOverrides(t *testing.T) {
 		byID[a.ID] = a
 	}
 
-	if agy := byID["agy"]; !agy.Detected || agy.Command != "jetski" || !slices.Contains(agy.Args, "--process-per-session") {
-		t.Fatalf("agy fallback detection = %+v", agy)
+	if agy := byID["agy"]; !agy.Detected || agy.Command != "agy" || !slices.Contains(agy.Args, "--process-per-session") {
+		t.Fatalf("agy detection = %+v", agy)
 	}
 	if claude := byID["claude"]; !claude.Detected || claude.Command != "claude-code-acp" {
 		t.Fatalf("claude fallback detection = %+v", claude)

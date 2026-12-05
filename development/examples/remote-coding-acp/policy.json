@@ -1,0 +1,19 @@
+{
+  "roles": [
+    {
+      "name": "mesh:role:node",
+      "allowed_services": [
+        "system://mesh.catalog",
+        "acp://*",
+        "mcp://ops-telemetry",
+        "inference://*"
+      ],
+      "allowed_publish": [
+        "acp://*",
+        "mcp://ops-telemetry",
+        "inference://*"
+      ],
+      "allowed_targets": ["*"]
+    }
+  ]
+}

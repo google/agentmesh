@@ -1,0 +1,337 @@
+<!doctype html>
+<!--
+  Copyright 2026 Google LLC
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Agent Mesh · Remote Coding Agents (ACP) Live Demo</title>
+    <style>
+      :root {
+        --bg: #060912;
+        --panel: #0d1322;
+        --border: #1e2c45;
+        --text: #e6eef9;
+        --muted: #8ea3c1;
+        --accent: #38bdf8;
+        --emerald: #34d399;
+        --amber: #fbbf24;
+        --danger: #f87171;
+        --mono: ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace;
+        --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--sans);
+      }
+      .stage {
+        display: grid;
+        grid-template-rows: 58px 1fr 64px;
+        width: 1920px;
+        height: 1080px;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 24px;
+        background: linear-gradient(90deg, #0b1224, #0f1b33);
+        border-bottom: 1px solid var(--border);
+      }
+      .header-brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      .logo-pill {
+        background: linear-gradient(135deg, #0284c7, #10b981);
+        color: #fff;
+        font-weight: 800;
+        font-size: 13px;
+        letter-spacing: 0.04em;
+        padding: 5px 11px;
+        border-radius: 7px;
+      }
+      .header-title {
+        font-size: 17px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+      .acts {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .act-pill {
+        padding: 5px 12px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--muted);
+        border: 1px solid var(--border);
+        background: rgba(15, 23, 42, 0.7);
+      }
+      .act-pill.done {
+        color: var(--emerald);
+        border-color: rgba(52, 211, 153, 0.35);
+        background: rgba(16, 185, 129, 0.1);
+      }
+      .act-pill.active {
+        color: #fff;
+        border-color: var(--accent);
+        background: rgba(2, 132, 199, 0.35);
+        box-shadow: 0 0 12px rgba(56, 189, 248, 0.28);
+      }
+      .transport-pill {
+        font-family: var(--mono);
+        font-size: 12px;
+        color: var(--emerald);
+        padding: 5px 11px;
+        border-radius: 6px;
+        background: rgba(16, 185, 129, 0.12);
+        border: 1px solid rgba(52, 211, 153, 0.35);
+      }
+      .split {
+        display: grid;
+        grid-template-columns: 880px 1fr;
+        gap: 16px;
+        padding: 14px 18px;
+        min-height: 0;
+      }
+      .pane {
+        display: flex;
+        flex-direction: column;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        overflow: hidden;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+        min-height: 0;
+      }
+      .pane-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 9px 14px;
+        background: #111a2e;
+        border-bottom: 1px solid var(--border);
+        flex-shrink: 0;
+      }
+      .pane-dots {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+      }
+      .dot {
+        width: 11px;
+        height: 11px;
+        border-radius: 50%;
+      }
+      .dot-r { background: #ef4444; }
+      .dot-y { background: #f59e0b; }
+      .dot-g { background: #10b981; }
+      .pane-title {
+        font-family: var(--mono);
+        font-size: 12.5px;
+        font-weight: 700;
+        color: #cbd5e1;
+      }
+      .pane-tag {
+        font-family: var(--mono);
+        font-size: 11px;
+        color: var(--accent);
+        background: rgba(56, 189, 248, 0.12);
+        padding: 2px 8px;
+        border-radius: 5px;
+      }
+      .term-body {
+        flex: 1;
+        padding: 14px 16px;
+        overflow-y: auto;
+        font-family: var(--mono);
+        font-size: 13.5px;
+        line-height: 1.48;
+        background: #070b14;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .term-line { margin: 0 0 2px 0; }
+      .term-cmd { color: #38bdf8; font-weight: 700; margin-top: 8px; }
+      .term-ok { color: #34d399; }
+      .term-warn { color: #fbbf24; }
+      .term-err { color: #f87171; font-weight: 700; }
+      .term-mcp { color: #c084fc; font-weight: 700; }
+      .term-dim { color: #64748b; }
+      .term-add { color: #4ade80; }
+      .term-del { color: #fb7185; }
+      .browser-url {
+        flex: 1;
+        margin: 0 14px;
+        padding: 4px 10px;
+        border-radius: 6px;
+        background: #070b14;
+        border: 1px solid var(--border);
+        font-family: var(--mono);
+        font-size: 12px;
+        color: var(--muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #browser-frame {
+        flex: 1;
+        width: 100%;
+        height: 100%;
+        border: 0;
+        background: #0b101b;
+      }
+      .caption-bar {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 14px;
+        padding: 0 28px;
+        background: #090e1c;
+        border-top: 1px solid var(--border);
+      }
+      .caption-step {
+        font-family: var(--mono);
+        font-size: 13px;
+        font-weight: 800;
+        color: #0b101b;
+        background: var(--accent);
+        padding: 4px 10px;
+        border-radius: 6px;
+        flex-shrink: 0;
+      }
+      .caption-text {
+        font-size: 19px;
+        font-weight: 600;
+        color: #f8fafc;
+        letter-spacing: -0.01em;
+      }
+      .caption-text code {
+        font-family: var(--mono);
+        font-size: 16.5px;
+        color: #7dd3fc;
+        background: rgba(56, 189, 248, 0.14);
+        padding: 2px 7px;
+        border-radius: 5px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="stage">
+      <header class="header">
+        <div class="header-brand">
+          <span class="logo-pill">AGENT MESH</span>
+          <span class="header-title">Remote Coding Agents (ACP) · Antigravity + Browser P2P</span>
+        </div>
+        <div class="acts" id="acts">
+          <span class="act-pill" data-act="1">1. Quick Tunnel</span>
+          <span class="act-pill" data-act="2">2. Zero-Trust Pair</span>
+          <span class="act-pill" data-act="3">3. Antigravity + MCP</span>
+          <span class="act-pill" data-act="4">4. Reload &amp; Approve</span>
+          <span class="act-pill" data-act="5">5. Diff &amp; Tests</span>
+        </div>
+        <div class="transport-pill" id="transport-pill">WSS · Noise E2E · Biscuit</div>
+      </header>
+
+      <main class="split">
+        <section class="pane">
+          <div class="pane-bar">
+            <div class="pane-dots">
+              <span class="dot dot-r"></span><span class="dot dot-y"></span><span class="dot dot-g"></span>
+              <span class="pane-title" style="margin-left: 8px;">devbox + ops-box · Zero Open Inbound Ports</span>
+            </div>
+            <span class="pane-tag">agentmesh-one + agentmesh-node</span>
+          </div>
+          <div class="term-body" id="term"></div>
+        </section>
+
+        <section class="pane">
+          <div class="pane-bar">
+            <div class="pane-dots">
+              <span class="dot dot-r"></span><span class="dot dot-y"></span><span class="dot dot-g"></span>
+            </div>
+            <div class="browser-url" id="browser-url">https://browser-acp.local/ (no local daemon · @agentmesh-p2p/sdk)</div>
+            <span class="pane-tag">Browser Peer</span>
+          </div>
+          <iframe id="browser-frame" title="Agent Mesh Browser ACP Client"></iframe>
+        </section>
+      </main>
+
+      <footer class="caption-bar">
+        <span class="caption-step" id="caption-step">ACT 1</span>
+        <span class="caption-text" id="caption-text">Starting Agent Mesh control plane and devbox ACP supervisor…</span>
+      </footer>
+    </div>
+
+    <script>
+      const term = document.getElementById("term");
+      const iframe = document.getElementById("browser-frame");
+
+      function addLine(kind, text) {
+        const div = document.createElement("div");
+        div.className = `term-line term-${kind || "plain"}`;
+        div.textContent = text;
+        term.appendChild(div);
+        term.scrollTop = term.scrollHeight;
+      }
+
+      function formatCaption(raw) {
+        return String(raw)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/`([^`]+)`/g, "<code>$1</code>");
+      }
+
+      function setAct(num, stepLabel, caption) {
+        document.querySelectorAll(".act-pill").forEach((el) => {
+          const n = Number(el.dataset.act);
+          el.classList.toggle("active", n === num);
+          el.classList.toggle("done", n < num);
+        });
+        if (stepLabel) document.getElementById("caption-step").textContent = stepLabel;
+        if (caption) document.getElementById("caption-text").innerHTML = formatCaption(caption);
+      }
+
+      const es = new EventSource("/events");
+      es.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "line") {
+          addLine(msg.kind, msg.text);
+        } else if (msg.type === "act") {
+          setAct(msg.act, msg.step, msg.caption);
+        } else if (msg.type === "transport") {
+          document.getElementById("transport-pill").textContent = msg.text;
+        } else if (msg.type === "load_iframe") {
+          iframe.src = msg.url;
+          if (msg.displayUrl) {
+            document.getElementById("browser-url").textContent = msg.displayUrl;
+          }
+        }
+      };
+    </script>
+  </body>
+</html>
