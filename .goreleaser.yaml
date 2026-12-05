@@ -19,6 +19,31 @@ builds:
       - arm64
     ldflags:
       - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+  - id: agentmesh-tray
+    main: ./cmd/agentmesh-tray
+    binary: agentmesh-tray
+    env:
+      - CGO_ENABLED=0
+    # Linux (D-Bus StatusNotifierItem) and Windows (Win32) build cleanly with
+    # CGO_ENABLED=0 on ubuntu-latest. macOS AppKit/Cocoa requires CGO and is
+    # built natively on macos-latest in .github/workflows/release.yml.
+    goos:
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+    overrides:
+      - goos: windows
+        goarch: amd64
+        ldflags:
+          - -s -w -H=windowsgui -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+      - goos: windows
+        goarch: arm64
+        ldflags:
+          - -s -w -H=windowsgui -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
   - id: agentmesh-control-plane
     main: ./cmd/agentmesh-control-plane
     binary: agentmesh-control-plane
@@ -89,8 +114,17 @@ builds:
       - arm64
     ldflags:
       - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+
 archives:
-  - formats:
+  - id: default
+    ids:
+      - agentmesh-node
+      - agentmesh-control-plane
+      - agentmesh-router
+      - mcp-client
+      - agentmesh-console
+      - agentmesh-one
+    formats:
       - tar.gz
     name_template: >-
       {{ .ProjectName }}_
@@ -103,6 +137,67 @@ archives:
       - goos: windows
         formats:
           - zip
+    files:
+      - LICENSE
+      - README.md
+      - src: agents/plugin.json
+        dst: agents/plugin.json
+      - src: agents/mcp.json
+        dst: agents/mcp.json
+      - src: agents/skills/agentmesh/SKILL.md
+        dst: agents/skills/agentmesh/SKILL.md
+  - id: tray
+    ids:
+      - agentmesh-tray
+    formats:
+      - tar.gz
+    name_template: >-
+      agentmesh-tray_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else if eq .Arch "386" }}i386
+      {{- else }}{{ .Arch }}{{ end }}
+      {{- if .Arm }}v{{ .Arm }}{{ end }}
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - LICENSE
+
+nfpms:
+  - id: agentmesh
+    package_name: agentmesh
+    file_name_template: "{{ .ConventionalFileName }}"
+    vendor: Google LLC
+    homepage: https://google.github.io/agentmesh/
+    maintainer: Agent Mesh Contributors <https://github.com/google/agentmesh>
+    description: Zero-trust local LLM gateway and P2P mesh for AI agents
+    license: Apache-2.0
+    formats:
+      - deb
+      - rpm
+      - apk
+    ids:
+      - agentmesh-node
+      - agentmesh-tray
+      - agentmesh-control-plane
+      - agentmesh-router
+      - agentmesh-one
+      - agentmesh-console
+      - mcp-client
+    contents:
+      - src: packaging/systemd/agentmesh-node.service
+        dst: /usr/lib/systemd/user/agentmesh-node.service
+      - src: agents/plugin.json
+        dst: /usr/share/agentmesh/plugin/plugin.json
+      - src: agents/mcp.json
+        dst: /usr/share/agentmesh/plugin/mcp.json
+      - src: agents/skills/agentmesh/SKILL.md
+        dst: /usr/share/agentmesh/plugin/skills/agentmesh/SKILL.md
+      - src: deploy/mdm/managed-policy.yaml
+        dst: /usr/share/doc/agentmesh/examples/managed-policy.yaml
+
 checksum:
   # install.sh downloads releases/download/<tag>/checksums.txt; keep the name
   # fixed so it does not follow project_name and the version.

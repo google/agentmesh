@@ -15,8 +15,10 @@
 package skill
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -118,5 +120,63 @@ func TestInstallReportsUnwritableTarget(t *testing.T) {
 	}
 	if _, err := Install(CustomTarget(filepath.Join(root, "skills"))); err == nil {
 		t.Error("install into an unwritable directory must return an error")
+	}
+}
+
+func TestAgentPluginManifestV1(t *testing.T) {
+	agentsDir := filepath.Join("..", "..", "agents")
+
+	pluginRaw, err := os.ReadFile(filepath.Join(agentsDir, "plugin.json"))
+	if err != nil {
+		t.Fatalf("reading agents/plugin.json: %v", err)
+	}
+	var pluginMap map[string]any
+	if err := json.Unmarshal(pluginRaw, &pluginMap); err != nil {
+		t.Fatalf("parsing agents/plugin.json: %v", err)
+	}
+	allowedPluginKeys := map[string]bool{
+		"$schema": true, "name": true, "version": true, "description": true,
+		"author": true, "homepage": true, "repository": true, "license": true,
+		"keywords": true, "extensions": true,
+	}
+	for k := range pluginMap {
+		if !allowedPluginKeys[k] {
+			t.Errorf("agents/plugin.json contains disallowed Agent Plugins v1.0.0 top-level key %q", k)
+		}
+	}
+	if got, _ := pluginMap["$schema"].(string); got != "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json" {
+		t.Errorf("agents/plugin.json $schema = %q, want Agent Plugins v1.0.0 plugin schema", got)
+	}
+	name, _ := pluginMap["name"].(string)
+	if !regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,63}$`).MatchString(name) || strings.Contains(name, "--") || strings.Contains(name, "..") {
+		t.Errorf("agents/plugin.json name %q violates Agent Plugins v1.0.0 naming rules", name)
+	}
+
+	mcpRaw, err := os.ReadFile(filepath.Join(agentsDir, "mcp.json"))
+	if err != nil {
+		t.Fatalf("reading agents/mcp.json: %v", err)
+	}
+	var mcpMap map[string]any
+	if err := json.Unmarshal(mcpRaw, &mcpMap); err != nil {
+		t.Fatalf("parsing agents/mcp.json: %v", err)
+	}
+	for k := range mcpMap {
+		if k != "$schema" && k != "mcpServers" {
+			t.Errorf("agents/mcp.json contains disallowed top-level key %q", k)
+		}
+	}
+	if got, _ := mcpMap["$schema"].(string); got != "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json" {
+		t.Errorf("agents/mcp.json $schema = %q, want Agent Plugins v1.0.0 mcp schema", got)
+	}
+	servers, ok := mcpMap["mcpServers"].(map[string]any)
+	if !ok || servers["agentmesh"] == nil {
+		t.Fatalf("agents/mcp.json missing mcpServers.agentmesh entry")
+	}
+	am, ok := servers["agentmesh"].(map[string]any)
+	if !ok || am["command"] != "agentmesh-node" {
+		t.Errorf("agents/mcp.json agentmesh server unexpected command: %#v", am)
+	}
+	if _, err := os.Stat(filepath.Join(agentsDir, "skills", Name, fileName)); err != nil {
+		t.Errorf("agents plugin missing skills/%s/%s: %v", Name, fileName, err)
 	}
 }

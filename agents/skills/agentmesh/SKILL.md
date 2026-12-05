@@ -234,9 +234,18 @@ agentmesh-node mode mesh|public|both|offline        # Switch trust-zone mode
 agentmesh-node use <provider>[:<model>] | auto      # Pin provider/model or reset
 agentmesh-node usage [--daily|--blocks|--by model]  # Token spend & avoided spend
 agentmesh-node ui                                   # Open local web dashboard
+agentmesh-node service install|status|start|stop    # Manage OS background service (launchd/systemd/Windows)
+agentmesh-tray                                      # Launch desktop menu bar / system tray switcher
 agentmesh-node wrap -- agy|claude|codex|gemini      # Wrap a coding agent session
 agentmesh-node join <control-plane-url>             # Hot-attach running gateway to mesh
 ```
+
+If this skill was installed through the portable Agent Plugins v1.0.0 package
+(`agents/plugin.json` + `agents/mcp.json`), MCP clients automatically connect
+via `agentmesh-node mcp-stdio` with zero hardcoded bearer tokens and receive
+live `notifications/tools/list_changed` updates whenever the operator switches
+between `public` and `mesh`/`both` modes (surfacing private mesh MCP tools
+immediately without restarting the agent).
 
 ## Use Mesh Inference
 

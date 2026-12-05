@@ -43,6 +43,42 @@ respects workspace and trust-zone modes (`mesh`, `public`, `both`,
 [Local-first LLM gateway guide](../llm-gateway/) for switching modes live,
 `--oauth-passthrough`, `--proxy-all`, and hot-attaching to a private mesh.
 
+## Portable Agent Plugin (Agent Plugins v1.0.0)
+
+The repository ships a portable [Agent Plugins v1.0.0](https://agent-plugins.org)
+package under `agents/` (`agents/plugin.json`, `agents/mcp.json`, and
+`agents/skills/agentmesh/SKILL.md`, also installed to `/usr/share/agentmesh/plugin/`
+by `.deb`/`.rpm`/`.apk` packages).
+
+Instead of pasting bearer tokens into each IDE's MCP config, `agents/mcp.json`
+launches `agentmesh-node mcp-stdio`:
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "agentmesh": {
+      "type": "stdio",
+      "command": "agentmesh-node",
+      "args": ["mcp-stdio"]
+    }
+  }
+}
+```
+
+`agentmesh-node mcp-stdio`:
+
+- Bridges stdio JSON-RPC to the local `agentmesh-node` Streamable HTTP `/mcp`
+  listener over `agentmesh.sock` (owner-only Unix socket, zero token needed) or
+  loopback TCP + `<data-dir>/api-token` on Windows.
+- Auto-starts the local gateway daemon if it is not yet running.
+- Inherits ephemeral wrap session tokens (`amw_llm_*`) automatically so wrapped
+  public sessions never bypass trust-zone isolation.
+- Emits live `notifications/tools/list_changed` whenever the operator flips
+  between `public` and `mesh`/`both` modes (from the CLI, `/ui`, or
+  `agentmesh-tray`), surfacing private mesh MCP tools immediately without
+  restarting the agent.
+
 ## What every client needs
 
 Three values, all printed by `agentmesh-node run --daemonize`:

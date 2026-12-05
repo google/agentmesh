@@ -83,11 +83,38 @@ tar -xzf "${TAR_NAME}"
 
 echo "Installing to ${INSTALL_DIR} (may require sudo)..."
 INSTALLED_BINS=()
-for b in agentmesh-one agentmesh-node agentmesh-control-plane agentmesh-router mcp-client agentmesh-console; do
+for b in agentmesh-one agentmesh-node agentmesh-tray agentmesh-control-plane agentmesh-router mcp-client agentmesh-console; do
     if [ -f "$b" ]; then
         INSTALLED_BINS+=("$b")
     fi
 done
+
+# Also install agentmesh-tray when published for this OS/arch (verifying SHA-256).
+if [ ! -f "agentmesh-tray" ]; then
+    TRAY_TAR="agentmesh-tray_${OS_NAME}_${ARCH_NAME}.tar.gz"
+    TRAY_EXPECTED=$(awk -v f="${TRAY_TAR}" '$2 == f {print $1}' checksums.txt)
+    if [ -z "${TRAY_EXPECTED}" ] && [ "${OS_NAME}" = "Darwin" ]; then
+        TRAY_SUMS_URL="https://github.com/${REPO}/releases/download/${VERSION}/agentmesh-tray_Darwin_checksums.txt"
+        if curl -sfL -o tray_checksums.txt "${TRAY_SUMS_URL}" 2>/dev/null; then
+            TRAY_EXPECTED=$(awk -v f="${TRAY_TAR}" '$2 == f {print $1}' tray_checksums.txt)
+        fi
+    fi
+    if [ -n "${TRAY_EXPECTED}" ] && curl -sfL -o "${TRAY_TAR}" "https://github.com/${REPO}/releases/download/${VERSION}/${TRAY_TAR}"; then
+        if command -v sha256sum >/dev/null 2>&1; then
+            TRAY_ACTUAL=$(sha256sum "${TRAY_TAR}" | awk '{print $1}')
+        else
+            TRAY_ACTUAL=$(shasum -a 256 "${TRAY_TAR}" | awk '{print $1}')
+        fi
+        if [ "${TRAY_EXPECTED}" = "${TRAY_ACTUAL}" ]; then
+            tar -xzf "${TRAY_TAR}"
+            if [ -f "agentmesh-tray" ]; then
+                INSTALLED_BINS+=("agentmesh-tray")
+            fi
+        else
+            echo "Warning: checksum mismatch for ${TRAY_TAR}; skipping desktop tray binary."
+        fi
+    fi
+fi
 
 if [ ${#INSTALLED_BINS[@]} -eq 0 ]; then
     echo "Error: No Agent Mesh binaries found in release archive."
@@ -105,6 +132,7 @@ cd - > /dev/null
 rm -rf "$TMP_DIR"
 
 echo "Successfully installed Agent Mesh (${VERSION}) to ${INSTALL_DIR}"
-echo "Quick start (local LLM gateway):  agentmesh-node init && agentmesh-node wrap -- agy"
+echo "Quick start (local LLM gateway):  agentmesh-node init --service && agentmesh-node wrap -- agy"
+echo "Desktop menu bar / system tray:   agentmesh-tray"
 echo "Quick start (join a mesh):        agentmesh-node join https://bananas.sam-mesh.dev"
 echo "Run 'agentmesh-node --help' for all commands."

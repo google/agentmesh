@@ -498,6 +498,38 @@ func main() {
 			}
 
 			attachMeshFromRequest := func(attachCtx context.Context, req *api.GatewayMeshAttachRequest) (*node.AgentMeshNode, error) {
+				priv := node.GetOrGenerateKey(store)
+
+				// Allow 1-click reconnect (e.g. from agentmesh-tray) using the already-stored
+				// mesh identity when neither a new JWT nor a bootstrap token is supplied.
+				if req.GetJwt() == "" && req.GetBootstrapToken() == "" {
+					storedID, idErr := store.LoadIdentity()
+					if idErr != nil || len(storedID) == 0 {
+						return nil, fmt.Errorf("no stored mesh identity; run 'agentmesh-node join <control-plane-url>' first")
+					}
+					cpPub, addrs, cfgErr := store.LoadMeshConfig()
+					if cfgErr != nil || len(cpPub) == 0 {
+						return nil, fmt.Errorf("stored mesh configuration is incomplete; run 'agentmesh-node join <control-plane-url>'")
+					}
+					attached, err := node.NewAgentMeshNode(buildRuntimeNodeOptions(priv, cpPub, parseRouterAddrs(addrs)))
+					if err != nil {
+						return nil, fmt.Errorf("initializing reconnected mesh node: %w", err)
+					}
+					if err := attached.SyncControlPlane(attachCtx); err != nil {
+						logger.Warnf("Control plane sync on reconnect failed (using stored config): %v", err)
+					}
+					if err := attached.Start(attachCtx); err != nil {
+						return nil, fmt.Errorf("starting reconnected mesh node: %w", err)
+					}
+					if nodeConfig != nil && len(nodeConfig.Services) > 0 {
+						if err := attached.RegisterStaticServices(attachCtx, nodeConfig.Services); err != nil {
+							logger.Warnf("Failed to register static services on reconnect: %v", err)
+						}
+					}
+					attached.StartRenewalLoop(attachCtx, oidcIssuerFlag, clientIDFlag, clientSecretFlag, jwtPathFlag)
+					return attached, nil
+				}
+
 				targetCP := normalizeControlPlaneURL(req.GetControlPlaneUrl())
 				if targetCP == "" {
 					return nil, fmt.Errorf("control_plane_url is required")
@@ -505,7 +537,6 @@ func main() {
 				if err := api.ValidateControlPlaneTransport(targetCP, insecureControlPlaneFlag); err != nil {
 					return nil, err
 				}
-				priv := node.GetOrGenerateKey(store)
 				enrollCtx, enrollCancel := context.WithTimeout(attachCtx, 2*time.Minute)
 				enrollNode, err := node.NewAgentMeshNode(buildRuntimeNodeOptions(priv, nil, nil))
 				if err != nil {
@@ -775,8 +806,25 @@ func main() {
 
 			// Initialize GatewayRuntime wrapping the live mesh node and start both
 			// the agent-facing sidecar+LLM gateway and the operator-only socket.
+			dataDir := resolveDataDir()
+			if wantLocalGateway && apiTokenFlag == "" && bindAddrFlag != "" && tlsCAFlag == "" {
+				_, tokPath, tokErr := ensureDaemonToken(dataDir)
+				if tokErr != nil {
+					logger.Fatalf("Failed to ensure gateway API token: %v", tokErr)
+				}
+				if tokPath != "" {
+					rawTok, rErr := os.ReadFile(tokPath) // #nosec G304 -- daemon token file inside dataDir
+					if rErr != nil {
+						logger.Fatalf("Failed to read gateway API token %s: %v", tokPath, rErr)
+					}
+					apiTokenFlag = strings.TrimSpace(string(rawTok))
+					if apiTokenFlag == "" {
+						logger.Fatalf("Gateway API token file %s is empty", tokPath)
+					}
+				}
+			}
 			rt, err := node.NewGatewayRuntime(ctx, node.GatewayRuntimeOptions{
-				DataDir:       resolveDataDir(),
+				DataDir:       dataDir,
 				Store:         store,
 				NodeConfig:    nodeConfig,
 				ManagedPolicy: managedPolicy,
@@ -1138,6 +1186,8 @@ func main() {
 	rootCmd.AddCommand(newShellInitCmd())
 	rootCmd.AddCommand(newStateCmd())
 	rootCmd.AddCommand(newSkillCmd())
+	rootCmd.AddCommand(newServiceCmd())
+	rootCmd.AddCommand(newMCPStdioCmd())
 	rootCmd.AddCommand(newDebugCmd())
 	rootCmd.AddCommand(newForwardCmd())
 

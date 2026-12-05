@@ -15,23 +15,37 @@ the same for any mesh: replace the URL with your own control plane.
 
 ## 1. Install
 
-On Linux and macOS, the install script downloads the latest release and
-places the binaries in `/usr/local/bin`:
+On **macOS and Linux**, the install script downloads the checksum-verified
+release (`agentmesh-node`, `agentmesh-tray`, `mcp-client`, and friends) into
+`/usr/local/bin`:
 
 ```bash
 curl -sL https://google.github.io/agentmesh/install.sh | bash
+```
+
+On **Debian/Ubuntu, Fedora/RHEL, and Alpine Linux**, `.deb`, `.rpm`, and `.apk`
+packages on the [releases page](https://github.com/google/agentmesh/releases)
+install the binaries together with the `systemd --user` service unit
+(`/usr/lib/systemd/user/agentmesh-node.service`) and the portable Agent Plugins
+v1.0.0 package (`/usr/share/agentmesh/plugin/`).
+
+On **Windows** (PowerShell), install with SHA-256 verification and automatic
+user `PATH` setup:
+
+```powershell
+irm https://google.github.io/agentmesh/install.ps1 | iex
 ```
 
 With a Go toolchain, you can build from source instead:
 
 ```bash
 go install github.com/google/agentmesh/cmd/agentmesh-node@latest
+go install github.com/google/agentmesh/cmd/agentmesh-tray@latest
 go install github.com/google/agentmesh/cmd/mcp-client@latest
 ```
 
-On Windows, download `agentmesh_Windows_x86_64.zip` from the
-[releases page](https://github.com/google/agentmesh/releases) and put `agentmesh-node.exe`
-on your `PATH`.
+Packaging templates for Homebrew (`brew services`), Scoop, and Winget live under
+`packaging/`.
 
 ### Optional: start immediately as a local LLM gateway (no mesh required)
 
@@ -40,7 +54,8 @@ multi-provider routing, trust-zone switching (`public`, `mesh`, `both`,
 `offline`), and token/spend tracking before joining a control plane, run:
 
 ```bash
-agentmesh-node init                   # detect CLIs/keys/Ollama, install skills, start local gateway
+agentmesh-node init --service         # detect CLIs/keys/Ollama, install skills, enable OS background service
+agentmesh-tray &                      # optional: desktop menu bar / system tray switcher
 agentmesh-node wrap -- agy            # or claude, codex, gemini
 agentmesh-node usage --by zone        # view tokens, public spend, and avoided spend
 ```

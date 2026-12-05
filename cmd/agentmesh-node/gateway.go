@@ -34,6 +34,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/node"
+	"github.com/google/agentmesh/internal/service"
 	"github.com/google/agentmesh/internal/skill"
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -764,6 +765,7 @@ func newDetachCmd() *cobra.Command {
 // skills, configures Claude Code statusLine, and starts the gateway daemon.
 func newInitCmd() *cobra.Command {
 	var noDaemon bool
+	var installService bool
 	var noClaudeSettings bool
 	var noSkills bool
 
@@ -837,8 +839,17 @@ func newInitCmd() *cobra.Command {
 				}
 			}
 
-			// 5. Start local gateway daemon unless --no-daemon.
-			if !noDaemon {
+			// 5. Start local gateway daemon (or install persistent OS service with --service).
+			if installService {
+				svcCfg, cfgErr := buildServiceConfig(service.DefaultBindAddr, "")
+				if cfgErr != nil {
+					ew.printf("OS Service:           failed (%v)\n", cfgErr)
+				} else if st, svcErr := service.NewManager().Install(cmd.Context(), svcCfg); svcErr != nil {
+					ew.printf("OS Service:           failed (%v)\n", svcErr)
+				} else {
+					ew.printf("OS Service:           installed & running (%s: %s)\n", st.Manager, st.UnitPath)
+				}
+			} else if !noDaemon {
 				opSock := resolveOperatorSocketPath(cmd)
 				if err := ensureGatewayDaemonRunning(dataDir, opSock); err != nil {
 					ew.printf("Gateway Daemon:       not started (%v)\n", err)
@@ -854,12 +865,15 @@ func newInitCmd() *cobra.Command {
 			ew.println("  agentmesh-node mode public|mesh         # Switch trust-zone routing mode")
 			ew.println("  agentmesh-node usage                    # View tokens, spend, and avoided spend")
 			ew.println("  agentmesh-node ui                       # Open local dashboard")
+			ew.println("  agentmesh-node service install          # Keep the gateway running at login (launchd/systemd/Windows)")
+			ew.println("  agentmesh-tray                          # Launch menu bar / system tray switcher")
 			ew.println("  agentmesh-node join <control-plane-url> # Hot-attach to a private Agent Mesh")
 			ew.println("  eval \"$(agentmesh-node shell-init)\"     # Optional: auto-wrap agy/gemini/claude/codex")
 			return ew.err
 		},
 	}
 	cmd.Flags().BoolVar(&noDaemon, "no-daemon", false, "Do not start the background gateway daemon")
+	cmd.Flags().BoolVar(&installService, "service", false, "Install and start agentmesh-node as a persistent user-level OS service (launchd/systemd/Windows)")
 	cmd.Flags().BoolVar(&noClaudeSettings, "no-claude-settings", false, "Do not update ~/.claude/settings.json statusLine")
 	cmd.Flags().BoolVar(&noSkills, "no-skills", false, "Do not install agent skills")
 	return cmd

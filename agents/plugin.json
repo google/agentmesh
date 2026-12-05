@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "agentmesh",
+  "version": "0.1.0",
+  "description": "Connect coding agents to the local Agent Mesh LLM gateway, private mesh MCP tools, and local or peer-hosted inference models.",
+  "author": {
+    "name": "Google Agent Mesh Contributors",
+    "url": "https://github.com/google/agentmesh"
+  },
+  "homepage": "https://google.github.io/agentmesh/",
+  "repository": "https://github.com/google/agentmesh",
+  "license": "Apache-2.0",
+  "keywords": [
+    "agentmesh",
+    "llm-gateway",
+    "mcp",
+    "mesh",
+    "local-models",
+    "zero-trust"
+  ]
+}

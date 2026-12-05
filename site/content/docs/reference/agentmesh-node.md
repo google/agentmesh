@@ -9,7 +9,9 @@ weight: 1
 `agentmesh-node` is the mesh member that runs beside an agent or a service.
 
 ```text
-agentmesh-node init [flags]                                zero-config local gateway setup (skills, statusLine, daemon)
+agentmesh-node init [flags]                                zero-config local gateway setup (skills, statusLine, daemon/service)
+agentmesh-node service install|uninstall|start|stop|status manage user-level OS background service (launchd/systemd/Windows)
+agentmesh-node mcp-stdio [flags]                           stdio MCP bridge for Agent Plugins v1.0.0 (live tool-change updates)
 agentmesh-node wrap [flags] -- <command> [args...]         run a coding agent routed through the local gateway
 agentmesh-node mode [mesh|public|both|offline]             show or switch the gateway trust-zone mode
 agentmesh-node use <provider>[:<model>] | auto             pin an inference provider/model or reset to auto
@@ -164,9 +166,33 @@ gateway daemon.
 
 | Flag | Default | Meaning |
 |---|---|---|
+| `--service` | `false` | Install and start `agentmesh-node` as a persistent user-level OS service (`launchd`, `systemd --user`, or Windows Task Scheduler). |
 | `--no-daemon` | `false` | Do not start the background gateway daemon. |
 | `--no-claude-settings` | `false` | Do not update `~/.claude/settings.json`. |
 | `--no-skills` | `false` | Do not install agent skills. |
+
+### `service`
+
+Installs, starts, stops, inspects, or removes `agentmesh-node` as a user-level
+OS background service running in gateway mode (`run --gateway --bind-addr 127.0.0.1:8080`):
+
+- **macOS (`launchd`)**: writes `~/Library/LaunchAgents/com.google.agentmesh.node.plist` and manages it with `launchctl`.
+- **Linux (`systemd --user`)**: writes `~/.config/systemd/user/agentmesh-node.service` (or recognizes distro-installed `/usr/lib/systemd/user/agentmesh-node.service`) and manages it with `systemctl --user`.
+- **Windows (Task Scheduler)**: writes `<data-dir>\agentmesh-node-service.cmd` and registers a limited-privilege logon task (`AgentMeshNode`) via `schtasks`.
+
+Subcommands: `service install [--bind-addr 127.0.0.1:8080] [--mode <mode>]`, `service status`, `service start`, `service stop`, `service uninstall`.
+
+### `mcp-stdio`
+
+Bridges newline-delimited MCP JSON-RPC over stdin/stdout to the running local
+`agentmesh-node` Streamable HTTP `/mcp` endpoint. Used by the portable Agent
+Plugins v1.0.0 manifest (`agents/mcp.json`).
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--endpoint` | local `agentmesh.sock` or `http://127.0.0.1:8080/mcp` | Explicit HTTP MCP endpoint URL. |
+| `--auto-start` | `true` | Auto-start the local gateway daemon if not running. |
+| `--watch-interval` | `2s` | Poll interval for emitting live `notifications/tools/list_changed` when gateway mode or mesh state changes (`0` disables). |
 
 ### `wrap`
 

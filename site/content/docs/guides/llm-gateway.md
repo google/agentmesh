@@ -17,18 +17,55 @@ and zero agent restarts.
 
 ## Quick start
 
-Install the binaries and run the zero-config setup:
+Install the binaries (macOS/Linux script, `.deb`/`.rpm`/`.apk` packages on
+GitHub Releases, or Windows `install.ps1`) and run the zero-config setup:
 
 ```bash
+# macOS / Linux:
 curl -sL https://google.github.io/agentmesh/install.sh | bash
-agentmesh-node init
+# Windows (PowerShell):
+# irm https://google.github.io/agentmesh/install.ps1 | iex
+
+agentmesh-node init --service
 ```
 
 `agentmesh-node init` detects installed coding CLIs (`agy`, `claude`, `codex`,
 `gemini`), checks for provider environment keys or local Ollama, installs the
 Agent Mesh skill across `~/.claude/skills/`, `~/.gemini/config/skills/`, and
 `~/.codex/skills/`, configures the Claude Code status line without touching
-existing settings, and starts the local gateway daemon in the background.
+existing settings, and starts the local gateway daemon. Passing `--service`
+registers it as a persistent user-level OS background service (`launchd` on
+macOS, `systemd --user` on Linux, or logon Task Scheduler on Windows) so the
+gateway is always running before any agent starts.
+
+### Desktop menu bar / system tray (`agentmesh-tray`)
+
+Launch `agentmesh-tray` to put a live mode badge in your macOS menu bar, Linux
+status bar (StatusNotifierItem/D-Bus), or Windows system tray:
+
+```bash
+agentmesh-tray
+```
+
+`agentmesh-tray` talks strictly over `operator.sock` (protojson) and gives you:
+
+- **One-click trust-zone switching** between `Mesh (Private)`, `Both (Hybrid)`,
+  `Public`, and `Offline` (respecting `ORG LOCKED` policies automatically).
+- **Live model & provider pinning** across discovered private `mesh:*` models,
+  local on-device Ollama models, and cloud providers.
+- **Rolling 5-hour spend and avoided-spend readout** plus private mesh / MCP
+  connection state.
+- **One-click `Open Web Dashboard (/ui)`**, **`Detach` / `Reconnect Private Mesh`**,
+  and **`Start / Restart Gateway Service`**.
+
+### Managing the OS background service
+
+```bash
+agentmesh-node service install        # install and start launchd / systemd --user / Windows task
+agentmesh-node service status         # check service state and operator.sock reachability
+agentmesh-node service start|stop     # start or stop the background service
+agentmesh-node service uninstall      # stop and remove the user service unit
+```
 
 Launch any coding agent through the gateway with `wrap`:
 
@@ -243,7 +280,9 @@ merged with **strictest-wins** semantics:
    deployed via MDM): can set `locked_mode`, `allowed_modes`,
    `forbid_mesh_detach`, `forbid_static_local_api_keys`,
    `require_inspected_inference`, `mandatory_egress_floor`, and locked
-   `workspaces:`.
+   `workspaces:`. Ready-to-deploy MDM templates for `/etc/agentmesh/managed-policy.yaml`,
+   Google Antigravity (`admin_settings.json`), and Claude Code
+   (`managed-settings.json`) are provided under `deploy/mdm/`.
 2. **Control-plane `PolicyConfig.gateway_policy`**: pushed dynamically to
    enrolled nodes in `GET /policies` and refreshed on every policy update.
 
