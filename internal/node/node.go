@@ -247,14 +247,15 @@ type AgentMeshNode struct {
 	// keyed by peer.ID, with the instant its admission lapses. authRouters
 	// holds the subset whose credential carried mesh:role:router, with the
 	// same instant, for the protocols only a router may open (routerHost).
-	authPeers       sync.Map
-	authRouters     sync.Map
-	trustedKeys     []TrustedKey
-	keysMu          sync.RWMutex
-	MeshPolicyRules []biscuit.Rule
-	meshPolicyTexts []string
-	gatewayPolicy   *api.GatewayPolicy
-	MeshPolicyMu    sync.RWMutex
+	authPeers             sync.Map
+	authRouters           sync.Map
+	trustedKeys           []TrustedKey
+	keysMu                sync.RWMutex
+	MeshPolicyRules       []biscuit.Rule
+	meshPolicyTexts       []string
+	gatewayPolicy         *api.GatewayPolicy
+	onGatewayPolicyChange func(*api.GatewayPolicy)
+	MeshPolicyMu          sync.RWMutex
 	// pendingEgress holds assignments that arrived before Start created the
 	// service registry (SyncControlPlane runs first); Start applies them.
 	pendingEgress   []*api.EgressDestination
@@ -2975,12 +2976,6 @@ func (n *AgentMeshNode) syncMeshPolicy(ctx context.Context) error {
 		return fmt.Errorf("failed to fetch mesh policy: %w", err)
 	}
 
-	// The rendered text is the contract every member evaluates; a node does
-	// not derive rules from roles and bindings itself. A control plane that
-	// still sends those fields predates the contract.
-	if len(policyResp.ProtoReflect().GetUnknown()) > 0 {
-		return fmt.Errorf("control plane %s predates datalog_rules in its policy response; upgrade the control plane", controlPlaneURL)
-	}
 	rules, err := api.ParseDatalogRules(policyResp.DatalogRules)
 	if err != nil {
 		return fmt.Errorf("mesh policy carries an unparseable rule: %w", err)
@@ -2996,12 +2991,21 @@ func (n *AgentMeshNode) syncMeshPolicy(ctx context.Context) error {
 
 	n.MeshPolicyMu.Lock()
 	changed := n.meshPolicyTexts != nil && !slices.Equal(n.meshPolicyTexts, policyResp.DatalogRules)
+	gpChanged := !proto.Equal(n.gatewayPolicy, gpClone)
 	n.MeshPolicyRules = rules
 	n.meshPolicyTexts = policyResp.DatalogRules
 	n.gatewayPolicy = gpClone
+	gpCallback := n.onGatewayPolicyChange
 	n.MeshPolicyMu.Unlock()
 
 	logger.Infof("Successfully synchronized mesh policy (%d rules)", len(rules))
+	if gpChanged && gpCallback != nil {
+		var cbCopy *api.GatewayPolicy
+		if gpClone != nil {
+			cbCopy = proto.Clone(gpClone).(*api.GatewayPolicy)
+		}
+		gpCallback(cbCopy)
+	}
 	if changed && n.reprovideTrigger != nil {
 		// The policy decides what this node may publish; a record the
 		// directory refused under the previous one is announced again now.
@@ -3009,6 +3013,17 @@ func (n *AgentMeshNode) syncMeshPolicy(ctx context.Context) error {
 		n.triggerReprovide()
 	}
 	return nil
+}
+
+// SetOnGatewayPolicyChange registers a callback invoked whenever syncMeshPolicy
+// observes a change in the control-plane GatewayPolicy.
+func (n *AgentMeshNode) SetOnGatewayPolicyChange(fn func(*api.GatewayPolicy)) {
+	if n == nil {
+		return
+	}
+	n.MeshPolicyMu.Lock()
+	n.onGatewayPolicyChange = fn
+	n.MeshPolicyMu.Unlock()
 }
 
 // GatewayPolicy returns a copy of the control-plane-synced GatewayPolicy, or

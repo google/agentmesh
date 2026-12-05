@@ -115,7 +115,9 @@ func TestStreamTapAllProtocolsSSE(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ReadAll: %v", err)
 			}
-			_ = tap.Close()
+			if err := tap.Close(); err != nil {
+				t.Fatalf("tap.Close: %v", err)
+			}
 			if string(raw) != tc.sse {
 				t.Fatalf("stream bytes mutated by tap")
 			}
@@ -287,7 +289,11 @@ func TestOTLPPrivacyFirewallStrictPrivateOnly(t *testing.T) {
 	var mu sync.Mutex
 	var received [][]byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		mu.Lock()
 		received = append(received, body)
 		mu.Unlock()
@@ -346,5 +352,308 @@ func TestOTLPPrivacyFirewallStrictPrivateOnly(t *testing.T) {
 	}
 	if !strings.Contains(raw, "alice@acme.com") || !strings.Contains(raw, "gen_ai.client.token.usage") {
 		t.Fatalf("expected private-zone attributes and GenAI metric in OTLP payload: %s", raw)
+	}
+}
+
+func TestStreamTapEdgeCasesAndConcurrency(t *testing.T) {
+	t.Run("tool_calls null does not trigger premature TTFT", func(t *testing.T) {
+		sse := "data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":null}}]}\n\n" +
+			"data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+			"data: [DONE]\n\n"
+		var firstCount atomic.Int32
+		tap := NewStreamTap(io.NopCloser(strings.NewReader(sse)), api.GatewayProtocolOpenAIChat, true, func() {
+			firstCount.Add(1)
+		}, nil)
+		// Read first event only by passing a reader that emits event 1, verify TTFT not yet fired.
+		buf := make([]byte, len("data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":null}}]}\n\n"))
+		if _, err := io.ReadFull(tap, buf); err != nil {
+			t.Fatalf("ReadFull event 1: %v", err)
+		}
+		if firstCount.Load() != 0 {
+			t.Fatalf("TTFT fired prematurely on tool_calls:null")
+		}
+		if _, err := io.ReadAll(tap); err != nil {
+			t.Fatalf("ReadAll rest: %v", err)
+		}
+		if err := tap.Close(); err != nil {
+			t.Fatalf("tap.Close: %v", err)
+		}
+		if firstCount.Load() != 1 {
+			t.Fatalf("TTFT count = %d, want 1", firstCount.Load())
+		}
+	})
+
+	t.Run("gemini non-streaming JSON array and negative token clamping", func(t *testing.T) {
+		body := `[{"modelVersion":"gemini-2.5-pro","candidates":[{"content":{"parts":[{"text":"hi"}]}}]},` +
+			`{"usageMetadata":{"promptTokenCount":-10,"candidatesTokenCount":-5,"cachedContentTokenCount":20}}]`
+		var gotModel string
+		var gotUsage TokenUsage
+		tap := NewStreamTap(io.NopCloser(strings.NewReader(body)), api.GatewayProtocolGemini, false, nil, func(model string, u TokenUsage) {
+			gotModel = model
+			gotUsage = u
+		})
+		if _, err := io.ReadAll(tap); err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if err := tap.Close(); err != nil {
+			t.Fatalf("tap.Close: %v", err)
+		}
+		if gotModel != "gemini-2.5-pro" {
+			t.Errorf("model = %q, want gemini-2.5-pro", gotModel)
+		}
+		if gotUsage.InputTokens != 0 || gotUsage.OutputTokens != 0 || gotUsage.CacheReadTokens != 20 {
+			t.Errorf("usage = %+v, want clamped non-negative tokens", gotUsage)
+		}
+	})
+
+	t.Run("openai responses response.failed and multi-line SSE data", func(t *testing.T) {
+		sse := "event: response.failed\n" +
+			"data: {\"type\":\"response.failed\",\n" +
+			"data: \"response\":{\"model\":\"gpt-5\",\"usage\":{\"input_tokens\":42,\"output_tokens\":7}}}\n\n"
+		var gotModel string
+		var gotUsage TokenUsage
+		tap := NewStreamTap(io.NopCloser(strings.NewReader(sse)), api.GatewayProtocolOpenAIResponses, true, nil, func(model string, u TokenUsage) {
+			gotModel = model
+			gotUsage = u
+		})
+		if _, err := io.ReadAll(tap); err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if err := tap.Close(); err != nil {
+			t.Fatalf("tap.Close: %v", err)
+		}
+		if gotModel != "gpt-5" || gotUsage.InputTokens != 42 || gotUsage.OutputTokens != 7 {
+			t.Errorf("got model=%q usage=%+v, want gpt-5 (42/7)", gotModel, gotUsage)
+		}
+	})
+
+	t.Run("concurrent Read and Close race safety", func(t *testing.T) {
+		sse := strings.Repeat("data: {\"model\":\"gpt-4o\",\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n", 50)
+		tap := NewStreamTap(&chunkedReader{data: []byte(sse), chunk: 11}, api.GatewayProtocolOpenAIChat, true, func() {}, func(string, TokenUsage) {})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = io.ReadAll(tap)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = tap.Close()
+		}()
+		wg.Wait()
+	})
+}
+
+func TestLedgerConcurrencyResetPruneAndBuckets(t *testing.T) {
+	dir := t.TempDir()
+	ledger, err := OpenLedger(dir, NewPricer(nil), 7)
+	if err != nil {
+		t.Fatalf("OpenLedger: %v", err)
+	}
+
+	now := time.Now().UTC()
+	// Record rows across mixed zones for the same model and across multiple days.
+	ledger.Record(Record{
+		EventTime:   now.Add(-48 * time.Hour),
+		TrustZone:   api.TrustZonePublic,
+		Provider:    "openai",
+		ServedModel: "shared-model",
+		Usage:       TokenUsage{InputTokens: 100, OutputTokens: 10},
+		Decision:    "allow",
+	})
+	ledger.Record(Record{
+		EventTime:   now.Add(-2 * time.Hour),
+		TrustZone:   api.TrustZonePrivate,
+		Provider:    "vertex",
+		ServedModel: "shared-model",
+		Usage:       TokenUsage{InputTokens: 200, OutputTokens: 20},
+		Decision:    "allow",
+	})
+	ledger.Record(Record{
+		EventTime:   now.Add(-30 * 24 * time.Hour), // older than 7d retention
+		TrustZone:   api.TrustZonePublic,
+		Provider:    "openai",
+		ServedModel: "ancient-model",
+		Usage:       TokenUsage{InputTokens: 50, OutputTokens: 5},
+		Decision:    "allow",
+	})
+
+	// Mixed-zone bucket for same model must clear TrustZone instead of misattributing.
+	byModel, err := ledger.QueryStats(context.Background(), QueryFilter{
+		Start:   now.Add(-72 * time.Hour),
+		End:     now.Add(time.Minute),
+		GroupBy: "model",
+	})
+	if err != nil {
+		t.Fatalf("QueryStats model: %v", err)
+	}
+	if len(byModel.Buckets) != 1 || byModel.Buckets[0].TrustZone != "" {
+		t.Fatalf("mixed-zone model bucket = %+v, want single bucket with empty TrustZone", byModel.Buckets)
+	}
+
+	// Daily buckets must sort chronologically ascending.
+	daily, err := ledger.QueryStats(context.Background(), QueryFilter{
+		Start:   now.Add(-72 * time.Hour),
+		End:     now.Add(time.Minute),
+		GroupBy: "day",
+	})
+	if err != nil {
+		t.Fatalf("QueryStats day: %v", err)
+	}
+	if len(daily.Buckets) < 2 || daily.Buckets[0].Key > daily.Buckets[1].Key {
+		t.Fatalf("expected chronological daily buckets, got %+v", daily.Buckets)
+	}
+
+	// Prune must remove the 30d-old row.
+	if err := ledger.Prune(context.Background()); err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	all, err := ledger.QueryStats(context.Background(), QueryFilter{
+		Start:   now.Add(-60 * 24 * time.Hour),
+		End:     now.Add(time.Minute),
+		GroupBy: "model",
+	})
+	if err != nil {
+		t.Fatalf("QueryStats after prune: %v", err)
+	}
+	if all.Totals.Requests != 2 {
+		t.Fatalf("requests after prune = %d, want 2", all.Totals.Requests)
+	}
+
+	// Reset must clear both DB rows and Live() telemetry.
+	if err := ledger.Reset(context.Background()); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if live := ledger.Live(); live.LastBackend != "" || live.LastModel != "" {
+		t.Fatalf("Live() not cleared after Reset: %+v", live)
+	}
+
+	// Concurrent Record + Close must never panic with send-on-closed-channel.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				ledger.Record(Record{EventTime: time.Now().UTC(), TrustZone: api.TrustZonePublic, Provider: "p", Decision: "allow"})
+			}
+		}()
+	}
+	if err := ledger.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	wg.Wait()
+}
+
+func TestOTLPSinkSecurityProtoJSONAndConcurrency(t *testing.T) {
+	// Non-loopback plaintext http:// endpoint must be refused (nil sink).
+	if s := NewOTLPSink("http://collector.example.com/v1/metrics", nil, nil); s != nil {
+		_ = s.Close(context.Background())
+		t.Fatalf("expected non-loopback http:// OTLP endpoint to be refused")
+	}
+
+	var attempts atomic.Int32
+	var mu sync.Mutex
+	var payloads [][]byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		mu.Lock()
+		payloads = append(payloads, body)
+		mu.Unlock()
+		if r.URL.Path == "/fail400" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	// Verify ProtoJSON decimal-string encoding for timeUnixNano and asInt.
+	sink := NewOTLPSink(srv.URL+"/v1/metrics", nil, srv.Client())
+	sink.Record(Record{
+		EventTime:   time.Now().UTC(),
+		TrustZone:   api.TrustZonePrivate,
+		Provider:    "vertex",
+		ServedModel: "claude-sonnet-4-6",
+		Usage:       TokenUsage{InputTokens: 123, OutputTokens: 45},
+		Decision:    "allow",
+	})
+	if err := sink.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	mu.Lock()
+	if len(payloads) != 1 {
+		mu.Unlock()
+		t.Fatalf("payloads = %d, want 1", len(payloads))
+	}
+	raw := string(payloads[0])
+	mu.Unlock()
+	if !strings.Contains(raw, `"asInt":"123"`) || !strings.Contains(raw, `"timeUnixNano":"`) {
+		t.Fatalf("expected ProtoJSON string encoding for timeUnixNano/asInt, got: %s", raw)
+	}
+
+	// HTTP 400 must not be retried.
+	attempts.Store(0)
+	badSink := NewOTLPSink(srv.URL+"/fail400", nil, srv.Client())
+	badSink.Record(Record{EventTime: time.Now().UTC(), TrustZone: api.TrustZonePrivate, Provider: "v", Usage: TokenUsage{InputTokens: 1}})
+	_ = badSink.Close(context.Background())
+	if attempts.Load() != 1 {
+		t.Fatalf("HTTP 400 attempts = %d, want 1 (no retry on 4xx)", attempts.Load())
+	}
+
+	// Concurrent Record + Close must never panic.
+	concSink := NewOTLPSink(srv.URL+"/v1/metrics", nil, srv.Client())
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 25 {
+				concSink.Record(Record{EventTime: time.Now().UTC(), TrustZone: api.TrustZonePrivate, Provider: "v", Usage: TokenUsage{InputTokens: 1}})
+			}
+		}()
+	}
+	_ = concSink.Close(context.Background())
+	wg.Wait()
+}
+
+func TestPricerBedrockAndPrefixBoundaries(t *testing.T) {
+	pricer := NewPricer(nil)
+
+	bedrockRec := Record{
+		TrustZone:   api.TrustZonePublic,
+		ServedModel: "us.anthropic.claude-sonnet-4-6-v1:0",
+		Usage:       TokenUsage{InputTokens: 1_000_000, OutputTokens: 100_000},
+	}
+	pricer.Apply(&bedrockRec)
+	if bedrockRec.EstimatedCostUSD < 4.49 || bedrockRec.EstimatedCostUSD > 4.51 {
+		t.Fatalf("Bedrock prefixed claude-sonnet-4-6 cost = %v, want ~4.50", bedrockRec.EstimatedCostUSD)
+	}
+
+	// Prefix boundary: "gpt-4o2" must NOT match "gpt-4o".
+	nonMatch := Record{
+		TrustZone:   api.TrustZonePublic,
+		ServedModel: "gpt-4o2",
+		Usage:       TokenUsage{InputTokens: 1_000_000},
+	}
+	pricer.Apply(&nonMatch)
+	if nonMatch.EstimatedCostUSD != 0 {
+		t.Fatalf("gpt-4o2 matched gpt-4o pricing (cost=%v), want 0", nonMatch.EstimatedCostUSD)
+	}
+
+	// Delimited version suffix MUST still match "gpt-4o".
+	match := Record{
+		TrustZone:   api.TrustZonePublic,
+		ServedModel: "gpt-4o-2024-08-06",
+		Usage:       TokenUsage{InputTokens: 1_000_000},
+	}
+	pricer.Apply(&match)
+	if match.EstimatedCostUSD <= 0 {
+		t.Fatalf("gpt-4o-2024-08-06 did not match gpt-4o pricing")
 	}
 }

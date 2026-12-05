@@ -95,7 +95,7 @@ func (p *Pricer) Lookup(model string) (api.GatewayModelPricing, bool) {
 	bestLen := 0
 	var best api.GatewayModelPricing
 	for prefix, rate := range p.rates {
-		if strings.HasPrefix(norm, prefix) && len(prefix) > bestLen {
+		if hasModelPrefix(norm, prefix) && len(prefix) > bestLen {
 			bestLen = len(prefix)
 			best = rate
 		}
@@ -168,5 +168,28 @@ func normalizeModelKey(model string) string {
 	if idx := strings.LastIndex(m, "/"); idx >= 0 && idx < len(m)-1 {
 		m = m[idx+1:]
 	}
+	// Strip AWS Bedrock cross-region and vendor dot prefixes
+	// (e.g. "us.anthropic.claude-sonnet-4-20250514-v1:0").
+	for _, geo := range []string{"us.", "eu.", "apac.", "global."} {
+		m = strings.TrimPrefix(m, geo)
+	}
+	for _, vendor := range []string{"anthropic.", "amazon.", "meta.", "mistral.", "cohere.", "deepseek."} {
+		m = strings.TrimPrefix(m, vendor)
+	}
 	return m
+}
+
+func hasModelPrefix(norm, prefix string) bool {
+	if !strings.HasPrefix(norm, prefix) {
+		return false
+	}
+	if len(norm) == len(prefix) {
+		return true
+	}
+	switch norm[len(prefix)] {
+	case '-', '@', ':', '.', '_':
+		return true
+	default:
+		return false
+	}
 }

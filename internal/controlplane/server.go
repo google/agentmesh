@@ -1817,10 +1817,15 @@ func (s *Server) HandlePolicies(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
-		respData, _ := proto.Marshal(&api.PolicyConfigGetResponse{
+		respData, err := proto.Marshal(&api.PolicyConfigGetResponse{
 			DatalogRules:  api.PolicyRuleTexts(policyRules),
 			GatewayPolicy: gatewayPolicy,
 		})
+		if err != nil {
+			logger.Errorf("Failed to marshal policy response: %v", err)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/x-protobuf")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(respData)

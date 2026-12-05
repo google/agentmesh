@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -96,22 +97,35 @@ func newWrapCmd() *cobra.Command {
 				return err
 			}
 
+			revokeSession := func() {
+				_ = operatorProtoJSON(context.Background(), opSock, http.MethodDelete, "/gateway/sessions/"+sess.GetSessionId(), nil, nil, 2*time.Second)
+			}
+
+			if oauthPassthrough && (sess.GetEffectiveMode() == api.GatewayMode_GATEWAY_MODE_MESH || sess.GetEffectiveMode() == api.GatewayMode_GATEWAY_MODE_OFFLINE) {
+				revokeSession()
+				return fmt.Errorf("--oauth-passthrough is only permitted in public or both mode (effective mode is %s)",
+					api.GatewayModeString(sess.GetEffectiveMode()))
+			}
+
 			// Arm crash-proof revocation stream BEFORE spawning child process.
 			holdCtx, holdCancel := context.WithCancel(context.Background())
 			holdReady := make(chan error, 1)
 			go holdWrapSession(holdCtx, opSock, sess.GetSessionId(), holdReady)
 			if err := <-holdReady; err != nil {
 				holdCancel()
-				_ = operatorProtoJSON(context.Background(), opSock, http.MethodDelete, "/gateway/sessions/"+sess.GetSessionId(), nil, nil, 2*time.Second)
+				revokeSession()
 				return fmt.Errorf("arming session control pipe: %w", err)
 			}
-			defer func() {
-				holdCancel()
-				_ = operatorProtoJSON(context.Background(), opSock, http.MethodDelete, "/gateway/sessions/"+sess.GetSessionId(), nil, nil, 2*time.Second)
-			}()
+			var cleanupOnce sync.Once
+			cleanup := func() {
+				cleanupOnce.Do(func() {
+					holdCancel()
+					revokeSession()
+				})
+			}
+			defer cleanup()
 
-			gwAddr := gatewayHTTPAddrFromStatus(&st)
-			gwURL := "http://" + gwAddr
+			gwURL := gatewayBaseURLFromStatus(&st)
 
 			if !noBannerFlag {
 				useColor := os.Getenv("NO_COLOR") == "" && isInteractiveTerminal()
@@ -140,11 +154,16 @@ func newWrapCmd() *cobra.Command {
 
 			// Register child PID so operator.sock blocks the wrapped agent and all its
 			// descendants (e.g. Bash tool), while this wrapper process stays authorized
-			// to read exit stats and revoke the session cleanly.
-			_ = operatorProtoJSON(context.Background(), opSock, http.MethodPost,
+			// to read exit stats and revoke the session cleanly. Fail closed if PID
+			// binding fails.
+			if err := operatorProtoJSON(context.Background(), opSock, http.MethodPost,
 				"/gateway/sessions/"+sess.GetSessionId()+"/pid",
-				&api.CreateWrapSessionRequest{Pid: int32(child.Process.Pid)},
-				nil, 2*time.Second)
+				&api.BindWrapSessionPIDRequest{Pid: int32(child.Process.Pid)},
+				nil, 2*time.Second); err != nil {
+				_ = child.Process.Kill()
+				_ = child.Wait()
+				return fmt.Errorf("binding wrapped child PID %d to operator guard: %w", child.Process.Pid, err)
+			}
 
 			// Forward interrupts cleanly to the wrapped child.
 			sigCh := make(chan os.Signal, 2)
@@ -180,6 +199,7 @@ func newWrapCmd() *cobra.Command {
 			if waitErr != nil {
 				var exitErr *exec.ExitError
 				if errors.As(waitErr, &exitErr) {
+					cleanup()
 					os.Exit(exitErr.ExitCode())
 				}
 				return waitErr
@@ -195,8 +215,8 @@ func newWrapCmd() *cobra.Command {
 	cmd.Flags().BoolVarP(&offShort, "offline", "o", false, "Shorthand for --mode offline")
 	cmd.Flags().StringVar(&providerFlag, "provider", "", "Pin provider[:model] for this session")
 	cmd.Flags().BoolVar(&proxyAllFlag, "proxy-all", false, "Also route HTTP_PROXY/HTTPS_PROXY traffic through the gateway")
-	cmd.Flags().BoolVar(&oauthPassthrough, "oauth-passthrough", false, "For Claude Code public mode: pass wrap token via ANTHROPIC_CUSTOM_HEADERS to preserve Claude OAuth")
-	cmd.Flags().BoolVar(&forceFlag, "force", false, "Allow overriding a mesh workspace rule to public/both")
+	cmd.Flags().BoolVar(&oauthPassthrough, "oauth-passthrough", false, "For Claude Code public/both mode only: pass wrap token via ANTHROPIC_CUSTOM_HEADERS to forward caller OAuth token upstream (risk: exposes caller OAuth credential to public passthrough provider)")
+	cmd.Flags().BoolVar(&forceFlag, "force", false, "Override a user-configured mesh/offline workspace rule to a less restrictive mode (risk: permits prompts from a private workspace to reach public providers; ignored for OS managed policy)")
 	cmd.Flags().BoolVar(&noBannerFlag, "no-banner", false, "Suppress launch banner and exit usage receipt")
 	return cmd
 }
@@ -253,10 +273,25 @@ func detectClientName(bin string) string {
 }
 
 func buildWrapEnv(baseEnv []string, client, gwURL, sessionID, llmTok, proxyTok string, oauthPassthrough bool) []string {
-	remove := map[string]bool{}
+	// Scrub ambient sidecar/enrollment secrets and cross-provider LLM API keys so
+	// wrapped coding agents cannot exfiltrate static daemon tokens or bypass the
+	// gateway with raw provider keys from the parent shell.
+	remove := map[string]bool{
+		"AGENTMESH_API_TOKEN":       true,
+		"AGENTMESH_BOOTSTRAP_TOKEN": true,
+		"AGENTMESH_CLIENT_SECRET":   true,
+		"AGENTMESH_JWT":             true,
+		"OPENAI_API_KEY":            true,
+		"ANTHROPIC_API_KEY":         true,
+		"ANTHROPIC_AUTH_TOKEN":      true,
+		"GEMINI_API_KEY":            true,
+		"GOOGLE_API_KEY":            true,
+		"AZURE_OPENAI_API_KEY":      true,
+	}
 	set := map[string]string{
-		"AGENTMESH_SESSION_ID":  sessionID,
-		"AGENTMESH_GATEWAY_URL": gwURL,
+		"AGENTMESH_SESSION_ID":    sessionID,
+		"AGENTMESH_GATEWAY_URL":   gwURL,
+		"AGENTMESH_SESSION_TOKEN": llmTok,
 	}
 
 	switch client {
@@ -268,7 +303,6 @@ func buildWrapEnv(baseEnv []string, client, gwURL, sessionID, llmTok, proxyTok s
 		}
 	case "claude":
 		set["ANTHROPIC_BASE_URL"] = gwURL
-		remove["ANTHROPIC_API_KEY"] = true
 		if oauthPassthrough {
 			set["ANTHROPIC_CUSTOM_HEADERS"] = "X-Mesh-Authentication: Bearer " + llmTok
 		} else {
@@ -277,17 +311,14 @@ func buildWrapEnv(baseEnv []string, client, gwURL, sessionID, llmTok, proxyTok s
 	case "codex":
 		set["OPENAI_BASE_URL"] = gwURL + "/v1"
 		set["OPENAI_API_KEY"] = llmTok
-		set["AGENTMESH_SESSION_TOKEN"] = llmTok
 	case "gemini":
 		set["GOOGLE_GEMINI_BASE_URL"] = gwURL
 		set["GEMINI_API_KEY"] = llmTok
-		remove["GOOGLE_API_KEY"] = true
 	default:
 		set["OPENAI_BASE_URL"] = gwURL + "/v1"
 		set["OPENAI_API_KEY"] = llmTok
 		set["ANTHROPIC_BASE_URL"] = gwURL
 		set["ANTHROPIC_AUTH_TOKEN"] = llmTok
-		remove["ANTHROPIC_API_KEY"] = true
 		set["GOOGLE_GEMINI_BASE_URL"] = gwURL
 		set["GEMINI_API_KEY"] = llmTok
 	}
@@ -315,10 +346,10 @@ func buildWrapEnv(baseEnv []string, client, gwURL, sessionID, llmTok, proxyTok s
 		if !ok {
 			continue
 		}
-		if remove[k] {
+		if _, replaced := set[k]; replaced {
 			continue
 		}
-		if _, replaced := set[k]; replaced {
+		if remove[k] {
 			continue
 		}
 		out = append(out, kv)

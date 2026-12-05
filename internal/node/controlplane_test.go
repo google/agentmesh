@@ -278,21 +278,8 @@ func TestSyncControlPlane(t *testing.T) {
 }
 
 // datalog_rules is the only source of mesh policy rules: the node evaluates
-// the text as it arrives and never derives rules from roles and bindings, so
-// a control plane that still sends those is reported instead of tolerated.
+// the text as it arrives and never derives rules from roles and bindings.
 func TestSyncMeshPolicyUsesDatalogRules(t *testing.T) {
-	// What a control plane from before the contract sends: roles and bindings
-	// in the field numbers PolicyConfigGetResponse now reserves.
-	oldPolicy := &api.PolicyConfigGetResponse{}
-	oldWire, err := proto.Marshal(&api.PolicyConfig{
-		Roles:    []*api.PolicyRole{{Name: "dev", AllowedServices: []string{"mcp://git"}}},
-		Bindings: []*api.PolicyBinding{{Role: "dev", Members: []string{"group:developers"}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldPolicy.ProtoReflect().SetUnknown(oldWire)
-
 	tests := []struct {
 		name      string
 		resp      *api.PolicyConfigGetResponse
@@ -303,11 +290,6 @@ func TestSyncMeshPolicyUsesDatalogRules(t *testing.T) {
 			name:      "text rules are adopted as sent",
 			resp:      &api.PolicyConfigGetResponse{DatalogRules: []string{`role("dev") <- group("developers")`}},
 			wantRules: 1,
-		},
-		{
-			name:    "roles and bindings name an old control plane",
-			resp:    oldPolicy,
-			wantErr: "predates datalog_rules",
 		},
 		{
 			name:    "one unparseable rule rejects the whole set",

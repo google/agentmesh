@@ -235,12 +235,12 @@ func (t *inferenceTransport) RoundTrip(req *http.Request) (*http.Response, error
 		peerID := getPeerID(req)
 		isSSE := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 		start := time.Now()
-		var ttftMs int64
+		var ttftMs atomic.Int64
 		resp.Body = usage.NewStreamTap(
 			resp.Body,
 			api.GatewayProtocolOpenAIChat,
 			isSSE,
-			func() { ttftMs = time.Since(start).Milliseconds() },
+			func() { ttftMs.Store(time.Since(start).Milliseconds()) },
 			func(model string, u usage.TokenUsage) {
 				prompt := int(u.InputTokens + u.CacheReadTokens)
 				completion := int(u.OutputTokens + u.ReasoningTokens)
@@ -254,7 +254,7 @@ func (t *inferenceTransport) RoundTrip(req *http.Request) (*http.Response, error
 						"output_tokens", u.OutputTokens,
 						"cache_read_tokens", u.CacheReadTokens,
 						"reasoning_tokens", u.ReasoningTokens,
-						"ttft_ms", ttftMs,
+						"ttft_ms", ttftMs.Load(),
 						"duration_ms", time.Since(start).Milliseconds(),
 					)
 				}

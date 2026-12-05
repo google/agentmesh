@@ -56,8 +56,11 @@ func daemonizeRun(socketPath string) error {
 
 	wantLocalGateway := gatewayFlag || gatewayModeFlag != ""
 	if !wantLocalGateway && configFile != "" {
-		if cfg, cfgErr := node.LoadNodeConfig(configFile); cfgErr == nil && cfg != nil {
-			if cfg.Gateway.Mode != "" || len(cfg.Gateway.Providers) > 0 {
+		cfg, cfgErr := node.LoadNodeConfig(configFile)
+		if cfgErr != nil {
+			logger.Warnf("Failed to inspect node config %s for gateway mode: %v", configFile, cfgErr)
+		} else if cfg != nil {
+			if cfg.Gateway.Enabled || cfg.Gateway.Mode != "" || len(cfg.Gateway.Providers) > 0 {
 				wantLocalGateway = true
 			}
 		}
@@ -308,7 +311,16 @@ func confirmPurge(dataDir string) error {
 // removes exactly these and never the directory itself, since --data-dir can
 // point at a directory that holds unrelated files.
 func nodeStateFiles() []string {
-	return []string{node.StoreFile, daemonTokenFile, daemonPIDFile, daemonLogFile}
+	return []string{
+		node.StoreFile,
+		daemonTokenFile,
+		daemonPIDFile,
+		daemonLogFile,
+		"usage.db",
+		"usage.db-wal",
+		"usage.db-shm",
+		node.DefaultOperatorSocketName,
+	}
 }
 
 // purgeDataDir deletes all local node state, so the next start behaves like a

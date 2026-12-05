@@ -46,6 +46,9 @@ func buildGeminiClient(ctx context.Context, cfg api.GatewayProviderConfig, apiKe
 		}
 		creds := gcpCreds
 		if creds == nil {
+			if cfg.Auth == api.GatewayAuthBorderJWT {
+				return nil, fmt.Errorf("provider %q: border_jwt auth requires mesh border credentials (refusing ambient ADC fallback)", cfg.Name)
+			}
 			var err error
 			creds, err = credentials.DetectDefault(&credentials.DetectOptions{
 				Scopes: []string{"https://www.googleapis.com/auth/cloud-platform"},
@@ -73,6 +76,15 @@ func buildGeminiClient(ctx context.Context, cfg api.GatewayProviderConfig, apiKe
 		cc.APIKey = apiKey
 		if cc.APIKey == "" {
 			cc.APIKey = "agentmesh-no-key"
+			if httpClient != nil {
+				cloned := *httpClient
+				baseRT := cloned.Transport
+				if baseRT == nil {
+					baseRT = http.DefaultTransport
+				}
+				cloned.Transport = &stripHeaderRoundTripper{base: baseRT, header: "x-goog-api-key"}
+				cc.HTTPClient = &cloned
+			}
 		}
 		// Use v1beta on the Gemini Developer API so latest/preview models,
 		// systemInstruction, tools, and thinkingConfig match native passthrough.
@@ -150,6 +162,35 @@ func buildGeminiContentsAndConfig(req *CanonicalRequest, cache *CorrelationCache
 		}
 		genCfg.Tools = []*genai.Tool{{FunctionDeclarations: decls}}
 	}
+	switch req.ToolChoice.Mode {
+	case "auto":
+		genCfg.ToolConfig = &genai.ToolConfig{FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeAuto}}
+	case "none":
+		genCfg.ToolConfig = &genai.ToolConfig{FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone}}
+	case "required":
+		genCfg.ToolConfig = &genai.ToolConfig{FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeAny}}
+	case "tool":
+		if req.ToolChoice.Name != "" {
+			genCfg.ToolConfig = &genai.ToolConfig{FunctionCallingConfig: &genai.FunctionCallingConfig{
+				Mode:                 genai.FunctionCallingConfigModeAny,
+				AllowedFunctionNames: []string{req.ToolChoice.Name},
+			}}
+		}
+	}
+	if req.ResponseFormat != nil {
+		switch req.ResponseFormat.Type {
+		case "json_object":
+			genCfg.ResponseMIMEType = "application/json"
+		case "json_schema":
+			genCfg.ResponseMIMEType = "application/json"
+			if len(req.ResponseFormat.Schema) > 0 {
+				var schema any
+				if err := json.Unmarshal(req.ResponseFormat.Schema, &schema); err == nil {
+					genCfg.ResponseJsonSchema = sanitizeGeminiSchema(schema)
+				}
+			}
+		}
+	}
 
 	// Track toolCallID -> toolName so tool_result blocks that omit Name still map cleanly.
 	toolNames := map[string]string{}
@@ -211,7 +252,13 @@ func buildGeminiContentsAndConfig(req *CanonicalRequest, cache *CorrelationCache
 			}
 		}
 		if len(parts) > 0 {
-			contents = append(contents, &genai.Content{Role: role, Parts: parts})
+			// Gemini requires alternating user/model turns; merge consecutive same-role
+			// turns (such as parallel OpenAI role="tool" results) into one turn.
+			if n := len(contents); n > 0 && contents[n-1].Role == role {
+				contents[n-1].Parts = append(contents[n-1].Parts, parts...)
+			} else {
+				contents = append(contents, &genai.Content{Role: role, Parts: parts})
+			}
 		}
 	}
 	return contents, genCfg
@@ -343,6 +390,9 @@ func (s *geminiStream) Next() bool {
 		}
 		if err != nil {
 			s.finishedErr = classifyGeminiError(err)
+			if s.stop != nil {
+				s.stop()
+			}
 			return false
 		}
 		if resp == nil {
@@ -489,10 +539,22 @@ func classifyGeminiError(err error) error {
 			Retryable:  IsRetryableStatus(status),
 		}
 	}
+	retryable := !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
 	return &CanonicalError{
 		StatusCode: http.StatusBadGateway,
 		Code:       "upstream_error",
 		Message:    scrubErrorMessage(err.Error()),
-		Retryable:  true,
+		Retryable:  retryable,
 	}
+}
+
+type stripHeaderRoundTripper struct {
+	base   http.RoundTripper
+	header string
+}
+
+func (s *stripHeaderRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	cloned := req.Clone(req.Context())
+	cloned.Header.Del(s.header)
+	return s.base.RoundTrip(cloned)
 }

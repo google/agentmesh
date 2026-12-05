@@ -394,9 +394,6 @@ export class ControlPlaneClient {
       };
     });
     const resp = fromBinary(PolicyConfigGetResponseSchema, body);
-    if (resp.$unknown !== undefined && resp.$unknown.length > 0) {
-      throw new Error("control plane predates datalog_rules in its policy response; upgrade the control plane");
-    }
     return resp.datalogRules;
   }
 

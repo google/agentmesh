@@ -29,7 +29,6 @@ from dataclasses import dataclass, field
 from typing import Callable, Mapping, Optional, Sequence, Union
 
 from google.protobuf.timestamp_pb2 import Timestamp
-from google.protobuf.unknown_fields import UnknownFieldSet
 
 from . import challenges
 from ._proto import agentmesh_pb2 as pb
@@ -348,8 +347,6 @@ class ControlPlaneClient:
             ),
         )
         resp = pb.PolicyConfigGetResponse.FromString(body)
-        if len(UnknownFieldSet(resp)) > 0:
-            raise ValueError("control plane predates datalog_rules in its policy response; upgrade the control plane")
         return list(resp.datalog_rules)
 
     def _request_with_challenge(

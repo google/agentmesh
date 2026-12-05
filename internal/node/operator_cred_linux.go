@@ -39,7 +39,7 @@ func peerCredsFromConn(c net.Conn) (uid int, pid int, ok bool) {
 	var credErr error
 	if err := raw.Control(func(fd uintptr) {
 		cred, credErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
-	}); err != nil || credErr != nil || cred == nil {
+	}); err != nil || credErr != nil || cred == nil || cred.Pid <= 0 {
 		return 0, 0, false
 	}
 	return int(cred.Uid), int(cred.Pid), true
@@ -47,9 +47,14 @@ func peerCredsFromConn(c net.Conn) (uid int, pid int, ok bool) {
 
 // isDescendantOfAny walks /proc/<pid>/stat to report whether pid is equal to or
 // descended from any tracked wrapped coding-agent PID (bounded depth 64).
+// Fails closed (returns true) when blocked PIDs exist and ancestry cannot be
+// verified (e.g., hidepid=2 or chain deeper than 64 hops).
 func isDescendantOfAny(pid int, blocked map[int]bool) bool {
-	if pid <= 1 || len(blocked) == 0 {
+	if len(blocked) == 0 {
 		return false
+	}
+	if pid <= 1 {
+		return true
 	}
 	cur := pid
 	for range 64 {
@@ -57,12 +62,15 @@ func isDescendantOfAny(pid int, blocked map[int]bool) bool {
 			return true
 		}
 		ppid, ok := parentPIDLinux(cur)
-		if !ok || ppid <= 1 || ppid == cur {
+		if !ok {
+			return true
+		}
+		if ppid <= 1 || ppid == cur {
 			return false
 		}
 		cur = ppid
 	}
-	return false
+	return true
 }
 
 func parentPIDLinux(pid int) (int, bool) {

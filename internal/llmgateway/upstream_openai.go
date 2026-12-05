@@ -21,7 +21,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/usage"
@@ -40,6 +42,10 @@ func buildOpenAIClient(cfg api.GatewayProviderConfig, apiKey string, httpClient 
 	opts := []option.RequestOption{
 		option.WithHTTPClient(httpClient),
 		option.WithMaxRetries(0),
+		// Prevent ambient OPENAI_ORG_ID / OPENAI_PROJECT_ID env vars from leaking
+		// across providers (for example Ollama, OpenRouter, or mesh peers).
+		option.WithHeaderDel("OpenAI-Organization"),
+		option.WithHeaderDel("OpenAI-Project"),
 	}
 	baseURL := strings.TrimRight(baseURLOverride, "/")
 	if baseURL == "" {
@@ -181,6 +187,39 @@ func buildOpenAIChatParams(req *CanonicalRequest) openai.ChatCompletionNewParams
 			Parameters:  fnParams,
 		}))
 	}
+	switch req.ToolChoice.Mode {
+	case "auto", "none", "required":
+		params.ToolChoice = openai.ChatCompletionToolChoiceOptionUnionParam{OfAuto: openai.String(req.ToolChoice.Mode)}
+	case "tool":
+		if req.ToolChoice.Name != "" {
+			params.ToolChoice = openai.ToolChoiceOptionFunctionToolChoice(openai.ChatCompletionNamedToolChoiceFunctionParam{Name: req.ToolChoice.Name})
+		}
+	}
+	if req.ResponseFormat != nil {
+		switch req.ResponseFormat.Type {
+		case "json_object":
+			params.ResponseFormat = openai.ChatCompletionNewParamsResponseFormatUnion{
+				OfJSONObject: &shared.ResponseFormatJSONObjectParam{},
+			}
+		case "json_schema":
+			var schemaObj any
+			if len(req.ResponseFormat.Schema) > 0 {
+				_ = json.Unmarshal(req.ResponseFormat.Schema, &schemaObj)
+			}
+			name := req.ResponseFormat.SchemaName
+			if name == "" {
+				name = "response"
+			}
+			params.ResponseFormat = openai.ChatCompletionNewParamsResponseFormatUnion{
+				OfJSONSchema: &shared.ResponseFormatJSONSchemaParam{
+					JSONSchema: shared.ResponseFormatJSONSchemaJSONSchemaParam{
+						Name:   name,
+						Schema: schemaObj,
+					},
+				},
+			}
+		}
+	}
 	return params
 }
 
@@ -192,6 +231,9 @@ func convertOpenAIChatResponse(resp *openai.ChatCompletion) *CanonicalResponse {
 	}
 	if len(resp.Choices) > 0 {
 		ch := resp.Choices[0]
+		if reasoning := extractReasoningContent(ch.Message.RawJSON()); reasoning != "" {
+			out.Content = append(out.Content, ContentBlock{Type: ContentThinking, Thinking: reasoning})
+		}
 		if ch.Message.Content != "" {
 			out.Content = append(out.Content, ContentBlock{Type: ContentText, Text: ch.Message.Content})
 		}
@@ -238,7 +280,24 @@ type openAIChatStream struct {
 	pending     []StreamEvent
 	current     StreamEvent
 	seenTools   map[int64]bool
+	toolOrder   []int64
+	toolsClosed bool
 	finishedErr error
+}
+
+func (s *openAIChatStream) closeOpenTools() {
+	if s.toolsClosed || len(s.toolOrder) == 0 {
+		return
+	}
+	s.toolsClosed = true
+	for _, idx := range s.toolOrder {
+		s.pending = append(s.pending, StreamEvent{
+			Type:       EventBlockStop,
+			Model:      s.model,
+			BlockIndex: int(idx) + 1,
+			BlockType:  ContentToolUse,
+		})
+	}
 }
 
 func (s *openAIChatStream) Next() bool {
@@ -262,6 +321,15 @@ func (s *openAIChatStream) Next() bool {
 		}
 		if len(ch.Choices) > 0 {
 			c := ch.Choices[0]
+			if reasoning := extractReasoningContent(c.Delta.RawJSON()); reasoning != "" {
+				s.pending = append(s.pending, StreamEvent{
+					Type:          EventDelta,
+					Model:         s.model,
+					BlockIndex:    0,
+					BlockType:     ContentThinking,
+					ThinkingDelta: reasoning,
+				})
+			}
 			if c.Delta.Content != "" {
 				s.pending = append(s.pending, StreamEvent{
 					Type:       EventDelta,
@@ -275,14 +343,19 @@ func (s *openAIChatStream) Next() bool {
 				if s.seenTools == nil {
 					s.seenTools = map[int64]bool{}
 				}
-				if tc.ID != "" && !s.seenTools[tc.Index] {
+				if !s.seenTools[tc.Index] && (tc.ID != "" || tc.Function.Name != "" || tc.Function.Arguments != "") {
 					s.seenTools[tc.Index] = true
+					s.toolOrder = append(s.toolOrder, tc.Index)
+					toolID := tc.ID
+					if toolID == "" {
+						toolID = fmt.Sprintf("call_%d", tc.Index+1)
+					}
 					s.pending = append(s.pending, StreamEvent{
 						Type:       EventBlockStart,
 						Model:      s.model,
 						BlockIndex: int(tc.Index) + 1,
 						BlockType:  ContentToolUse,
-						ToolID:     tc.ID,
+						ToolID:     toolID,
 						ToolName:   tc.Function.Name,
 					})
 				}
@@ -299,6 +372,7 @@ func (s *openAIChatStream) Next() bool {
 				}
 			}
 			if c.FinishReason != "" {
+				s.closeOpenTools()
 				s.pending = append(s.pending, StreamEvent{
 					Type:       EventMessageDelta,
 					Model:      s.model,
@@ -322,8 +396,28 @@ func (s *openAIChatStream) Next() bool {
 	}
 	if err := s.stream.Err(); err != nil {
 		s.finishedErr = classifyOpenAIError(err)
+		return false
+	}
+	s.closeOpenTools()
+	if len(s.pending) > 0 {
+		s.current = s.pending[0]
+		s.pending = s.pending[1:]
+		return true
 	}
 	return false
+}
+
+func extractReasoningContent(raw string) string {
+	if raw == "" || !strings.Contains(raw, "reasoning_content") {
+		return ""
+	}
+	var doc struct {
+		ReasoningContent string `json:"reasoning_content"`
+	}
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return ""
+	}
+	return doc.ReasoningContent
 }
 
 func (s *openAIChatStream) Event() StreamEvent { return s.current }
@@ -356,6 +450,18 @@ func buildOpenAIResponsesParams(req *CanonicalRequest, privateZone bool) respons
 					role = responses.EasyInputMessageRoleAssistant
 				}
 				items = append(items, responses.ResponseInputItemParamOfMessage(b.Text, role))
+			case ContentImage:
+				uri := fmt.Sprintf("data:%s;base64,%s", fallbackMediaType(b.MediaType), base64.StdEncoding.EncodeToString(b.ImageData))
+				imgPart := responses.ResponseInputContentUnionParam{
+					OfInputImage: &responses.ResponseInputImageParam{
+						Detail:   responses.ResponseInputImageDetailAuto,
+						ImageURL: openai.String(uri),
+					},
+				}
+				items = append(items, responses.ResponseInputItemParamOfMessage(
+					responses.ResponseInputMessageContentListParam{imgPart},
+					responses.EasyInputMessageRoleUser,
+				))
 			case ContentToolUse:
 				args := string(b.ToolInput)
 				if args == "" {
@@ -413,14 +519,32 @@ func buildOpenAIResponsesParams(req *CanonicalRequest, privateZone bool) respons
 			},
 		})
 	}
+	switch req.ToolChoice.Mode {
+	case "auto":
+		params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{OfToolChoiceMode: openai.Opt(responses.ToolChoiceOptionsAuto)}
+	case "none":
+		params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{OfToolChoiceMode: openai.Opt(responses.ToolChoiceOptionsNone)}
+	case "required":
+		params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{OfToolChoiceMode: openai.Opt(responses.ToolChoiceOptionsRequired)}
+	case "tool":
+		if req.ToolChoice.Name != "" {
+			params.ToolChoice = responses.ResponseNewParamsToolChoiceUnion{
+				OfFunctionTool: &responses.ToolChoiceFunctionParam{Name: req.ToolChoice.Name},
+			}
+		}
+	}
 	return params
 }
 
 func convertOpenAIResponsesResponse(resp *responses.Response) *CanonicalResponse {
+	stop := StopEndTurn
+	if resp.Status == responses.ResponseStatusIncomplete {
+		stop = StopMaxTokens
+	}
 	out := &CanonicalResponse{
 		ID:         resp.ID,
 		Model:      string(resp.Model),
-		StopReason: StopEndTurn,
+		StopReason: stop,
 		Usage:      convertOpenAIResponsesUsage(resp.Usage),
 	}
 	for _, item := range resp.Output {
@@ -612,11 +736,12 @@ func classifyOpenAIError(err error) error {
 			Retryable:  IsRetryableStatus(apiErr.StatusCode),
 		}
 	}
+	retryable := !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
 	return &CanonicalError{
 		StatusCode: http.StatusBadGateway,
 		Code:       "upstream_error",
 		Message:    scrubErrorMessage(err.Error()),
-		Retryable:  true,
+		Retryable:  retryable,
 	}
 }
 
@@ -627,9 +752,16 @@ func fallbackMediaType(m string) string {
 	return m
 }
 
+var secretRedactionRe = regexp.MustCompile(`(?i)(bearer\s+[a-z0-9._\-+/=]+|sk-[a-z0-9_\-]{8,}|AIza[0-9A-Za-z\-_]{16,}|amw_(?:llm|proxy)_[a-z0-9]+|[?&](?:key|api_key|token)=[^&\s"']+)`)
+
 func scrubErrorMessage(msg string) string {
+	msg = secretRedactionRe.ReplaceAllString(msg, "[redacted]")
 	if len(msg) > 512 {
-		msg = msg[:512] + "..."
+		cut := 512
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "..."
 	}
 	return msg
 }

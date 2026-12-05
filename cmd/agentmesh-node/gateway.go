@@ -130,6 +130,9 @@ func ensureGatewayDaemonRunning(dataDir, opSock string) error {
 		return fmt.Errorf("locating agentmesh-node binary: %w", err)
 	}
 	args := []string{"run", "--gateway", "--daemonize", "--data-dir", dataDir}
+	if opSock != "" {
+		args = append(args, "--operator-socket-path", opSock)
+	}
 	if configFile != "" && configFile != node.DefaultConfigFile {
 		args = append(args, "--config", configFile)
 	}
@@ -150,13 +153,42 @@ func ensureGatewayDaemonRunning(dataDir, opSock string) error {
 	return fmt.Errorf("gateway daemon started but operator socket %s did not become ready", opSock)
 }
 
-func gatewayHTTPAddrFromStatus(st *api.GatewayStatusResponse) string {
+func gatewayBaseURLFromStatus(st *api.GatewayStatusResponse) string {
 	if st != nil && st.GetUiUrl() != "" {
 		if u, err := url.Parse(st.GetUiUrl()); err == nil && u.Host != "" {
-			return u.Host
+			scheme := u.Scheme
+			if scheme != "http" && scheme != "https" {
+				scheme = "http"
+			}
+			return scheme + "://" + u.Host
 		}
 	}
-	return localProbeAddr(bindAddrFlag)
+	return "http://" + localProbeAddr(bindAddrFlag)
+}
+
+func sessionProtoJSON(ctx context.Context, gwURL, sessToken, path string, respMsg proto.Message, timeout time.Duration) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(gwURL, "/")+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set(api.HeaderMeshAuthentication, "Bearer "+sessToken)
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	if respMsg != nil && len(bytes.TrimSpace(raw)) > 0 {
+		return (protojson.UnmarshalOptions{DiscardUnknown: false}).Unmarshal(raw, respMsg)
+	}
+	return nil
 }
 
 // newModeCmd switches or inspects the active trust-zone routing mode.
@@ -191,14 +223,11 @@ func newModeCmd() *cobra.Command {
 				req.Mode = m
 			}
 			if preferFlag != "" {
-				switch strings.ToLower(strings.TrimSpace(preferFlag)) {
-				case "mesh", "private", "enterprise":
-					req.Preference = api.RoutePreference_ROUTE_PREFERENCE_MESH_FIRST
-				case "public", "local":
-					req.Preference = api.RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST
-				default:
-					return fmt.Errorf("invalid --prefer %q (want mesh or public)", preferFlag)
+				pref, err := api.ParseRoutePreference(preferFlag)
+				if err != nil {
+					return err
 				}
+				req.Preference = pref
 			}
 			if err := operatorProtoJSON(cmd.Context(), opSock, http.MethodPost, "/gateway/route", req, &st, 5*time.Second); err != nil {
 				return err
@@ -538,16 +567,28 @@ func newStatuslineCmd() *cobra.Command {
 			}
 
 			var st api.GatewayStatusResponse
-			if err := operatorProtoJSON(ctx, opSock, http.MethodGet, "/gateway/status", nil, &st, 200*time.Millisecond); err != nil {
-				// Graceful empty output so shell prompts / Claude Code never display noisy errors.
-				return nil
+			var stats api.GatewayStatsResponse
+			gwURL := strings.TrimSpace(os.Getenv("AGENTMESH_GATEWAY_URL"))
+			sessTok := strings.TrimSpace(os.Getenv("AGENTMESH_SESSION_TOKEN"))
+			useSessionEndpoint := gwURL != "" && sessTok != "" && sessionID == ""
+
+			if useSessionEndpoint {
+				if err := sessionProtoJSON(ctx, gwURL, sessTok, "/gateway/session-status", &st, 200*time.Millisecond); err != nil {
+					// Graceful empty output so Claude Code never displays noisy errors.
+					return nil
+				}
+			} else {
+				if err := operatorProtoJSON(ctx, opSock, http.MethodGet, "/gateway/status", nil, &st, 200*time.Millisecond); err != nil {
+					// Graceful empty output so shell prompts / Claude Code never display noisy errors.
+					return nil
+				}
 			}
 
 			mode := st.GetMode()
 			if sessionID == "" {
 				sessionID = os.Getenv("AGENTMESH_SESSION_ID")
 			}
-			if sessionID != "" {
+			if !useSessionEndpoint && sessionID != "" {
 				for _, s := range st.GetSessions() {
 					if s.GetSessionId() == sessionID {
 						mode = s.GetMode()
@@ -562,8 +603,11 @@ func newStatuslineCmd() *cobra.Command {
 				return err
 			}
 
-			var stats api.GatewayStatsResponse
-			_ = operatorProtoJSON(ctx, opSock, http.MethodGet, "/gateway/stats?since=5h&group_by=zone", nil, &stats, 200*time.Millisecond)
+			if useSessionEndpoint {
+				_ = sessionProtoJSON(ctx, gwURL, sessTok, "/gateway/session-stats?since=5h&group_by=zone", &stats, 200*time.Millisecond)
+			} else {
+				_ = operatorProtoJSON(ctx, opSock, http.MethodGet, "/gateway/stats?since=5h&group_by=zone", nil, &stats, 200*time.Millisecond)
+			}
 			line := formatStatuslineText(badge, &st, &stats, ctxPct)
 			_, err := fmt.Fprintln(cmd.OutOrStdout(), line)
 			return err
@@ -665,16 +709,23 @@ func newUICmd() *cobra.Command {
 			if resp.GetUrl() == "" {
 				return errors.New("gateway TCP listener is disabled; start agentmesh-node with --bind-addr to use /ui")
 			}
-			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Dashboard URL: %s\n", resp.GetUrl()); err != nil {
+			if noOpen {
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "Dashboard URL (single-use, expires in 60s): %s\n", resp.GetUrl())
 				return err
 			}
-			if !noOpen {
-				_ = openBrowserURL(resp.GetUrl())
+			baseUI := resp.GetUrl()
+			if u, err := url.Parse(baseUI); err == nil {
+				u.RawQuery = ""
+				baseUI = u.String()
 			}
-			return nil
+			if err := openBrowserURL(resp.GetUrl()); err != nil {
+				return fmt.Errorf("launching browser for %s: %w (re-run with --no-open to print the one-time URL)", baseUI, err)
+			}
+			_, err := fmt.Fprintf(cmd.OutOrStdout(), "Opened Agent Mesh Gateway dashboard: %s\n", baseUI)
+			return err
 		},
 	}
-	cmd.Flags().BoolVar(&noOpen, "no-open", false, "Print the authenticated dashboard URL without launching a browser")
+	cmd.Flags().BoolVar(&noOpen, "no-open", false, "Print the single-use authenticated dashboard URL to stdout without launching a browser (risk: prints one-time login code to terminal)")
 	return cmd
 }
 
@@ -766,7 +817,9 @@ func newInitCmd() *cobra.Command {
 			if !noSkills && home != "" {
 				installed := 0
 				for _, t := range skill.UserTargets(home) {
-					if _, err := skill.Install(t); err == nil {
+					if _, err := skill.Install(t); err != nil {
+						ew.printf("Agent Skill warning (%s): %v\n", displayPath(home, t.Path()), err)
+					} else {
 						installed++
 					}
 				}
@@ -776,7 +829,10 @@ func newInitCmd() *cobra.Command {
 			// 4. Configure Claude Code statusLine cleanly (preserving existing keys).
 			if !noClaudeSettings && home != "" {
 				settingsPath := filepath.Join(home, ".claude", "settings.json")
-				if updated, err := ensureClaudeStatusLine(settingsPath); err == nil && updated {
+				updated, err := ensureClaudeStatusLine(settingsPath)
+				if err != nil {
+					ew.printf("Claude statusLine:    skipped (%v)\n", err)
+				} else if updated {
 					ew.printf("Claude statusLine:    configured in %s\n", displayPath(home, settingsPath))
 				}
 			}
@@ -826,9 +882,14 @@ func ensureClaudeStatusLine(settingsPath string) (bool, error) {
 		return false, err
 	}
 	doc := map[string]any{}
-	if existing, err := os.ReadFile(settingsPath); err == nil && len(bytes.TrimSpace(existing)) > 0 {
+	existing, err := os.ReadFile(settingsPath) // #nosec G304 -- user's Claude settings path
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return false, fmt.Errorf("reading %s: %w", settingsPath, err)
+		}
+	} else if len(bytes.TrimSpace(existing)) > 0 {
 		if err := json.Unmarshal(existing, &doc); err != nil {
-			return false, err
+			return false, fmt.Errorf("parsing %s: %w", settingsPath, err)
 		}
 	}
 	if _, already := doc["statusLine"]; already {

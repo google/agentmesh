@@ -295,12 +295,12 @@ func TestGatewayRuntimeUnenrolledToHotAttachAndDetach(t *testing.T) {
 	}
 
 	// 6. Test forbid_mesh_detach refuses detach, then allow detach.
-	rt.managedPolicy = &api.ManagedPolicy{ForbidMeshDetach: true}
+	rt.SetManagedPolicy(&api.ManagedPolicy{ForbidMeshDetach: true})
 	code, _ = doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/mesh/detach", nil, nil)
 	if code != http.StatusForbidden {
 		t.Fatalf("detach with forbid_mesh_detach status = %d, want 403", code)
 	}
-	rt.managedPolicy = nil
+	rt.SetManagedPolicy(nil)
 	var detached api.GatewayStatusResponse
 	code, _ = doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/mesh/detach", nil, &detached)
 	if code != http.StatusOK || detached.GetMeshAttached() {
@@ -515,8 +515,8 @@ func TestGatewayUICookieAndCSRFProtection(t *testing.T) {
 		t.Fatalf("GET ui handoff: %v", err)
 	}
 	_ = handoffResp.Body.Close()
-	if handoffResp.StatusCode != http.StatusFound {
-		t.Fatalf("handoff status = %d, want 302", handoffResp.StatusCode)
+	if handoffResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("handoff status = %d, want 303", handoffResp.StatusCode)
 	}
 	var opCookie *http.Cookie
 	for _, c := range handoffResp.Cookies() {
@@ -713,7 +713,7 @@ func TestGatewayWorkspaceMeshGuardrail(t *testing.T) {
 	}
 
 	// Managed OS lock to mesh blocks even AllowPublicOverride.
-	rt.managedPolicy = &api.ManagedPolicy{LockedMode: "mesh"}
+	rt.SetManagedPolicy(&api.ManagedPolicy{LockedMode: "mesh"})
 	if _, err := rt.CreateWrapSession(&api.CreateWrapSessionRequest{
 		Client:              "claude",
 		Cwd:                 filepath.Join(home, "oss", "repo"),

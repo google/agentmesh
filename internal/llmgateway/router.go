@@ -17,7 +17,10 @@ package llmgateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
 	"path"
 	"slices"
@@ -30,6 +33,8 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/usage"
 	golog "github.com/ipfs/go-log/v2"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"google.golang.org/protobuf/proto"
 )
 
 var logger = golog.Logger("agentmesh-llmgateway")
@@ -130,6 +135,13 @@ type Gateway struct {
 	cache  *CorrelationCache
 	sink   usage.Sink
 	pricer *usage.Pricer
+
+	// Shared fallback HTTP clients so requests without a configuredProvider entry
+	// reuse connection pools instead of leaking a fresh http.Transport per call.
+	fallbackRemotePublic  *http.Client
+	fallbackRemotePrivate *http.Client
+	fallbackLocalPublic   *http.Client
+	fallbackLocalPrivate  *http.Client
 }
 
 // Options configures a new Gateway instance.
@@ -178,19 +190,32 @@ func New(ctx context.Context, opts Options) (*Gateway, error) {
 		pricer = usage.NewPricer(opts.Config.Usage.Pricing)
 	}
 
+	var clonedFloor map[string]string
+	if len(opts.LocalEgressFloor) > 0 {
+		clonedFloor = maps.Clone(opts.LocalEgressFloor)
+	}
+	var clonedPolicy *api.GatewayPolicy
+	if opts.EffectivePolicy != nil {
+		clonedPolicy = proto.Clone(opts.EffectivePolicy).(*api.GatewayPolicy)
+	}
+
 	g := &Gateway{
-		mode:             mode,
-		preference:       pref,
-		defaultProvider:  opts.Config.DefaultProvider,
-		maxBodyBytes:     int64(maxMiB) << 20,
-		homeDir:          opts.HomeDir,
-		providersByName:  map[string]*configuredProvider{},
-		localEgressFloor: opts.LocalEgressFloor,
-		effectivePolicy:  opts.EffectivePolicy,
-		mesh:             opts.Mesh,
-		cache:            NewCorrelationCache(defaultCorrelationCacheSize, defaultCorrelationTTL),
-		sink:             opts.Sink,
-		pricer:           pricer,
+		mode:                  mode,
+		preference:            pref,
+		defaultProvider:       opts.Config.DefaultProvider,
+		maxBodyBytes:          int64(maxMiB) << 20,
+		homeDir:               opts.HomeDir,
+		providersByName:       map[string]*configuredProvider{},
+		localEgressFloor:      clonedFloor,
+		effectivePolicy:       clonedPolicy,
+		mesh:                  opts.Mesh,
+		cache:                 NewCorrelationCache(defaultCorrelationCacheSize, defaultCorrelationTTL),
+		sink:                  opts.Sink,
+		pricer:                pricer,
+		fallbackRemotePublic:  HardenedHTTPClient(false, false),
+		fallbackRemotePrivate: HardenedHTTPClient(false, true),
+		fallbackLocalPublic:   HardenedHTTPClient(true, false),
+		fallbackLocalPrivate:  HardenedHTTPClient(true, true),
 	}
 
 	cfgs := opts.Config.Providers
@@ -222,36 +247,71 @@ func (g *Gateway) addProvider(cfg api.GatewayProviderConfig) error {
 	}
 	tz := api.InferProviderTrustZone(cfg)
 	allowLocal := api.IsLoopbackURL(cfg.BaseURL)
-	if cfg.Backend == api.GatewayBackendDirect {
+	if cfg.BaseURL != "" {
 		if _, isLoc, err := ValidateUpstreamBaseURL(cfg.BaseURL); err != nil {
 			return err
 		} else {
 			allowLocal = isLoc
 		}
 	}
+	if len(cfg.Labels) > 0 {
+		cfg.Labels = maps.Clone(cfg.Labels)
+	}
+	if len(cfg.ModelAliases) > 0 {
+		cfg.ModelAliases = maps.Clone(cfg.ModelAliases)
+	}
 	cp := &configuredProvider{
 		cfg:        cfg,
 		trustZone:  tz,
 		httpClient: HardenedHTTPClient(allowLocal, tz == api.TrustZonePrivate),
 	}
+	g.mu.Lock()
 	g.providers = append(g.providers, cp)
-	g.providersByName[cfg.Name] = cp
+	nextMap := make(map[string]*configuredProvider, len(g.providersByName)+1)
+	maps.Copy(nextMap, g.providersByName)
+	nextMap[cfg.Name] = cp
+	g.providersByName = nextMap
+	g.mu.Unlock()
 	return nil
 }
 
 // UpdateEffectivePolicy atomically replaces the merged managed + control-plane
 // GatewayPolicy and tightens the active default mode if required.
 func (g *Gateway) UpdateEffectivePolicy(p *api.GatewayPolicy) {
+	var cloned *api.GatewayPolicy
+	if p != nil {
+		cloned = proto.Clone(p).(*api.GatewayPolicy)
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.effectivePolicy = p
-	if locked := p.GetLockedMode(); locked != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+	g.effectivePolicy = cloned
+	if locked := cloned.GetLockedMode(); locked != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
 		if !api.ModeAllowedByLock(g.mode, locked) {
 			logger.Warnf("[Gateway] policy locked_mode=%s tightened active mode from %s",
 				api.GatewayModeString(locked), api.GatewayModeString(g.mode))
 			g.mode = locked
 			usage.SetGatewayModeMetric(g.mode)
+			g.clearIncompatiblePinLocked()
 		}
+	}
+}
+
+func (g *Gateway) clearIncompatiblePinLocked() {
+	if g.activeProvider == "" {
+		return
+	}
+	if g.activeProvider == "mesh" {
+		if !api.ModeAllowsTrustZone(g.mode, api.TrustZonePrivate) {
+			logger.Warnw("Clearing incompatible pinned provider after mode change", "provider", g.activeProvider, "mode", api.GatewayModeString(g.mode))
+			g.activeProvider = ""
+			g.activeModel = ""
+		}
+		return
+	}
+	if cp, ok := g.providersByName[g.activeProvider]; ok && !api.ModeAllowsTrustZone(g.mode, cp.trustZone) {
+		logger.Warnw("Clearing incompatible pinned provider after mode change", "provider", g.activeProvider, "trust_zone", cp.trustZone, "mode", api.GatewayModeString(g.mode))
+		g.activeProvider = ""
+		g.activeModel = ""
 	}
 }
 
@@ -280,6 +340,7 @@ func (g *Gateway) SetRoute(req *api.SetGatewayRouteRequest) error {
 		}
 		g.mode = req.GetMode()
 		usage.SetGatewayModeMetric(g.mode)
+		g.clearIncompatiblePinLocked()
 		logger.Infow("Gateway Route Mode Changed", "mode", api.GatewayModeString(g.mode))
 	}
 	if req.GetPreference() != api.RoutePreference_ROUTE_PREFERENCE_UNSPECIFIED {
@@ -291,7 +352,12 @@ func (g *Gateway) SetRoute(req *api.SetGatewayRouteRequest) error {
 		return nil
 	}
 	if prov := strings.TrimSpace(req.GetActiveProvider()); prov != "" {
-		if prov != "mesh" {
+		if prov == "mesh" {
+			if !api.ModeAllowsTrustZone(g.mode, api.TrustZonePrivate) {
+				return fmt.Errorf("provider %q (trust_zone=private) is not permitted in %s mode",
+					prov, api.GatewayModeString(g.mode))
+			}
+		} else {
 			p, ok := g.providersByName[prov]
 			if !ok {
 				return fmt.Errorf("unknown provider %q", prov)
@@ -305,6 +371,32 @@ func (g *Gateway) SetRoute(req *api.SetGatewayRouteRequest) error {
 		g.activeModel = strings.TrimSpace(req.GetActiveModel())
 	} else if req.GetActiveModel() != "" {
 		g.activeModel = strings.TrimSpace(req.GetActiveModel())
+	}
+	return nil
+}
+
+// ValidateProviderPin reports whether provider is known and permitted under mode.
+func (g *Gateway) ValidateProviderPin(provider string, mode api.GatewayMode) error {
+	prov := strings.TrimSpace(provider)
+	if prov == "" {
+		return nil
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if strings.EqualFold(prov, "mesh") {
+		if !api.ModeAllowsTrustZone(mode, api.TrustZonePrivate) {
+			return fmt.Errorf("provider %q (trust_zone=private) is not permitted in %s mode",
+				prov, api.GatewayModeString(mode))
+		}
+		return nil
+	}
+	p, ok := g.providersByName[prov]
+	if !ok {
+		return fmt.Errorf("unknown provider %q", prov)
+	}
+	if !api.ModeAllowsTrustZone(mode, p.trustZone) {
+		return fmt.Errorf("provider %q (trust_zone=%s) is not permitted in %s mode",
+			prov, p.trustZone, api.GatewayModeString(mode))
 	}
 	return nil
 }
@@ -329,7 +421,9 @@ func (g *Gateway) StatusSnapshot(ctx context.Context) (
 	g.mu.RLock()
 	mode = g.mode
 	pref = g.preference
-	effPolicy = g.effectivePolicy
+	if g.effectivePolicy != nil {
+		effPolicy = proto.Clone(g.effectivePolicy).(*api.GatewayPolicy)
+	}
 	activeProv = g.activeProvider
 	activeModel = g.activeModel
 	provs := append([]*configuredProvider(nil), g.providers...)
@@ -339,6 +433,10 @@ func (g *Gateway) StatusSnapshot(ctx context.Context) (
 	for _, cp := range provs {
 		models := cp.listKnownModels(ctx, g.homeDir)
 		healthy := g.providerKeyHealthy(cp)
+		var labels map[string]string
+		if len(cp.cfg.Labels) > 0 {
+			labels = maps.Clone(cp.cfg.Labels)
+		}
 		providers = append(providers, &api.GatewayProviderStatus{
 			Name:      cp.cfg.Name,
 			Protocol:  cp.cfg.Protocol,
@@ -346,12 +444,14 @@ func (g *Gateway) StatusSnapshot(ctx context.Context) (
 			TrustZone: cp.trustZone,
 			Healthy:   healthy,
 			Models:    models,
-			Labels:    cp.cfg.Labels,
+			Labels:    labels,
 		})
 	}
 	if mesh != nil && mesh.IsConnected() {
 		if mModels, err := mesh.ListModels(ctx); err == nil {
 			meshModelCount = len(mModels)
+		} else {
+			logger.Debugw("Gateway mesh model listing failed during status snapshot", "error", err)
 		}
 	}
 	return
@@ -389,9 +489,16 @@ func (g *Gateway) ListVisibleModelEntries(ctx context.Context, sessionMode api.G
 	if mode == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
 		mode = g.mode
 	}
+	effPolicy := g.effectivePolicy
 	provs := append([]*configuredProvider(nil), g.providers...)
 	mesh := g.mesh
 	g.mu.RUnlock()
+
+	if locked := effPolicy.GetLockedMode(); locked != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+		if !api.ModeAllowedByLock(mode, locked) {
+			return nil
+		}
+	}
 
 	seen := map[string]bool{}
 	var out []VisibleModel
@@ -410,14 +517,29 @@ func (g *Gateway) ListVisibleModelEntries(ctx context.Context, sessionMode api.G
 				owner := m.OwnedBy
 				if owner == "" {
 					owner = "mesh"
+				} else if owner != "local" && owner != "mesh" {
+					if pid, decErr := peer.Decode(owner); decErr == nil {
+						owner = pid.String()
+					}
 				}
 				add(m.ID, owner)
 				add("mesh:"+m.ID, owner)
 			}
+		} else {
+			logger.Debugw("Gateway mesh ListModels failed", "error", err)
 		}
 	}
 	for _, cp := range provs {
 		if !api.ModeAllowsTrustZone(mode, cp.trustZone) {
+			continue
+		}
+		if effPolicy.GetRequireInspectedInference() {
+			continue
+		}
+		if cp.cfg.Backend == api.GatewayBackendDirect && cp.trustZone == api.TrustZonePrivate {
+			continue
+		}
+		if effPolicy.GetForbidStaticLocalApiKeys() && (cp.cfg.APIKeyPath != "" || cp.cfg.APIKeyEnv != "") && cp.trustZone != api.TrustZoneOnDevice {
 			continue
 		}
 		for _, m := range cp.listKnownModels(ctx, g.homeDir) {
@@ -485,26 +607,23 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 				Message:    fmt.Sprintf("provider %q (%s) is blocked in %s mode", cp.cfg.Name, cp.trustZone, api.GatewayModeString(effMode)),
 			}
 		}
-		if effMode == api.GatewayMode_GATEWAY_MODE_MESH {
-			// Self-declared YAML labels never bypass mesh cryptographic attestation:
-			// direct cloud providers are only allowed in mesh mode if backend is
-			// vertex/bedrock/azure AND require_inspected_inference is false.
-			if effPolicy.GetRequireInspectedInference() {
-				return resolvedTarget{}, &CanonicalError{
-					StatusCode: http.StatusForbidden,
-					Code:       "inspected_inference_required",
-					Message:    "mesh policy requires inference through attested mesh peers only",
-				}
-			}
-			if cp.cfg.Backend == api.GatewayBackendDirect {
-				return resolvedTarget{}, &CanonicalError{
-					StatusCode: http.StatusForbidden,
-					Code:       "trust_zone_blocked",
-					Message:    fmt.Sprintf("direct provider %q is not permitted in mesh mode", cp.cfg.Name),
-				}
+		if effPolicy.GetRequireInspectedInference() {
+			return resolvedTarget{}, &CanonicalError{
+				StatusCode: http.StatusForbidden,
+				Code:       "inspected_inference_required",
+				Message:    "mesh policy requires inference through attested mesh peers only",
 			}
 		}
-		if effPolicy.GetForbidStaticLocalApiKeys() && (cp.cfg.APIKeyPath != "" || cp.cfg.APIKeyEnv != "") && cp.trustZone == api.TrustZonePrivate {
+		// Self-declared YAML labels never bypass mesh cryptographic attestation:
+		// direct endpoints cannot claim private trust zone in mesh or both modes.
+		if cp.cfg.Backend == api.GatewayBackendDirect && (effMode == api.GatewayMode_GATEWAY_MODE_MESH || cp.trustZone == api.TrustZonePrivate) {
+			return resolvedTarget{}, &CanonicalError{
+				StatusCode: http.StatusForbidden,
+				Code:       "trust_zone_blocked",
+				Message:    fmt.Sprintf("direct provider %q is not permitted in %s trust zone", cp.cfg.Name, cp.trustZone),
+			}
+		}
+		if effPolicy.GetForbidStaticLocalApiKeys() && (cp.cfg.APIKeyPath != "" || cp.cfg.APIKeyEnv != "") && cp.trustZone != api.TrustZoneOnDevice {
 			return resolvedTarget{}, &CanonicalError{
 				StatusCode: http.StatusForbidden,
 				Code:       "static_keys_forbidden",
@@ -525,14 +644,18 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 			var kErr error
 			apiKey, kErr = ResolveProviderAPIKey(cp.cfg, g.homeDir)
 			if kErr != nil && (cp.cfg.APIKeyPath != "" || cp.cfg.APIKeyEnv != "") {
+				logger.Warnw("Gateway provider credential unavailable", "provider", cp.cfg.Name, "error", kErr)
 				return resolvedTarget{}, &CanonicalError{
 					StatusCode: http.StatusBadGateway,
 					Code:       "provider_credential_unavailable",
-					Message:    kErr.Error(),
+					Message:    fmt.Sprintf("provider %q: credential unavailable", cp.cfg.Name),
 				}
 			}
 		}
-		finalModel := resolveProviderModel(cp.cfg, reqModel)
+		finalModel, fromAlias := resolveProviderModel(cp.cfg, reqModel)
+		if err := validateModelID(finalModel, cp.cfg.Backend, cp.cfg.Protocol, fromAlias); err != nil {
+			return resolvedTarget{}, err
+		}
 		return resolvedTarget{
 			name:      cp.cfg.Name,
 			trustZone: cp.trustZone,
@@ -546,6 +669,9 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 
 	// Helper to resolve attested mesh inference:// targets.
 	buildMesh := func(model string) ([]resolvedTarget, error) {
+		if err := validateModelID(model, api.GatewayBackendMesh, api.GatewayProtocolOpenAIChat, false); err != nil {
+			return nil, err
+		}
 		if !api.ModeAllowsTrustZone(effMode, api.TrustZonePrivate) {
 			return nil, &CanonicalError{
 				StatusCode: http.StatusServiceUnavailable,
@@ -576,7 +702,14 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 			mt := mTargets[i]
 			name := "mesh/" + mt.ServiceName
 			if mt.PeerID != "" {
-				short := mt.PeerID
+				pid, decErr := peer.Decode(mt.PeerID)
+				if decErr != nil {
+					logger.Warnw("Gateway skipped mesh target with invalid peer ID", "peer_id", mt.PeerID, "service", mt.ServiceName, "error", decErr)
+					continue
+				}
+				canonical := pid.String()
+				mt.PeerID = canonical
+				short := canonical
 				if len(short) > 12 {
 					short = short[len(short)-12:]
 				}
@@ -591,6 +724,13 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 				cfg:        api.GatewayProviderConfig{Name: name, Protocol: api.GatewayProtocolOpenAIChat, Backend: api.GatewayBackendMesh, TrustZone: api.TrustZonePrivate},
 				meshTarget: &mt,
 			})
+		}
+		if len(out) == 0 {
+			return nil, &CanonicalError{
+				StatusCode: http.StatusNotFound,
+				Code:       "model_not_found",
+				Message:    fmt.Sprintf("model %q is not served by any eligible mesh peer", model),
+			}
 		}
 		return out, nil
 	}
@@ -637,10 +777,11 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 	}
 
 	// Step 5: Automatic discovery/glob routing strictly within permitted trust zones.
-	// IMPORTANT: Never mix private targets and public targets into the same
-	// failover slice unless a rule explicitly opts into allow_public_fallback.
-	matchDirect := func(zones ...string) []resolvedTarget {
+	// IMPORTANT: Never mix private, on-device, and public targets into the same
+	// failover slice, and never silently swallow policy/auth denials.
+	matchDirect := func(zones ...string) ([]resolvedTarget, *CanonicalError) {
 		var matched []resolvedTarget
+		var firstDenial *CanonicalError
 		for _, cp := range provs {
 			if !slices.Contains(zones, cp.trustZone) {
 				continue
@@ -648,11 +789,20 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 			if !cp.matchesModel(ctx, bareModel, g.homeDir) {
 				continue
 			}
-			if t, err := buildDirect(cp, bareModel); err == nil {
+			t, err := buildDirect(cp, bareModel)
+			if err == nil {
 				matched = append(matched, t)
+				continue
+			}
+			logger.Debugw("Gateway skipped candidate provider", "provider", cp.cfg.Name, "trust_zone", cp.trustZone, "model", bareModel, "error", err)
+			if firstDenial == nil {
+				var ce *CanonicalError
+				if errors.As(err, &ce) && ce != nil && (ce.StatusCode == http.StatusForbidden || ce.StatusCode == http.StatusBadRequest) {
+					firstDenial = ce
+				}
 			}
 		}
-		return matched
+		return matched, firstDenial
 	}
 
 	matchBlockedProvider := func(zones ...string) *configuredProvider {
@@ -669,8 +819,12 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 
 	switch effMode {
 	case api.GatewayMode_GATEWAY_MODE_OFFLINE:
-		if local := matchDirect(api.TrustZoneOnDevice); len(local) > 0 {
+		local, localDeny := matchDirect(api.TrustZoneOnDevice)
+		if len(local) > 0 {
 			return local, effMode, nil
+		}
+		if localDeny != nil {
+			return nil, effMode, localDeny
 		}
 		if blocked := matchBlockedProvider(api.TrustZonePublic, api.TrustZonePrivate); blocked != nil {
 			return nil, effMode, &CanonicalError{
@@ -692,9 +846,17 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 		if meshErr == nil {
 			privateTargets = append(privateTargets, mt...)
 		}
-		privateTargets = append(privateTargets, matchDirect(api.TrustZonePrivate)...)
+		privDirect, privDeny := matchDirect(api.TrustZonePrivate)
+		privateTargets = append(privateTargets, privDirect...)
 		if len(privateTargets) > 0 {
 			return privateTargets, effMode, nil
+		}
+		var ce *CanonicalError
+		if errors.As(meshErr, &ce) && ce != nil && ce.StatusCode != http.StatusNotFound {
+			return nil, effMode, ce
+		}
+		if privDeny != nil {
+			return nil, effMode, privDeny
 		}
 		if mesh == nil || !mesh.IsConnected() {
 			return nil, effMode, &CanonicalError{
@@ -702,9 +864,6 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 				Code:       "mesh_unavailable",
 				Message:    "mesh mode requires a connected Agent Mesh or configured private backend",
 			}
-		}
-		if ce, ok := meshErr.(*CanonicalError); ok && ce != nil && ce.StatusCode != http.StatusNotFound {
-			return nil, effMode, ce
 		}
 		if blocked := matchBlockedProvider(api.TrustZonePublic); blocked != nil {
 			return nil, effMode, &CanonicalError{
@@ -720,17 +879,23 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 		}
 
 	case api.GatewayMode_GATEWAY_MODE_PUBLIC:
-		var out []resolvedTarget
-		out = append(out, matchDirect(api.TrustZoneOnDevice)...)
-		out = append(out, matchDirect(api.TrustZonePublic)...)
-		if len(out) > 0 {
-			return out, effMode, nil
+		if local, localDeny := matchDirect(api.TrustZoneOnDevice); len(local) > 0 {
+			return local, effMode, nil
+		} else if localDeny != nil {
+			return nil, effMode, localDeny
+		}
+		if pub, pubDeny := matchDirect(api.TrustZonePublic); len(pub) > 0 {
+			return pub, effMode, nil
+		} else if pubDeny != nil {
+			return nil, effMode, pubDeny
 		}
 		if defaultProv != "" {
 			if cp, ok := provsByName[defaultProv]; ok && api.ModeAllowsTrustZone(effMode, cp.trustZone) {
-				if t, err := buildDirect(cp, bareModel); err == nil {
+				t, err := buildDirect(cp, bareModel)
+				if err == nil {
 					return []resolvedTarget{t}, effMode, nil
 				}
+				return nil, effMode, err
 			}
 		}
 		return nil, effMode, &CanonicalError{
@@ -741,34 +906,80 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 
 	case api.GatewayMode_GATEWAY_MODE_BOTH:
 		// In BOTH mode, pick ONE trust zone cleanly based on preference and model
-		// ownership—NEVER silently fail over from private to public!
+		// ownership—NEVER silently fail over from private to public on mesh
+		// disconnect or authorization/policy denial!
+		tryMesh := func() ([]resolvedTarget, *CanonicalError) {
+			if mesh == nil || !mesh.IsAttached() {
+				// Detached mesh in BOTH mode is not a failure; check local/public providers.
+				return nil, nil
+			}
+			mt, mErr := buildMesh(bareModel)
+			if mErr == nil && len(mt) > 0 {
+				return mt, nil
+			}
+			var ce *CanonicalError
+			if errors.As(mErr, &ce) && ce != nil && ce.StatusCode == http.StatusNotFound {
+				return nil, nil
+			}
+			// Mesh is attached but disconnected, or denied the caller (403/400/503):
+			// fail closed rather than silently leaking prompts to public cloud.
+			if mErr != nil {
+				return nil, asCanonicalError(mErr)
+			}
+			return nil, nil
+		}
+
 		if pref == api.RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST {
-			if pub := matchDirect(api.TrustZoneOnDevice, api.TrustZonePublic); len(pub) > 0 {
+			if local, localDeny := matchDirect(api.TrustZoneOnDevice); len(local) > 0 {
+				return local, effMode, nil
+			} else if localDeny != nil {
+				return nil, effMode, localDeny
+			}
+			if pub, pubDeny := matchDirect(api.TrustZonePublic); len(pub) > 0 {
 				return pub, effMode, nil
+			} else if pubDeny != nil {
+				return nil, effMode, pubDeny
 			}
-			if mt, mErr := buildMesh(bareModel); mErr == nil && len(mt) > 0 {
+			if mt, fatalErr := tryMesh(); len(mt) > 0 {
 				return mt, effMode, nil
+			} else if fatalErr != nil {
+				return nil, effMode, fatalErr
 			}
-			if priv := matchDirect(api.TrustZonePrivate); len(priv) > 0 {
+			if priv, privDeny := matchDirect(api.TrustZonePrivate); len(priv) > 0 {
 				return priv, effMode, nil
+			} else if privDeny != nil {
+				return nil, effMode, privDeny
 			}
 		} else {
 			// mesh-first default
-			if mt, mErr := buildMesh(bareModel); mErr == nil && len(mt) > 0 {
+			if mt, fatalErr := tryMesh(); len(mt) > 0 {
 				return mt, effMode, nil
+			} else if fatalErr != nil {
+				return nil, effMode, fatalErr
 			}
-			if priv := matchDirect(api.TrustZonePrivate); len(priv) > 0 {
+			if priv, privDeny := matchDirect(api.TrustZonePrivate); len(priv) > 0 {
 				return priv, effMode, nil
+			} else if privDeny != nil {
+				return nil, effMode, privDeny
 			}
-			if pub := matchDirect(api.TrustZoneOnDevice, api.TrustZonePublic); len(pub) > 0 {
+			if local, localDeny := matchDirect(api.TrustZoneOnDevice); len(local) > 0 {
+				return local, effMode, nil
+			} else if localDeny != nil {
+				return nil, effMode, localDeny
+			}
+			if pub, pubDeny := matchDirect(api.TrustZonePublic); len(pub) > 0 {
 				return pub, effMode, nil
+			} else if pubDeny != nil {
+				return nil, effMode, pubDeny
 			}
 		}
 		if defaultProv != "" {
 			if cp, ok := provsByName[defaultProv]; ok {
-				if t, err := buildDirect(cp, bareModel); err == nil {
+				t, err := buildDirect(cp, bareModel)
+				if err == nil {
 					return []resolvedTarget{t}, effMode, nil
 				}
+				return nil, effMode, err
 			}
 		}
 		return nil, effMode, &CanonicalError{
@@ -805,31 +1016,74 @@ func parseModelPrefix(raw string, provs map[string]*configuredProvider) (prefix,
 	return "", raw
 }
 
-func resolveProviderModel(cfg api.GatewayProviderConfig, requested string) string {
+func resolveProviderModel(cfg api.GatewayProviderConfig, requested string) (string, bool) {
 	if len(cfg.ModelAliases) > 0 {
 		if mapped, ok := cfg.ModelAliases[requested]; ok && mapped != "" {
-			return mapped
+			return mapped, true
 		}
 	}
 	if cfg.DefaultModel != "" && len(cfg.Models) > 0 && !matchesAnyGlob(requested, cfg.Models) {
-		return cfg.DefaultModel
+		return cfg.DefaultModel, true
 	}
 	if requested == "" && cfg.DefaultModel != "" {
-		return cfg.DefaultModel
+		return cfg.DefaultModel, true
 	}
-	return requested
+	return requested, false
+}
+
+// validateModelID prevents path traversal, query injection, and Vertex/Bedrock
+// cross-project resource overrides via untrusted client model strings.
+func validateModelID(model, backend, protocol string, fromAlias bool) error {
+	if model == "" {
+		return &CanonicalError{StatusCode: http.StatusBadRequest, Code: "invalid_model", Message: "model name must not be empty"}
+	}
+	if len(model) > 256 {
+		return &CanonicalError{StatusCode: http.StatusBadRequest, Code: "invalid_model", Message: "model name exceeds maximum length"}
+	}
+	for i := 0; i < len(model); i++ {
+		c := model[i]
+		if c <= 0x20 || c == 0x7f || c == '?' || c == '#' || c == '&' || c == '%' || c == '\\' {
+			return &CanonicalError{StatusCode: http.StatusBadRequest, Code: "invalid_model", Message: "model name contains forbidden characters"}
+		}
+	}
+	if strings.HasPrefix(model, "/") || strings.HasSuffix(model, "/") || strings.Contains(model, "..") || strings.Contains(model, "//") {
+		return &CanonicalError{StatusCode: http.StatusBadRequest, Code: "invalid_model", Message: "model name contains invalid path segments"}
+	}
+	lower := strings.ToLower(model)
+	if !fromAlias {
+		if strings.HasPrefix(lower, "projects/") || strings.HasPrefix(lower, "publishers/") || strings.HasPrefix(lower, "models/") || strings.HasPrefix(lower, "locations/") {
+			return &CanonicalError{StatusCode: http.StatusBadRequest, Code: "invalid_model", Message: "model name must not specify cloud resource path prefixes"}
+		}
+		if (backend == api.GatewayBackendVertex || backend == api.GatewayBackendBedrock || protocol == api.GatewayProtocolGemini || protocol == api.GatewayProtocolAnthropic) &&
+			strings.Contains(model, "/") {
+			return &CanonicalError{StatusCode: http.StatusBadRequest, Code: "invalid_model", Message: "model name must not contain '/' for this backend"}
+		}
+	}
+	return nil
 }
 
 func matchesAnyGlob(s string, patterns []string) bool {
+	if strings.Contains(s, "..") || strings.ContainsAny(s, "?#&%\\ \t\r\n") {
+		return false
+	}
 	for _, pat := range patterns {
-		if pat == s || pat == "*" {
+		if pat == s {
+			return true
+		}
+		if pat == "*" && !strings.Contains(s, "/") {
 			return true
 		}
 		if ok, err := path.Match(pat, s); err == nil && ok {
 			return true
 		}
-		if strings.HasSuffix(pat, "*") && strings.HasPrefix(s, strings.TrimSuffix(pat, "*")) {
-			return true
+		if strings.HasSuffix(pat, "*") {
+			prefix := strings.TrimSuffix(pat, "*")
+			if strings.HasPrefix(s, prefix) {
+				rest := strings.TrimPrefix(s, prefix)
+				if strings.Contains(pat, "/") || !strings.Contains(rest, "/") {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -873,6 +1127,8 @@ func (cp *configuredProvider) listKnownModels(ctx context.Context, homeDir strin
 	}
 	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, u+"/models", nil)
 	if err != nil {
+		logger.Debugw("Gateway model discovery request build failed", "provider", cp.cfg.Name, "error", err)
+		cp.cacheDiscoveryFailure()
 		return out
 	}
 	if key, kErr := ResolveProviderAPIKey(cp.cfg, homeDir); kErr == nil && key != "" {
@@ -880,10 +1136,14 @@ func (cp *configuredProvider) listKnownModels(ctx context.Context, homeDir strin
 	}
 	resp, err := cp.httpClient.Do(req)
 	if err != nil {
+		logger.Debugw("Gateway model discovery request failed", "provider", cp.cfg.Name, "error", err)
+		cp.cacheDiscoveryFailure()
 		return out
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		logger.Debugw("Gateway model discovery returned non-200", "provider", cp.cfg.Name, "status", resp.StatusCode)
+		cp.cacheDiscoveryFailure()
 		return out
 	}
 	var list struct {
@@ -891,7 +1151,9 @@ func (cp *configuredProvider) listKnownModels(ctx context.Context, homeDir strin
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&list); err != nil {
+		logger.Debugw("Gateway model discovery JSON decode failed", "provider", cp.cfg.Name, "error", err)
+		cp.cacheDiscoveryFailure()
 		return out
 	}
 	discovered := make([]string, 0, len(list.Data))
@@ -905,6 +1167,15 @@ func (cp *configuredProvider) listKnownModels(ctx context.Context, homeDir strin
 	cp.modelsExpires = time.Now().Add(30 * time.Second)
 	cp.mu.Unlock()
 	return mergeUniqueStrings(out, discovered)
+}
+
+func (cp *configuredProvider) cacheDiscoveryFailure() {
+	cp.mu.Lock()
+	if cp.cachedModels == nil {
+		cp.cachedModels = []string{}
+	}
+	cp.modelsExpires = time.Now().Add(10 * time.Second)
+	cp.mu.Unlock()
 }
 
 func mergeUniqueStrings(a, b []string) []string {

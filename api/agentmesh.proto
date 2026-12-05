@@ -783,11 +783,8 @@ message PolicyConfigGetRequest {}
 message PolicyConfigGetResponse {
   // One rule per entry, rendered by the control plane with api.BuildPolicyRules.
   repeated string datalog_rules = 1;
-  // Keep 2 and 3 reserved so pre-datalog control plane responses carrying
-  // PolicyConfig.bindings (field 2) stay unknown and trigger the upgrade error.
-  reserved 2, 3;
   // Optional mesh gateway guardrails when configured in PolicyConfig.
-  GatewayPolicy gateway_policy = 4;
+  GatewayPolicy gateway_policy = 2;
 }
 
 message PolicyConfigUpdateResponse {
@@ -1396,6 +1393,15 @@ message CreateWrapSessionResponse {
   string proxy_token = 3;
   GatewayMode effective_mode = 4;
   google.protobuf.Timestamp expire_time = 5;
+}
+
+message BindWrapSessionPIDRequest {
+  int32 pid = 1;
+}
+
+message GatewayVisibleModelsResponse {
+  GatewayMode mode = 1;
+  repeated string models = 2;
 }
 
 message GatewayRecentEvent {

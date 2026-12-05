@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"google.golang.org/protobuf/proto"
 )
 
 // Every record here is taken apart into named columns on the way in and put
@@ -940,6 +941,43 @@ func TestPolicyBindingRoundTripsEveryField(t *testing.T) {
 	}
 	if !reflect.DeepEqual(gotAttested, cfg.AttestedClaims) {
 		t.Errorf("AttestedClaims = %v, want %v", gotAttested, cfg.AttestedClaims)
+	}
+
+	// GatewayPolicy round-trips atomically through SavePolicyConfig, skips
+	// persisting an empty message, and clears cleanly when set to nil.
+	cfgWithGW := &api.PolicyConfig{
+		Roles: cfg.Roles,
+		GatewayPolicy: &api.GatewayPolicy{
+			LockedMode:               api.GatewayMode_GATEWAY_MODE_MESH,
+			ForbidMeshDetach:         true,
+			ForbidStaticLocalApiKeys: true,
+			MandatoryEgressFloor:     map[string]string{"region": "eu"},
+		},
+	}
+	if err := store.SavePolicyConfig(ctx, cfgWithGW); err != nil {
+		t.Fatalf("SavePolicyConfig with GatewayPolicy: %v", err)
+	}
+	gotGW, err := store.GetGatewayPolicy(ctx)
+	if err != nil {
+		t.Fatalf("GetGatewayPolicy: %v", err)
+	}
+	if !proto.Equal(gotGW, cfgWithGW.GatewayPolicy) {
+		t.Fatalf("GetGatewayPolicy = %v, want %v", gotGW, cfgWithGW.GatewayPolicy)
+	}
+
+	// Empty GatewayPolicy must clear stored row (GetGatewayPolicy returns nil).
+	if err := store.SavePolicyConfig(ctx, &api.PolicyConfig{
+		Roles:         cfg.Roles,
+		GatewayPolicy: &api.GatewayPolicy{},
+	}); err != nil {
+		t.Fatalf("SavePolicyConfig empty GatewayPolicy: %v", err)
+	}
+	clearedGW, err := store.GetGatewayPolicy(ctx)
+	if err != nil {
+		t.Fatalf("GetGatewayPolicy after empty clear: %v", err)
+	}
+	if clearedGW != nil {
+		t.Fatalf("expected nil GatewayPolicy after saving empty policy, got %v", clearedGW)
 	}
 }
 

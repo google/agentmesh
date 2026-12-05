@@ -17,6 +17,8 @@ package llmgateway
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,8 +30,6 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/usage"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // passthroughHeaderAllowlist restricts forwarded client headers to safe
@@ -48,6 +48,7 @@ type passthroughResult struct {
 	usage       usage.TokenUsage
 	ttftMs      int64
 	retryable   bool
+	committed   bool
 	err         error
 }
 
@@ -107,15 +108,16 @@ func serveNativePassthrough(
 
 	resp, err := httpClient.Do(upReq)
 	if err != nil {
-		return passthroughResult{status: http.StatusBadGateway, retryable: true, err: err}
+		retryable := ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+		return passthroughResult{status: http.StatusBadGateway, retryable: retryable, err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if IsRetryableStatus(resp.StatusCode) {
+	if IsRetryableStatus(resp.StatusCode) || resp.StatusCode == 529 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return passthroughResult{
 			status:    resp.StatusCode,
-			retryable: true,
+			retryable: ctx.Err() == nil,
 			err:       fmt.Errorf("upstream returned retryable status %d", resp.StatusCode),
 		}
 	}
@@ -152,7 +154,8 @@ func serveAnthropicCloudPassthrough(
 			if c, ok := ce.(*CanonicalError); ok {
 				return passthroughResult{status: c.StatusCode, retryable: c.Retryable, err: c}
 			}
-			return passthroughResult{status: http.StatusBadGateway, retryable: true, err: err}
+			retryable := ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+			return passthroughResult{status: http.StatusBadGateway, retryable: retryable, err: err}
 		}
 		return passthroughResult{status: http.StatusBadGateway, err: fmt.Errorf("empty response from %s", target.cfg.Backend)}
 	}
@@ -160,7 +163,7 @@ func serveAnthropicCloudPassthrough(
 
 	if IsRetryableStatus(resp.StatusCode) || resp.StatusCode == 529 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return passthroughResult{status: resp.StatusCode, retryable: true, err: err}
+		return passthroughResult{status: resp.StatusCode, retryable: ctx.Err() == nil, err: err}
 	}
 	return streamPassthroughResponse(w, resp, api.GatewayProtocolAnthropic, target, start)
 }
@@ -197,6 +200,7 @@ func streamPassthroughResponse(w http.ResponseWriter, resp *http.Response, proto
 	setTraceHeaders(w.Header(), target, false, protocol)
 	w.WriteHeader(resp.StatusCode)
 
+	var streamErr error
 	rc := http.NewResponseController(w)
 	if isSSE {
 		buf := make([]byte, 4096)
@@ -204,19 +208,28 @@ func streamPassthroughResponse(w http.ResponseWriter, resp *http.Response, proto
 			n, err := tap.Read(buf)
 			if n > 0 {
 				if _, wErr := w.Write(buf[:n]); wErr != nil {
+					streamErr = wErr
 					break
 				}
 				_ = rc.Flush()
 			}
 			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					streamErr = err
+				}
 				break
 			}
 		}
 	} else {
-		_, _ = io.Copy(w, tap)
+		if _, err := io.Copy(w, tap); err != nil {
+			streamErr = err
+		}
 	}
 	_ = tap.Close()
 
+	if streamErr != nil {
+		logger.Warnw("Gateway Passthrough Stream Interrupted", "provider", target.name, "model", target.model, "status", resp.StatusCode, "error", streamErr)
+	}
 	if servedModel == "" {
 		servedModel = target.model
 	}
@@ -225,33 +238,61 @@ func streamPassthroughResponse(w http.ResponseWriter, resp *http.Response, proto
 		servedModel: servedModel,
 		usage:       gotUsage,
 		ttftMs:      ttftMs,
+		committed:   true,
+		err:         streamErr,
 	}
 }
 
 func rewritePassthroughBody(protocol string, body []byte, newModel string, privateZone bool) []byte {
-	if len(body) == 0 || !gjson.ValidBytes(body) {
+	if len(body) == 0 {
 		return body
 	}
-	out := body
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return body
+	}
+	modified := false
 	if protocol != api.GatewayProtocolGemini && newModel != "" {
-		if updated, err := sjson.SetBytes(out, "model", newModel); err == nil {
-			out = updated
+		if b, err := json.Marshal(newModel); err == nil {
+			obj["model"] = b
+			modified = true
 		}
 	}
 	// Inject stream_options.include_usage=true on streaming OpenAI Chat calls
 	// so every OpenAI-compatible provider returns token counts in the final chunk.
-	if protocol == api.GatewayProtocolOpenAIChat && gjson.GetBytes(out, "stream").Bool() {
-		if !gjson.GetBytes(out, "stream_options.include_usage").Exists() {
-			if updated, err := sjson.SetBytes(out, "stream_options.include_usage", true); err == nil {
-				out = updated
+	if protocol == api.GatewayProtocolOpenAIChat {
+		var isStream bool
+		if rawStream, ok := obj["stream"]; ok {
+			_ = json.Unmarshal(rawStream, &isStream)
+		}
+		if isStream {
+			var opts map[string]json.RawMessage
+			if rawOpts, ok := obj["stream_options"]; ok && len(rawOpts) > 0 && string(rawOpts) != "null" {
+				_ = json.Unmarshal(rawOpts, &opts)
+			}
+			if opts == nil {
+				opts = map[string]json.RawMessage{}
+			}
+			if _, hasInclude := opts["include_usage"]; !hasInclude {
+				opts["include_usage"] = json.RawMessage("true")
+				if b, err := json.Marshal(opts); err == nil {
+					obj["stream_options"] = b
+					modified = true
+				}
 			}
 		}
 	}
 	// Private-zone safety: force store=false on OpenAI Responses to avoid 30-day retention.
 	if protocol == api.GatewayProtocolOpenAIResponses && privateZone {
-		if updated, err := sjson.SetBytes(out, "store", false); err == nil {
-			out = updated
-		}
+		obj["store"] = json.RawMessage("false")
+		modified = true
+	}
+	if !modified {
+		return body
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body
 	}
 	return out
 }
@@ -262,23 +303,25 @@ func buildPassthroughURL(r *http.Request, protocol string, target resolvedTarget
 	if err != nil {
 		return "", err
 	}
-	path := r.URL.Path
+	p := r.URL.Path
 	switch protocol {
 	case api.GatewayProtocolGemini:
-		// Rewrite model name in /v1beta/models/{model}:action
-		if idx := strings.LastIndex(path, ":"); idx >= 0 {
-			action := path[idx:]
-			path = "/v1beta/models/" + url.PathEscape(target.model) + action
+		// Rewrite model name in /v1beta/models/{model}:action. Assign unescaped
+		// path to u.Path so url.URL.String() escapes it once without double-encoding.
+		if idx := strings.LastIndex(p, ":"); idx >= 0 {
+			action := p[idx:]
+			p = "/v1beta/models/" + target.model + action
 		}
 	case api.GatewayProtocolOpenAIResponses:
-		if path == "/responses" {
-			path = "/v1/responses"
+		if p == "/responses" {
+			p = "/v1/responses"
 		}
 	}
-	if strings.HasSuffix(u.Path, "/v1") && strings.HasPrefix(path, "/v1/") {
-		path = strings.TrimPrefix(path, "/v1")
+	if strings.HasSuffix(u.Path, "/v1") && strings.HasPrefix(p, "/v1/") {
+		p = strings.TrimPrefix(p, "/v1")
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + path
+	u.Path = strings.TrimRight(u.Path, "/") + p
+	u.RawPath = ""
 
 	// Preserve only safe protocol query params (e.g. alt=sse for Gemini); never forward ?key=.
 	if protocol == api.GatewayProtocolGemini {

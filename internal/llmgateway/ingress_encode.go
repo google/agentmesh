@@ -327,28 +327,37 @@ type StreamEncoder struct {
 	lastUsage        usage.TokenUsage
 	lastStopReason   StopReason
 
-	// For OpenAI Responses completion item tracking.
-	accumText  strings.Builder
-	toolCalls  map[int]*accumToolCall
-	toolOrder  []int
-	textItemID string
+	// For OpenAI Responses completion item tracking and Gemini tool flushing.
+	accumText        strings.Builder
+	toolCalls        map[int]*accumToolCall
+	toolOrder        []int
+	textItemID       string
+	textOutputIndex  int
+	nextOutputIndex  int
+	chatToolSlot     map[int]int
+	nextChatToolSlot int
 }
 
 type accumToolCall struct {
-	id   string
-	name string
-	args strings.Builder
+	id               string
+	name             string
+	outputIndex      int
+	thoughtSignature []byte
+	emitted          bool
+	args             strings.Builder
 }
 
 // NewStreamEncoder builds an SSE encoder for the given ingress protocol.
 func NewStreamEncoder(w http.ResponseWriter, protocol, model string) *StreamEncoder {
 	return &StreamEncoder{
-		w:         w,
-		rc:        http.NewResponseController(w),
-		protocol:  protocol,
-		respID:    fallbackID("", prefixForProtocol(protocol)),
-		model:     model,
-		toolCalls: map[int]*accumToolCall{},
+		w:               w,
+		rc:              http.NewResponseController(w),
+		protocol:        protocol,
+		respID:          fallbackID("", prefixForProtocol(protocol)),
+		model:           model,
+		toolCalls:       map[int]*accumToolCall{},
+		chatToolSlot:    map[int]int{},
+		textOutputIndex: -1,
 	}
 }
 
@@ -442,6 +451,37 @@ func (e *StreamEncoder) Finish() error {
 	case api.GatewayProtocolOpenAIResponses:
 		return e.finishOpenAIResponses()
 	case api.GatewayProtocolGemini:
+		// Flush any accumulated tool calls whose upstream never emitted EventBlockStop
+		// (for example OpenAI Chat or Mesh inference:// streams).
+		var pendingParts []*genai.Part
+		for _, idx := range e.toolOrder {
+			tc := e.toolCalls[idx]
+			if tc == nil || tc.emitted {
+				continue
+			}
+			tc.emitted = true
+			var args map[string]any
+			_ = json.Unmarshal([]byte(tc.args.String()), &args)
+			if args == nil {
+				args = map[string]any{}
+			}
+			part := &genai.Part{
+				FunctionCall:     &genai.FunctionCall{ID: tc.id, Name: tc.name, Args: args},
+				ThoughtSignature: tc.thoughtSignature,
+			}
+			pendingParts = append(pendingParts, part)
+		}
+		if len(pendingParts) > 0 {
+			if err := e.writeSSE("", &genai.GenerateContentResponse{
+				ModelVersion: e.model,
+				Candidates: []*genai.Candidate{{
+					Index:   0,
+					Content: &genai.Content{Role: "model", Parts: pendingParts},
+				}},
+			}); err != nil {
+				return err
+			}
+		}
 		return e.writeSSE("", &genai.GenerateContentResponse{
 			ModelVersion: e.model,
 			Candidates: []*genai.Candidate{{
@@ -481,6 +521,53 @@ func (e *StreamEncoder) ResponseID() string { return e.respID }
 // FinalUsage returns the accumulated TokenUsage seen across the stream.
 func (e *StreamEncoder) FinalUsage() usage.TokenUsage { return e.lastUsage }
 
+// WriteStreamError writes a protocol-native SSE error event after headers have
+// been committed so mid-stream upstream failures are never disguised as clean completions.
+func (e *StreamEncoder) WriteStreamError(ce *CanonicalError) error {
+	if ce == nil {
+		return nil
+	}
+	e.finished = true
+	return e.WriteEvent(StreamEvent{Type: EventError, Err: ce})
+}
+
+// AssistantContent reconstructs the assistant message content (text + tool calls)
+// accumulated during streaming for stateful OpenAI Responses previous_response_id caching.
+func (e *StreamEncoder) AssistantContent() []ContentBlock {
+	var blocks []ContentBlock
+	if txt := e.accumText.String(); txt != "" {
+		blocks = append(blocks, ContentBlock{Type: ContentText, Text: txt})
+	}
+	for _, idx := range e.toolOrder {
+		tc := e.toolCalls[idx]
+		if tc == nil {
+			continue
+		}
+		rawArgs := json.RawMessage(tc.args.String())
+		if len(rawArgs) == 0 || !json.Valid(rawArgs) {
+			rawArgs = json.RawMessage(`{}`)
+		}
+		blocks = append(blocks, ContentBlock{
+			Type:             ContentToolUse,
+			ToolID:           tc.id,
+			ToolName:         tc.name,
+			ToolInput:        rawArgs,
+			ThoughtSignature: tc.thoughtSignature,
+		})
+	}
+	return blocks
+}
+
+func (e *StreamEncoder) openAIChatToolIndex(blockIndex int) int {
+	if slot, ok := e.chatToolSlot[blockIndex]; ok {
+		return slot
+	}
+	slot := e.nextChatToolSlot
+	e.nextChatToolSlot++
+	e.chatToolSlot[blockIndex] = slot
+	return slot
+}
+
 func (e *StreamEncoder) writeOpenAIChatEvent(ev StreamEvent) error {
 	switch ev.Type {
 	case EventMessageStart:
@@ -493,6 +580,7 @@ func (e *StreamEncoder) writeOpenAIChatEvent(ev StreamEvent) error {
 		})
 	case EventBlockStart:
 		if ev.BlockType == ContentToolUse {
+			slot := e.openAIChatToolIndex(ev.BlockIndex)
 			return e.writeSSE("", map[string]any{
 				"id":      e.respID,
 				"object":  "chat.completion.chunk",
@@ -502,7 +590,7 @@ func (e *StreamEncoder) writeOpenAIChatEvent(ev StreamEvent) error {
 					"index": 0,
 					"delta": map[string]any{
 						"tool_calls": []map[string]any{{
-							"index": ev.BlockIndex,
+							"index": slot,
 							"id":    ev.ToolID,
 							"type":  "function",
 							"function": map[string]any{
@@ -523,8 +611,9 @@ func (e *StreamEncoder) writeOpenAIChatEvent(ev StreamEvent) error {
 			delta["reasoning_content"] = ev.ThinkingDelta
 		}
 		if ev.ToolArgDelta != "" {
+			slot := e.openAIChatToolIndex(ev.BlockIndex)
 			delta["tool_calls"] = []map[string]any{{
-				"index":    ev.BlockIndex,
+				"index":    slot,
 				"function": map[string]any{"arguments": ev.ToolArgDelta},
 			}}
 		}
@@ -594,20 +683,27 @@ func (e *StreamEncoder) writeAnthropicEvent(ev StreamEvent) error {
 			_ = e.writeAnthropicEvent(StreamEvent{Type: EventMessageStart})
 		}
 		wantType := ContentText
-		if ev.ThinkingDelta != "" {
+		if ev.ThinkingDelta != "" || ev.SignatureDelta != "" {
 			wantType = ContentThinking
 		} else if ev.ToolArgDelta != "" {
 			wantType = ContentToolUse
 		}
-		if !e.activeBlockOpen || e.activeBlockType != wantType {
+		if !e.activeBlockOpen || e.activeBlockType != wantType || (ev.BlockIndex != e.activeBlockIndex && wantType == ContentToolUse) {
 			idx := ev.BlockIndex
-			if e.activeBlockOpen {
+			if e.activeBlockOpen && idx <= e.activeBlockIndex {
 				idx = e.activeBlockIndex + 1
 			}
 			_ = e.writeAnthropicEvent(StreamEvent{Type: EventBlockStart, BlockIndex: idx, BlockType: wantType, ToolID: ev.ToolID, ToolName: ev.ToolName})
 		}
 		switch wantType {
 		case ContentThinking:
+			if ev.SignatureDelta != "" {
+				return e.writeSSE("content_block_delta", map[string]any{
+					"type":  "content_block_delta",
+					"index": e.activeBlockIndex,
+					"delta": map[string]any{"type": "signature_delta", "signature": ev.SignatureDelta},
+				})
+			}
 			return e.writeSSE("content_block_delta", map[string]any{
 				"type":  "content_block_delta",
 				"index": e.activeBlockIndex,
@@ -670,18 +766,24 @@ func (e *StreamEncoder) writeOpenAIResponsesEvent(ev StreamEvent) error {
 			_ = e.writeOpenAIResponsesEvent(StreamEvent{Type: EventMessageStart})
 		}
 		if ev.BlockType == ContentToolUse {
-			e.toolCalls[ev.BlockIndex] = &accumToolCall{id: ev.ToolID, name: ev.ToolName}
-			e.toolOrder = append(e.toolOrder, ev.BlockIndex)
+			tc, exists := e.toolCalls[ev.BlockIndex]
+			if !exists {
+				outIdx := e.nextOutputIndex
+				e.nextOutputIndex++
+				tc = &accumToolCall{id: fallbackID(ev.ToolID, "call"), name: ev.ToolName, outputIndex: outIdx, thoughtSignature: ev.ThoughtSignature}
+				e.toolCalls[ev.BlockIndex] = tc
+				e.toolOrder = append(e.toolOrder, ev.BlockIndex)
+			}
 			return e.writeSSE("response.output_item.added", map[string]any{
 				"type":            "response.output_item.added",
 				"sequence_number": nextSeq(),
-				"output_index":    ev.BlockIndex,
+				"output_index":    tc.outputIndex,
 				"item": map[string]any{
-					"id":        "fc_" + ev.ToolID,
+					"id":        "fc_" + tc.id,
 					"type":      "function_call",
 					"status":    "in_progress",
-					"call_id":   ev.ToolID,
-					"name":      ev.ToolName,
+					"call_id":   tc.id,
+					"name":      tc.name,
 					"arguments": "",
 				},
 			})
@@ -702,7 +804,9 @@ func (e *StreamEncoder) writeOpenAIResponsesEvent(ev StreamEvent) error {
 		if ev.ToolArgDelta != "" {
 			tc, ok := e.toolCalls[ev.BlockIndex]
 			if !ok {
-				tc = &accumToolCall{id: fallbackID(ev.ToolID, "call"), name: ev.ToolName}
+				outIdx := e.nextOutputIndex
+				e.nextOutputIndex++
+				tc = &accumToolCall{id: fallbackID(ev.ToolID, "call"), name: ev.ToolName, outputIndex: outIdx, thoughtSignature: ev.ThoughtSignature}
 				e.toolCalls[ev.BlockIndex] = tc
 				e.toolOrder = append(e.toolOrder, ev.BlockIndex)
 			}
@@ -711,17 +815,19 @@ func (e *StreamEncoder) writeOpenAIResponsesEvent(ev StreamEvent) error {
 				"type":            "response.function_call_arguments.delta",
 				"sequence_number": nextSeq(),
 				"item_id":         "fc_" + tc.id,
-				"output_index":    ev.BlockIndex,
+				"output_index":    tc.outputIndex,
 				"delta":           ev.ToolArgDelta,
 			})
 		}
 		if ev.TextDelta != "" {
 			if e.textItemID == "" {
 				e.textItemID = "msg_" + e.respID
+				e.textOutputIndex = e.nextOutputIndex
+				e.nextOutputIndex++
 				_ = e.writeSSE("response.output_item.added", map[string]any{
 					"type":            "response.output_item.added",
 					"sequence_number": nextSeq(),
-					"output_index":    0,
+					"output_index":    e.textOutputIndex,
 					"item": map[string]any{
 						"id":      e.textItemID,
 						"type":    "message",
@@ -736,7 +842,7 @@ func (e *StreamEncoder) writeOpenAIResponsesEvent(ev StreamEvent) error {
 				"type":            "response.output_text.delta",
 				"sequence_number": nextSeq(),
 				"item_id":         e.textItemID,
-				"output_index":    0,
+				"output_index":    e.textOutputIndex,
 				"content_index":   0,
 				"delta":           ev.TextDelta,
 			})
@@ -757,8 +863,22 @@ func (e *StreamEncoder) writeOpenAIResponsesEvent(ev StreamEvent) error {
 func (e *StreamEncoder) finishOpenAIResponses() error {
 	var output []map[string]any
 	if txt := e.accumText.String(); txt != "" {
-		output = append(output, map[string]any{
-			"id":     fallbackID(e.textItemID, "msg"),
+		itemID := fallbackID(e.textItemID, "msg")
+		outIdx := e.textOutputIndex
+		if outIdx < 0 {
+			outIdx = 0
+		}
+		_ = e.writeSSE("response.output_text.done", map[string]any{
+			"type":            "response.output_text.done",
+			"sequence_number": e.seq,
+			"item_id":         itemID,
+			"output_index":    outIdx,
+			"content_index":   0,
+			"text":            txt,
+		})
+		e.seq++
+		msgItem := map[string]any{
+			"id":     itemID,
 			"type":   "message",
 			"status": "completed",
 			"role":   "assistant",
@@ -767,7 +887,15 @@ func (e *StreamEncoder) finishOpenAIResponses() error {
 				"text":        txt,
 				"annotations": []any{},
 			}},
+		}
+		_ = e.writeSSE("response.output_item.done", map[string]any{
+			"type":            "response.output_item.done",
+			"sequence_number": e.seq,
+			"output_index":    outIdx,
+			"item":            msgItem,
 		})
+		e.seq++
+		output = append(output, msgItem)
 	}
 	for _, idx := range e.toolOrder {
 		tc := e.toolCalls[idx]
@@ -775,6 +903,14 @@ func (e *StreamEncoder) finishOpenAIResponses() error {
 		if args == "" {
 			args = "{}"
 		}
+		_ = e.writeSSE("response.function_call_arguments.done", map[string]any{
+			"type":            "response.function_call_arguments.done",
+			"sequence_number": e.seq,
+			"item_id":         "fc_" + tc.id,
+			"output_index":    tc.outputIndex,
+			"arguments":       args,
+		})
+		e.seq++
 		item := map[string]any{
 			"id":        "fc_" + tc.id,
 			"type":      "function_call",
@@ -786,7 +922,7 @@ func (e *StreamEncoder) finishOpenAIResponses() error {
 		_ = e.writeSSE("response.output_item.done", map[string]any{
 			"type":            "response.output_item.done",
 			"sequence_number": e.seq,
-			"output_index":    idx,
+			"output_index":    tc.outputIndex,
 			"item":            item,
 		})
 		e.seq++
@@ -812,7 +948,7 @@ func (e *StreamEncoder) writeGeminiEvent(ev StreamEvent) error {
 	case EventDelta:
 		var parts []*genai.Part
 		if ev.ThinkingDelta != "" {
-			parts = append(parts, &genai.Part{Text: ev.ThinkingDelta, Thought: true})
+			parts = append(parts, &genai.Part{Text: ev.ThinkingDelta, Thought: true, ThoughtSignature: ev.ThoughtSignature})
 		}
 		if ev.TextDelta != "" {
 			parts = append(parts, &genai.Part{Text: ev.TextDelta})
@@ -820,9 +956,12 @@ func (e *StreamEncoder) writeGeminiEvent(ev StreamEvent) error {
 		if ev.ToolArgDelta != "" {
 			tc, ok := e.toolCalls[ev.BlockIndex]
 			if !ok {
-				tc = &accumToolCall{id: ev.ToolID, name: ev.ToolName}
+				tc = &accumToolCall{id: ev.ToolID, name: ev.ToolName, thoughtSignature: ev.ThoughtSignature}
 				e.toolCalls[ev.BlockIndex] = tc
 				e.toolOrder = append(e.toolOrder, ev.BlockIndex)
+			}
+			if len(ev.ThoughtSignature) > 0 {
+				tc.thoughtSignature = ev.ThoughtSignature
 			}
 			tc.args.WriteString(ev.ToolArgDelta)
 		}
@@ -838,11 +977,14 @@ func (e *StreamEncoder) writeGeminiEvent(ev StreamEvent) error {
 		})
 	case EventBlockStart:
 		if ev.BlockType == ContentToolUse {
-			e.toolCalls[ev.BlockIndex] = &accumToolCall{id: ev.ToolID, name: ev.ToolName}
-			e.toolOrder = append(e.toolOrder, ev.BlockIndex)
+			if _, exists := e.toolCalls[ev.BlockIndex]; !exists {
+				e.toolCalls[ev.BlockIndex] = &accumToolCall{id: ev.ToolID, name: ev.ToolName, thoughtSignature: ev.ThoughtSignature}
+				e.toolOrder = append(e.toolOrder, ev.BlockIndex)
+			}
 		}
 	case EventBlockStop:
-		if tc, ok := e.toolCalls[ev.BlockIndex]; ok {
+		if tc, ok := e.toolCalls[ev.BlockIndex]; ok && !tc.emitted {
+			tc.emitted = true
 			var args map[string]any
 			_ = json.Unmarshal([]byte(tc.args.String()), &args)
 			if args == nil {
@@ -853,8 +995,11 @@ func (e *StreamEncoder) writeGeminiEvent(ev StreamEvent) error {
 				Candidates: []*genai.Candidate{{
 					Index: 0,
 					Content: &genai.Content{
-						Role:  "model",
-						Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: tc.id, Name: tc.name, Args: args}}},
+						Role: "model",
+						Parts: []*genai.Part{{
+							FunctionCall:     &genai.FunctionCall{ID: tc.id, Name: tc.name, Args: args},
+							ThoughtSignature: tc.thoughtSignature,
+						}},
 					},
 				}},
 			})

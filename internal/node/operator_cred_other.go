@@ -20,4 +20,4 @@ import "net"
 
 func peerCredsFromConn(net.Conn) (int, int, bool) { return 0, 0, false }
 
-func isDescendantOfAny(pid int, blocked map[int]bool) bool { return blocked[pid] }
+func isDescendantOfAny(_ int, blocked map[int]bool) bool { return len(blocked) > 0 }
