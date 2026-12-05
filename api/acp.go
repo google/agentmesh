@@ -32,7 +32,7 @@ const (
 var acpAgentIDRegexp = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 
 // SanitizeACPServiceName converts a hostname or directory basename into a valid
-// DNS-label ACP service name (for example "cloudtop-01.c.googlers.com" -> "cloudtop-01").
+// DNS-label ACP service name (for example "devbox-01.example.com" -> "devbox-01").
 func SanitizeACPServiceName(raw string) string {
 	s := strings.TrimSpace(raw)
 	if dot := strings.IndexByte(s, '.'); dot > 0 {

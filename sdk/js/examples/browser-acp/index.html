@@ -1,0 +1,123 @@
+<!doctype html>
+<!--
+  Copyright 2026 Google LLC
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent Mesh · Browser ACP Client</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-dot" id="mesh-dot"></span>
+          <div>
+            <div class="brand-title">Agent Mesh · ACP Browser Client</div>
+            <div class="brand-sub" id="mesh-subtitle">Zero-install browser peer · libp2p WSS + Noise E2E + Biscuit</div>
+          </div>
+        </div>
+        <div class="topbar-badges">
+          <span class="pill pill-muted" id="peer-badge" title="Browser libp2p Peer ID">Not enrolled</span>
+          <span class="pill pill-muted" id="auth-badge">Unpaired</span>
+          <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-toggle-connect" title="Show or hide mesh connection form">⚙ Connection</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-reload" title="Reload page to verify IndexedDB identity resume and SQLite SSE replay">↻ Reload Tab</button>
+        </div>
+      </header>
+
+      <section class="connect-panel" id="connect-panel">
+        <div class="connect-grid">
+          <label class="field field-wide">
+            <span>Mesh Control Plane URL</span>
+            <input id="control-plane-url" type="text" placeholder="https://example.trycloudflare.com" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>Join Token (empty on reload)</span>
+            <input id="bootstrap-token" type="password" placeholder="Optional after first enroll" autocomplete="off" />
+          </label>
+          <label class="field field-wide">
+            <span>Devbox Peer ID</span>
+            <input id="target-peer" type="text" placeholder="12D3KooW..." autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>ACP Service</span>
+            <input id="service-name" type="text" value="devbox" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>Pair Code (X-AgentMesh-Pair-Code)</span>
+            <input id="pair-code" type="text" placeholder="From: agentmesh-node pair" autocomplete="off" />
+          </label>
+        </div>
+        <div class="connect-actions">
+          <button type="button" class="btn btn-primary" id="btn-join">1. Join Mesh</button>
+          <button type="button" class="btn btn-secondary" id="btn-connect" disabled>2. Connect ACP</button>
+          <span class="status-text" id="status">Ready to enroll browser peer</span>
+        </div>
+      </section>
+
+      <section class="host-strip hidden" id="host-strip">
+        <div class="host-meta">
+          <span class="meta-chip"><strong id="host-service">acp://devbox</strong></span>
+          <span class="meta-chip">Agent: <select id="agent-select"></select></span>
+          <span class="meta-chip">Root: <code id="host-root"></code></span>
+          <span class="meta-chip">Gateway: <strong id="host-gateway">n/a</strong></span>
+        </div>
+        <div class="host-controls">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-new-session">+ New Session</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-refresh-sessions">Refresh</button>
+        </div>
+      </section>
+
+      <section class="alert-banner hidden" id="alert-banner" role="alert"></section>
+
+      <section class="session-bar hidden" id="session-bar">
+        <div class="session-tabs" id="session-tabs"></div>
+        <div class="session-meta">
+          <span class="pill pill-muted" id="session-status-pill">idle</span>
+          <span class="seq-badge" id="seq-badge">seq 0</span>
+        </div>
+      </section>
+
+      <main class="timeline" id="timeline">
+        <div class="empty-state" id="empty-state">
+          <div class="empty-title">Browser-to-Devbox Remote Coding over Agent Mesh</div>
+          <p>
+            This browser tab runs <code>@agentmesh-p2p/sdk</code> directly—no local daemon, no SSH, and no inbound ports on your devbox.
+            Join the mesh, pair with your devbox's ACP supervisor, and steer Antigravity live with disconnect-safe SSE replay.
+          </p>
+        </div>
+      </main>
+
+      <section class="permissions-dock hidden" id="permissions-dock"></section>
+
+      <form class="composer" id="prompt-form">
+        <textarea
+          id="prompt-input"
+          rows="2"
+          placeholder="Ask Antigravity to inspect the repo, call a mesh MCP tool, edit code, or run tests..."
+          disabled
+        ></textarea>
+        <div class="composer-actions">
+          <button type="button" class="btn btn-danger btn-sm hidden" id="btn-cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="btn-send" disabled>Send Prompt</button>
+        </div>
+      </form>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

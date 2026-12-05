@@ -1,0 +1,23 @@
+version: "v1alpha1"
+
+gateway:
+  enabled: true
+  mode: both
+  preference: mesh-first
+__GATEWAY_PROVIDERS__
+
+acp:
+  enabled: true
+  service_name: devbox
+  allowed_roots:
+    - "__REPO_DIR__"
+  # For bootstrap-enrolled agentmesh-one meshes without OIDC, combine
+  # mesh:system:authenticated (or exact node:<peer-id>) with require_pair_code: true
+  # so every remote peer must redeem a short-lived code from `agentmesh-node pair`.
+  allowed_principals:
+    - "mesh:system:authenticated"
+  require_pair_code: true
+  allow_remote_mcp_tools: true
+  default_gateway_mode: both
+  auto_detect_agents: true
+__CUSTOM_AGENTS__

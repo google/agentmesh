@@ -40,10 +40,9 @@ type ResolvedAgent struct {
 func BuiltinAgents() []ResolvedAgent {
 	return []ResolvedAgent{
 		{
-			ID:               "agy",
-			Name:             "Antigravity",
-			Command:          "agy",
-			FallbackCommands: []string{"jetski"},
+			ID:      "agy",
+			Name:    "Antigravity",
+			Command: "agy",
 			// --process-per-session enables mcpCapabilities.http so Agent Mesh
 			// MCP tools inject into agy sessions.
 			Args:   []string{"acp", "--process-per-session"},
@@ -179,7 +178,7 @@ func (a ResolvedAgent) Summary() AgentSummary {
 func inferClientFamily(id, bin string) string {
 	combined := strings.ToLower(id + " " + filepath.Base(bin))
 	switch {
-	case strings.Contains(combined, "agy") || strings.Contains(combined, "antigravity") || strings.Contains(combined, "jetski"):
+	case strings.Contains(combined, "agy") || strings.Contains(combined, "antigravity"):
 		return "antigravity"
 	case strings.Contains(combined, "claude"):
 		return "claude"

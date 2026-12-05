@@ -1,0 +1,7 @@
+version: "v1alpha1"
+
+services:
+  - type: mcp
+    name: ops-telemetry
+    description: "Private canary SLO alerts and error budget targets (loopback-only on ops-box)"
+    target_url: "http://127.0.0.1:__OPS_MCP_PORT__/mcp"

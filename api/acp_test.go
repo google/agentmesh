@@ -50,8 +50,8 @@ func TestServiceTypeACP(t *testing.T) {
 }
 
 func TestValidateAndSanitizeACPConfig(t *testing.T) {
-	if got := SanitizeACPServiceName("cloudtop-01.c.googlers.com"); got != "cloudtop-01" {
-		t.Fatalf("SanitizeACPServiceName = %q, want cloudtop-01", got)
+	if got := SanitizeACPServiceName("devbox-01.example.com"); got != "devbox-01" {
+		t.Fatalf("SanitizeACPServiceName = %q, want devbox-01", got)
 	}
 	if got := SanitizeACPServiceName("   "); got != DefaultACPServiceNameFallback {
 		t.Fatalf("SanitizeACPServiceName blank = %q, want %q", got, DefaultACPServiceNameFallback)
