@@ -613,6 +613,17 @@ func TestGatewayProxyHardenedAllowListAndHeaderScrubbing(t *testing.T) {
 }
 
 func TestLoadManagedPolicyRejectsNonRootAndSymlink(t *testing.T) {
+	// Missing managed-policy.yaml inside a world-writable / non-root directory
+	// (e.g. Kubernetes ConfigMap volume mounted at /etc/agentmesh with mode 0777)
+	// must return (nil, nil) instead of failing startup.
+	worldDir := t.TempDir()
+	if err := os.Chmod(worldDir, 0o777); err != nil {
+		t.Fatalf("chmod worldDir: %v", err)
+	}
+	if mp, err := LoadManagedPolicy(filepath.Join(worldDir, "managed-policy.yaml")); err != nil || mp != nil {
+		t.Fatalf("missing managed policy in 0777 dir = (%v, %v), want (nil, nil)", mp, err)
+	}
+
 	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
 		dir := t.TempDir()
 		p := filepath.Join(dir, "managed-policy.yaml")
