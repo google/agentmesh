@@ -211,3 +211,70 @@ jobs:
           EOF
           gcloud storage cp manifest.json \
             "gs://oss-exit-gate-prod-projects-bucket/agentmesh/pypi/manifests/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+
+  publish-package-manifests:
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    needs:
+      - goreleaser
+      - build-macos-tray
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      FORMULA_PR_TOKEN: ${{ secrets.FORMULA_PR_TOKEN }}
+      HOMEBREW_BUMP_TOKEN: ${{ secrets.HOMEBREW_BUMP_TOKEN }}
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Generate Homebrew, Winget, and Scoop package manifests
+        run: |
+          set -euo pipefail
+          gh release download "${TAG}" --pattern checksums.txt --dir "${RUNNER_TEMP}"
+          ./hack/gen-package-manifests.sh "${TAG}" \
+            --checksums-file "${RUNNER_TEMP}/checksums.txt" \
+            --out-dir dist-manifests \
+            --update-in-repo
+          tar -czf "${RUNNER_TEMP}/agentmesh-package-manifests.tar.gz" -C dist-manifests .
+          gh release upload "${TAG}" "${RUNNER_TEMP}/agentmesh-package-manifests.tar.gz" --clobber
+      - name: Open PR to update in-repo Formula/agentmesh.rb
+        run: |
+          set -euo pipefail
+          if git diff --quiet Formula/agentmesh.rb; then
+            echo "Formula/agentmesh.rb already matches ${TAG}."
+            exit 0
+          fi
+          TOKEN="${FORMULA_PR_TOKEN:-${GH_TOKEN}}"
+          BRANCH="release/formula-${TAG}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "${BRANCH}"
+          git add Formula/agentmesh.rb
+          git commit -m "chore(formula): bump Formula/agentmesh.rb to ${TAG}"
+          GH_TOKEN="${TOKEN}" gh auth setup-git
+          if GH_TOKEN="${TOKEN}" git push --force origin "${BRANCH}"; then
+            GH_TOKEN="${TOKEN}" gh pr create \
+              --base main \
+              --head "${BRANCH}" \
+              --title "chore(formula): bump Formula/agentmesh.rb to ${TAG}" \
+              --body "Automated Homebrew formula update for release ${TAG}." || true
+          else
+            echo "Could not push formula update branch (check FORMULA_PR_TOKEN or branch protection); skipping."
+          fi
+      - name: Bump official upstream package registries (optional tokens)
+        run: |
+          set -euo pipefail
+          if [ -n "${HOMEBREW_BUMP_TOKEN}" ]; then
+            GH_TOKEN="${HOMEBREW_BUMP_TOKEN}" ./hack/submit-official-pr.sh \
+              --target homebrew-core --version "${TAG}" --manifests-dir dist-manifests --bump-only || true
+          fi
+          if [ -n "${WINGET_TOKEN}" ]; then
+            GH_TOKEN="${WINGET_TOKEN}" ./hack/submit-official-pr.sh \
+              --target winget --version "${TAG}" --manifests-dir dist-manifests --bump-only || true
+          fi
