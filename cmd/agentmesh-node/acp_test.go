@@ -458,3 +458,137 @@ func TestACPCLIHelpers_ParseTargetPairCodeAndDiscover(t *testing.T) {
 		t.Fatalf("unexpected renderACPPairOutput: %q", pairOut.String())
 	}
 }
+
+func TestACPStdioAttachBridge_CWDOverrideAndSingleRootRemap(t *testing.T) {
+	tests := []struct {
+		name           string
+		flagCWD        string
+		flagAgent      string
+		remoteRoots    []string
+		ideCWD         string
+		wantCWD        string
+		wantAgent      string
+		wantRemapInErr bool
+	}{
+		{
+			name:        "explicit --cwd and --agent override IDE local params",
+			flagCWD:     "/remote/src/target",
+			flagAgent:   "claude",
+			remoteRoots: []string{"/remote/src"},
+			ideCWD:      "/Users/laptop/other",
+			wantCWD:     "/remote/src/target",
+			wantAgent:   "claude",
+		},
+		{
+			name:           "single remote root remaps mismatched IDE laptop path",
+			remoteRoots:    []string{"/remote/repo"},
+			ideCWD:         "/Users/laptop/local-folder",
+			wantCWD:        "/remote/repo",
+			wantRemapInErr: true,
+		},
+		{
+			name:        "single remote root preserves matching subdirectory",
+			remoteRoots: []string{"/remote/repo"},
+			ideCWD:      "/remote/repo/pkg/sub",
+			wantCWD:     "/remote/repo/pkg/sub",
+		},
+		{
+			name:        "multi-root remote preserves IDE cwd when --cwd is omitted",
+			remoteRoots: []string{"/remote/a", "/remote/b"},
+			ideCWD:      "/remote/b",
+			wantCWD:     "/remote/b",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu           sync.Mutex
+				gotCWD       string
+				gotAgentMeta string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				var req struct {
+					ID     any            `json:"id"`
+					Method string         `json:"method"`
+					Params map[string]any `json:"params"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch req.Method {
+				case "initialize":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"protocolVersion": 1,
+							"_meta": map[string]any{
+								"agentmesh": map[string]any{
+									"allowedRoots": tc.remoteRoots,
+								},
+							},
+						},
+					})
+				case "session/new":
+					mu.Lock()
+					gotCWD, _ = req.Params["cwd"].(string)
+					if meta, ok := req.Params["_meta"].(map[string]any); ok {
+						gotAgentMeta, _ = meta["agentId"].(string)
+					}
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result":  map[string]any{"sessionId": "acp_test_1"},
+					})
+				}
+			}))
+			defer srv.Close()
+
+			input := strings.Join([]string{
+				`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`,
+				fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":%q,"_meta":{"agentId":"ide-default"}}}`, tc.ideCWD),
+			}, "\n") + "\n"
+			var outBuf, errBuf bytes.Buffer
+			bridge := &acpStdioAttachBridge{
+				client:         srv.Client(),
+				remoteEndpoint: srv.URL + "/acp",
+				defaultCWD:     tc.flagCWD,
+				agentID:        tc.flagAgent,
+				in:             strings.NewReader(input),
+				out:            &outBuf,
+				errOut:         &errBuf,
+			}
+			if err := bridge.Run(t.Context()); err != nil {
+				t.Fatalf("bridge.Run: %v", err)
+			}
+
+			mu.Lock()
+			cwd := gotCWD
+			agentMeta := gotAgentMeta
+			mu.Unlock()
+
+			if cwd != tc.wantCWD {
+				t.Fatalf("forwarded cwd = %q, want %q", cwd, tc.wantCWD)
+			}
+			wantAgent := tc.wantAgent
+			if wantAgent == "" {
+				wantAgent = "ide-default"
+			}
+			if agentMeta != wantAgent {
+				t.Fatalf("forwarded _meta.agentId = %q, want %q", agentMeta, wantAgent)
+			}
+			if tc.wantRemapInErr && !strings.Contains(errBuf.String(), "remapping IDE cwd") {
+				t.Fatalf("expected remap log on stderr, got %q", errBuf.String())
+			}
+		})
+	}
+}

@@ -400,7 +400,7 @@ func newACPAttachCmd() *cobra.Command {
 	cmd.Flags().StringVar(&serviceFlag, "service", "", "Remote ACP service name when target is a bare peer ID")
 	cmd.Flags().StringVar(&sessionFlag, "session", "", "Attach to an existing remote ACP session ID instead of spawning a new one")
 	cmd.Flags().StringVar(&agentFlag, "agent", "", "Remote agent ID when creating a new session (e.g. claude, agy, codex, gemini)")
-	cmd.Flags().StringVar(&cwdFlag, "cwd", "", "Remote workspace directory when creating a new session")
+	cmd.Flags().StringVar(&cwdFlag, "cwd", "", "Remote workspace directory when creating a new session (overrides the IDE's local cwd)")
 	cmd.Flags().StringVar(&pairCodePathFlag, "pair-code-path", "", "Path to file containing one-time pairing code (or set $AGENTMESH_ACP_PAIR_CODE)")
 	cmd.Flags().Uint64Var(&afterSeqFlag, "after-seq", 0, "Replay buffered events strictly after this sequence number")
 	cmd.Flags().StringVar(&sockFlag, "socket-path", "", "Unix socket of the local running agentmesh-node")
@@ -569,11 +569,13 @@ type acpStdioAttachBridge struct {
 	out    io.Writer
 	errOut io.Writer
 
-	outMu    sync.Mutex
-	sseMu    sync.Mutex
-	sseStop  context.CancelFunc
-	sseBound string
-	wg       sync.WaitGroup
+	outMu            sync.Mutex
+	metaMu           sync.RWMutex
+	remoteSingleRoot string
+	sseMu            sync.Mutex
+	sseStop          context.CancelFunc
+	sseBound         string
+	wg               sync.WaitGroup
 }
 
 func (b *acpStdioAttachBridge) Run(ctx context.Context) error {
@@ -677,6 +679,8 @@ func (b *acpStdioAttachBridge) handleStdinLine(ctx context.Context, raw []byte) 
 	}
 
 	switch env.Method {
+	case "initialize":
+		b.handleInitialize(ctx, env.ID, raw)
 	case "session/new":
 		b.handleSessionNew(ctx, env.ID, env.Params)
 	case "session/load":
@@ -714,6 +718,42 @@ func (b *acpStdioAttachBridge) forwardSync(ctx context.Context, id json.RawMessa
 	}
 }
 
+func (b *acpStdioAttachBridge) handleInitialize(ctx context.Context, id json.RawMessage, payload []byte) {
+	st, body, err := b.postRPC(ctx, payload)
+	if err != nil {
+		if len(id) > 0 {
+			b.writeJSONRPCError(id, -32000, err.Error())
+		}
+		return
+	}
+	trimmed := bytes.TrimSpace(body)
+	if st >= 200 && st < 300 && len(trimmed) > 0 {
+		var parsed struct {
+			Result struct {
+				Meta struct {
+					AgentMesh struct {
+						AllowedRoots []string `json:"allowedRoots"`
+					} `json:"agentmesh"`
+				} `json:"_meta"`
+			} `json:"result"`
+		}
+		if json.Unmarshal(trimmed, &parsed) == nil && len(parsed.Result.Meta.AgentMesh.AllowedRoots) == 1 {
+			b.metaMu.Lock()
+			b.remoteSingleRoot = strings.TrimRight(parsed.Result.Meta.AgentMesh.AllowedRoots[0], "/")
+			b.metaMu.Unlock()
+		}
+	}
+	if len(trimmed) > 0 && json.Valid(trimmed) {
+		b.writeStdoutJSON(trimmed)
+		return
+	}
+	if st < 200 || st >= 300 {
+		if len(id) > 0 {
+			b.writeJSONRPCError(id, -32000, fmt.Sprintf("HTTP %d: %s", st, string(trimmed)))
+		}
+	}
+}
+
 func (b *acpStdioAttachBridge) handleSessionNew(ctx context.Context, id, rawParams json.RawMessage) {
 	// If the user explicitly passed --session <id>, transparently attach via
 	// session/load so IDEs that always start with session/new land directly on
@@ -733,17 +773,30 @@ func (b *acpStdioAttachBridge) handleSessionNew(ctx context.Context, id, rawPara
 	if len(rawParams) > 0 && string(bytes.TrimSpace(rawParams)) != "null" {
 		_ = json.Unmarshal(rawParams, &pMap)
 	}
-	if _, hasCWD := pMap["cwd"]; !hasCWD && b.defaultCWD != "" {
+	if b.defaultCWD != "" {
+		// Explicit --cwd always overrides the IDE's local workspace path.
 		pMap["cwd"] = b.defaultCWD
+	} else {
+		b.metaMu.RLock()
+		singleRoot := b.remoteSingleRoot
+		b.metaMu.RUnlock()
+		if singleRoot != "" {
+			ideCWD, _ := pMap["cwd"].(string)
+			cleanIDE := strings.TrimRight(strings.TrimSpace(ideCWD), "/")
+			if cleanIDE == "" || (cleanIDE != singleRoot && !strings.HasPrefix(cleanIDE, singleRoot+"/")) {
+				if cleanIDE != "" {
+					_, _ = fmt.Fprintf(b.errOut, "acp attach: remapping IDE cwd %q to remote workspace root %q\n", ideCWD, singleRoot)
+				}
+				pMap["cwd"] = singleRoot
+			}
+		}
 	}
 	if b.agentID != "" {
 		meta, _ := pMap["_meta"].(map[string]any)
 		if meta == nil {
 			meta = make(map[string]any)
 		}
-		if _, hasAgent := meta["agentId"]; !hasAgent {
-			meta["agentId"] = b.agentID
-		}
+		meta["agentId"] = b.agentID
 		pMap["_meta"] = meta
 	}
 
