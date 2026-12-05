@@ -98,6 +98,17 @@ agentmesh-tray &
 
 ### Windows
 
+**Option A — Scoop:**
+
+```powershell
+scoop install agentmesh
+# or from the repository bucket directly:
+# scoop bucket add agentmesh https://github.com/google/agentmesh
+# scoop install agentmesh/agentmesh
+```
+
+**Option B — PowerShell installer (includes `agentmesh-tray.exe`):**
+
 Run in PowerShell (5.1+ or PowerShell 7+):
 
 ```powershell
@@ -113,9 +124,6 @@ service (no administrator elevation required) and launch the system tray:
 agentmesh-node init --service
 agentmesh-tray
 ```
-
-*(Native Winget (`Google.AgentMesh`) and Scoop (`agentmesh`) manifests are also
-published alongside each GitHub Release.)*
 
 ### Build from source
 

@@ -52,8 +52,12 @@ tracking.
   portable Agent Plugin at `/usr/share/agentmesh/plugin/`). See
   [Quick start](https://google.github.io/agentmesh/docs/getting-started/quickstart/#linux)
   for signed APT/DNF repository setup.
-- **Windows (PowerShell / Winget / Scoop):**
+- **Windows (Scoop or PowerShell):**
   ```powershell
+  scoop install agentmesh
+  # or from the in-repo bucket:
+  # scoop bucket add agentmesh https://github.com/google/agentmesh && scoop install agentmesh/agentmesh
+  # or via PowerShell installer (also installs agentmesh-tray.exe):
   irm https://google.github.io/agentmesh/install.ps1 | iex
   ```
 
