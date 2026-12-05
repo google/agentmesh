@@ -70,7 +70,13 @@ class Agentmesh < Formula
     output = shell_output("curl -fsS --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:#{port}/healthz")
     assert_match '"status":"ok"', output
   ensure
-    Process.kill("TERM", pid) if pid
-    Process.wait(pid) if pid
+    if pid
+      begin
+        Process.kill("TERM", pid)
+        Process.wait(pid)
+      rescue Errno::ESRCH, Errno::ECHILD
+        # Process already exited or was already reaped.
+      end
+    end
   end
 end

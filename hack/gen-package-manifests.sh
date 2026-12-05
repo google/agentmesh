@@ -81,8 +81,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+TMP_DIR=""
+trap 'if [ -n "${TMP_DIR}" ]; then rm -rf "${TMP_DIR}"; fi' EXIT
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "${TMP_DIR}"' EXIT
 
 if [ -z "${CHECKSUMS_FILE}" ]; then
     CHECKSUMS_FILE="${TMP_DIR}/checksums.txt"
@@ -184,17 +185,26 @@ ${SERVICE_RUN_LINE}
     output = shell_output("curl -fsS --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:#{port}/healthz")
     assert_match '"status":"ok"', output
   ensure
-    Process.kill("TERM", pid) if pid
-    Process.wait(pid) if pid
+    if pid
+      begin
+        Process.kill("TERM", pid)
+        Process.wait(pid)
+      rescue Errno::ESRCH, Errno::ECHILD
+        # Process already exited or was already reaped.
+      end
+    end
   end
 end
 EOF
 
-# Optionally update in-repo Formula/agentmesh.rb in place (preserves caveats block).
+# Optionally update in-repo Formula/agentmesh.rb in place (preserves caveats block; portable across GNU and BSD sed).
 if [ "${UPDATE_IN_REPO}" = "true" ]; then
-    sed -i -E "s|^  url \"https://github.com/google/agentmesh/archive/refs/tags/v[^\"]+\.tar\.gz\"$|  url \"https://github.com/google/agentmesh/archive/refs/tags/${TAG}.tar.gz\"|" "${REPO_ROOT}/Formula/agentmesh.rb"
-    sed -i -E "s|^  sha256 \"[0-9a-fA-F]{64}\"$|  sha256 \"${SOURCE_SHA256}\"|" "${REPO_ROOT}/Formula/agentmesh.rb"
-    sed -i -E "s|^    run \[opt_bin/\"agentmesh-node\", .*\]$|${SERVICE_RUN_LINE}|" "${REPO_ROOT}/Formula/agentmesh.rb"
+    sed -E \
+        -e "s|^  url \"https://github.com/google/agentmesh/archive/refs/tags/v[^\"]+\.tar\.gz\"$|  url \"https://github.com/google/agentmesh/archive/refs/tags/${TAG}.tar.gz\"|" \
+        -e "s|^  sha256 \"[0-9a-fA-F]{64}\"$|  sha256 \"${SOURCE_SHA256}\"|" \
+        -e "s|^    run \[opt_bin/\"agentmesh-node\", .*\]$|${SERVICE_RUN_LINE}|" \
+        "${REPO_ROOT}/Formula/agentmesh.rb" > "${TMP_DIR}/agentmesh.rb"
+    mv "${TMP_DIR}/agentmesh.rb" "${REPO_ROOT}/Formula/agentmesh.rb"
 fi
 
 # 2. Official microsoft/winget-pkgs multi-file manifest (ManifestVersion 1.28.0).
