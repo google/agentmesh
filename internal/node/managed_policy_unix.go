@@ -29,16 +29,29 @@ import (
 
 const maxManagedPolicyBytes = 1 << 20
 
-// readManagedPolicyFile opens path without following symlinks and verifies that
-// both the containing directory and the file are root-owned, non-symlinks, and
-// not group/world-writable. A missing file or missing directory returns (nil, false, nil).
+// readManagedPolicyFile opens path without following symlinks and, when the
+// file exists, verifies that both the file and its containing directory are
+// root-owned, non-symlinks, and not group/world-writable. A missing file
+// returns (nil, false, nil) without inspecting the directory, so container
+// mounts such as Kubernetes ConfigMap volumes at /etc/agentmesh (mode 0777)
+// without a managed-policy.yaml do not fail startup.
 func readManagedPolicyFile(path string) ([]byte, bool, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
+			return nil, false, nil
+		}
+		if errors.Is(err, unix.ELOOP) {
+			return nil, false, fmt.Errorf("managed policy %s must not be a symlink", path)
+		}
+		return nil, false, fmt.Errorf("opening managed policy %s: %w", path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer func() { _ = f.Close() }()
+
 	dir := filepath.Dir(path)
 	dirInfo, err := os.Lstat(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, false, nil
-		}
 		return nil, false, fmt.Errorf("inspecting managed policy directory %s: %w", dir, err)
 	}
 	if dirInfo.Mode()&os.ModeSymlink != 0 {
@@ -53,19 +66,6 @@ func readManagedPolicyFile(path string) ([]byte, bool, error) {
 	if st, ok := dirInfo.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
 		return nil, false, fmt.Errorf("managed policy directory %s must be owned by root (uid %d)", dir, st.Uid)
 	}
-
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, false, nil
-		}
-		if errors.Is(err, unix.ELOOP) {
-			return nil, false, fmt.Errorf("managed policy %s must not be a symlink", path)
-		}
-		return nil, false, fmt.Errorf("opening managed policy %s: %w", path, err)
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer func() { _ = f.Close() }()
 
 	fi, err := f.Stat()
 	if err != nil {
