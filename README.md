@@ -36,16 +36,23 @@ tracking.
 
 **Install on your OS:**
 
-- **macOS / Linux:**
+- **macOS (Homebrew or install script):**
+  ```bash
+  brew tap google/agentmesh https://github.com/google/agentmesh
+  brew install agentmesh && brew services start agentmesh
+  # or: curl -sL https://google.github.io/agentmesh/install.sh | bash
+  ```
+- **Linux (`.deb` / `.rpm` / `.apk`, signed APT/DNF repos, or install script):**
   ```bash
   curl -sL https://google.github.io/agentmesh/install.sh | bash
   ```
-- **Debian / Ubuntu (`.deb`), Fedora / RHEL (`.rpm`), Alpine (`.apk`):** download
-  the package for `amd64` or `arm64` from
-  [GitHub Releases](https://github.com/google/agentmesh/releases) (bundles
+  Native `.deb`, `.rpm`, and `.apk` packages are attached to every
+  [GitHub Release](https://github.com/google/agentmesh/releases) (bundling
   `agentmesh-node`, `agentmesh-tray`, the `systemd --user` unit, and the
-  portable Agent Plugin at `/usr/share/agentmesh/plugin/`).
-- **Windows (PowerShell):**
+  portable Agent Plugin at `/usr/share/agentmesh/plugin/`). See
+  [Quick start](https://google.github.io/agentmesh/docs/getting-started/quickstart/#linux)
+  for signed APT/DNF repository setup.
+- **Windows (PowerShell / Winget / Scoop):**
   ```powershell
   irm https://google.github.io/agentmesh/install.ps1 | iex
   ```

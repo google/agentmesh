@@ -180,3 +180,24 @@ func TestAgentPluginManifestV1(t *testing.T) {
 		t.Errorf("agents plugin missing skills/%s/%s: %v", Name, fileName, err)
 	}
 }
+
+func TestInRepoHomebrewFormulaPresent(t *testing.T) {
+	formulaPath := filepath.Join("..", "..", "Formula", "agentmesh.rb")
+	raw, err := os.ReadFile(formulaPath)
+	if err != nil {
+		t.Fatalf("reading Formula/agentmesh.rb: %v", err)
+	}
+	text := string(raw)
+	for _, want := range []string{
+		"class Agentmesh < Formula",
+		`license "Apache-2.0"`,
+		`depends_on "go" => :build`,
+		`cmd/agentmesh-tray`,
+		"service do",
+		"agentmesh-node",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("Formula/agentmesh.rb missing %q", want)
+		}
+	}
+}

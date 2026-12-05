@@ -20,22 +20,27 @@ before installing.
 
 ### macOS
 
+**Option A — Homebrew (recommended; includes `brew services` and builds native `agentmesh-tray`):**
+
 ```bash
-curl -sL https://google.github.io/agentmesh/install.sh | bash
+brew tap google/agentmesh https://github.com/google/agentmesh
+brew install agentmesh
+brew services start agentmesh
+agentmesh-tray &
 ```
 
-Installs `agentmesh-node`, `agentmesh-tray` (native macOS Menu Bar app),
-`agentmesh-one`, `mcp-client`, and friends into `/usr/local/bin` (override with
-`AGENTMESH_INSTALL_DIR`). To keep the gateway running automatically at login via
-`launchd`:
+*(Pass `--HEAD` to `brew install` if you want the latest `main` build ahead of a release tag.)*
+
+**Option B — Shell installer:**
 
 ```bash
+curl -sL https://google.github.io/agentmesh/install.sh | bash
 agentmesh-node init --service
 agentmesh-tray &
 ```
 
-A Homebrew formula template (with `brew services` integration) is also included
-at `packaging/homebrew/agentmesh.rb.tmpl`.
+Installs `agentmesh-node`, `agentmesh-tray`, `agentmesh-one`, `mcp-client`, and
+friends into `/usr/local/bin` (override with `AGENTMESH_INSTALL_DIR`).
 
 ### Linux
 
@@ -68,7 +73,22 @@ agentmesh-tray &
 *(On GNOME desktops, ensure the AppIndicator / StatusNotifierItem extension is
 enabled so system tray icons appear in the top bar.)*
 
-**Option B — Shell installer (any Linux distro):**
+**Option B — Signed APT / DNF repository (automatic `apt upgrade` / `dnf upgrade`):**
+
+Install from the signed repositories published at `google.github.io/agentmesh`:
+
+```bash
+# Debian / Ubuntu (APT):
+curl -fsSL https://google.github.io/agentmesh/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/agentmesh-archive-keyring.gpg
+curl -fsSL https://google.github.io/agentmesh/apt/agentmesh.sources | sudo tee /etc/apt/sources.list.d/agentmesh.sources >/dev/null
+sudo apt update && sudo apt install agentmesh
+
+# Fedora / RHEL (DNF):
+sudo curl -fsSL https://google.github.io/agentmesh/rpm/agentmesh.repo -o /etc/yum.repos.d/agentmesh.repo
+sudo dnf install agentmesh
+```
+
+**Option C — Shell installer (any Linux distro):**
 
 ```bash
 curl -sL https://google.github.io/agentmesh/install.sh | bash
@@ -94,8 +114,8 @@ agentmesh-node init --service
 agentmesh-tray
 ```
 
-Packaging templates for Scoop (`packaging/scoop/agentmesh.json.tmpl`) and Winget
-(`packaging/winget/Google.AgentMesh.yaml.tmpl`) are also provided.
+*(Native Winget (`Google.AgentMesh`) and Scoop (`agentmesh`) manifests are also
+published alongside each GitHub Release.)*
 
 ### Build from source
 

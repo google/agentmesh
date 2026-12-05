@@ -2,17 +2,22 @@ name: Deployment to GitHub Pages
 
 on:
   workflow_dispatch:
+  release:
+    types:
+      - published
   push:
     branches:
-      - main 
-    paths: 
+      - main
+    paths:
       - 'site/**'
       - 'docs/**'
+      - 'hack/build-linux-repos.sh'
       - '.github/workflows/deploy-github-pages.yml'
   pull_request:
     paths:
       - 'site/**'
       - 'docs/**'
+      - 'hack/build-linux-repos.sh'
       - '.github/workflows/deploy-github-pages.yml'
 
 permissions:
@@ -51,6 +56,41 @@ jobs:
         run: hugo --baseURL https://google.github.io/agentmesh/ --minify
         working-directory: ./site
 
+      - name: Build signed APT and RPM repositories from published releases
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_GPG_PRIVATE_KEY: ${{ secrets.REPO_GPG_PRIVATE_KEY }}
+          REPO_GPG_PASSPHRASE: ${{ secrets.REPO_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${REPO_GPG_PRIVATE_KEY}" ]; then
+            echo "REPO_GPG_PRIVATE_KEY secret not configured; skipping GitHub Pages APT/RPM repository publishing."
+            exit 0
+          fi
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils createrepo-c rpm gnupg
+
+          PKG_DIR="$(mktemp -d)"
+          trap 'rm -rf "${PKG_DIR}"' EXIT
+
+          # Include up to the latest 3 stable releases so users can install or pin recent versions.
+          mapfile -t TAGS < <(gh release list --repo "${REPO_OWNER}/${REPO_NAME}" --exclude-drafts --exclude-pre-releases --limit 3 --json tagName --jq '.[].tagName')
+          for tag in "${TAGS[@]}"; do
+            gh release download "${tag}" \
+              --repo "${REPO_OWNER}/${REPO_NAME}" \
+              --pattern '*.deb' \
+              --pattern '*.rpm' \
+              --dir "${PKG_DIR}" \
+              --skip-existing || true
+          done
+
+          ./hack/build-linux-repos.sh \
+            --packages-dir "${PKG_DIR}" \
+            --out-dir ./site/public \
+            --base-url "https://${REPO_OWNER}.github.io/${REPO_NAME}"
+
       - name: Upload artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
@@ -58,7 +98,7 @@ jobs:
 
   deploy:
     needs: build
-    if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'release') }}
     permissions:
       contents: read
       pages: write

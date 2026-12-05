@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Builds GPG-signed APT (Debian/Ubuntu) and RPM/DNF (Fedora/RHEL) package
+# repositories from .deb and .rpm artifacts into an output directory suitable
+# for static hosting on GitHub Pages (https://google.github.io/agentmesh/).
+#
+# Required environment variable:
+#   REPO_GPG_PRIVATE_KEY  ASCII-armored GPG private key for signing metadata
+# Optional environment variable:
+#   REPO_GPG_PASSPHRASE   Passphrase for REPO_GPG_PRIVATE_KEY, if encrypted
+#
+# Usage:
+#   ./hack/build-linux-repos.sh --packages-dir DIR --out-dir site/public [--base-url https://google.github.io/agentmesh]
+
+set -euo pipefail
+
+PACKAGES_DIR=""
+OUT_DIR=""
+BASE_URL="https://google.github.io/agentmesh"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --packages-dir)
+            PACKAGES_DIR="$2"
+            shift 2
+            ;;
+        --out-dir)
+            OUT_DIR="$2"
+            shift 2
+            ;;
+        --base-url)
+            BASE_URL="${2%/}"
+            shift 2
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -z "${PACKAGES_DIR}" ] || [ -z "${OUT_DIR}" ]; then
+    echo "Usage: $0 --packages-dir DIR --out-dir DIR [--base-url URL]" >&2
+    exit 2
+fi
+
+if [ ! -d "${PACKAGES_DIR}" ]; then
+    echo "Error: packages directory '${PACKAGES_DIR}' does not exist" >&2
+    exit 1
+fi
+
+if [ -z "${REPO_GPG_PRIVATE_KEY:-}" ]; then
+    echo "Error: REPO_GPG_PRIVATE_KEY environment variable is required to sign APT/RPM metadata" >&2
+    exit 1
+fi
+
+shopt -s nullglob
+DEB_FILES=("${PACKAGES_DIR}"/*.deb)
+RPM_FILES=("${PACKAGES_DIR}"/*.rpm)
+shopt -u nullglob
+
+if [ ${#DEB_FILES[@]} -eq 0 ] && [ ${#RPM_FILES[@]} -eq 0 ]; then
+    echo "No .deb or .rpm packages found in ${PACKAGES_DIR}; nothing to publish."
+    exit 0
+fi
+
+# Isolated temporary GNUPGHOME; cleaned up automatically on exit.
+GNUPG_TMP="$(mktemp -d)"
+chmod 700 "${GNUPG_TMP}"
+trap 'rm -rf "${GNUPG_TMP}"' EXIT
+export GNUPGHOME="${GNUPG_TMP}"
+
+printf '%s\n' "${REPO_GPG_PRIVATE_KEY}" | gpg --batch --yes --import >/dev/null 2>&1
+
+GPG_KEY_ID="$(gpg --batch --list-secret-keys --with-colons | awk -F: '$1 == "fpr" {print $10; exit}')"
+if [ -z "${GPG_KEY_ID}" ]; then
+    echo "Error: failed to read imported GPG secret key fingerprint" >&2
+    exit 1
+fi
+
+gpg_sign_args=(--batch --yes --pinentry-mode loopback --local-user "${GPG_KEY_ID}" --digest-algo SHA256)
+if [ -n "${REPO_GPG_PASSPHRASE:-}" ]; then
+    printf '%s' "${REPO_GPG_PASSPHRASE}" > "${GNUPG_TMP}/passphrase"
+    chmod 600 "${GNUPG_TMP}/passphrase"
+    gpg_sign_args+=(--passphrase-file "${GNUPG_TMP}/passphrase")
+fi
+
+mkdir -p "${OUT_DIR}"
+gpg --batch --yes --armor --export "${GPG_KEY_ID}" > "${OUT_DIR}/gpg.key"
+
+# 1. Build signed Debian/Ubuntu APT repository.
+if [ ${#DEB_FILES[@]} -gt 0 ]; then
+    for tool in dpkg-scanpackages apt-ftparchive gzip; do
+        if ! command -v "${tool}" >/dev/null 2>&1; then
+            echo "Error: required tool '${tool}' not found (install dpkg-dev and apt-utils)" >&2
+            exit 1
+        fi
+    done
+
+    APT_ROOT="${OUT_DIR}/apt"
+    rm -rf "${APT_ROOT}"
+    mkdir -p \
+        "${APT_ROOT}/pool/main/a/agentmesh" \
+        "${APT_ROOT}/dists/stable/main/binary-amd64" \
+        "${APT_ROOT}/dists/stable/main/binary-arm64"
+
+    cp "${DEB_FILES[@]}" "${APT_ROOT}/pool/main/a/agentmesh/"
+
+    for arch in amd64 arm64; do
+        pkg_file="dists/stable/main/binary-${arch}/Packages"
+        (cd "${APT_ROOT}" && dpkg-scanpackages --arch "${arch}" --multiversion pool/main > "${pkg_file}")
+        gzip -9c "${APT_ROOT}/${pkg_file}" > "${APT_ROOT}/${pkg_file}.gz"
+    done
+
+    (
+        cd "${APT_ROOT}"
+        apt-ftparchive \
+            -o APT::FTPArchive::Release::Origin="Google Agent Mesh" \
+            -o APT::FTPArchive::Release::Label="Agent Mesh" \
+            -o APT::FTPArchive::Release::Suite="stable" \
+            -o APT::FTPArchive::Release::Codename="stable" \
+            -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
+            -o APT::FTPArchive::Release::Components="main" \
+            -o APT::FTPArchive::Release::Description="Agent Mesh signed APT repository" \
+            release dists/stable > dists/stable/Release
+    )
+
+    gpg "${gpg_sign_args[@]}" --clearsign -o "${APT_ROOT}/dists/stable/InRelease" "${APT_ROOT}/dists/stable/Release"
+    gpg "${gpg_sign_args[@]}" --detach-sign --armor -o "${APT_ROOT}/dists/stable/Release.gpg" "${APT_ROOT}/dists/stable/Release"
+
+    cat > "${APT_ROOT}/agentmesh.sources" <<EOF
+Types: deb
+URIs: ${BASE_URL}/apt
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/agentmesh-archive-keyring.gpg
+EOF
+
+    echo "Built signed APT repository (${#DEB_FILES[@]} .deb packages) at ${APT_ROOT}"
+fi
+
+# 2. Build signed Fedora/RHEL RPM repository.
+if [ ${#RPM_FILES[@]} -gt 0 ]; then
+    if ! command -v createrepo_c >/dev/null 2>&1; then
+        echo "Error: required tool 'createrepo_c' not found" >&2
+        exit 1
+    fi
+
+    RPM_ROOT="${OUT_DIR}/rpm"
+    rm -rf "${RPM_ROOT}"
+    mkdir -p "${RPM_ROOT}/packages"
+    cp "${RPM_FILES[@]}" "${RPM_ROOT}/packages/"
+
+    PKG_GPGCHECK=0
+    if command -v rpmsign >/dev/null 2>&1; then
+        RPM_GPG_CMD="gpg --batch --no-armor --pinentry-mode loopback --no-secmem-warning -u ${GPG_KEY_ID}"
+        if [ -n "${REPO_GPG_PASSPHRASE:-}" ]; then
+            RPM_GPG_CMD="${RPM_GPG_CMD} --passphrase-file ${GNUPG_TMP}/passphrase"
+        fi
+        RPM_GPG_CMD="${RPM_GPG_CMD} -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}"
+        if rpmsign --define "_gpg_name ${GPG_KEY_ID}" \
+            --define "__gpg_sign_cmd ${RPM_GPG_CMD}" \
+            --addsign "${RPM_ROOT}"/packages/*.rpm >/dev/null 2>&1; then
+            PKG_GPGCHECK=1
+        fi
+    fi
+
+    createrepo_c --database "${RPM_ROOT}" >/dev/null
+    gpg "${gpg_sign_args[@]}" --detach-sign --armor -o "${RPM_ROOT}/repodata/repomd.xml.asc" "${RPM_ROOT}/repodata/repomd.xml"
+
+    cat > "${RPM_ROOT}/agentmesh.repo" <<EOF
+[agentmesh]
+name=Agent Mesh
+baseurl=${BASE_URL}/rpm
+enabled=1
+gpgcheck=${PKG_GPGCHECK}
+repo_gpgcheck=1
+gpgkey=${BASE_URL}/gpg.key
+EOF
+
+    echo "Built signed RPM repository (${#RPM_FILES[@]} .rpm packages, pkg_gpgcheck=${PKG_GPGCHECK}) at ${RPM_ROOT}"
+fi
