@@ -29,7 +29,7 @@ Two properties hold everywhere:
 
 Use `agentmesh-node` immediately as a local multi-protocol LLM gateway for
 Google Antigravity (`agy`), Claude Code, Codex CLI, and Gemini CLI—with live
-trust-zone switching (`public`, `enterprise`, `both`, `offline`), token and cost
+trust-zone switching (`public`, `mesh`, `both`, `offline`), token and cost
 tracking, and a local `/ui` dashboard:
 
 ```bash
@@ -40,8 +40,8 @@ agentmesh-node usage --by zone                # view tokens, public spend, and a
 ```
 
 Switch providers or trust zones live without restarting your agent
-(`agentmesh-node mode enterprise|public|both|offline`, `agentmesh-node use <provider>:<model>`,
-`agentmesh-node ui`), and hot-attach to an enterprise Agent Mesh at any time
+(`agentmesh-node mode mesh|public|both|offline`, `agentmesh-node use <provider>:<model>`,
+`agentmesh-node ui`), and hot-attach to a private Agent Mesh at any time
 with `agentmesh-node join <control-plane-url>`. See the
 [LLM gateway guide & recorded demo](https://google.github.io/agentmesh/docs/guides/llm-gateway/).
 

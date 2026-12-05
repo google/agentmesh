@@ -11,7 +11,7 @@ weight: 1
 ```text
 agentmesh-node init [flags]                                zero-config local gateway setup (skills, statusLine, daemon)
 agentmesh-node wrap [flags] -- <command> [args...]         run a coding agent routed through the local gateway
-agentmesh-node mode [enterprise|public|both|offline]       show or switch the gateway trust-zone mode
+agentmesh-node mode [mesh|public|both|offline]             show or switch the gateway trust-zone mode
 agentmesh-node use <provider>[:<model>] | auto             pin an inference provider/model or reset to auto
 agentmesh-node usage [flags]                               show token usage, public spend, and avoided spend
 agentmesh-node ui [--no-open]                              open the local gateway dashboard in your browser
@@ -74,7 +74,7 @@ bootstrap token, `join` runs an interactive OIDC login.
 |---|---|---|
 | `--bootstrap-token-path` | | File containing a bootstrap token. |
 | `--bootstrap-token` | | The token as a value. Visible in process listings. The file form is preferred. |
-| `--mode` | `enterprise` | Initial gateway trust-zone mode when hot-attaching a running gateway daemon (`enterprise`, `public`, `both`, or `offline`). |
+| `--mode` | `mesh` | Initial gateway trust-zone mode when hot-attaching a running gateway daemon (`mesh`, `public`, `both`, or `offline`). |
 | `--offline-access` | `false` | Request an OIDC refresh token, so that the node can re-enroll on its own when its credential expires. |
 | `--allow-loopback` | `false` | Advertise and dial loopback and link-local addresses. For several nodes on one host. |
 | `--announce-private` | `true` | Advertise RFC 1918 and ULA addresses. Turn off when peers are only reachable through a relay. |
@@ -83,7 +83,7 @@ bootstrap token, `join` runs an interactive OIDC login.
 Labels declared in the configuration file are sent with the enrollment.
 When a gateway daemon is already running on `operator.sock`, `join` completes
 enrollment and hot-attaches the live mesh session inside the running daemon
-with zero restart (defaulting to `enterprise` mode). Otherwise, running `join`
+with zero restart (defaulting to `mesh` mode). Otherwise, running `join`
 for a node that already holds a credential for the same control plane enrolls
 it again. To move a node to a different control plane, run
 `agentmesh-node reset` first, or use `run --join`, which asks for a
@@ -117,7 +117,7 @@ explains how to enroll.
 | `--bind-addr` | `127.0.0.1:8080` | TCP address for the local API. An empty value disables TCP. |
 | `--socket-path` | `<data-dir>/agentmesh.sock` | Unix socket for the same API. An empty value disables it. At least one listener is required. |
 | `--gateway` | `false` | Start local-first multi-protocol LLM gateway mode even before enrolling in a mesh. |
-| `--mode` | `public` (detached) / `enterprise` (attached) | Initial gateway trust-zone mode: `enterprise`, `public`, `both`, or `offline`. |
+| `--mode` | `public` (detached) / `mesh` (attached) | Initial gateway trust-zone mode: `mesh`, `public`, `both`, or `offline`. |
 | `--api-token-path` | | File containing the bearer token for the TCP listener, or `AGENTMESH_API_TOKEN`. Required when TCP is enabled, unless mTLS is enabled. |
 | `--tls-cert`, `--tls-key` | | Serve the TCP listener over TLS (TLS 1.2+, reloaded every 30s). |
 | `--tls-ca` | | Require client certificates signed by this CA (mTLS). Callers with a verified certificate need no token. Requires `--tls-cert` and `--tls-key`. |
@@ -177,20 +177,20 @@ usage receipt on exit. Auto-starts the local gateway daemon if not running.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--mode` | workspace or daemon default | Session trust-zone mode (`enterprise`, `public`, `both`, `offline`). |
-| `-e`, `--enterprise` / `-p`, `--public` / `-b`, `--both` / `-o`, `--offline` | `false` | Short flags for `--mode`. |
+| `--mode` | workspace or daemon default | Session trust-zone mode (`mesh`, `public`, `both`, `offline`). |
+| `-m`, `--mesh` / `-p`, `--public` / `-b`, `--both` / `-o`, `--offline` | `false` | Short flags for `--mode`. |
 | `--provider` | | Pin `<provider>[:<model>]` for this session only. |
 | `--proxy-all` | `false` | Also set `HTTP_PROXY`/`HTTPS_PROXY` with a separate `amw_proxy_*` token. |
 | `--oauth-passthrough` | `false` | For Claude Code in `public` mode: pass wrap token in `ANTHROPIC_CUSTOM_HEADERS` so Claude OAuth passes through. |
-| `--force` | `false` | Allow overriding an `enterprise` workspace rule to `public`/`both` (refused under org lock). |
+| `--force` | `false` | Allow overriding a `mesh` workspace rule to `public`/`both` (refused under policy lock). |
 | `--no-banner` | `false` | Suppress launch banner and exit usage receipt. |
 
 ### `mode` and `use`
 
-- `agentmesh-node mode [enterprise|public|both|offline]` shows gateway status
+- `agentmesh-node mode [mesh|public|both|offline]` shows gateway status
   or switches trust-zone mode live. Flags: `--session <id>` (update one wrap
-  session), `--prefer enterprise|public` (for `both` mode), `--json`.
-  Aliases: `mesh`/`work` → `enterprise`, `personal`/`cloud` → `public`,
+  session), `--prefer mesh|public` (for `both` mode), `--json`.
+  Aliases: `private`/`enterprise`/`work` → `mesh`, `personal`/`cloud` → `public`,
   `hybrid` → `both`, `local`/`airgap`/`on-device` → `offline`.
 - `agentmesh-node use <provider>[:<model>] | auto` pins a provider/model or
   resets to automatic routing. Flags: `--session <id>`, `--clear`, `--json`.
@@ -200,9 +200,9 @@ usage receipt on exit. Auto-starts the local gateway daemon if not running.
 - `agentmesh-node usage` queries the local SQLite ledger. Flags: `--since`
   (default `24h`), `--daily` (30d daily), `--blocks` (5h billing blocks),
   `--by` (`provider`, `model`, `client`, `session`, `zone`, `daily`, `blocks`),
-  `--zone` (`enterprise`, `public`, `on-device`), `--session <id>`, `--json`,
+  `--zone` (`private`, `public`, `on-device`), `--session <id>`, `--json`,
   `--reset`.
-- `agentmesh-node statusline` prints a compact status line (`[ENT]`, `[PUB]`,
+- `agentmesh-node statusline` prints a compact status line (`[MESH]`, `[PUB]`,
   `[BOTH]`, `[OFF]`) for Claude Code (`--claude`) or shell prompts (`--prompt`).
   Takes `--session <id>` and stays silent when the daemon is stopped.
 - `agentmesh-node ui [--no-open]` mints a short-lived operator cookie over
@@ -211,7 +211,7 @@ usage receipt on exit. Auto-starts the local gateway daemon if not running.
   mesh while keeping local and public routing active (refused if
   `forbid_mesh_detach` is set).
 - `agentmesh-node shell-init [--alias=true]` prints bash/zsh wrapper functions
-  for `claude`, `codex`, and `gemini` plus the `am` alias.
+  for `agy`, `gemini`, `claude`, and `codex` plus the `am` alias.
 
 ## `forward`
 

@@ -34,7 +34,7 @@ var logger = golog.Logger("agentmesh-usage")
 // OTLP/HTTP JSON (POST <endpoint>/v1/metrics).
 //
 // HARD PRIVACY FIREWALL: OTLPSink strictly filters records to
-// TrustZone == api.TrustZoneEnterprise. Personal public and on-device usage
+// TrustZone == api.TrustZonePrivate. Public and on-device usage
 // records are dropped before queuing and never leave the workstation.
 type OTLPSink struct {
 	endpoint string
@@ -73,13 +73,13 @@ func NewOTLPSink(endpoint string, headers map[string]string, client *http.Client
 	return s
 }
 
-// Record queues an enterprise record for OTLP export. Non-enterprise records
-// are rejected unconditionally by the privacy firewall.
+// Record queues a private-zone record for OTLP export. Public and on-device
+// records are rejected unconditionally by the privacy firewall.
 func (s *OTLPSink) Record(rec Record) {
 	if s == nil {
 		return
 	}
-	if rec.TrustZone != api.TrustZoneEnterprise {
+	if rec.TrustZone != api.TrustZonePrivate {
 		s.filtered.Add(1)
 		return
 	}
@@ -91,7 +91,7 @@ func (s *OTLPSink) Record(rec Record) {
 	}
 }
 
-// FilteredCount returns how many non-enterprise records were withheld by the
+// FilteredCount returns how many non-private records were withheld by the
 // privacy firewall.
 func (s *OTLPSink) FilteredCount() int64 {
 	if s == nil {
@@ -100,7 +100,7 @@ func (s *OTLPSink) FilteredCount() int64 {
 	return s.filtered.Load()
 }
 
-// Close flushes queued enterprise records until ctx expires.
+// Close flushes queued private-zone records until ctx expires.
 func (s *OTLPSink) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
@@ -179,7 +179,7 @@ func (s *OTLPSink) sendBatch(batch []Record) {
 			backoff *= 2
 		}
 	}
-	logger.Warnf("[Usage/OTLP] failed to export %d enterprise usage records to %s", len(batch), url)
+	logger.Warnf("[Usage/OTLP] failed to export %d private usage records to %s", len(batch), url)
 }
 
 func buildOTLPMetricsPayload(batch []Record) map[string]any {
@@ -187,8 +187,8 @@ func buildOTLPMetricsPayload(batch []Record) map[string]any {
 	var durationPoints []map[string]any
 
 	for _, rec := range batch {
-		// Defense in depth: never serialize non-enterprise records.
-		if rec.TrustZone != api.TrustZoneEnterprise {
+		// Defense in depth: never serialize non-private records.
+		if rec.TrustZone != api.TrustZonePrivate {
 			continue
 		}
 		tsNano := rec.EventTime.UTC().UnixNano()

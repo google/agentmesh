@@ -24,10 +24,24 @@ import (
 
 // Trust-zone constants partition inference, MCP, egress, and telemetry boundaries.
 const (
-	TrustZoneEnterprise = "enterprise"
-	TrustZonePublic     = "public"
-	TrustZoneOnDevice   = "on-device"
+	TrustZonePrivate  = "private"
+	TrustZonePublic   = "public"
+	TrustZoneOnDevice = "on-device"
 )
+
+// NormalizeTrustZone maps accepted trust-zone aliases to their canonical name.
+func NormalizeTrustZone(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "private", "mesh", "enterprise":
+		return TrustZonePrivate
+	case "public":
+		return TrustZonePublic
+	case "on-device", "local", "offline":
+		return TrustZoneOnDevice
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
 
 // Supported LLM gateway wire protocols.
 const (
@@ -64,14 +78,14 @@ func ParseGatewayMode(raw string) (GatewayMode, error) {
 		return GatewayMode_GATEWAY_MODE_UNSPECIFIED, nil
 	case "public", "personal", "cloud":
 		return GatewayMode_GATEWAY_MODE_PUBLIC, nil
-	case "enterprise", "mesh", "work":
-		return GatewayMode_GATEWAY_MODE_ENTERPRISE, nil
+	case "mesh", "private", "enterprise", "work":
+		return GatewayMode_GATEWAY_MODE_MESH, nil
 	case "both", "hybrid":
 		return GatewayMode_GATEWAY_MODE_BOTH, nil
 	case "offline", "on-device", "airgap", "local":
 		return GatewayMode_GATEWAY_MODE_OFFLINE, nil
 	default:
-		return GatewayMode_GATEWAY_MODE_UNSPECIFIED, fmt.Errorf("invalid gateway mode %q (want enterprise, public, both, or offline)", raw)
+		return GatewayMode_GATEWAY_MODE_UNSPECIFIED, fmt.Errorf("invalid gateway mode %q (want mesh, public, both, or offline)", raw)
 	}
 }
 
@@ -80,8 +94,8 @@ func GatewayModeString(m GatewayMode) string {
 	switch m {
 	case GatewayMode_GATEWAY_MODE_PUBLIC:
 		return "public"
-	case GatewayMode_GATEWAY_MODE_ENTERPRISE:
-		return "enterprise"
+	case GatewayMode_GATEWAY_MODE_MESH:
+		return "mesh"
 	case GatewayMode_GATEWAY_MODE_BOTH:
 		return "both"
 	case GatewayMode_GATEWAY_MODE_OFFLINE:
@@ -96,12 +110,12 @@ func ParseRoutePreference(raw string) (RoutePreference, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "unspecified":
 		return RoutePreference_ROUTE_PREFERENCE_UNSPECIFIED, nil
-	case "enterprise-first", "mesh-first":
-		return RoutePreference_ROUTE_PREFERENCE_ENTERPRISE_FIRST, nil
+	case "mesh-first", "private-first", "enterprise-first":
+		return RoutePreference_ROUTE_PREFERENCE_MESH_FIRST, nil
 	case "public-first", "local-first":
 		return RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST, nil
 	default:
-		return RoutePreference_ROUTE_PREFERENCE_UNSPECIFIED, fmt.Errorf("invalid route preference %q (want enterprise-first or public-first)", raw)
+		return RoutePreference_ROUTE_PREFERENCE_UNSPECIFIED, fmt.Errorf("invalid route preference %q (want mesh-first or public-first)", raw)
 	}
 }
 
@@ -110,18 +124,18 @@ func RoutePreferenceString(p RoutePreference) string {
 	switch p {
 	case RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST:
 		return "public-first"
-	case RoutePreference_ROUTE_PREFERENCE_ENTERPRISE_FIRST:
-		return "enterprise-first"
+	case RoutePreference_ROUTE_PREFERENCE_MESH_FIRST:
+		return "mesh-first"
 	default:
-		return "enterprise-first"
+		return "mesh-first"
 	}
 }
 
-// ModeAllowedByLock reports whether requested is permitted under an enterprise
+// ModeAllowedByLock reports whether requested is permitted under a policy
 // locked_mode ceiling. A lock can only restrict:
 //   - OFFLINE permits OFFLINE only.
-//   - ENTERPRISE permits ENTERPRISE and OFFLINE (forbids PUBLIC and BOTH).
-//   - BOTH permits ENTERPRISE, BOTH, and OFFLINE (forbids pure PUBLIC bypass if desired? No: BOTH allows any).
+//   - MESH permits MESH and OFFLINE (forbids PUBLIC and BOTH).
+//   - BOTH permits MESH, BOTH, and OFFLINE.
 //   - PUBLIC/UNSPECIFIED impose no lock.
 func ModeAllowedByLock(requested, locked GatewayMode) bool {
 	if locked == GatewayMode_GATEWAY_MODE_UNSPECIFIED || locked == GatewayMode_GATEWAY_MODE_PUBLIC {
@@ -133,11 +147,11 @@ func ModeAllowedByLock(requested, locked GatewayMode) bool {
 	switch locked {
 	case GatewayMode_GATEWAY_MODE_OFFLINE:
 		return requested == GatewayMode_GATEWAY_MODE_OFFLINE
-	case GatewayMode_GATEWAY_MODE_ENTERPRISE:
-		return requested == GatewayMode_GATEWAY_MODE_ENTERPRISE || requested == GatewayMode_GATEWAY_MODE_OFFLINE
+	case GatewayMode_GATEWAY_MODE_MESH:
+		return requested == GatewayMode_GATEWAY_MODE_MESH || requested == GatewayMode_GATEWAY_MODE_OFFLINE
 	case GatewayMode_GATEWAY_MODE_BOTH:
 		return requested == GatewayMode_GATEWAY_MODE_BOTH ||
-			requested == GatewayMode_GATEWAY_MODE_ENTERPRISE ||
+			requested == GatewayMode_GATEWAY_MODE_MESH ||
 			requested == GatewayMode_GATEWAY_MODE_OFFLINE
 	default:
 		return false
@@ -147,15 +161,16 @@ func ModeAllowedByLock(requested, locked GatewayMode) bool {
 // ModeAllowsTrustZone reports whether a session running in mode may send
 // inference or tool traffic to a target in trustZone.
 func ModeAllowsTrustZone(mode GatewayMode, trustZone string) bool {
+	tz := NormalizeTrustZone(trustZone)
 	switch mode {
 	case GatewayMode_GATEWAY_MODE_OFFLINE:
-		return trustZone == TrustZoneOnDevice
-	case GatewayMode_GATEWAY_MODE_ENTERPRISE:
-		return trustZone == TrustZoneEnterprise
+		return tz == TrustZoneOnDevice
+	case GatewayMode_GATEWAY_MODE_MESH:
+		return tz == TrustZonePrivate
 	case GatewayMode_GATEWAY_MODE_PUBLIC:
-		return trustZone == TrustZonePublic || trustZone == TrustZoneOnDevice
+		return tz == TrustZonePublic || tz == TrustZoneOnDevice
 	case GatewayMode_GATEWAY_MODE_BOTH:
-		return trustZone == TrustZoneEnterprise || trustZone == TrustZonePublic || trustZone == TrustZoneOnDevice
+		return tz == TrustZonePrivate || tz == TrustZonePublic || tz == TrustZoneOnDevice
 	default:
 		return false
 	}
@@ -170,7 +185,7 @@ func ValidateGatewayPolicy(p *GatewayPolicy) error {
 	if p.GetLockedMode() != GatewayMode_GATEWAY_MODE_UNSPECIFIED {
 		switch p.GetLockedMode() {
 		case GatewayMode_GATEWAY_MODE_PUBLIC,
-			GatewayMode_GATEWAY_MODE_ENTERPRISE,
+			GatewayMode_GATEWAY_MODE_MESH,
 			GatewayMode_GATEWAY_MODE_BOTH,
 			GatewayMode_GATEWAY_MODE_OFFLINE:
 		default:
@@ -247,10 +262,10 @@ func ValidateGatewayProviderConfig(p GatewayProviderConfig) error {
 	}
 
 	if p.TrustZone != "" {
-		switch p.TrustZone {
-		case TrustZoneEnterprise, TrustZonePublic, TrustZoneOnDevice:
+		switch NormalizeTrustZone(p.TrustZone) {
+		case TrustZonePrivate, TrustZonePublic, TrustZoneOnDevice:
 		default:
-			return fmt.Errorf("provider %q: invalid trust_zone %q (want enterprise, public, or on-device)", name, p.TrustZone)
+			return fmt.Errorf("provider %q: invalid trust_zone %q (want private, public, or on-device)", name, p.TrustZone)
 		}
 	}
 
@@ -260,7 +275,7 @@ func ValidateGatewayProviderConfig(p GatewayProviderConfig) error {
 		default:
 			return fmt.Errorf("provider %q: invalid auth mode %q", name, p.Auth)
 		}
-		if p.Auth == GatewayAuthPassthrough && p.TrustZone == TrustZoneEnterprise {
+		if p.Auth == GatewayAuthPassthrough && NormalizeTrustZone(p.TrustZone) == TrustZonePrivate {
 			return fmt.Errorf("provider %q: passthrough auth is permitted in public mode only", name)
 		}
 	}
@@ -274,15 +289,15 @@ func ValidateGatewayProviderConfig(p GatewayProviderConfig) error {
 }
 
 // InferProviderTrustZone returns the configured trust zone or derives a safe
-// default from backend and base URL (loopback -> on-device, vertex/bedrock/azure
-// -> enterprise, otherwise public).
+// default from backend and base URL (loopback -> on-device, vertex/bedrock/azure/mesh
+// -> private, otherwise public).
 func InferProviderTrustZone(p GatewayProviderConfig) string {
 	if p.TrustZone != "" {
-		return p.TrustZone
+		return NormalizeTrustZone(p.TrustZone)
 	}
 	switch p.Backend {
 	case GatewayBackendVertex, GatewayBackendBedrock, GatewayBackendAzure, GatewayBackendMesh:
-		return TrustZoneEnterprise
+		return TrustZonePrivate
 	}
 	if IsLoopbackURL(p.BaseURL) {
 		return TrustZoneOnDevice
@@ -377,18 +392,18 @@ func EffectiveGatewayPolicy(managed *ManagedPolicy, cp *GatewayPolicy) *GatewayP
 			}
 		}
 		if len(managed.AllowedModes) > 0 {
-			// If allowed_modes omits public and both, tighten lock to enterprise/offline.
+			// If allowed_modes omits public and both, tighten lock to mesh/offline.
 			hasPublic := slices.ContainsFunc(managed.AllowedModes, func(s string) bool {
 				m, _ := ParseGatewayMode(s)
 				return m == GatewayMode_GATEWAY_MODE_PUBLIC || m == GatewayMode_GATEWAY_MODE_BOTH
 			})
-			hasEnterprise := slices.ContainsFunc(managed.AllowedModes, func(s string) bool {
+			hasMesh := slices.ContainsFunc(managed.AllowedModes, func(s string) bool {
 				m, _ := ParseGatewayMode(s)
-				return m == GatewayMode_GATEWAY_MODE_ENTERPRISE
+				return m == GatewayMode_GATEWAY_MODE_MESH
 			})
-			if !hasPublic && hasEnterprise {
-				locked = strictestLockedMode(locked, GatewayMode_GATEWAY_MODE_ENTERPRISE)
-			} else if !hasPublic && !hasEnterprise {
+			if !hasPublic && hasMesh {
+				locked = strictestLockedMode(locked, GatewayMode_GATEWAY_MODE_MESH)
+			} else if !hasPublic && !hasMesh {
 				locked = strictestLockedMode(locked, GatewayMode_GATEWAY_MODE_OFFLINE)
 			}
 		}
@@ -413,7 +428,7 @@ func strictestLockedMode(a, b GatewayMode) GatewayMode {
 		switch m {
 		case GatewayMode_GATEWAY_MODE_OFFLINE:
 			return 4
-		case GatewayMode_GATEWAY_MODE_ENTERPRISE:
+		case GatewayMode_GATEWAY_MODE_MESH:
 			return 3
 		case GatewayMode_GATEWAY_MODE_BOTH:
 			return 2

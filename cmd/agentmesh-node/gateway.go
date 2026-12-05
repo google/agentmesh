@@ -166,10 +166,10 @@ func newModeCmd() *cobra.Command {
 	var jsonOut bool
 
 	cmd := &cobra.Command{
-		Use:   "mode [enterprise|public|both|offline]",
-		Short: "Show or switch the gateway trust-zone mode (enterprise, public, both, offline)",
+		Use:   "mode [mesh|public|both|offline]",
+		Short: "Show or switch the gateway trust-zone mode (mesh, public, both, offline)",
 		Long: "Show current gateway status or switch between trust-zone modes.\n" +
-			"Aliases: mesh/work -> enterprise, personal/cloud -> public, hybrid -> both, local/airgap/on-device -> offline.",
+			"Aliases: private/enterprise/work -> mesh, personal/cloud -> public, hybrid -> both, local/airgap/on-device -> offline.",
 		Args:         cobra.MaximumNArgs(1),
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -192,12 +192,12 @@ func newModeCmd() *cobra.Command {
 			}
 			if preferFlag != "" {
 				switch strings.ToLower(strings.TrimSpace(preferFlag)) {
-				case "enterprise", "mesh":
-					req.Preference = api.RoutePreference_ROUTE_PREFERENCE_ENTERPRISE_FIRST
+				case "mesh", "private", "enterprise":
+					req.Preference = api.RoutePreference_ROUTE_PREFERENCE_MESH_FIRST
 				case "public", "local":
 					req.Preference = api.RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST
 				default:
-					return fmt.Errorf("invalid --prefer %q (want enterprise or public)", preferFlag)
+					return fmt.Errorf("invalid --prefer %q (want mesh or public)", preferFlag)
 				}
 			}
 			if err := operatorProtoJSON(cmd.Context(), opSock, http.MethodPost, "/gateway/route", req, &st, 5*time.Second); err != nil {
@@ -207,7 +207,7 @@ func newModeCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&sessionID, "session", "", "Update only a specific wrap session ID")
-	cmd.Flags().StringVar(&preferFlag, "prefer", "", "In 'both' mode, prefer 'mesh' or 'local' providers")
+	cmd.Flags().StringVar(&preferFlag, "prefer", "", "In 'both' mode, prefer 'mesh' or 'public' providers")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output raw protojson")
 	return cmd
 }
@@ -390,7 +390,7 @@ func newUsageCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:          "usage",
-		Short:        "Show token usage, public spend, and enterprise/on-device avoided spend",
+		Short:        "Show token usage, public spend, and private/on-device avoided spend",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opSock := resolveOperatorSocketPath(cmd)
@@ -423,7 +423,7 @@ func newUsageCmd() *cobra.Command {
 			}
 			q.Set("group_by", groupBy)
 			if zoneFlag != "" {
-				q.Set("zone", zoneFlag)
+				q.Set("zone", api.NormalizeTrustZone(zoneFlag))
 			}
 			if sessionFlag != "" {
 				q.Set("session", sessionFlag)
@@ -440,7 +440,7 @@ func newUsageCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&dailyFlag, "daily", false, "Group usage by calendar day (last 30 days)")
 	cmd.Flags().BoolVar(&blocksFlag, "blocks", false, "Group usage into 5-hour billing blocks")
 	cmd.Flags().StringVar(&groupByFlag, "by", "provider", "Group by: provider, model, client, session, zone, daily, blocks")
-	cmd.Flags().StringVar(&zoneFlag, "zone", "", "Filter by trust zone: enterprise, public, on-device")
+	cmd.Flags().StringVar(&zoneFlag, "zone", "", "Filter by trust zone: private, public, on-device")
 	cmd.Flags().StringVar(&sessionFlag, "session", "", "Filter by wrap session ID")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output raw protojson")
 	cmd.Flags().BoolVar(&resetFlag, "reset", false, "Clear stored local usage history")
@@ -577,8 +577,8 @@ func newStatuslineCmd() *cobra.Command {
 
 func modeBadge(m api.GatewayMode) string {
 	switch m {
-	case api.GatewayMode_GATEWAY_MODE_ENTERPRISE:
-		return "[ENT]"
+	case api.GatewayMode_GATEWAY_MODE_MESH:
+		return "[MESH]"
 	case api.GatewayMode_GATEWAY_MODE_PUBLIC:
 		return "[PUB]"
 	case api.GatewayMode_GATEWAY_MODE_BOTH:
@@ -610,8 +610,8 @@ func formatStatuslineText(badge string, st *api.GatewayStatusResponse, stats *ap
 	saved := tot.GetEstimatedSavedUsd()
 	var meshTok int64
 	if byZone := stats.GetByTrustZone(); byZone != nil {
-		if ent, ok := byZone[api.TrustZoneEnterprise]; ok {
-			meshTok += ent.GetInputTokens() + ent.GetOutputTokens()
+		if priv, ok := byZone[api.TrustZonePrivate]; ok {
+			meshTok += priv.GetInputTokens() + priv.GetOutputTokens()
 		}
 		if dev, ok := byZone[api.TrustZoneOnDevice]; ok {
 			meshTok += dev.GetInputTokens() + dev.GetOutputTokens()
@@ -795,10 +795,10 @@ func newInitCmd() *cobra.Command {
 			ew.println("  agentmesh-node wrap -- agy              # Launch Google Antigravity through the gateway")
 			ew.println("  agentmesh-node wrap -- claude           # Launch Claude Code through the gateway")
 			ew.println("  agentmesh-node wrap -- codex            # Launch Codex CLI through the gateway")
-			ew.println("  agentmesh-node mode public|enterprise   # Switch trust-zone routing mode")
+			ew.println("  agentmesh-node mode public|mesh         # Switch trust-zone routing mode")
 			ew.println("  agentmesh-node usage                    # View tokens, spend, and avoided spend")
 			ew.println("  agentmesh-node ui                       # Open local dashboard")
-			ew.println("  agentmesh-node join <control-plane-url> # Hot-attach to an enterprise Agent Mesh")
+			ew.println("  agentmesh-node join <control-plane-url> # Hot-attach to a private Agent Mesh")
 			ew.println("  eval \"$(agentmesh-node shell-init)\"     # Optional: auto-wrap agy/gemini/claude/codex")
 			return ew.err
 		},

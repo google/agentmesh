@@ -301,10 +301,10 @@ const (
 	GatewayMode_GATEWAY_MODE_UNSPECIFIED GatewayMode = 0
 	// Direct cloud providers (API key or OAuth passthrough) and on-device models.
 	GatewayMode_GATEWAY_MODE_PUBLIC GatewayMode = 1
-	// Attested Agent Mesh peers and control-plane-approved enterprise backends only.
-	GatewayMode_GATEWAY_MODE_ENTERPRISE GatewayMode = 2
-	// Enterprise Mesh and Public providers active concurrently with strict
-	// trust-zone isolation and no silent enterprise-to-public failover.
+	// Attested Agent Mesh peers and private cloud backends (Vertex, Bedrock, Azure) only.
+	GatewayMode_GATEWAY_MODE_MESH GatewayMode = 2
+	// Private mesh/cloud and public providers active concurrently with strict
+	// trust-zone isolation and no silent private-to-public failover.
 	GatewayMode_GATEWAY_MODE_BOTH GatewayMode = 3
 	// Loopback on-device models only; zero external network or mesh egress.
 	GatewayMode_GATEWAY_MODE_OFFLINE GatewayMode = 4
@@ -315,14 +315,14 @@ var (
 	GatewayMode_name = map[int32]string{
 		0: "GATEWAY_MODE_UNSPECIFIED",
 		1: "GATEWAY_MODE_PUBLIC",
-		2: "GATEWAY_MODE_ENTERPRISE",
+		2: "GATEWAY_MODE_MESH",
 		3: "GATEWAY_MODE_BOTH",
 		4: "GATEWAY_MODE_OFFLINE",
 	}
 	GatewayMode_value = map[string]int32{
 		"GATEWAY_MODE_UNSPECIFIED": 0,
 		"GATEWAY_MODE_PUBLIC":      1,
-		"GATEWAY_MODE_ENTERPRISE":  2,
+		"GATEWAY_MODE_MESH":        2,
 		"GATEWAY_MODE_BOTH":        3,
 		"GATEWAY_MODE_OFFLINE":     4,
 	}
@@ -359,22 +359,22 @@ func (GatewayMode) EnumDescriptor() ([]byte, []int) {
 type RoutePreference int32
 
 const (
-	RoutePreference_ROUTE_PREFERENCE_UNSPECIFIED      RoutePreference = 0
-	RoutePreference_ROUTE_PREFERENCE_ENTERPRISE_FIRST RoutePreference = 1
-	RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST     RoutePreference = 2
+	RoutePreference_ROUTE_PREFERENCE_UNSPECIFIED  RoutePreference = 0
+	RoutePreference_ROUTE_PREFERENCE_MESH_FIRST   RoutePreference = 1
+	RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST RoutePreference = 2
 )
 
 // Enum value maps for RoutePreference.
 var (
 	RoutePreference_name = map[int32]string{
 		0: "ROUTE_PREFERENCE_UNSPECIFIED",
-		1: "ROUTE_PREFERENCE_ENTERPRISE_FIRST",
+		1: "ROUTE_PREFERENCE_MESH_FIRST",
 		2: "ROUTE_PREFERENCE_PUBLIC_FIRST",
 	}
 	RoutePreference_value = map[string]int32{
-		"ROUTE_PREFERENCE_UNSPECIFIED":      0,
-		"ROUTE_PREFERENCE_ENTERPRISE_FIRST": 1,
-		"ROUTE_PREFERENCE_PUBLIC_FIRST":     2,
+		"ROUTE_PREFERENCE_UNSPECIFIED":  0,
+		"ROUTE_PREFERENCE_MESH_FIRST":   1,
+		"ROUTE_PREFERENCE_PUBLIC_FIRST": 2,
 	}
 )
 
@@ -4395,7 +4395,7 @@ type PolicyConfig struct {
 	// even when not referenced in any PolicyBinding.claims, for node-local
 	// attenuation, audit provenance, or outbound STS border JWT propagation.
 	AttestedClaims []string `protobuf:"bytes,4,rep,name=attested_claims,json=attestedClaims,proto3" json:"attested_claims,omitempty"`
-	// Optional enterprise gateway guardrails pushed to enrolled nodes.
+	// Optional mesh gateway guardrails pushed to enrolled nodes.
 	GatewayPolicy *GatewayPolicy `protobuf:"bytes,5,opt,name=gateway_policy,json=gatewayPolicy,proto3" json:"gateway_policy,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -4509,7 +4509,7 @@ type PolicyConfigGetResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// One rule per entry, rendered by the control plane with api.BuildPolicyRules.
 	DatalogRules []string `protobuf:"bytes,1,rep,name=datalog_rules,json=datalogRules,proto3" json:"datalog_rules,omitempty"`
-	// Optional enterprise gateway guardrails when configured in PolicyConfig.
+	// Optional mesh gateway guardrails when configured in PolicyConfig.
 	GatewayPolicy *GatewayPolicy `protobuf:"bytes,4,opt,name=gateway_policy,json=gatewayPolicy,proto3" json:"gateway_policy,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -7167,20 +7167,20 @@ func (x *RevocationsResponse) GetBannedPeerIds() []string {
 	return nil
 }
 
-// GatewayPolicy carries optional enterprise guardrails pushed from the control
-// plane in PolicyConfigGetResponse. All constraints only tighten local rules.
+// GatewayPolicy carries optional mesh gateway guardrails pushed from the
+// control plane in PolicyConfigGetResponse. All constraints only tighten local rules.
 type GatewayPolicy struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// When set, nodes may not switch to a looser mode (for example ENTERPRISE
+	// When set, nodes may not switch to a looser mode (for example MESH
 	// forbids PUBLIC and BOTH).
 	LockedMode GatewayMode `protobuf:"varint,1,opt,name=locked_mode,json=lockedMode,proto3,enum=agentmesh.v1.GatewayMode" json:"locked_mode,omitempty"`
 	// Hard egress label floor AND-merged with any local egress.require_labels.
 	MandatoryEgressFloor map[string]string `protobuf:"bytes,2,rep,name=mandatory_egress_floor,json=mandatoryEgressFloor,proto3" json:"mandatory_egress_floor,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Prevents operators or scripts from detaching the node from the mesh.
 	ForbidMeshDetach bool `protobuf:"varint,3,opt,name=forbid_mesh_detach,json=forbidMeshDetach,proto3" json:"forbid_mesh_detach,omitempty"`
-	// Rejects direct static API keys on enterprise laptops; requires OIDC/mesh.
+	// Rejects direct static API keys for private providers; requires OIDC/mesh/ADC.
 	ForbidStaticLocalApiKeys bool `protobuf:"varint,4,opt,name=forbid_static_local_api_keys,json=forbidStaticLocalApiKeys,proto3" json:"forbid_static_local_api_keys,omitempty"`
-	// Forces enterprise inference through attested mesh inference/egress peers.
+	// Forces private inference through attested mesh inference/egress peers only.
 	RequireInspectedInference bool `protobuf:"varint,5,opt,name=require_inspected_inference,json=requireInspectedInference,proto3" json:"require_inspected_inference,omitempty"`
 	// Upper bound on ephemeral wrap session token lifetimes.
 	MaxSessionTtl *durationpb.Duration `protobuf:"bytes,6,opt,name=max_session_ttl,json=maxSessionTtl,proto3" json:"max_session_ttl,omitempty"`
@@ -7267,7 +7267,7 @@ type GatewayProviderStatus struct {
 	Protocol string `protobuf:"bytes,2,opt,name=protocol,proto3" json:"protocol,omitempty"`
 	// Transport/auth backend: direct, vertex, bedrock, azure, mesh.
 	Backend string `protobuf:"bytes,3,opt,name=backend,proto3" json:"backend,omitempty"`
-	// Trust zone: enterprise, public, on-device.
+	// Trust zone: private, public, on-device.
 	TrustZone     string            `protobuf:"bytes,4,opt,name=trust_zone,json=trustZone,proto3" json:"trust_zone,omitempty"`
 	Healthy       bool              `protobuf:"varint,5,opt,name=healthy,proto3" json:"healthy,omitempty"`
 	Models        []string          `protobuf:"bytes,6,rep,name=models,proto3" json:"models,omitempty"`
@@ -7725,7 +7725,7 @@ type GatewayMeshAttachRequest struct {
 	ControlPlaneUrl string                 `protobuf:"bytes,1,opt,name=control_plane_url,json=controlPlaneUrl,proto3" json:"control_plane_url,omitempty"`
 	Jwt             string                 `protobuf:"bytes,2,opt,name=jwt,proto3" json:"jwt,omitempty"`
 	BootstrapToken  string                 `protobuf:"bytes,3,opt,name=bootstrap_token,json=bootstrapToken,proto3" json:"bootstrap_token,omitempty"`
-	// Defaults to GATEWAY_MODE_ENTERPRISE (fail-closed) when unspecified.
+	// Defaults to GATEWAY_MODE_MESH (fail-closed) when unspecified.
 	InitialMode   GatewayMode  `protobuf:"varint,4,opt,name=initial_mode,json=initialMode,proto3,enum=agentmesh.v1.GatewayMode" json:"initial_mode,omitempty"`
 	OidcSession   *OIDCSession `protobuf:"bytes,5,opt,name=oidc_session,json=oidcSession,proto3" json:"oidc_session,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -9287,16 +9287,16 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x0fEGRESS_MODE_TCP\x10\x01*\\\n" +
 	"\x12ResponseInspection\x12 \n" +
 	"\x1cRESPONSE_INSPECTION_BUFFERED\x10\x00\x12$\n" +
-	" RESPONSE_INSPECTION_REQUEST_ONLY\x10\x01*\x92\x01\n" +
+	" RESPONSE_INSPECTION_REQUEST_ONLY\x10\x01*\x8c\x01\n" +
 	"\vGatewayMode\x12\x1c\n" +
 	"\x18GATEWAY_MODE_UNSPECIFIED\x10\x00\x12\x17\n" +
-	"\x13GATEWAY_MODE_PUBLIC\x10\x01\x12\x1b\n" +
-	"\x17GATEWAY_MODE_ENTERPRISE\x10\x02\x12\x15\n" +
+	"\x13GATEWAY_MODE_PUBLIC\x10\x01\x12\x15\n" +
+	"\x11GATEWAY_MODE_MESH\x10\x02\x12\x15\n" +
 	"\x11GATEWAY_MODE_BOTH\x10\x03\x12\x18\n" +
-	"\x14GATEWAY_MODE_OFFLINE\x10\x04*}\n" +
+	"\x14GATEWAY_MODE_OFFLINE\x10\x04*w\n" +
 	"\x0fRoutePreference\x12 \n" +
-	"\x1cROUTE_PREFERENCE_UNSPECIFIED\x10\x00\x12%\n" +
-	"!ROUTE_PREFERENCE_ENTERPRISE_FIRST\x10\x01\x12!\n" +
+	"\x1cROUTE_PREFERENCE_UNSPECIFIED\x10\x00\x12\x1f\n" +
+	"\x1bROUTE_PREFERENCE_MESH_FIRST\x10\x01\x12!\n" +
 	"\x1dROUTE_PREFERENCE_PUBLIC_FIRST\x10\x02B!Z\x1fgithub.com/google/agentmesh/apib\x06proto3"
 
 var (

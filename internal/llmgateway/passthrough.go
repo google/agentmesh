@@ -66,9 +66,9 @@ func serveNativePassthrough(
 	gcpCreds *auth.Credentials,
 	start time.Time,
 ) passthroughResult {
-	mutatedBody := rewritePassthroughBody(ingressProtocol, rawBody, target.model, target.trustZone == api.TrustZoneEnterprise)
+	mutatedBody := rewritePassthroughBody(ingressProtocol, rawBody, target.model, target.trustZone == api.TrustZonePrivate)
 
-	// Special zero-loss enterprise fast path: Anthropic ingress -> Vertex or Bedrock Claude
+	// Special zero-loss private cloud fast path: Anthropic ingress -> Vertex or Bedrock Claude
 	// via official anthropic-sdk-go request middleware (preserves cache_control, thinking signatures, beta flags).
 	if ingressProtocol == api.GatewayProtocolAnthropic &&
 		(target.cfg.Backend == api.GatewayBackendVertex || target.cfg.Backend == api.GatewayBackendBedrock) {
@@ -228,7 +228,7 @@ func streamPassthroughResponse(w http.ResponseWriter, resp *http.Response, proto
 	}
 }
 
-func rewritePassthroughBody(protocol string, body []byte, newModel string, enterpriseZone bool) []byte {
+func rewritePassthroughBody(protocol string, body []byte, newModel string, privateZone bool) []byte {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return body
 	}
@@ -247,8 +247,8 @@ func rewritePassthroughBody(protocol string, body []byte, newModel string, enter
 			}
 		}
 	}
-	// Enterprise safety: force store=false on OpenAI Responses to avoid 30-day retention.
-	if protocol == api.GatewayProtocolOpenAIResponses && enterpriseZone {
+	// Private-zone safety: force store=false on OpenAI Responses to avoid 30-day retention.
+	if protocol == api.GatewayProtocolOpenAIResponses && privateZone {
 		if updated, err := sjson.SetBytes(out, "store", false); err == nil {
 			out = updated
 		}

@@ -431,7 +431,7 @@ func buildOperatorServer(rt *GatewayRuntime) *http.Server {
 		}
 		initialMode := req.GetInitialMode()
 		if initialMode == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
-			initialMode = api.GatewayMode_GATEWAY_MODE_ENTERPRISE
+			initialMode = api.GatewayMode_GATEWAY_MODE_MESH
 		}
 		rt.AttachNode(n, initialMode)
 		writeProtoJSONResponse(w, rt.Status(r.Context()))
@@ -563,7 +563,7 @@ func withOperatorGuard(rt *GatewayRuntime, next http.Handler) http.Handler {
 
 func handleGatewayReadyz(rt *GatewayRuntime) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
-		if rt.gateway.Mode() == api.GatewayMode_GATEWAY_MODE_ENTERPRISE {
+		if rt.gateway.Mode() == api.GatewayMode_GATEWAY_MODE_MESH {
 			ms := rt.acquireMesh()
 			if ms == nil || ms.node == nil || ms.node.debugReady() != nil || !ms.node.IsConnected() {
 				if ms != nil {

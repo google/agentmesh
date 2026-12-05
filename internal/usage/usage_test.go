@@ -151,7 +151,7 @@ func TestPricerPublicAndAvoidedSpend(t *testing.T) {
 	}
 
 	mesh := Record{
-		TrustZone:      api.TrustZoneEnterprise,
+		TrustZone:      api.TrustZonePrivate,
 		RouteKind:      "mesh-peer",
 		RequestedModel: "claude-sonnet-4-6",
 		ServedModel:    "qwen3-coder:32b",
@@ -214,7 +214,7 @@ func TestLedgerPersistenceAndAggregations(t *testing.T) {
 		EventTime:        now.Add(-5 * time.Minute),
 		SessionID:        "sess-2",
 		Client:           "codex",
-		TrustZone:        api.TrustZoneEnterprise,
+		TrustZone:        api.TrustZonePrivate,
 		RouteKind:        "mesh-peer",
 		Provider:         "mesh/peer1/vllm",
 		RequestedModel:   "gpt-5",
@@ -232,7 +232,7 @@ func TestLedgerPersistenceAndAggregations(t *testing.T) {
 		EventTime:  now.Add(-1 * time.Minute),
 		SessionID:  "sess-2",
 		Client:     "codex",
-		TrustZone:  api.TrustZoneEnterprise,
+		TrustZone:  api.TrustZonePrivate,
 		Provider:   "openai",
 		HTTPStatus: 403,
 		Decision:   "deny",
@@ -263,11 +263,11 @@ func TestLedgerPersistenceAndAggregations(t *testing.T) {
 	if stats.Totals.InputTokens != 3000 || stats.Totals.OutputTokens != 1500 {
 		t.Fatalf("unexpected token totals: in=%d out=%d", stats.Totals.InputTokens, stats.Totals.OutputTokens)
 	}
-	if stats.ByTrustZone[api.TrustZoneEnterprise] == nil || stats.ByTrustZone[api.TrustZonePublic] == nil {
-		t.Fatalf("expected both enterprise and public trust zone buckets: %+v", stats.ByTrustZone)
+	if stats.ByTrustZone[api.TrustZonePrivate] == nil || stats.ByTrustZone[api.TrustZonePublic] == nil {
+		t.Fatalf("expected both private and public trust zone buckets: %+v", stats.ByTrustZone)
 	}
-	if stats.ByTrustZone[api.TrustZoneEnterprise].EstimatedSavedUsd <= 0 {
-		t.Errorf("expected positive avoided spend for enterprise mesh peer")
+	if stats.ByTrustZone[api.TrustZonePrivate].EstimatedSavedUsd <= 0 {
+		t.Errorf("expected positive avoided spend for private mesh peer")
 	}
 
 	blocks, err := ledger.QueryStats(context.Background(), QueryFilter{
@@ -283,7 +283,7 @@ func TestLedgerPersistenceAndAggregations(t *testing.T) {
 	}
 }
 
-func TestOTLPPrivacyFirewallStrictEnterpriseOnly(t *testing.T) {
+func TestOTLPPrivacyFirewallStrictPrivateOnly(t *testing.T) {
 	var mu sync.Mutex
 	var received [][]byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -314,7 +314,7 @@ func TestOTLPPrivacyFirewallStrictEnterpriseOnly(t *testing.T) {
 	})
 	sink.Record(Record{
 		EventTime:      time.Now().UTC(),
-		TrustZone:      api.TrustZoneEnterprise,
+		TrustZone:      api.TrustZonePrivate,
 		Provider:       "vertex-claude",
 		Principal:      "alice@acme.com",
 		RequestedModel: "claude-sonnet-4-6",
@@ -345,6 +345,6 @@ func TestOTLPPrivacyFirewallStrictEnterpriseOnly(t *testing.T) {
 		t.Fatalf("invalid OTLP JSON: %v", err)
 	}
 	if !strings.Contains(raw, "alice@acme.com") || !strings.Contains(raw, "gen_ai.client.token.usage") {
-		t.Fatalf("expected enterprise attributes and GenAI metric in OTLP payload: %s", raw)
+		t.Fatalf("expected private-zone attributes and GenAI metric in OTLP payload: %s", raw)
 	}
 }

@@ -332,8 +332,8 @@ func (s *openAIChatStream) Close() error       { return s.stream.Close() }
 
 // --- OpenAI Responses API Upstream ---
 
-func invokeOpenAIResponses(ctx context.Context, client openai.Client, req *CanonicalRequest, enterpriseZone bool) (*CanonicalResponse, UpstreamStream, error) {
-	params := buildOpenAIResponsesParams(req, enterpriseZone)
+func invokeOpenAIResponses(ctx context.Context, client openai.Client, req *CanonicalRequest, privateZone bool) (*CanonicalResponse, UpstreamStream, error) {
+	params := buildOpenAIResponsesParams(req, privateZone)
 	if !req.Stream {
 		resp, err := client.Responses.New(ctx, params)
 		if err != nil {
@@ -345,7 +345,7 @@ func invokeOpenAIResponses(ctx context.Context, client openai.Client, req *Canon
 	return nil, &openAIResponsesStream{stream: stream, model: req.Model}, nil
 }
 
-func buildOpenAIResponsesParams(req *CanonicalRequest, enterpriseZone bool) responses.ResponseNewParams {
+func buildOpenAIResponsesParams(req *CanonicalRequest, privateZone bool) responses.ResponseNewParams {
 	items := make(responses.ResponseInputParam, 0, len(req.Messages))
 	for _, m := range req.Messages {
 		for _, b := range m.Content {
@@ -391,8 +391,8 @@ func buildOpenAIResponsesParams(req *CanonicalRequest, enterpriseZone bool) resp
 	if req.PreviousResponseID != "" {
 		params.PreviousResponseID = openai.String(req.PreviousResponseID)
 	}
-	// Enterprise safety: default store=false to avoid 30-day server-side retention.
-	if enterpriseZone {
+	// Private-zone safety: default store=false to avoid 30-day server-side retention.
+	if privateZone {
 		params.Store = openai.Bool(false)
 	} else if req.Store != nil {
 		params.Store = openai.Bool(*req.Store)

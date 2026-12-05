@@ -159,10 +159,10 @@ func (rt *GatewayRuntime) handleGatewayConnect(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	// Enterprise and Both modes: check control-plane egress:// first.
-	// CRITICAL: If enterprise egress DENIES a destination (403), NEVER fall back
-	// to local allow_hosts (prevents enterprise PEP bypass!).
-	if effMode == api.GatewayMode_GATEWAY_MODE_ENTERPRISE || effMode == api.GatewayMode_GATEWAY_MODE_BOTH {
+	// Mesh and Both modes: check control-plane egress:// first.
+	// CRITICAL: If mesh egress DENIES a destination (403), NEVER fall back
+	// to local allow_hosts (prevents mesh PEP bypass!).
+	if effMode == api.GatewayMode_GATEWAY_MODE_MESH || effMode == api.GatewayMode_GATEWAY_MODE_BOTH {
 		ms := rt.acquireMesh()
 		if ms != nil && ms.node != nil {
 			// Check whether this destination is served locally or on the mesh.
@@ -170,7 +170,7 @@ func (rt *GatewayRuntime) handleGatewayConnect(w http.ResponseWriter, r *http.Re
 				_, ok := ms.node.services.GetTyped(api.ServiceType_SERVICE_TYPE_EGRESS, host)
 				return ok
 			}()
-			if effMode == api.GatewayMode_GATEWAY_MODE_ENTERPRISE || servedLocally {
+			if effMode == api.GatewayMode_GATEWAY_MODE_MESH || servedLocally {
 				handleConnectTunnel(ms.node, w, r)
 				rt.releaseMesh(ms)
 				return
@@ -184,9 +184,9 @@ func (rt *GatewayRuntime) handleGatewayConnect(w http.ResponseWriter, r *http.Re
 				}
 			}
 			rt.releaseMesh(ms)
-		} else if effMode == api.GatewayMode_GATEWAY_MODE_ENTERPRISE {
-			rt.recordEgressAudit(start, sessionID, clientName, api.TrustZoneEnterprise, hostPort, http.StatusServiceUnavailable, "deny", "mesh_unavailable")
-			refuse(w, http.StatusServiceUnavailable, "enterprise mode requires a connected Agent Mesh for egress", proxyStatusDestinationUnreachable)
+		} else if effMode == api.GatewayMode_GATEWAY_MODE_MESH {
+			rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusServiceUnavailable, "deny", "mesh_unavailable")
+			refuse(w, http.StatusServiceUnavailable, "mesh mode requires a connected Agent Mesh for egress", proxyStatusDestinationUnreachable)
 			return
 		}
 	}
@@ -287,8 +287,8 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 	}
 	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
 
-	if effMode == api.GatewayMode_GATEWAY_MODE_OFFLINE || effMode == api.GatewayMode_GATEWAY_MODE_ENTERPRISE {
-		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZoneEnterprise, hostPort, http.StatusForbidden, "deny", "mode_blocked")
+	if effMode == api.GatewayMode_GATEWAY_MODE_OFFLINE || effMode == api.GatewayMode_GATEWAY_MODE_MESH {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusForbidden, "deny", "mode_blocked")
 		refuse(w, http.StatusForbidden, "plain HTTP forward proxy is forbidden in "+api.GatewayModeString(effMode)+" mode", proxyStatusDenied)
 		return
 	}

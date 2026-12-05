@@ -15,7 +15,7 @@
   .top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 18px; }
   .brand { font-weight: 700; font-size: 18px; display: flex; align-items: center; gap: 10px; }
   .pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; font-weight: 600; border: 1px solid var(--border); }
-  .pill.enterprise { color: var(--ent); border-color: var(--ent); }
+  .pill.mesh, .pill.private { color: var(--ent); border-color: var(--ent); }
   .pill.public { color: var(--pub); border-color: var(--pub); }
   .pill.both { color: var(--both); border-color: var(--both); }
   .pill.offline { color: var(--off); border-color: var(--off); }
@@ -51,7 +51,7 @@
       <span id="meshBadge" class="pill">mesh: detached</span>
     </div>
     <div class="seg" id="modeSwitch">
-      <button data-mode="GATEWAY_MODE_ENTERPRISE">Enterprise</button>
+      <button data-mode="GATEWAY_MODE_MESH">Mesh</button>
       <button data-mode="GATEWAY_MODE_BOTH">Both</button>
       <button data-mode="GATEWAY_MODE_PUBLIC">Public</button>
       <button data-mode="GATEWAY_MODE_OFFLINE">Offline</button>
@@ -65,7 +65,7 @@
       <div class="kpi-sub" id="kpiPubTok">0 tokens</div>
     </div>
     <div class="card">
-      <div class="kpi-label">Enterprise / On-Device Saved</div>
+      <div class="kpi-label">Private / On-Device Saved</div>
       <div class="kpi-val ok" id="kpiSaved">$0.00</div>
       <div class="kpi-sub" id="kpiEntTok">0 mesh/local tokens</div>
     </div>
@@ -117,8 +117,8 @@
 </div>
 <script>
 const esc = s => !s ? "" : String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
-const modeLabel = { GATEWAY_MODE_ENTERPRISE: "enterprise", GATEWAY_MODE_PUBLIC: "public", GATEWAY_MODE_BOTH: "both", GATEWAY_MODE_OFFLINE: "offline" };
-const zoneClass = z => (z === "enterprise" || z === "public" || z === "on-device") ? z : "";
+const modeLabel = { GATEWAY_MODE_MESH: "mesh", GATEWAY_MODE_PUBLIC: "public", GATEWAY_MODE_BOTH: "both", GATEWAY_MODE_OFFLINE: "offline" };
+const zoneClass = z => (z === "private" || z === "public" || z === "on-device") ? z : "";
 function fmtTok(n) { if (!n) return "0"; if (n >= 1e6) return (n/1e6).toFixed(2)+"M"; if (n >= 1e3) return (n/1e3).toFixed(1)+"k"; return String(n); }
 function showErr(msg) { const b = document.getElementById("errBanner"); b.textContent = msg; b.style.display = msg ? "block" : "none"; }
 
@@ -151,15 +151,15 @@ async function refresh() {
 
     const zones = stats.by_trust_zone || {};
     const pub = zones.public || {};
-    const ent = zones.enterprise || {};
+    const priv = zones.private || {};
     const ondev = zones["on-device"] || {};
     const tot = stats.totals || {};
 
     document.getElementById("kpiPubCost").textContent = "$" + (pub.estimated_cost_usd || 0).toFixed(2);
     document.getElementById("kpiPubTok").textContent = fmtTok((pub.input_tokens||0)+(pub.output_tokens||0)+(pub.cache_read_tokens||0)) + " tokens";
-    const saved = (ent.estimated_saved_usd || 0) + (ondev.estimated_saved_usd || 0);
+    const saved = (priv.estimated_saved_usd || 0) + (ondev.estimated_saved_usd || 0);
     document.getElementById("kpiSaved").textContent = "$" + saved.toFixed(2);
-    const savedTok = (ent.input_tokens||0)+(ent.output_tokens||0)+(ondev.input_tokens||0)+(ondev.output_tokens||0);
+    const savedTok = (priv.input_tokens||0)+(priv.output_tokens||0)+(ondev.input_tokens||0)+(ondev.output_tokens||0);
     document.getElementById("kpiEntTok").textContent = fmtTok(savedTok) + " mesh/on-device tokens";
     document.getElementById("kpiReqs").textContent = String(tot.requests || 0);
     document.getElementById("kpiBlocked").textContent = (tot.blocked||0) + " blocked · " + (tot.translations||0) + " translated · " + (tot.failovers||0) + " failovers";

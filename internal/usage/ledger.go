@@ -443,7 +443,7 @@ func (l *Ledger) Reset(ctx context.Context) error {
 type QueryFilter struct {
 	Start     time.Time
 	End       time.Time
-	TrustZone string // optional: enterprise | public | on-device
+	TrustZone string // optional: private | public | on-device
 	SessionID string // optional
 	GroupBy   string // provider | model | client | session | zone | daily | blocks
 }

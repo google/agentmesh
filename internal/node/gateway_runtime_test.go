@@ -252,7 +252,7 @@ func TestGatewayRuntimeUnenrolledToHotAttachAndDetach(t *testing.T) {
 		t.Fatalf("unexpected stats: reqs=%d in=%d out=%d", stats.GetTotals().GetRequests(), stats.GetTotals().GetInputTokens(), stats.GetTotals().GetOutputTokens())
 	}
 
-	// 5. Hot-attach mesh via operator.sock -> default mode switches to enterprise!
+	// 5. Hot-attach mesh via operator.sock -> default mode switches to mesh!
 	var status api.GatewayStatusResponse
 	code, _ = doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/mesh/attach", &api.GatewayMeshAttachRequest{
 		ControlPlaneUrl: "https://cp.example.com",
@@ -260,38 +260,38 @@ func TestGatewayRuntimeUnenrolledToHotAttachAndDetach(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("POST /gateway/mesh/attach status = %d", code)
 	}
-	if !status.GetMeshAttached() || status.GetMode() != api.GatewayMode_GATEWAY_MODE_ENTERPRISE {
-		t.Fatalf("after attach: attached=%v mode=%v, want attached=true mode=ENTERPRISE", status.GetMeshAttached(), status.GetMode())
+	if !status.GetMeshAttached() || status.GetMode() != api.GatewayMode_GATEWAY_MODE_MESH {
+		t.Fatalf("after attach: attached=%v mode=%v, want attached=true mode=MESH", status.GetMeshAttached(), status.GetMode())
 	}
 	if attachedNode == nil {
 		t.Fatalf("expected AttachFn to run")
 	}
 
-	// Unwrapped unqualified call in enterprise mode must NOT fail over to public (returns 503).
+	// Unwrapped unqualified call in mesh mode must NOT fail over to public (returns 503).
 	unqualReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, httpBase+"/v1/messages", strings.NewReader(msgBody))
 	unqualReq.Header.Set("Content-Type", "application/json")
 	unqualReq.Header.Set("Authorization", "Bearer static-sidecar-secret-token")
 	unqualResp, err := http.DefaultClient.Do(unqualReq)
 	if err != nil {
-		t.Fatalf("enterprise unqualified request: %v", err)
+		t.Fatalf("mesh unqualified request: %v", err)
 	}
 	_ = unqualResp.Body.Close()
 	if unqualResp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("enterprise mode unqualified public-only model status = %d, want 503", unqualResp.StatusCode)
+		t.Fatalf("mesh mode unqualified public-only model status = %d, want 503", unqualResp.StatusCode)
 	}
 
-	// Explicit public provider prefix in enterprise mode MUST be refused with 403 Forbidden.
+	// Explicit public provider prefix in mesh mode MUST be refused with 403 Forbidden.
 	explicitPubBody := `{"model":"openai:gpt-4.1-mini","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`
 	blockedReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, httpBase+"/v1/messages", strings.NewReader(explicitPubBody))
 	blockedReq.Header.Set("Content-Type", "application/json")
 	blockedReq.Header.Set("Authorization", "Bearer static-sidecar-secret-token")
 	blockedResp, err := http.DefaultClient.Do(blockedReq)
 	if err != nil {
-		t.Fatalf("enterprise blocked request: %v", err)
+		t.Fatalf("mesh blocked request: %v", err)
 	}
 	_ = blockedResp.Body.Close()
 	if blockedResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("enterprise mode explicit public call status = %d, want 403", blockedResp.StatusCode)
+		t.Fatalf("mesh mode explicit public call status = %d, want 403", blockedResp.StatusCode)
 	}
 
 	// 6. Test forbid_mesh_detach refuses detach, then allow detach.
@@ -647,7 +647,7 @@ func TestGatewayZoneScopedMCP(t *testing.T) {
 	}
 	txt := callRes.Content[0].(*mcp.TextContent).Text
 	if strings.Contains(txt, "peer_id") || strings.Contains(txt, "control_plane_url") {
-		t.Fatalf("enterprise topology leaked to public MCP session: %s", txt)
+		t.Fatalf("private mesh topology leaked to public MCP session: %s", txt)
 	}
 }
 
@@ -662,11 +662,11 @@ func (a *authHeaderTransport) RoundTrip(r *http.Request) (*http.Response, error)
 	return a.base.RoundTrip(cloned)
 }
 
-func TestGatewayWorkspaceEnterpriseGuardrail(t *testing.T) {
+func TestGatewayWorkspaceMeshGuardrail(t *testing.T) {
 	home := t.TempDir()
 	cfg := &NodeConfigComplete{
 		Workspaces: []api.WorkspaceRule{
-			{Path: "~/work/**", Mode: "enterprise"},
+			{Path: "~/work/**", Mode: "mesh"},
 			{Path: "~/oss/**", Mode: "public"},
 		},
 	}
@@ -680,7 +680,7 @@ func TestGatewayWorkspaceEnterpriseGuardrail(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = rt.Close(context.Background()) })
 
-	// Default mode inside ~/work/myrepo resolves to enterprise.
+	// Default mode inside ~/work/myrepo resolves to mesh.
 	resp, err := rt.CreateWrapSession(&api.CreateWrapSessionRequest{
 		Client: "claude",
 		Cwd:    filepath.Join(home, "work", "myrepo"),
@@ -688,8 +688,8 @@ func TestGatewayWorkspaceEnterpriseGuardrail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWrapSession work: %v", err)
 	}
-	if resp.GetEffectiveMode() != api.GatewayMode_GATEWAY_MODE_ENTERPRISE {
-		t.Fatalf("work repo mode = %v, want ENTERPRISE", resp.GetEffectiveMode())
+	if resp.GetEffectiveMode() != api.GatewayMode_GATEWAY_MODE_MESH {
+		t.Fatalf("work repo mode = %v, want MESH", resp.GetEffectiveMode())
 	}
 
 	// Explicit public override inside ~/work/myrepo without AllowPublicOverride MUST fail.
@@ -698,7 +698,7 @@ func TestGatewayWorkspaceEnterpriseGuardrail(t *testing.T) {
 		Cwd:    filepath.Join(home, "work", "myrepo"),
 		Mode:   api.GatewayMode_GATEWAY_MODE_PUBLIC,
 	}); err == nil {
-		t.Fatalf("expected guardrail error overriding enterprise workspace to public without force")
+		t.Fatalf("expected guardrail error overriding mesh workspace to public without force")
 	}
 
 	// Explicit AllowPublicOverride succeeds when no org lock is active.
@@ -712,15 +712,15 @@ func TestGatewayWorkspaceEnterpriseGuardrail(t *testing.T) {
 		t.Fatalf("forced override failed: resp=%v err=%v", forced, err)
 	}
 
-	// Managed OS lock to enterprise blocks even AllowPublicOverride.
-	rt.managedPolicy = &api.ManagedPolicy{LockedMode: "enterprise"}
+	// Managed OS lock to mesh blocks even AllowPublicOverride.
+	rt.managedPolicy = &api.ManagedPolicy{LockedMode: "mesh"}
 	if _, err := rt.CreateWrapSession(&api.CreateWrapSessionRequest{
 		Client:              "claude",
 		Cwd:                 filepath.Join(home, "oss", "repo"),
 		Mode:                api.GatewayMode_GATEWAY_MODE_PUBLIC,
 		AllowPublicOverride: true,
 	}); err == nil {
-		t.Fatalf("expected enterprise managed lock to block public session even with force")
+		t.Fatalf("expected mesh managed lock to block public session even with force")
 	}
 }
 

@@ -112,7 +112,7 @@ func TestCrossProtocolAnthropicToOpenAIChatStreamingAndTools(t *testing.T) {
 	}
 
 	gw, err := New(context.Background(), Options{
-		Config: api.GatewayConfig{Mode: "enterprise"},
+		Config: api.GatewayConfig{Mode: "mesh"},
 		Mesh:   mesh,
 		Sink:   sink,
 	})
@@ -341,7 +341,7 @@ func TestCrossProtocolAnthropicToGeminiPreservesThoughtSignature(t *testing.T) {
 	}
 }
 
-func TestSecurityEnterpriseIsolationAndNoSilentPublicFailover(t *testing.T) {
+func TestSecurityPrivateIsolationAndNoSilentPublicFailover(t *testing.T) {
 	var publicHits atomic.Int32
 	publicServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		publicHits.Add(1)
@@ -353,7 +353,7 @@ func TestSecurityEnterpriseIsolationAndNoSilentPublicFailover(t *testing.T) {
 	sink := &captureSink{}
 	gw, err := New(context.Background(), Options{
 		Config: api.GatewayConfig{
-			Mode: "enterprise",
+			Mode: "mesh",
 			Providers: []api.GatewayProviderConfig{{
 				Name:      "openai",
 				Protocol:  api.GatewayProtocolOpenAIChat,
@@ -370,12 +370,12 @@ func TestSecurityEnterpriseIsolationAndNoSilentPublicFailover(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	// 1. Prompt-injected explicit prefix "openai:gpt-5" MUST be blocked in enterprise mode.
+	// 1. Prompt-injected explicit prefix "openai:gpt-5" MUST be blocked in mesh mode.
 	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"openai:gpt-5","messages":[{"role":"user","content":"secret"}]}`))
 	rec1 := httptest.NewRecorder()
 	gw.HandleOpenAIChat(rec1, req1)
 	if rec1.Code != http.StatusForbidden {
-		t.Fatalf("explicit public prefix in enterprise mode got %d, want 403", rec1.Code)
+		t.Fatalf("explicit public prefix in mesh mode got %d, want 403", rec1.Code)
 	}
 
 	// 2. Unprefixed model when mesh disconnected MUST fail closed (503), NEVER silently leak to public!
@@ -383,10 +383,10 @@ func TestSecurityEnterpriseIsolationAndNoSilentPublicFailover(t *testing.T) {
 	rec2 := httptest.NewRecorder()
 	gw.HandleOpenAIChat(rec2, req2)
 	if rec2.Code != http.StatusServiceUnavailable {
-		t.Fatalf("disconnected enterprise mesh got %d, want 503", rec2.Code)
+		t.Fatalf("disconnected mesh got %d, want 503", rec2.Code)
 	}
 	if publicHits.Load() != 0 {
-		t.Fatalf("DATA LEAK: public server received %d requests while in enterprise mode!", publicHits.Load())
+		t.Fatalf("DATA LEAK: public server received %d requests while in mesh mode!", publicHits.Load())
 	}
 
 	// 3. Operator pin takes precedence over untrusted request prefix even in PUBLIC mode.
@@ -564,7 +564,7 @@ func TestGeminiColonPrefixToMeshPeerStreaming(t *testing.T) {
 	t.Cleanup(oaiServer.Close)
 
 	gw, err := New(context.Background(), Options{
-		Config: api.GatewayConfig{Mode: "enterprise"},
+		Config: api.GatewayConfig{Mode: "mesh"},
 		Mesh: &fakeMeshBackend{
 			attached:  true,
 			connected: true,
@@ -652,7 +652,7 @@ func TestOpenAIChatToOpenAIResponsesTranslation(t *testing.T) {
 
 func TestHandleModelsPreservesMeshPeerOwner(t *testing.T) {
 	gw, err := New(context.Background(), Options{
-		Config: api.GatewayConfig{Mode: "enterprise"},
+		Config: api.GatewayConfig{Mode: "mesh"},
 		Mesh: &fakeMeshBackend{
 			attached:  true,
 			connected: true,
@@ -764,7 +764,7 @@ func TestVertexGeminiClientInjectsOAuthBearer(t *testing.T) {
 	resp, _, err := invokeGemini(context.Background(), client, &CanonicalRequest{
 		Model:    "gemini-2.5-flash-lite",
 		Messages: []Message{{Role: "user", Content: []ContentBlock{{Type: ContentText, Text: "hi"}}}},
-	}, NewCorrelationCache(16, 0), "s1", api.TrustZoneEnterprise)
+	}, NewCorrelationCache(16, 0), "s1", api.TrustZonePrivate)
 	if err != nil {
 		t.Fatalf("invokeGemini: %v", err)
 	}
@@ -776,11 +776,11 @@ func TestVertexGeminiClientInjectsOAuthBearer(t *testing.T) {
 	}
 }
 
-func TestUnprefixedPublicModelReturns403InEnterpriseAndOfflineModes(t *testing.T) {
+func TestUnprefixedPublicModelReturns403InMeshAndOfflineModes(t *testing.T) {
 	sink := &captureSink{}
 	gw, err := New(context.Background(), Options{
 		Config: api.GatewayConfig{
-			Mode: "enterprise",
+			Mode: "mesh",
 			Providers: []api.GatewayProviderConfig{{
 				Name:      "gemini",
 				Protocol:  api.GatewayProtocolGemini,
@@ -802,9 +802,9 @@ func TestUnprefixedPublicModelReturns403InEnterpriseAndOfflineModes(t *testing.T
 	rec := httptest.NewRecorder()
 	gw.HandleGemini(rec, req)
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("enterprise unprefixed public model status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+		t.Fatalf("mesh unprefixed public model status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(rec.Body.String(), "blocked in enterprise mode") {
+	if !strings.Contains(rec.Body.String(), "blocked in mesh mode") {
 		t.Errorf("unexpected error body: %s", rec.Body.String())
 	}
 

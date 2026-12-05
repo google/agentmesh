@@ -28,10 +28,10 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
-const gatewayMCPInstructions = `This MCP server exposes read-only Agent Mesh Gateway observability tools (get_gateway_status, list_inference_providers, get_usage_stats) and, when attached to an Agent Mesh in enterprise or both mode, remote mesh discovery and tool execution.
+const gatewayMCPInstructions = `This MCP server exposes read-only Agent Mesh Gateway observability tools (get_gateway_status, list_inference_providers, get_usage_stats) and, when attached to an Agent Mesh in mesh or both mode, remote mesh discovery and tool execution.
 
-Routing mode and provider switching are strictly operator-controlled (never mutated by agents). If the user asks to switch providers or change between enterprise, public, both, or offline mode, show them the CLI command to run:
-  agentmesh-node mode enterprise|public|both|offline
+Routing mode and provider switching are strictly operator-controlled (never mutated by agents). If the user asks to switch providers or change between mesh, public, both, or offline mode, show them the CLI command to run:
+  agentmesh-node mode mesh|public|both|offline
   agentmesh-node use <provider>[:<model>] | auto
 or suggest switching via /model <provider>:<model> (or /model mesh:<model>).`
 
@@ -39,8 +39,8 @@ or suggest switching via /model <provider>:<model> (or /model mesh:<model>).`
 //  1. Always exposes read-only, trust-zone-scoped gateway tools (get_gateway_status,
 //     list_inference_providers, get_usage_stats).
 //  2. Exposes remote mesh tools ONLY when a meshSession is attached AND the
-//     caller's session mode permits enterprise traffic (blocking confused-deputy
-//     enterprise MCP access from public-only sessions).
+//     caller's session mode permits private-zone traffic (blocking confused-deputy
+//     mesh MCP access from public-only sessions).
 func newGatewayMCPHandler(rt *GatewayRuntime) http.Handler {
 	streamable := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		meta := llmgateway.RequestMetaFromContext(r.Context())
@@ -48,7 +48,7 @@ func newGatewayMCPHandler(rt *GatewayRuntime) http.Handler {
 		if meta.SessionMode != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
 			effMode = meta.SessionMode
 		}
-		allowMesh := api.ModeAllowsTrustZone(effMode, api.TrustZoneEnterprise)
+		allowMesh := api.ModeAllowsTrustZone(effMode, api.TrustZonePrivate)
 
 		var activeNode *AgentMeshNode
 		if allowMesh {
@@ -80,11 +80,11 @@ func buildGatewayMCPServer(rt *GatewayRuntime, activeNode *AgentMeshNode, effMod
 	// Read-only gateway visibility tools (filtered strictly to caller's trust zone).
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_gateway_status",
-		Description: "Read-only status of the local Agent Mesh gateway: active trust-zone mode (enterprise, public, both, offline), active provider override, and last served backend.",
+		Description: "Read-only status of the local Agent Mesh gateway: active trust-zone mode (mesh, public, both, offline), active provider override, and last served backend.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
 		st := rt.Status(ctx)
-		// Privacy/topology filter: hide enterprise peer IDs and control-plane URL from public/offline sessions.
-		if !api.ModeAllowsTrustZone(effMode, api.TrustZoneEnterprise) {
+		// Privacy/topology filter: hide private peer IDs and control-plane URL from public/offline sessions.
+		if !api.ModeAllowsTrustZone(effMode, api.TrustZonePrivate) {
 			st.PeerId = ""
 			st.ControlPlaneUrl = ""
 			st.MeshModelCount = 0
@@ -146,8 +146,8 @@ func buildGatewayMCPServer(rt *GatewayRuntime, activeNode *AgentMeshNode, effMod
 		switch effMode {
 		case api.GatewayMode_GATEWAY_MODE_PUBLIC:
 			filter.TrustZone = api.TrustZonePublic
-		case api.GatewayMode_GATEWAY_MODE_ENTERPRISE:
-			filter.TrustZone = api.TrustZoneEnterprise
+		case api.GatewayMode_GATEWAY_MODE_MESH:
+			filter.TrustZone = api.TrustZonePrivate
 		case api.GatewayMode_GATEWAY_MODE_OFFLINE:
 			filter.TrustZone = api.TrustZoneOnDevice
 		}
@@ -162,7 +162,7 @@ func buildGatewayMCPServer(rt *GatewayRuntime, activeNode *AgentMeshNode, effMod
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, nil, nil
 	})
 
-	// Mount mesh tools ONLY when mesh is connected AND session mode permits enterprise access.
+	// Mount mesh tools ONLY when mesh is connected AND session mode permits private access.
 	if activeNode != nil {
 		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "list_local_services",

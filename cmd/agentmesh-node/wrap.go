@@ -38,7 +38,7 @@ import (
 // crash-proof session revocation, a 1-line launch banner, and an exit receipt.
 func newWrapCmd() *cobra.Command {
 	var modeFlag string
-	var entShort, pubShort, bothShort, offShort bool
+	var meshShort, pubShort, bothShort, offShort bool
 	var providerFlag string
 	var proxyAllFlag bool
 	var oauthPassthrough bool
@@ -51,7 +51,7 @@ func newWrapCmd() *cobra.Command {
 		Long: "Launch a coding agent with ephemeral capability-scoped gateway tokens.\n" +
 			"Examples:\n" +
 			"  agentmesh-node wrap -- agy\n" +
-			"  agentmesh-node wrap -e -- agy\n" +
+			"  agentmesh-node wrap -m -- agy\n" +
 			"  agentmesh-node wrap -p --provider gemini:gemini-2.5-flash -- claude\n" +
 			"  agentmesh-node wrap --proxy-all -- codex",
 		Args:         cobra.MinimumNArgs(1),
@@ -62,7 +62,7 @@ func newWrapCmd() *cobra.Command {
 				args = args[1:]
 			}
 
-			requestedMode, err := resolveWrapModeFlags(modeFlag, entShort, pubShort, bothShort, offShort)
+			requestedMode, err := resolveWrapModeFlags(modeFlag, meshShort, pubShort, bothShort, offShort)
 			if err != nil {
 				return err
 			}
@@ -188,20 +188,20 @@ func newWrapCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&modeFlag, "mode", "", "Session trust-zone mode: enterprise, public, both, offline")
-	cmd.Flags().BoolVarP(&entShort, "enterprise", "e", false, "Shorthand for --mode enterprise")
+	cmd.Flags().StringVar(&modeFlag, "mode", "", "Session trust-zone mode: mesh, public, both, offline")
+	cmd.Flags().BoolVarP(&meshShort, "mesh", "m", false, "Shorthand for --mode mesh")
 	cmd.Flags().BoolVarP(&pubShort, "public", "p", false, "Shorthand for --mode public")
 	cmd.Flags().BoolVarP(&bothShort, "both", "b", false, "Shorthand for --mode both")
 	cmd.Flags().BoolVarP(&offShort, "offline", "o", false, "Shorthand for --mode offline")
 	cmd.Flags().StringVar(&providerFlag, "provider", "", "Pin provider[:model] for this session")
 	cmd.Flags().BoolVar(&proxyAllFlag, "proxy-all", false, "Also route HTTP_PROXY/HTTPS_PROXY traffic through the gateway")
 	cmd.Flags().BoolVar(&oauthPassthrough, "oauth-passthrough", false, "For Claude Code public mode: pass wrap token via ANTHROPIC_CUSTOM_HEADERS to preserve Claude OAuth")
-	cmd.Flags().BoolVar(&forceFlag, "force", false, "Allow overriding an enterprise workspace rule to public/both")
+	cmd.Flags().BoolVar(&forceFlag, "force", false, "Allow overriding a mesh workspace rule to public/both")
 	cmd.Flags().BoolVar(&noBannerFlag, "no-banner", false, "Suppress launch banner and exit usage receipt")
 	return cmd
 }
 
-func resolveWrapModeFlags(modeFlag string, ent, pub, both, off bool) (api.GatewayMode, error) {
+func resolveWrapModeFlags(modeFlag string, mesh, pub, both, off bool) (api.GatewayMode, error) {
 	count := 0
 	var chosen api.GatewayMode
 	if modeFlag != "" {
@@ -212,8 +212,8 @@ func resolveWrapModeFlags(modeFlag string, ent, pub, both, off bool) (api.Gatewa
 		chosen = m
 		count++
 	}
-	if ent {
-		chosen = api.GatewayMode_GATEWAY_MODE_ENTERPRISE
+	if mesh {
+		chosen = api.GatewayMode_GATEWAY_MODE_MESH
 		count++
 	}
 	if pub {
@@ -229,7 +229,7 @@ func resolveWrapModeFlags(modeFlag string, ent, pub, both, off bool) (api.Gatewa
 		count++
 	}
 	if count > 1 {
-		return api.GatewayMode_GATEWAY_MODE_UNSPECIFIED, errors.New("specify at most one mode flag (-e, -p, -b, -o, or --mode)")
+		return api.GatewayMode_GATEWAY_MODE_UNSPECIFIED, errors.New("specify at most one mode flag (-m, -p, -b, -o, or --mode)")
 	}
 	return chosen, nil
 }
@@ -401,7 +401,7 @@ func formatLaunchBanner(useColor bool, mode api.GatewayMode, client, cwd, pinned
 	if useColor {
 		colorEnd = "\033[0m"
 		switch mode {
-		case api.GatewayMode_GATEWAY_MODE_ENTERPRISE:
+		case api.GatewayMode_GATEWAY_MODE_MESH:
 			colorStart = "\033[1;34m"
 		case api.GatewayMode_GATEWAY_MODE_PUBLIC:
 			colorStart = "\033[1;33m"
