@@ -119,6 +119,24 @@ func TestValidateGatewayProviderConfig(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "reject reserved name case-insensitive MESH",
+			cfg: GatewayProviderConfig{
+				Name:     "MESH",
+				Protocol: GatewayProtocolOpenAIChat,
+				BaseURL:  "http://127.0.0.1:11434",
+			},
+			wantErr: true,
+		},
+		{
+			name: "reject reserved name case-insensitive Auto",
+			cfg: GatewayProviderConfig{
+				Name:     "Auto",
+				Protocol: GatewayProtocolOpenAIChat,
+				BaseURL:  "http://127.0.0.1:11434",
+			},
+			wantErr: true,
+		},
+		{
 			name: "reject passthrough in private trust zone",
 			cfg: GatewayProviderConfig{
 				Name:      "priv-pass",
@@ -126,6 +144,18 @@ func TestValidateGatewayProviderConfig(t *testing.T) {
 				BaseURL:   "https://api.anthropic.com",
 				Auth:      GatewayAuthPassthrough,
 				TrustZone: TrustZonePrivate,
+			},
+			wantErr: true,
+		},
+		{
+			name: "reject passthrough on vertex with omitted trust_zone",
+			cfg: GatewayProviderConfig{
+				Name:     "vertex-pass",
+				Protocol: GatewayProtocolGemini,
+				Backend:  GatewayBackendVertex,
+				Project:  "proj",
+				Location: "us-central1",
+				Auth:     GatewayAuthPassthrough,
 			},
 			wantErr: true,
 		},
@@ -180,5 +210,93 @@ func TestEffectiveGatewayPolicyStrictestWins(t *testing.T) {
 	}
 	if eff.GetMandatoryEgressFloor()["residency"] != "eu" || eff.GetMandatoryEgressFloor()["tier"] != "prod" {
 		t.Fatalf("expected merged floor, got %v", eff.GetMandatoryEgressFloor())
+	}
+
+	// allowed_modes: ["both", "mesh"] sets ceiling to BOTH while ModeAllowedByManagedModes blocks standalone PUBLIC.
+	effNoPub := EffectiveGatewayPolicy(&ManagedPolicy{AllowedModes: []string{"both", "mesh"}}, nil)
+	if effNoPub.GetLockedMode() != GatewayMode_GATEWAY_MODE_BOTH {
+		t.Fatalf("allowed_modes=[both,mesh] locked_mode = %v, want BOTH", effNoPub.GetLockedMode())
+	}
+	if ModeAllowedByManagedModes(GatewayMode_GATEWAY_MODE_PUBLIC, []string{"both", "mesh"}) {
+		t.Errorf("expected PUBLIC rejected by allowed_modes=[both, mesh]")
+	}
+	// allowed_modes: ["public"] clamps ceiling to PUBLIC.
+	effPubOnly := EffectiveGatewayPolicy(&ManagedPolicy{AllowedModes: []string{"public"}}, nil)
+	if effPubOnly.GetLockedMode() != GatewayMode_GATEWAY_MODE_PUBLIC {
+		t.Fatalf("allowed_modes=[public] locked_mode = %v, want PUBLIC", effPubOnly.GetLockedMode())
+	}
+	// Invalid managed LockedMode fails closed to OFFLINE.
+	effBad := EffectiveGatewayPolicy(&ManagedPolicy{LockedMode: "not-a-mode"}, nil)
+	if effBad.GetLockedMode() != GatewayMode_GATEWAY_MODE_OFFLINE {
+		t.Fatalf("invalid managed locked_mode = %v, want OFFLINE", effBad.GetLockedMode())
+	}
+	if !ModeAllowedByManagedModes(GatewayMode_GATEWAY_MODE_MESH, []string{"mesh", "offline"}) {
+		t.Errorf("expected MESH allowed by [mesh, offline]")
+	}
+	if ModeAllowedByManagedModes(GatewayMode_GATEWAY_MODE_PUBLIC, []string{"mesh", "offline"}) {
+		t.Errorf("expected PUBLIC rejected by [mesh, offline]")
+	}
+}
+
+func TestIsLoopbackURL(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want bool
+	}{
+		{"http://127.0.0.1:11434", true},
+		{"http://localhost:11434", true},
+		{"http://[::1]:11434", true},
+		{"http://[::ffff:127.0.0.1]:11434", true},
+		{"https://127.evil.com", false},
+		{"http://127.0.0.1.nip.io:11434", false},
+		{"http://localhost.evil.com", false},
+		{"http://10.0.0.1:11434", false},
+		{"not-a-url", false},
+	}
+	for _, tc := range tests {
+		if got := IsLoopbackURL(tc.raw); got != tc.want {
+			t.Errorf("IsLoopbackURL(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestValidateGatewayPolicy(t *testing.T) {
+	if err := ValidateGatewayPolicy(&GatewayPolicy{
+		LockedMode:           GatewayMode_GATEWAY_MODE_MESH,
+		MaxSessionTtl:        durationpb.New(time.Hour),
+		MandatoryEgressFloor: map[string]string{"region": "eu"},
+	}); err != nil {
+		t.Fatalf("valid policy failed: %v", err)
+	}
+	if err := ValidateGatewayPolicy(&GatewayPolicy{
+		MaxSessionTtl: &durationpb.Duration{Seconds: 10, Nanos: 2_000_000_000},
+	}); err == nil {
+		t.Fatalf("expected invalid Duration nanos to be rejected")
+	}
+	if err := ValidateGatewayPolicy(&GatewayPolicy{
+		MaxSessionTtl: durationpb.New(-5 * time.Second),
+	}); err == nil {
+		t.Fatalf("expected negative MaxSessionTtl to be rejected")
+	}
+	if err := ValidateGatewayPolicy(&GatewayPolicy{
+		LockedMode: GatewayMode(99),
+	}); err == nil {
+		t.Fatalf("expected invalid LockedMode enum to be rejected")
+	}
+}
+
+func TestMatchWorkspaceRuleRootGlobAndExactTieBreak(t *testing.T) {
+	rules := []WorkspaceRule{
+		{Path: "/**", Mode: "mesh"},
+		{Path: "/tmp/exact", Mode: "public"},
+		{Path: "/tmp/exact/**", Mode: "offline"},
+	}
+	r, ok := MatchWorkspaceRule("/var/any/dir", "/home/alice", rules)
+	if !ok || r.Mode != "mesh" {
+		t.Fatalf("root glob /** got (%+v, %v), want mesh", r, ok)
+	}
+	r, ok = MatchWorkspaceRule("/tmp/exact", "/home/alice", rules)
+	if !ok || r.Mode != "public" {
+		t.Fatalf("exact match tie-break got (%+v, %v), want public", r, ok)
 	}
 }

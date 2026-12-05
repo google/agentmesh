@@ -83,6 +83,12 @@ class AuthResponse(_message.Message):
     success: bool
     def __init__(self, success: bool = ..., error: _Optional[str] = ..., biscuit: _Optional[bytes] = ...) -> None: ...
 
+class BindWrapSessionPIDRequest(_message.Message):
+    __slots__ = ["pid"]
+    PID_FIELD_NUMBER: _ClassVar[int]
+    pid: int
+    def __init__(self, pid: _Optional[int] = ...) -> None: ...
+
 class BootstrapEnrollRequest(_message.Message):
     __slots__ = ["bootstrap_token", "challenge_signature", "challenge_unix_ms", "labels", "peer_id", "public_key", "requested_role"]
     class LabelsEntry(_message.Message):
@@ -840,6 +846,14 @@ class GatewayUsageBucket(_message.Message):
     translations: int
     trust_zone: str
     def __init__(self, key: _Optional[str] = ..., trust_zone: _Optional[str] = ..., requests: _Optional[int] = ..., errors: _Optional[int] = ..., blocked: _Optional[int] = ..., failovers: _Optional[int] = ..., translations: _Optional[int] = ..., input_tokens: _Optional[int] = ..., output_tokens: _Optional[int] = ..., cache_read_tokens: _Optional[int] = ..., cache_creation_tokens: _Optional[int] = ..., reasoning_tokens: _Optional[int] = ..., estimated_cost_usd: _Optional[float] = ..., estimated_saved_usd: _Optional[float] = ..., avg_ttft_ms: _Optional[float] = ..., avg_duration_ms: _Optional[float] = ...) -> None: ...
+
+class GatewayVisibleModelsResponse(_message.Message):
+    __slots__ = ["mode", "models"]
+    MODELS_FIELD_NUMBER: _ClassVar[int]
+    MODE_FIELD_NUMBER: _ClassVar[int]
+    mode: GatewayMode
+    models: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, mode: _Optional[_Union[GatewayMode, str]] = ..., models: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class GatewayWrapSessionInfo(_message.Message):
     __slots__ = ["client", "create_time", "cwd", "expire_time", "mode", "pinned_model", "pinned_provider", "session_id"]

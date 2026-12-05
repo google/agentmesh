@@ -124,6 +124,40 @@ func TestBuildWrapEnv(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("scrubs sidecar tokens and cross-provider API keys and injects session token", func(t *testing.T) {
+		dirty := []string{
+			"PATH=/usr/bin",
+			"AGENTMESH_API_TOKEN=static-daemon-secret",
+			"AGENTMESH_BOOTSTRAP_TOKEN=boot-secret",
+			"AGENTMESH_CLIENT_SECRET=oidc-secret",
+			"AGENTMESH_JWT=jwt-secret",
+			"OPENAI_API_KEY=sk-openai-ambient",
+			"ANTHROPIC_API_KEY=sk-ant-ambient",
+			"GEMINI_API_KEY=gem-ambient",
+			"GOOGLE_API_KEY=goog-ambient",
+			"AZURE_OPENAI_API_KEY=az-ambient",
+		}
+		got := envSliceToMap(buildWrapEnv(dirty, "claude", "http://127.0.0.1:8080", "ws_sec", "amw_llm_sec", "", false))
+		for _, scrubbed := range []string{
+			"AGENTMESH_API_TOKEN",
+			"AGENTMESH_BOOTSTRAP_TOKEN",
+			"AGENTMESH_CLIENT_SECRET",
+			"AGENTMESH_JWT",
+			"OPENAI_API_KEY",
+			"ANTHROPIC_API_KEY",
+			"GEMINI_API_KEY",
+			"GOOGLE_API_KEY",
+			"AZURE_OPENAI_API_KEY",
+		} {
+			if _, exists := got[scrubbed]; exists {
+				t.Errorf("sensitive env var %q leaked into wrapped claude process", scrubbed)
+			}
+		}
+		if got["AGENTMESH_SESSION_TOKEN"] != "amw_llm_sec" {
+			t.Errorf("AGENTMESH_SESSION_TOKEN = %q, want amw_llm_sec", got["AGENTMESH_SESSION_TOKEN"])
+		}
+	})
 }
 
 func TestResolveWrapModeFlagsAndHelpers(t *testing.T) {
@@ -335,6 +369,31 @@ func TestCLIGatewayCommandsAgainstLiveRuntime(t *testing.T) {
 	if strings.TrimSpace(out.String()) != "[PUB]" {
 		t.Fatalf("statusline --prompt = %q, want [PUB]", out.String())
 	}
+
+	// 6b. `statusline` inside a wrapped agent uses agent-plane session endpoint
+	// (does NOT touch operator.sock, so Claude Code statusLine works on Linux).
+	sessResp, err := rt.CreateWrapSession(&api.CreateWrapSessionRequest{
+		Client: "claude",
+		Mode:   api.GatewayMode_GATEWAY_MODE_PUBLIC,
+	})
+	if err != nil {
+		t.Fatalf("CreateWrapSession: %v", err)
+	}
+	t.Setenv("AGENTMESH_GATEWAY_URL", "http://"+rt.BoundHTTPAddr)
+	t.Setenv("AGENTMESH_SESSION_TOKEN", sessResp.GetLlmToken())
+	t.Setenv("AGENTMESH_SESSION_ID", sessResp.GetSessionId())
+	operatorSocketPathFlag = filepath.Join(dir, "nonexistent-operator.sock")
+	out.Reset()
+	slSessCmd := newStatuslineCmd()
+	slSessCmd.SetOut(&out)
+	slSessCmd.SetArgs([]string{"--prompt"})
+	if err := slSessCmd.Execute(); err != nil {
+		t.Fatalf("statusline via session endpoint: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "[PUB]" {
+		t.Fatalf("statusline via session endpoint = %q, want [PUB]", out.String())
+	}
+	operatorSocketPathFlag = opSock
 
 	// 7. `usage` outputs summary cleanly.
 	out.Reset()

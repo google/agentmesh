@@ -16,12 +16,12 @@ package usage
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"strings"
 	"sync"
 
 	"github.com/google/agentmesh/api"
-	"github.com/tidwall/gjson"
 )
 
 const maxTapBufferBytes = 4 << 20 // 4 MiB cap for non-SSE JSON body sniffing
@@ -40,10 +40,12 @@ type StreamTap struct {
 	firstOnce sync.Once
 	doneOnce  sync.Once
 
-	buf   bytes.Buffer
-	model string
-	usage TokenUsage
-	over  bool
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	sseData strings.Builder
+	model   string
+	usage   TokenUsage
+	over    bool
 }
 
 // NewStreamTap creates an inline usage-extracting ReadCloser around body.
@@ -58,6 +60,9 @@ func NewStreamTap(body io.ReadCloser, protocol string, isSSE bool, onFirstToken 
 }
 
 func (t *StreamTap) Read(p []byte) (int, error) {
+	if t == nil || t.body == nil {
+		return 0, io.EOF
+	}
 	n, err := t.body.Read(p)
 	if n > 0 {
 		t.consume(p[:n])
@@ -69,7 +74,13 @@ func (t *StreamTap) Read(p []byte) (int, error) {
 }
 
 func (t *StreamTap) Close() error {
-	err := t.body.Close()
+	if t == nil {
+		return nil
+	}
+	var err error
+	if t.body != nil {
+		err = t.body.Close()
+	}
 	t.finish()
 	return err
 }
@@ -81,16 +92,18 @@ func (t *StreamTap) markFirstToken() {
 }
 
 func (t *StreamTap) consume(chunk []byte) {
+	var firstToken bool
+	t.mu.Lock()
 	if !t.isSSE {
-		if t.over {
-			return
+		if !t.over {
+			if t.buf.Len()+len(chunk) > maxTapBufferBytes {
+				t.over = true
+				t.buf = bytes.Buffer{}
+			} else {
+				_, _ = t.buf.Write(chunk)
+			}
 		}
-		if t.buf.Len()+len(chunk) > maxTapBufferBytes {
-			t.over = true
-			t.buf.Reset()
-			return
-		}
-		_, _ = t.buf.Write(chunk)
+		t.mu.Unlock()
 		return
 	}
 
@@ -101,185 +114,383 @@ func (t *StreamTap) consume(chunk []byte) {
 		if idx < 0 {
 			// Guard against an unbounded single line without newlines.
 			if t.buf.Len() > maxTapBufferBytes {
-				t.buf.Reset()
+				t.buf = bytes.Buffer{}
+				t.sseData.Reset()
 			}
-			return
+			break
 		}
 		line := string(bytes.TrimRight(data[:idx], "\r"))
 		t.buf.Next(idx + 1)
-		t.processSSELine(line)
+		if t.consumeSSELineLocked(line) {
+			firstToken = true
+		}
+	}
+	t.mu.Unlock()
+	if firstToken {
+		t.markFirstToken()
 	}
 }
 
 func (t *StreamTap) finish() {
 	t.doneOnce.Do(func() {
+		var (
+			firstToken bool
+			model      string
+			u          TokenUsage
+		)
+		t.mu.Lock()
 		if t.isSSE {
 			if t.buf.Len() > 0 {
-				t.processSSELine(string(bytes.TrimRight(t.buf.Bytes(), "\r\n")))
-				t.buf.Reset()
+				if t.consumeSSELineLocked(string(bytes.TrimRight(t.buf.Bytes(), "\r\n"))) {
+					firstToken = true
+				}
+				t.buf = bytes.Buffer{}
+			}
+			if t.flushSSEEventLocked() {
+				firstToken = true
 			}
 		} else if !t.over && t.buf.Len() > 0 {
-			m, u := ExtractJSONUsage(t.protocol, t.buf.Bytes())
+			m, parsed := ExtractJSONUsage(t.protocol, t.buf.Bytes())
 			if m != "" {
 				t.model = m
 			}
-			t.usage = u
+			t.usage = parsed
+			firstToken = true
+			t.buf = bytes.Buffer{}
+		}
+		model = t.model
+		u = t.usage
+		t.mu.Unlock()
+
+		if firstToken {
 			t.markFirstToken()
-			t.buf.Reset()
 		}
 		if t.onDone != nil {
-			t.onDone(t.model, t.usage)
+			t.onDone(model, u)
 		}
 	})
 }
 
-func (t *StreamTap) processSSELine(line string) {
-	line = strings.TrimSpace(line)
-	if !strings.HasPrefix(line, "data:") {
-		return
+// consumeSSELineLocked buffers multi-line SSE data: lines and dispatches on
+// blank event boundaries or immediately when a single data: line is complete JSON.
+func (t *StreamTap) consumeSSELineLocked(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return t.flushSSEEventLocked()
 	}
-	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if !strings.HasPrefix(trimmed, "data:") {
+		return false
+	}
+	payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 	if payload == "" || payload == "[DONE]" {
-		return
+		return false
 	}
-	if !gjson.Valid(payload) {
-		return
+	if t.sseData.Len()+len(payload)+1 > maxTapBufferBytes {
+		t.sseData.Reset()
+		return false
 	}
-	res := gjson.Parse(payload)
+	if t.sseData.Len() > 0 {
+		t.sseData.WriteByte('\n')
+	}
+	t.sseData.WriteString(payload)
+	// Fast path: most LLM SSE events carry a complete JSON object on one data: line.
+	if json.Valid([]byte(t.sseData.String())) {
+		return t.flushSSEEventLocked()
+	}
+	return false
+}
 
+func (t *StreamTap) flushSSEEventLocked() bool {
+	if t.sseData.Len() == 0 {
+		return false
+	}
+	payload := strings.TrimSpace(t.sseData.String())
+	t.sseData.Reset()
+	if payload == "" || payload == "[DONE]" {
+		return false
+	}
+	raw := []byte(payload)
+	if !json.Valid(raw) {
+		return false
+	}
 	switch t.protocol {
 	case api.GatewayProtocolAnthropic:
-		t.processAnthropicEvent(res)
+		return t.processAnthropicEventLocked(raw)
 	case api.GatewayProtocolOpenAIResponses:
-		t.processOpenAIResponsesEvent(res)
+		return t.processOpenAIResponsesEventLocked(raw)
 	case api.GatewayProtocolGemini:
-		t.processGeminiEvent(res)
+		return t.processGeminiEventLocked(raw)
 	default: // openai-chat
-		t.processOpenAIChatEvent(res)
+		return t.processOpenAIChatEventLocked(raw)
 	}
 }
 
-func (t *StreamTap) processOpenAIChatEvent(res gjson.Result) {
-	if m := res.Get("model").String(); m != "" {
-		t.model = m
-	}
-	if res.Get("choices.0.delta.content").String() != "" ||
-		res.Get("choices.0.delta.reasoning_content").String() != "" ||
-		res.Get("choices.0.delta.tool_calls").Exists() ||
-		res.Get("choices.0.text").String() != "" {
-		t.markFirstToken()
-	}
-	if u := res.Get("usage"); u.Exists() && u.IsObject() {
-		extractOpenAIChatUsageResult(u, &t.usage)
-	}
+type openAIChatUsageJSON struct {
+	PromptTokens        int64 `json:"prompt_tokens"`
+	CompletionTokens    int64 `json:"completion_tokens"`
+	PromptTokensDetails *struct {
+		CachedTokens int64 `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	CompletionTokensDetails *struct {
+		ReasoningTokens int64 `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
 }
 
-func (t *StreamTap) processOpenAIResponsesEvent(res gjson.Result) {
-	evType := res.Get("type").String()
-	switch evType {
+type openAIChatEventJSON struct {
+	Model   string `json:"model"`
+	Choices []struct {
+		Text  string `json:"text"`
+		Delta struct {
+			Content          string            `json:"content"`
+			ReasoningContent string            `json:"reasoning_content"`
+			ToolCalls        []json.RawMessage `json:"tool_calls"`
+		} `json:"delta"`
+	} `json:"choices"`
+	Usage *openAIChatUsageJSON `json:"usage"`
+}
+
+func (t *StreamTap) processOpenAIChatEventLocked(raw []byte) bool {
+	var ev openAIChatEventJSON
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return false
+	}
+	if ev.Model != "" {
+		t.model = ev.Model
+	}
+	firstToken := false
+	if len(ev.Choices) > 0 {
+		c := ev.Choices[0]
+		if c.Delta.Content != "" || c.Delta.ReasoningContent != "" || len(c.Delta.ToolCalls) > 0 || c.Text != "" {
+			firstToken = true
+		}
+	}
+	if ev.Usage != nil {
+		applyOpenAIChatUsage(ev.Usage, &t.usage)
+	}
+	return firstToken
+}
+
+type openAIResponsesUsageJSON struct {
+	InputTokens        int64 `json:"input_tokens"`
+	OutputTokens       int64 `json:"output_tokens"`
+	InputTokensDetails *struct {
+		CachedTokens int64 `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+	OutputTokensDetails *struct {
+		ReasoningTokens int64 `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
+}
+
+type openAIResponsesEventJSON struct {
+	Type     string `json:"type"`
+	Response *struct {
+		Model string                    `json:"model"`
+		Usage *openAIResponsesUsageJSON `json:"usage"`
+	} `json:"response"`
+}
+
+func (t *StreamTap) processOpenAIResponsesEventLocked(raw []byte) bool {
+	var ev openAIResponsesEventJSON
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return false
+	}
+	switch ev.Type {
 	case "response.created", "response.in_progress":
-		if m := res.Get("response.model").String(); m != "" {
-			t.model = m
+		if ev.Response != nil && ev.Response.Model != "" {
+			t.model = ev.Response.Model
 		}
 	case "response.output_text.delta", "response.reasoning_summary_text.delta",
 		"response.function_call_arguments.delta", "response.output_item.added":
-		t.markFirstToken()
-	case "response.completed", "response.incomplete":
-		if m := res.Get("response.model").String(); m != "" {
-			t.model = m
-		}
-		if u := res.Get("response.usage"); u.Exists() && u.IsObject() {
-			extractOpenAIResponsesUsageResult(u, &t.usage)
+		return true
+	case "response.completed", "response.incomplete", "response.failed":
+		if ev.Response != nil {
+			if ev.Response.Model != "" {
+				t.model = ev.Response.Model
+			}
+			if ev.Response.Usage != nil {
+				applyOpenAIResponsesUsage(ev.Response.Usage, &t.usage)
+			}
 		}
 	}
+	return false
 }
 
-func (t *StreamTap) processAnthropicEvent(res gjson.Result) {
-	evType := res.Get("type").String()
-	switch evType {
+type anthropicUsageJSON struct {
+	InputTokens              int64 `json:"input_tokens"`
+	OutputTokens             int64 `json:"output_tokens"`
+	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+}
+
+type anthropicEventJSON struct {
+	Type    string `json:"type"`
+	Message *struct {
+		Model string              `json:"model"`
+		Usage *anthropicUsageJSON `json:"usage"`
+	} `json:"message"`
+	Usage *anthropicUsageJSON `json:"usage"`
+}
+
+func (t *StreamTap) processAnthropicEventLocked(raw []byte) bool {
+	var ev anthropicEventJSON
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return false
+	}
+	switch ev.Type {
 	case "message_start":
-		if m := res.Get("message.model").String(); m != "" {
-			t.model = m
-		}
-		if u := res.Get("message.usage"); u.Exists() && u.IsObject() {
-			t.usage.InputTokens = u.Get("input_tokens").Int()
-			t.usage.CacheReadTokens = u.Get("cache_read_input_tokens").Int()
-			t.usage.CacheCreationTokens = u.Get("cache_creation_input_tokens").Int()
-			if out := u.Get("output_tokens").Int(); out > 0 {
-				t.usage.OutputTokens = out
+		if ev.Message != nil {
+			if ev.Message.Model != "" {
+				t.model = ev.Message.Model
+			}
+			if u := ev.Message.Usage; u != nil {
+				t.usage.InputTokens = nonNegative(u.InputTokens)
+				t.usage.CacheReadTokens = nonNegative(u.CacheReadInputTokens)
+				t.usage.CacheCreationTokens = nonNegative(u.CacheCreationInputTokens)
+				if out := nonNegative(u.OutputTokens); out > 0 {
+					t.usage.OutputTokens = out
+				}
 			}
 		}
 	case "content_block_delta":
-		t.markFirstToken()
+		return true
 	case "message_delta":
-		if u := res.Get("usage"); u.Exists() && u.IsObject() {
-			if out := u.Get("output_tokens").Int(); out > 0 {
+		if u := ev.Usage; u != nil {
+			if out := nonNegative(u.OutputTokens); out > 0 {
 				t.usage.OutputTokens = out
 			}
-			if in := u.Get("input_tokens").Int(); in > 0 {
+			if in := nonNegative(u.InputTokens); in > 0 {
 				t.usage.InputTokens = in
 			}
-			if cr := u.Get("cache_read_input_tokens").Int(); cr > 0 {
+			if cr := nonNegative(u.CacheReadInputTokens); cr > 0 {
 				t.usage.CacheReadTokens = cr
 			}
-			if cc := u.Get("cache_creation_input_tokens").Int(); cc > 0 {
+			if cc := nonNegative(u.CacheCreationInputTokens); cc > 0 {
 				t.usage.CacheCreationTokens = cc
 			}
 		}
 	}
+	return false
 }
 
-func (t *StreamTap) processGeminiEvent(res gjson.Result) {
-	if m := res.Get("modelVersion").String(); m != "" {
-		t.model = m
+type geminiUsageJSON struct {
+	PromptTokenCount        int64 `json:"promptTokenCount"`
+	CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+	CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+	ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
+}
+
+type geminiEventJSON struct {
+	ModelVersion string `json:"modelVersion"`
+	Candidates   []struct {
+		Content struct {
+			Parts []json.RawMessage `json:"parts"`
+		} `json:"content"`
+	} `json:"candidates"`
+	UsageMetadata *geminiUsageJSON `json:"usageMetadata"`
+}
+
+func (t *StreamTap) processGeminiEventLocked(raw []byte) bool {
+	var ev geminiEventJSON
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return false
 	}
-	if res.Get("candidates.0.content.parts.0").Exists() {
-		t.markFirstToken()
+	if ev.ModelVersion != "" {
+		t.model = ev.ModelVersion
 	}
-	if u := res.Get("usageMetadata"); u.Exists() && u.IsObject() {
-		extractGeminiUsageResult(u, &t.usage)
+	firstToken := len(ev.Candidates) > 0 && len(ev.Candidates[0].Content.Parts) > 0
+	if ev.UsageMetadata != nil {
+		applyGeminiUsage(ev.UsageMetadata, &t.usage)
 	}
+	return firstToken
 }
 
 // ExtractJSONUsage parses token usage and model ID from a complete non-SSE JSON response.
 func ExtractJSONUsage(protocol string, body []byte) (string, TokenUsage) {
-	if !gjson.ValidBytes(body) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
 		return "", TokenUsage{}
 	}
-	res := gjson.ParseBytes(body)
 	var u TokenUsage
 	switch protocol {
 	case api.GatewayProtocolAnthropic:
-		if ur := res.Get("usage"); ur.Exists() {
-			u.InputTokens = ur.Get("input_tokens").Int()
-			u.OutputTokens = ur.Get("output_tokens").Int()
-			u.CacheReadTokens = ur.Get("cache_read_input_tokens").Int()
-			u.CacheCreationTokens = ur.Get("cache_creation_input_tokens").Int()
+		var doc struct {
+			Model string              `json:"model"`
+			Usage *anthropicUsageJSON `json:"usage"`
 		}
-		return res.Get("model").String(), u
+		if err := json.Unmarshal(trimmed, &doc); err != nil {
+			return "", TokenUsage{}
+		}
+		if doc.Usage != nil {
+			u.InputTokens = nonNegative(doc.Usage.InputTokens)
+			u.OutputTokens = nonNegative(doc.Usage.OutputTokens)
+			u.CacheReadTokens = nonNegative(doc.Usage.CacheReadInputTokens)
+			u.CacheCreationTokens = nonNegative(doc.Usage.CacheCreationInputTokens)
+		}
+		return doc.Model, u
 	case api.GatewayProtocolOpenAIResponses:
-		if ur := res.Get("usage"); ur.Exists() {
-			extractOpenAIResponsesUsageResult(ur, &u)
+		var doc struct {
+			Model string                    `json:"model"`
+			Usage *openAIResponsesUsageJSON `json:"usage"`
 		}
-		return res.Get("model").String(), u
+		if err := json.Unmarshal(trimmed, &doc); err != nil {
+			return "", TokenUsage{}
+		}
+		if doc.Usage != nil {
+			applyOpenAIResponsesUsage(doc.Usage, &u)
+		}
+		return doc.Model, u
 	case api.GatewayProtocolGemini:
-		if ur := res.Get("usageMetadata"); ur.Exists() {
-			extractGeminiUsageResult(ur, &u)
+		// Gemini :streamGenerateContent without ?alt=sse returns a JSON array of chunks.
+		if trimmed[0] == '[' {
+			var chunks []geminiEventJSON
+			if err := json.Unmarshal(trimmed, &chunks); err != nil {
+				return "", TokenUsage{}
+			}
+			var model string
+			for i := range chunks {
+				if chunks[i].ModelVersion != "" {
+					model = chunks[i].ModelVersion
+				}
+				if chunks[i].UsageMetadata != nil {
+					applyGeminiUsage(chunks[i].UsageMetadata, &u)
+				}
+			}
+			return model, u
 		}
-		return res.Get("modelVersion").String(), u
+		var doc geminiEventJSON
+		if err := json.Unmarshal(trimmed, &doc); err != nil {
+			return "", TokenUsage{}
+		}
+		if doc.UsageMetadata != nil {
+			applyGeminiUsage(doc.UsageMetadata, &u)
+		}
+		return doc.ModelVersion, u
 	default: // openai-chat
-		if ur := res.Get("usage"); ur.Exists() {
-			extractOpenAIChatUsageResult(ur, &u)
+		var doc struct {
+			Model string               `json:"model"`
+			Usage *openAIChatUsageJSON `json:"usage"`
 		}
-		return res.Get("model").String(), u
+		if err := json.Unmarshal(trimmed, &doc); err != nil {
+			return "", TokenUsage{}
+		}
+		if doc.Usage != nil {
+			applyOpenAIChatUsage(doc.Usage, &u)
+		}
+		return doc.Model, u
 	}
 }
 
-func extractOpenAIChatUsageResult(u gjson.Result, out *TokenUsage) {
-	prompt := u.Get("prompt_tokens").Int()
-	cached := u.Get("prompt_tokens_details.cached_tokens").Int()
-	completion := u.Get("completion_tokens").Int()
-	reasoning := u.Get("completion_tokens_details.reasoning_tokens").Int()
+func applyOpenAIChatUsage(u *openAIChatUsageJSON, out *TokenUsage) {
+	prompt := nonNegative(u.PromptTokens)
+	var cached int64
+	if u.PromptTokensDetails != nil {
+		cached = nonNegative(u.PromptTokensDetails.CachedTokens)
+	}
+	completion := nonNegative(u.CompletionTokens)
+	var reasoning int64
+	if u.CompletionTokensDetails != nil {
+		reasoning = nonNegative(u.CompletionTokensDetails.ReasoningTokens)
+	}
 	if cached > 0 && cached <= prompt {
 		out.InputTokens = prompt - cached
 		out.CacheReadTokens = cached
@@ -296,11 +507,17 @@ func extractOpenAIChatUsageResult(u gjson.Result, out *TokenUsage) {
 	}
 }
 
-func extractOpenAIResponsesUsageResult(u gjson.Result, out *TokenUsage) {
-	in := u.Get("input_tokens").Int()
-	cached := u.Get("input_tokens_details.cached_tokens").Int()
-	output := u.Get("output_tokens").Int()
-	reasoning := u.Get("output_tokens_details.reasoning_tokens").Int()
+func applyOpenAIResponsesUsage(u *openAIResponsesUsageJSON, out *TokenUsage) {
+	in := nonNegative(u.InputTokens)
+	var cached int64
+	if u.InputTokensDetails != nil {
+		cached = nonNegative(u.InputTokensDetails.CachedTokens)
+	}
+	output := nonNegative(u.OutputTokens)
+	var reasoning int64
+	if u.OutputTokensDetails != nil {
+		reasoning = nonNegative(u.OutputTokensDetails.ReasoningTokens)
+	}
 	if cached > 0 && cached <= in {
 		out.InputTokens = in - cached
 		out.CacheReadTokens = cached
@@ -317,9 +534,9 @@ func extractOpenAIResponsesUsageResult(u gjson.Result, out *TokenUsage) {
 	}
 }
 
-func extractGeminiUsageResult(u gjson.Result, out *TokenUsage) {
-	prompt := u.Get("promptTokenCount").Int()
-	cached := u.Get("cachedContentTokenCount").Int()
+func applyGeminiUsage(u *geminiUsageJSON, out *TokenUsage) {
+	prompt := nonNegative(u.PromptTokenCount)
+	cached := nonNegative(u.CachedContentTokenCount)
 	if cached > 0 && cached <= prompt {
 		out.InputTokens = prompt - cached
 		out.CacheReadTokens = cached
@@ -327,6 +544,13 @@ func extractGeminiUsageResult(u gjson.Result, out *TokenUsage) {
 		out.InputTokens = prompt
 		out.CacheReadTokens = cached
 	}
-	out.OutputTokens = u.Get("candidatesTokenCount").Int()
-	out.ReasoningTokens = u.Get("thoughtsTokenCount").Int()
+	out.OutputTokens = nonNegative(u.CandidatesTokenCount)
+	out.ReasoningTokens = nonNegative(u.ThoughtsTokenCount)
+}
+
+func nonNegative(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	return v
 }

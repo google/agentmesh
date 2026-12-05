@@ -30,8 +30,22 @@ import (
 	"cloud.google.com/go/auth"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/usage"
-	"github.com/tidwall/gjson"
+	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
 )
+
+func testPeerID(t *testing.T) string {
+	t.Helper()
+	_, pub, err := libp2pcrypto.GenerateEd25519Key(nil)
+	if err != nil {
+		t.Fatalf("GenerateEd25519Key: %v", err)
+	}
+	pid, err := peer.IDFromPublicKey(pub)
+	if err != nil {
+		t.Fatalf("IDFromPublicKey: %v", err)
+	}
+	return pid.String()
+}
 
 type captureSink struct {
 	mu      sync.Mutex
@@ -80,11 +94,25 @@ func (f *fakeMeshBackend) BorderCredentials(context.Context, string, string) (*a
 }
 
 func TestCrossProtocolAnthropicToOpenAIChatStreamingAndTools(t *testing.T) {
-	var seenBody []byte
-	var seenStreamOpts bool
+	var (
+		mu             sync.Mutex
+		seenStreamOpts bool
+	)
 	oaiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seenBody, _ = io.ReadAll(r.Body)
-		seenStreamOpts = gjson.GetBytes(seenBody, "stream_options.include_usage").Bool()
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading upstream request body: %v", err)
+			return
+		}
+		var parsed struct {
+			StreamOptions struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
+		}
+		_ = json.Unmarshal(body, &parsed)
+		mu.Lock()
+		seenStreamOpts = parsed.StreamOptions.IncludeUsage
+		mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		_, _ = fmt.Fprint(w,
@@ -103,7 +131,7 @@ func TestCrossProtocolAnthropicToOpenAIChatStreamingAndTools(t *testing.T) {
 		models:    []string{"qwen3-coder"},
 		targets: map[string][]MeshTarget{
 			"qwen3-coder": {{
-				PeerID:      "12D3KooWTestPeer1234",
+				PeerID:      testPeerID(t),
 				ServiceName: "gpu-pool",
 				BaseURL:     oaiServer.URL,
 				Client:      oaiServer.Client(),
@@ -136,7 +164,10 @@ func TestCrossProtocolAnthropicToOpenAIChatStreamingAndTools(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	if !seenStreamOpts {
+	mu.Lock()
+	gotStreamOpts := seenStreamOpts
+	mu.Unlock()
+	if !gotStreamOpts {
 		t.Errorf("expected stream_options.include_usage=true sent to OpenAI upstream")
 	}
 	if got := rec.Header().Get("X-AgentMesh-Translated"); got != "anthropic-to-openai-chat" {
@@ -161,12 +192,26 @@ func TestCrossProtocolAnthropicToOpenAIChatStreamingAndTools(t *testing.T) {
 }
 
 func TestCrossProtocolOpenAIResponsesToAnthropicWithPreviousResponseID(t *testing.T) {
-	var turnsSeen int
-	var lastMsgCount int
+	var (
+		mu           sync.Mutex
+		turnsSeen    int
+		lastMsgCount int
+	)
 	anthServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading anthropic request body: %v", err)
+			return
+		}
+		var doc struct {
+			Messages []json.RawMessage `json:"messages"`
+		}
+		_ = json.Unmarshal(b, &doc)
+		mu.Lock()
 		turnsSeen++
-		b, _ := io.ReadAll(r.Body)
-		lastMsgCount = len(gjson.GetBytes(b, "messages").Array())
+		turn := turnsSeen
+		lastMsgCount = len(doc.Messages)
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{
 			"id": "msg_%d",
@@ -176,7 +221,7 @@ func TestCrossProtocolOpenAIResponsesToAnthropicWithPreviousResponseID(t *testin
 			"content": [{"type": "text", "text": "Answer %d"}],
 			"stop_reason": "end_turn",
 			"usage": {"input_tokens": 50, "output_tokens": 12}
-		}`, turnsSeen, turnsSeen)
+		}`, turn, turn)
 	}))
 	t.Cleanup(anthServer.Close)
 
@@ -209,7 +254,13 @@ func TestCrossProtocolOpenAIResponsesToAnthropicWithPreviousResponseID(t *testin
 	if rec1.Code != http.StatusOK {
 		t.Fatalf("turn 1 status=%d body=%s", rec1.Code, rec1.Body.String())
 	}
-	respID := gjson.GetBytes(rec1.Body.Bytes(), "id").String()
+	var turn1Resp struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &turn1Resp); err != nil {
+		t.Fatalf("decode turn 1 response: %v", err)
+	}
+	respID := turn1Resp.ID
 	if respID == "" {
 		t.Fatalf("expected response id in %s", rec1.Body.String())
 	}
@@ -226,8 +277,11 @@ func TestCrossProtocolOpenAIResponsesToAnthropicWithPreviousResponseID(t *testin
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("turn 2 status=%d body=%s", rec2.Code, rec2.Body.String())
 	}
-	if lastMsgCount != 3 {
-		t.Fatalf("expected 3 reconstructed messages on turn 2, got %d", lastMsgCount)
+	mu.Lock()
+	gotMsgs := lastMsgCount
+	mu.Unlock()
+	if gotMsgs != 3 {
+		t.Fatalf("expected 3 reconstructed messages on turn 2, got %d", gotMsgs)
 	}
 
 	// Security check: DIFFERENT session cannot read codex-1's previous_response_id (prevents IDOR)
@@ -245,17 +299,25 @@ func TestCrossProtocolOpenAIResponsesToAnthropicWithPreviousResponseID(t *testin
 }
 
 func TestCrossProtocolAnthropicToGeminiPreservesThoughtSignature(t *testing.T) {
-	var turn2HadThoughtSig bool
-	var seenPaths []string
+	var (
+		mu                 sync.Mutex
+		turn2HadThoughtSig bool
+		seenPaths          []string
+	)
 	gemServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading gemini request body: %v", err)
+			return
+		}
+		mu.Lock()
 		seenPaths = append(seenPaths, r.URL.Path)
-		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "functionResponse") && strings.Contains(string(body), "thoughtSignature") {
+			turn2HadThoughtSig = true
+		}
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if strings.Contains(string(body), "functionResponse") {
-			// Verify Turn 2 re-attached thoughtSignature on the assistant's functionCall part!
-			if strings.Contains(string(body), "thoughtSignature") {
-				turn2HadThoughtSig = true
-			}
 			_, _ = w.Write([]byte(`{
 				"modelVersion": "gemini-2.5-pro",
 				"candidates": [{"content": {"role": "model", "parts": [{"text": "Done!"}]}, "finishReason": "STOP"}],
@@ -328,13 +390,17 @@ func TestCrossProtocolAnthropicToGeminiPreservesThoughtSignature(t *testing.T) {
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("turn 2 status=%d body=%s", rec2.Code, rec2.Body.String())
 	}
-	if !turn2HadThoughtSig {
+	mu.Lock()
+	gotThoughtSig := turn2HadThoughtSig
+	gotPaths := append([]string(nil), seenPaths...)
+	mu.Unlock()
+	if !gotThoughtSig {
 		t.Fatalf("expected cached Gemini thoughtSignature to be re-attached on turn 2")
 	}
-	if len(seenPaths) != 2 {
-		t.Fatalf("seenPaths len = %d, want 2 (%v)", len(seenPaths), seenPaths)
+	if len(gotPaths) != 2 {
+		t.Fatalf("seenPaths len = %d, want 2 (%v)", len(gotPaths), gotPaths)
 	}
-	for _, p := range seenPaths {
+	for _, p := range gotPaths {
 		if !strings.HasPrefix(p, "/v1beta/") {
 			t.Errorf("Gemini API request path = %q, want /v1beta/ prefix", p)
 		}
@@ -476,7 +542,10 @@ func TestSecuritySSRFAndAuthScrubbing(t *testing.T) {
 	t.Cleanup(redir.Close)
 
 	c := HardenedHTTPClient(true, false)
-	r, _ := http.NewRequest(http.MethodGet, redir.URL, nil)
+	r, err := http.NewRequest(http.MethodGet, redir.URL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
 	r.Header.Set("Authorization", "Bearer top-secret")
 	resp, err := c.Do(r)
 	if err != nil {
@@ -489,15 +558,27 @@ func TestSecuritySSRFAndAuthScrubbing(t *testing.T) {
 }
 
 func TestNativePassthroughRewriteAndUsage(t *testing.T) {
-	var seenBody []byte
-	var seenAcceptEnc string
-	var seenBeta string
-	var seenAuth string
+	var (
+		mu            sync.Mutex
+		seenBody      []byte
+		seenAcceptEnc string
+		seenBeta      string
+		seenAuth      string
+		seenEvil      string
+	)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seenBody, _ = io.ReadAll(r.Body)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading upstream body: %v", err)
+			return
+		}
+		mu.Lock()
+		seenBody = body
 		seenAcceptEnc = r.Header.Get("Accept-Encoding")
 		seenBeta = r.Header.Get("anthropic-beta")
 		seenAuth = r.Header.Get("x-api-key")
+		seenEvil = r.Header.Get("X-Evil-Header")
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":11,"output_tokens":7}}`))
 	}))
@@ -534,17 +615,33 @@ func TestNativePassthroughRewriteAndUsage(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if gjson.GetBytes(seenBody, "model").String() != "claude-sonnet-4-6" {
-		t.Errorf("model prefix not stripped on passthrough: %s", seenBody)
+	mu.Lock()
+	bodyCopy := append([]byte(nil), seenBody...)
+	gotAcceptEnc := seenAcceptEnc
+	gotBeta := seenBeta
+	gotAuth := seenAuth
+	gotEvil := seenEvil
+	mu.Unlock()
+	var sent struct {
+		Model string `json:"model"`
 	}
-	if seenAcceptEnc != "" {
-		t.Errorf("Accept-Encoding leaked: %q", seenAcceptEnc)
+	if err := json.Unmarshal(bodyCopy, &sent); err != nil {
+		t.Fatalf("unmarshal upstream body: %v", err)
 	}
-	if seenBeta != "prompt-caching-2024-07-31" {
-		t.Errorf("anthropic-beta not preserved: %q", seenBeta)
+	if sent.Model != "claude-sonnet-4-6" {
+		t.Errorf("model prefix not stripped on passthrough: got %q (%s)", sent.Model, bodyCopy)
 	}
-	if seenAuth != "sk-ant-real" {
-		t.Errorf("x-api-key = %q, want sk-ant-real", seenAuth)
+	if gotAcceptEnc != "" {
+		t.Errorf("Accept-Encoding leaked: %q", gotAcceptEnc)
+	}
+	if gotBeta != "prompt-caching-2024-07-31" {
+		t.Errorf("anthropic-beta not preserved: %q", gotBeta)
+	}
+	if gotAuth != "sk-ant-real" {
+		t.Errorf("x-api-key = %q, want sk-ant-real", gotAuth)
+	}
+	if gotEvil != "" {
+		t.Errorf("X-Evil-Header leaked upstream: %q", gotEvil)
 	}
 	recs := sink.list()
 	if len(recs) != 1 || recs[0].Usage.InputTokens != 11 || recs[0].Usage.OutputTokens != 7 || recs[0].Translated {
@@ -570,7 +667,7 @@ func TestGeminiColonPrefixToMeshPeerStreaming(t *testing.T) {
 			connected: true,
 			models:    []string{"llama3"},
 			targets: map[string][]MeshTarget{
-				"llama3": {{PeerID: "12D3KooWPeer", ServiceName: "ollama", BaseURL: oaiServer.URL, Client: oaiServer.Client()}},
+				"llama3": {{PeerID: testPeerID(t), ServiceName: "ollama", BaseURL: oaiServer.URL, Client: oaiServer.Client()}},
 			},
 		},
 	})
@@ -596,12 +693,20 @@ func TestGeminiColonPrefixToMeshPeerStreaming(t *testing.T) {
 
 func TestOpenAIChatToOpenAIResponsesTranslation(t *testing.T) {
 	respServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading responses body: %v", err)
+			return
+		}
 		if r.URL.Path != "/v1/responses" {
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
-		if gjson.GetBytes(body, "instructions").String() != "sys" {
-			t.Errorf("expected instructions=sys, got %s", body)
+		var doc struct {
+			Instructions string `json:"instructions"`
+		}
+		_ = json.Unmarshal(body, &doc)
+		if doc.Instructions != "sys" {
+			t.Errorf("expected instructions=sys, got %q (%s)", doc.Instructions, body)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
@@ -641,16 +746,23 @@ func TestOpenAIChatToOpenAIResponsesTranslation(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	var parsed map[string]any
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil {
 		t.Fatalf("invalid OpenAI Chat response JSON: %v", err)
 	}
-	if gjson.GetBytes(rec.Body.Bytes(), "choices.0.message.content").String() != "Translated OK" {
+	if len(parsed.Choices) == 0 || parsed.Choices[0].Message.Content != "Translated OK" {
 		t.Fatalf("unexpected response: %s", rec.Body.String())
 	}
 }
 
 func TestHandleModelsPreservesMeshPeerOwner(t *testing.T) {
+	peerID := testPeerID(t)
 	gw, err := New(context.Background(), Options{
 		Config: api.GatewayConfig{Mode: "mesh"},
 		Mesh: &fakeMeshBackend{
@@ -658,7 +770,7 @@ func TestHandleModelsPreservesMeshPeerOwner(t *testing.T) {
 			connected: true,
 			models:    []string{"e2e-model"},
 			targets: map[string][]MeshTarget{
-				"e2e-model": {{PeerID: "12D3KooWProviderPeerA", ServiceName: "laptop-llm"}},
+				"e2e-model": {{PeerID: peerID, ServiceName: "laptop-llm"}},
 			},
 		},
 	})
@@ -672,8 +784,8 @@ func TestHandleModelsPreservesMeshPeerOwner(t *testing.T) {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, `"id":"e2e-model"`) || !strings.Contains(body, `"owned_by":"12D3KooWProviderPeerA"`) {
-		t.Fatalf("GET /v1/models missing mesh peer owner: %s", body)
+	if !strings.Contains(body, `"id":"e2e-model"`) || !strings.Contains(body, `"owned_by":"`+peerID+`"`) {
+		t.Fatalf("GET /v1/models missing mesh peer owner %s: %s", peerID, body)
 	}
 }
 
@@ -708,18 +820,32 @@ func TestDecodeGeminiRequestProtoJSONToolSchema(t *testing.T) {
 	if len(req.Tools) != 1 || req.Tools[0].Name != "update_steps" {
 		t.Fatalf("unexpected tools: %+v", req.Tools)
 	}
-	schema := req.Tools[0].InputSchema
-	if got := gjson.GetBytes(schema, "type").String(); got != "object" {
-		t.Errorf("schema.type = %q, want object", got)
+	var schema struct {
+		Type       string `json:"type"`
+		Properties struct {
+			Steps struct {
+				Type     string `json:"type"`
+				MaxItems any    `json:"maxItems"`
+				Items    struct {
+					MaxLength any `json:"maxLength"`
+				} `json:"items"`
+			} `json:"steps"`
+		} `json:"properties"`
 	}
-	if got := gjson.GetBytes(schema, "properties.steps.type").String(); got != "array" {
-		t.Errorf("steps.type = %q, want array", got)
+	if err := json.Unmarshal(req.Tools[0].InputSchema, &schema); err != nil {
+		t.Fatalf("unmarshal InputSchema: %v", err)
 	}
-	if got := gjson.GetBytes(schema, "properties.steps.maxItems"); got.Type != gjson.Number || got.Int() != 12 {
-		t.Errorf("steps.maxItems = %v (type %v), want number 12", got.Raw, got.Type)
+	if schema.Type != "object" {
+		t.Errorf("schema.type = %q, want object", schema.Type)
 	}
-	if got := gjson.GetBytes(schema, "properties.steps.items.maxLength"); got.Type != gjson.Number || got.Int() != 80 {
-		t.Errorf("items.maxLength = %v (type %v), want number 80", got.Raw, got.Type)
+	if schema.Properties.Steps.Type != "array" {
+		t.Errorf("steps.type = %q, want array", schema.Properties.Steps.Type)
+	}
+	if n, ok := schema.Properties.Steps.MaxItems.(float64); !ok || n != 12 {
+		t.Errorf("steps.maxItems = %#v (%T), want number 12", schema.Properties.Steps.MaxItems, schema.Properties.Steps.MaxItems)
+	}
+	if n, ok := schema.Properties.Steps.Items.MaxLength.(float64); !ok || n != 80 {
+		t.Errorf("items.maxLength = %#v (%T), want number 80", schema.Properties.Steps.Items.MaxLength, schema.Properties.Steps.Items.MaxLength)
 	}
 }
 

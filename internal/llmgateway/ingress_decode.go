@@ -214,11 +214,9 @@ func decodeOpenAIContent(raw json.RawMessage) ([]ContentBlock, error) {
 		return []ContentBlock{{Type: ContentText, Text: s}}, nil
 	}
 	var parts []struct {
-		Type     string `json:"type"`
-		Text     string `json:"text"`
-		ImageURL *struct {
-			URL string `json:"url"`
-		} `json:"image_url"`
+		Type     string          `json:"type"`
+		Text     string          `json:"text"`
+		ImageURL json.RawMessage `json:"image_url"`
 	}
 	if err := json.Unmarshal(raw, &parts); err != nil {
 		return nil, badRequest("invalid message content: " + err.Error())
@@ -229,10 +227,23 @@ func decodeOpenAIContent(raw json.RawMessage) ([]ContentBlock, error) {
 		case "text", "input_text", "output_text":
 			out = append(out, ContentBlock{Type: ContentText, Text: p.Text})
 		case "image_url", "input_image":
-			if p.ImageURL == nil {
+			if len(p.ImageURL) == 0 || string(p.ImageURL) == "null" {
 				continue
 			}
-			mediaType, imgBytes, err := decodeDataImageURI(p.ImageURL.URL)
+			var rawURL string
+			if err := json.Unmarshal(p.ImageURL, &rawURL); err != nil {
+				var obj struct {
+					URL string `json:"url"`
+				}
+				if err := json.Unmarshal(p.ImageURL, &obj); err != nil {
+					return nil, badRequest("invalid image_url field")
+				}
+				rawURL = obj.URL
+			}
+			if rawURL == "" {
+				continue
+			}
+			mediaType, imgBytes, err := decodeDataImageURI(rawURL)
 			if err != nil {
 				return nil, err
 			}
@@ -337,9 +348,12 @@ func decodeOpenAIResponsesRequest(body []byte) (*CanonicalRequest, error) {
 					Output    json.RawMessage `json:"output"`
 				}
 				if err := json.Unmarshal(itemRaw, &item); err != nil {
-					continue
+					return nil, badRequest("invalid responses input item: " + err.Error())
 				}
 				switch item.Type {
+				case "reasoning":
+					// Historical reasoning items do not map to user messages.
+					continue
 				case "function_call":
 					args := json.RawMessage(item.Arguments)
 					if len(args) == 0 || !json.Valid(args) {
@@ -618,6 +632,7 @@ func decodeGeminiRequest(pathModel string, body []byte) (*CanonicalRequest, erro
 	}
 
 	callIdx := 0
+	callIDsByName := map[string][]string{}
 	for _, c := range raw.Contents {
 		if c == nil {
 			continue
@@ -641,17 +656,23 @@ func decodeGeminiRequest(pathModel string, body []byte) (*CanonicalRequest, erro
 			case p.Text != "":
 				blocks = append(blocks, ContentBlock{Type: ContentText, Text: p.Text})
 			case p.InlineData != nil:
+				if p.InlineData.MIMEType != "" && !strings.HasPrefix(strings.ToLower(p.InlineData.MIMEType), "image/") {
+					return nil, badRequest(fmt.Sprintf("unsupported inlineData mimeType %q during cross-protocol translation (images only)", p.InlineData.MIMEType))
+				}
 				blocks = append(blocks, ContentBlock{
 					Type:      ContentImage,
 					MediaType: p.InlineData.MIMEType,
 					ImageData: p.InlineData.Data,
 				})
+			case p.FileData != nil:
+				return nil, badRequest("Gemini fileData URIs are not supported during cross-protocol translation")
 			case p.FunctionCall != nil:
 				callIdx++
 				id := p.FunctionCall.ID
 				if id == "" {
 					id = fmt.Sprintf("call_%d", callIdx)
 				}
+				callIDsByName[p.FunctionCall.Name] = append(callIDsByName[p.FunctionCall.Name], id)
 				args, _ := json.Marshal(p.FunctionCall.Args)
 				if len(args) == 0 || string(args) == "null" {
 					args = json.RawMessage(`{}`)
@@ -664,10 +685,20 @@ func decodeGeminiRequest(pathModel string, body []byte) (*CanonicalRequest, erro
 					ThoughtSignature: p.ThoughtSignature,
 				})
 			case p.FunctionResponse != nil:
+				respID := p.FunctionResponse.ID
+				if respID == "" {
+					if q := callIDsByName[p.FunctionResponse.Name]; len(q) > 0 {
+						respID = q[0]
+						callIDsByName[p.FunctionResponse.Name] = q[1:]
+					} else {
+						callIdx++
+						respID = fmt.Sprintf("call_%d", callIdx)
+					}
+				}
 				respBytes, _ := json.Marshal(p.FunctionResponse.Response)
 				blocks = append(blocks, ContentBlock{
 					Type:     ContentToolResult,
-					ToolID:   p.FunctionResponse.ID,
+					ToolID:   respID,
 					ToolName: p.FunctionResponse.Name,
 					Text:     string(respBytes),
 				})
@@ -675,6 +706,28 @@ func decodeGeminiRequest(pathModel string, body []byte) (*CanonicalRequest, erro
 		}
 		if len(blocks) > 0 {
 			req.Messages = append(req.Messages, Message{Role: role, Content: blocks})
+		}
+	}
+	if len(raw.ToolConfig) > 0 && string(raw.ToolConfig) != "null" {
+		var tc struct {
+			FunctionCallingConfig *struct {
+				Mode                 string   `json:"mode"`
+				AllowedFunctionNames []string `json:"allowedFunctionNames"`
+			} `json:"functionCallingConfig"`
+		}
+		if err := json.Unmarshal(raw.ToolConfig, &tc); err == nil && tc.FunctionCallingConfig != nil {
+			switch strings.ToUpper(tc.FunctionCallingConfig.Mode) {
+			case "NONE":
+				req.ToolChoice = ToolChoice{Mode: "none"}
+			case "ANY":
+				if len(tc.FunctionCallingConfig.AllowedFunctionNames) == 1 {
+					req.ToolChoice = ToolChoice{Mode: "tool", Name: tc.FunctionCallingConfig.AllowedFunctionNames[0]}
+				} else {
+					req.ToolChoice = ToolChoice{Mode: "required"}
+				}
+			case "AUTO":
+				req.ToolChoice = ToolChoice{Mode: "auto"}
+			}
 		}
 	}
 

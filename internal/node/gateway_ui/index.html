@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agent Mesh Gateway</title>
-<style>
+<style nonce="__NONCE__">
   :root {
     --bg: #0f1117; --card: #181c26; --border: #2a3142; --fg: #e6eaf2; --muted: #9aa4b8;
     --ent: #34d399; --pub: #60a5fa; --both: #c084fc; --off: #fbbf24; --err: #f87171;
@@ -115,7 +115,7 @@
     </table>
   </div>
 </div>
-<script>
+<script nonce="__NONCE__">
 const esc = s => !s ? "" : String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
 const modeLabel = { GATEWAY_MODE_MESH: "mesh", GATEWAY_MODE_PUBLIC: "public", GATEWAY_MODE_BOTH: "both", GATEWAY_MODE_OFFLINE: "offline" };
 const zoneClass = z => (z === "private" || z === "public" || z === "on-device") ? z : "";
@@ -123,7 +123,9 @@ function fmtTok(n) { if (!n) return "0"; if (n >= 1e6) return (n/1e6).toFixed(2)
 function showErr(msg) { const b = document.getElementById("errBanner"); b.textContent = msg; b.style.display = msg ? "block" : "none"; }
 
 async function apiFetch(path, opts) {
-  const res = await fetch(path, opts);
+  const merged = Object.assign({}, opts || {});
+  merged.headers = Object.assign({"X-AgentMesh-UI": "1"}, merged.headers || {});
+  const res = await fetch(path, merged);
   if (!res.ok) { const txt = await res.text(); throw new Error(txt || res.statusText); }
   return res.json();
 }
@@ -144,9 +146,15 @@ async function refresh() {
     const meshB = document.getElementById("meshBadge");
     meshB.textContent = status.mesh_connected ? "mesh: connected (" + (status.mesh_model_count||0) + " models)" : (status.mesh_attached ? "mesh: connecting" : "mesh: detached");
 
+    const lockedMode = (status.effective_policy && status.effective_policy.locked_mode) || "";
     document.querySelectorAll("#modeSwitch button").forEach(btn => {
       btn.classList.toggle("active", btn.dataset.mode === status.mode);
-      btn.disabled = Boolean(status.org_locked && btn.dataset.mode !== status.mode && btn.dataset.mode !== "GATEWAY_MODE_OFFLINE");
+      const m = btn.dataset.mode;
+      let allowed = true;
+      if (status.org_locked && lockedMode && lockedMode !== "GATEWAY_MODE_UNSPECIFIED") {
+        allowed = (m === lockedMode || m === "GATEWAY_MODE_OFFLINE" || lockedMode === "GATEWAY_MODE_BOTH");
+      }
+      btn.disabled = !allowed;
     });
 
     const zones = stats.by_trust_zone || {};

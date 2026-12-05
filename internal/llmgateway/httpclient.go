@@ -125,18 +125,36 @@ func isForbiddenUpstreamAddr(addr netip.Addr, allowLocal bool) bool {
 	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return true
 	}
-	if !allowLocal {
-		if ip.IsLoopback() || ip.IsPrivate() || !ip.IsGlobalUnicast() {
+	if allowLocal {
+		// Loopback-scoped providers may dial loopback addresses only; reject
+		// RFC1918, CGNAT, and public IPs so DNS rebinding cannot pivot off-host.
+		return !ip.IsLoopback()
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || !ip.IsGlobalUnicast() {
+		return true
+	}
+	if ip.Is4() {
+		b := ip.As4()
+		if b[0] == 0 || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) || b[0] >= 240 {
 			return true
 		}
-		if ip.Is4() {
-			b := ip.As4()
-			if b[0] == 0 || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) || b[0] >= 240 {
+	}
+	if ip.Is6() {
+		// Block NAT64 well-known prefix (64:ff9b::/96), 6to4 (2002::/16), and Teredo (2001::/32).
+		for _, pfx := range forbiddenIPv6Prefixes {
+			if pfx.Contains(ip) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+var forbiddenIPv6Prefixes = []netip.Prefix{
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("2001::/32"),
 }
 
 // ValidateUpstreamBaseURL enforces HTTPS for non-loopback endpoints.

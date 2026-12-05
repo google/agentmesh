@@ -30,7 +30,6 @@ import (
 	"cloud.google.com/go/auth"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/usage"
-	"github.com/tidwall/gjson"
 )
 
 type requestMetaContextKey struct{}
@@ -111,6 +110,11 @@ func (g *Gateway) HandleAnthropicCountTokens(w http.ResponseWriter, r *http.Requ
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, g.maxBodyBytes))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			WriteError(w, api.GatewayProtocolAnthropic, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds gateway limit")
+			return
+		}
 		WriteError(w, api.GatewayProtocolAnthropic, http.StatusBadRequest, "invalid_request_error", "failed to read request body")
 		return
 	}
@@ -134,18 +138,29 @@ func (g *Gateway) HandleGemini(w http.ResponseWriter, r *http.Request) {
 			"query parameter 'key' is not accepted; pass x-goog-api-key or Authorization header instead")
 		return
 	}
-	rest := strings.TrimPrefix(r.URL.Path, "/v1beta/models/")
-	colonIdx := strings.LastIndex(rest, ":")
-	if colonIdx <= 0 || colonIdx == len(rest)-1 {
+	escaped := r.URL.EscapedPath()
+	if !strings.HasPrefix(escaped, "/v1beta/models/") {
 		WriteError(w, api.GatewayProtocolGemini, http.StatusNotFound, "not_found", "expected /v1beta/models/{model}:{action}")
 		return
 	}
-	rawModel, err := url.PathUnescape(rest[:colonIdx])
+	restEscaped := strings.TrimPrefix(escaped, "/v1beta/models/")
+	colonIdx := strings.LastIndex(restEscaped, ":")
+	if colonIdx <= 0 || colonIdx == len(restEscaped)-1 {
+		WriteError(w, api.GatewayProtocolGemini, http.StatusNotFound, "not_found", "expected /v1beta/models/{model}:{action}")
+		return
+	}
+	rawModelEscaped := restEscaped[:colonIdx]
+	// Reject encoded slashes or traversal before single unescape.
+	if strings.Contains(strings.ToLower(rawModelEscaped), "%2f") || strings.Contains(rawModelEscaped, "..") {
+		WriteError(w, api.GatewayProtocolGemini, http.StatusBadRequest, "invalid_argument", "invalid model path")
+		return
+	}
+	rawModel, err := url.PathUnescape(rawModelEscaped)
 	if err != nil || rawModel == "" {
 		WriteError(w, api.GatewayProtocolGemini, http.StatusBadRequest, "invalid_argument", "invalid model path")
 		return
 	}
-	action := rest[colonIdx+1:]
+	action := restEscaped[colonIdx+1:]
 	switch action {
 	case "generateContent":
 		g.handleInference(w, r, api.GatewayProtocolGemini, rawModel, false)
@@ -158,6 +173,11 @@ func (g *Gateway) HandleGemini(w http.ResponseWriter, r *http.Request) {
 		}
 		body, rErr := io.ReadAll(http.MaxBytesReader(w, r.Body, g.maxBodyBytes))
 		if rErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(rErr, &maxErr) {
+				WriteError(w, api.GatewayProtocolGemini, http.StatusRequestEntityTooLarge, "resource_exhausted", "request body exceeds gateway limit")
+				return
+			}
 			WriteError(w, api.GatewayProtocolGemini, http.StatusBadRequest, "invalid_argument", "failed to read body")
 			return
 		}
@@ -196,7 +216,12 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 
 	reqModel := pathModel
 	if reqModel == "" {
-		reqModel = strings.TrimSpace(gjson.GetBytes(body, "model").String())
+		var envelope struct {
+			Model string `json:"model"`
+		}
+		if err := json.Unmarshal(body, &envelope); err == nil {
+			reqModel = strings.TrimSpace(envelope.Model)
+		}
 	}
 	if reqModel == "" {
 		WriteError(w, ingressProtocol, http.StatusBadRequest, "invalid_request_error", "missing required field: model")
@@ -239,15 +264,44 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 	for i := range maxAttempts {
 		target := targets[i]
 		sameProtocol := ingressProtocol == target.cfg.Protocol
-		// Gemini passthrough to Vertex requires SDK auth/URL transformation; use SDK path.
-		if ingressProtocol == api.GatewayProtocolGemini && target.cfg.Backend == api.GatewayBackendVertex {
+		// Gemini->Vertex and OpenAI->Azure require SDK auth/deployment URL transforms.
+		if (ingressProtocol == api.GatewayProtocolGemini && target.cfg.Backend == api.GatewayBackendVertex) ||
+			target.cfg.Backend == api.GatewayBackendAzure {
 			sameProtocol = false
 		}
 
 		if sameProtocol {
-			httpClient, gcpCreds := g.clientForTarget(r.Context(), target)
+			httpClient, gcpCreds, cErr := g.clientForTarget(r.Context(), target)
+			if cErr != nil {
+				ce := asCanonicalError(cErr)
+				lastErr = ce
+				g.emitRecord(usage.Record{
+					EventTime:        start.UTC(),
+					RequestID:        meta.RequestID,
+					SessionID:        meta.SessionID,
+					Client:           meta.Client,
+					Principal:        meta.Principal,
+					ActorNode:        meta.ActorNode,
+					MeshRoles:        meta.MeshRoles,
+					MeshTask:         meta.MeshTask,
+					TrustZone:        target.trustZone,
+					RouteKind:        target.routeKind,
+					Provider:         target.name,
+					RequestedModel:   reqModel,
+					ServedModel:      target.model,
+					IngressProtocol:  ingressProtocol,
+					UpstreamProtocol: target.cfg.Protocol,
+					Failovers:        failovers,
+					DurationMs:       time.Since(start).Milliseconds(),
+					HTTPStatus:       ce.StatusCode,
+					Decision:         "error",
+					ErrorCode:        ce.Code,
+				})
+				WriteError(w, ingressProtocol, ce.StatusCode, ce.Code, ce.Message)
+				return
+			}
 			res := serveNativePassthrough(r.Context(), w, r, ingressProtocol, target, body, meta.PassthroughAuth, httpClient, gcpCreds, start)
-			if res.retryable && i+1 < maxAttempts {
+			if res.retryable && !res.committed && i+1 < maxAttempts {
 				failovers++
 				logger.Warnf("[Gateway] passthrough %s returned %d; failing over within %s zone", target.name, res.status, target.trustZone)
 				continue
@@ -257,10 +311,17 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 			if res.err != nil {
 				decision = "error"
 				errCode = "upstream_error"
-				if res.status == 0 {
-					res.status = http.StatusBadGateway
+				if res.committed {
+					errCode = "stream_error"
+				} else {
+					if res.status == 0 {
+						res.status = http.StatusBadGateway
+					}
+					WriteError(w, ingressProtocol, res.status, errCode, scrubErrorMessage(res.err.Error()))
 				}
-				WriteError(w, ingressProtocol, res.status, errCode, scrubErrorMessage(res.err.Error()))
+			} else if res.status >= 400 {
+				decision = "error"
+				errCode = "upstream_error"
 			}
 			g.emitRecord(usage.Record{
 				EventTime:        start.UTC(),
@@ -294,6 +355,25 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 		canReq, decErr := DecodeRequest(ingressProtocol, pathModel, body)
 		if decErr != nil {
 			ce := asCanonicalError(decErr)
+			g.emitRecord(usage.Record{
+				EventTime:       start.UTC(),
+				RequestID:       meta.RequestID,
+				SessionID:       meta.SessionID,
+				Client:          meta.Client,
+				Principal:       meta.Principal,
+				ActorNode:       meta.ActorNode,
+				MeshRoles:       meta.MeshRoles,
+				MeshTask:        meta.MeshTask,
+				TrustZone:       target.trustZone,
+				RouteKind:       target.routeKind,
+				Provider:        target.name,
+				RequestedModel:  reqModel,
+				IngressProtocol: ingressProtocol,
+				DurationMs:      time.Since(start).Milliseconds(),
+				HTTPStatus:      ce.StatusCode,
+				Decision:        "error",
+				ErrorCode:       ce.Code,
+			})
 			WriteError(w, ingressProtocol, ce.StatusCode, ce.Code, ce.Message)
 			return
 		}
@@ -307,6 +387,25 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 		if canReq.PreviousResponseID != "" && target.cfg.Protocol != api.GatewayProtocolOpenAIResponses {
 			prevMsgs, ok := g.cache.GetResponseHistory(meta.SessionID, target.trustZone, canReq.PreviousResponseID)
 			if !ok {
+				g.emitRecord(usage.Record{
+					EventTime:       start.UTC(),
+					RequestID:       meta.RequestID,
+					SessionID:       meta.SessionID,
+					Client:          meta.Client,
+					Principal:       meta.Principal,
+					ActorNode:       meta.ActorNode,
+					MeshRoles:       meta.MeshRoles,
+					MeshTask:        meta.MeshTask,
+					TrustZone:       target.trustZone,
+					RouteKind:       target.routeKind,
+					Provider:        target.name,
+					RequestedModel:  reqModel,
+					IngressProtocol: ingressProtocol,
+					DurationMs:      time.Since(start).Milliseconds(),
+					HTTPStatus:      http.StatusBadRequest,
+					Decision:        "error",
+					ErrorCode:       "previous_response_not_found",
+				})
 				WriteError(w, ingressProtocol, http.StatusBadRequest, "invalid_request_error",
 					"previous_response_id not found in active session cache (expired or different trust zone); resend full conversation input")
 				return
@@ -390,11 +489,40 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 		wrappedStream := stream
 		if stream.Next() {
 			first := stream.Event()
-			if first.Type == EventError && first.Err != nil && first.Err.Retryable && i+1 < maxAttempts {
+			if first.Type == EventError && first.Err != nil {
+				if first.Err.Retryable && i+1 < maxAttempts {
+					_ = stream.Close()
+					failovers++
+					lastErr = first.Err
+					continue
+				}
 				_ = stream.Close()
-				failovers++
-				lastErr = first.Err
-				continue
+				ce := first.Err
+				g.emitRecord(usage.Record{
+					EventTime:        start.UTC(),
+					RequestID:        meta.RequestID,
+					SessionID:        meta.SessionID,
+					Client:           meta.Client,
+					Principal:        meta.Principal,
+					ActorNode:        meta.ActorNode,
+					MeshRoles:        meta.MeshRoles,
+					MeshTask:         meta.MeshTask,
+					TrustZone:        target.trustZone,
+					RouteKind:        target.routeKind,
+					Provider:         target.name,
+					RequestedModel:   reqModel,
+					ServedModel:      target.model,
+					IngressProtocol:  ingressProtocol,
+					UpstreamProtocol: target.cfg.Protocol,
+					Translated:       true,
+					Failovers:        failovers,
+					DurationMs:       time.Since(start).Milliseconds(),
+					HTTPStatus:       ce.StatusCode,
+					Decision:         "error",
+					ErrorCode:        ce.Code,
+				})
+				WriteError(w, ingressProtocol, ce.StatusCode, ce.Code, ce.Message)
+				return
 			}
 			wrappedStream = newPeekedStream(first, stream)
 		} else if sErr := stream.Err(); sErr != nil {
@@ -405,35 +533,96 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 				failovers++
 				continue
 			}
+			g.emitRecord(usage.Record{
+				EventTime:        start.UTC(),
+				RequestID:        meta.RequestID,
+				SessionID:        meta.SessionID,
+				Client:           meta.Client,
+				Principal:        meta.Principal,
+				ActorNode:        meta.ActorNode,
+				MeshRoles:        meta.MeshRoles,
+				MeshTask:         meta.MeshTask,
+				TrustZone:        target.trustZone,
+				RouteKind:        target.routeKind,
+				Provider:         target.name,
+				RequestedModel:   reqModel,
+				ServedModel:      target.model,
+				IngressProtocol:  ingressProtocol,
+				UpstreamProtocol: target.cfg.Protocol,
+				Translated:       true,
+				Failovers:        failovers,
+				DurationMs:       time.Since(start).Milliseconds(),
+				HTTPStatus:       ce.StatusCode,
+				Decision:         "error",
+				ErrorCode:        ce.Code,
+			})
 			WriteError(w, ingressProtocol, ce.StatusCode, ce.Code, ce.Message)
 			return
 		}
 
 		setTraceHeaders(w.Header(), target, true, ingressProtocol)
 		enc := NewStreamEncoder(w, ingressProtocol, target.model)
-		var ttftMs int64
-		var accumText strings.Builder
-		for wrappedStream.Next() {
-			ev := wrappedStream.Event()
-			if ttftMs == 0 && (ev.TextDelta != "" || ev.ThinkingDelta != "" || ev.ToolArgDelta != "") {
-				ttftMs = time.Since(start).Milliseconds()
+		var (
+			ttftMs    int64
+			streamErr *CanonicalError
+			writeErr  error
+		)
+		func() {
+			defer func() { _ = wrappedStream.Close() }()
+			for wrappedStream.Next() {
+				ev := wrappedStream.Event()
+				if ttftMs == 0 && (ev.TextDelta != "" || ev.ThinkingDelta != "" || ev.ToolArgDelta != "") {
+					ttftMs = time.Since(start).Milliseconds()
+				}
+				if ev.Type == EventError && ev.Err != nil {
+					streamErr = ev.Err
+				}
+				if wErr := enc.WriteEvent(ev); wErr != nil {
+					writeErr = wErr
+					break
+				}
+				if streamErr != nil {
+					break
+				}
 			}
-			if ev.TextDelta != "" {
-				accumText.WriteString(ev.TextDelta)
+			if streamErr == nil && writeErr == nil {
+				if sErr := wrappedStream.Err(); sErr != nil {
+					streamErr = asCanonicalError(sErr)
+					_ = enc.WriteStreamError(streamErr)
+				}
 			}
-			if wErr := enc.WriteEvent(ev); wErr != nil {
-				break
+		}()
+
+		decision := "allow"
+		errCode := ""
+		httpStatus := http.StatusOK
+		if streamErr != nil {
+			decision = "error"
+			errCode = firstNonEmptyStr(streamErr.Code, "stream_error")
+			if streamErr.StatusCode >= 400 {
+				httpStatus = streamErr.StatusCode
+			}
+			logger.Warnw("Gateway translated stream failed", "provider", target.name, "model", target.model, "error_code", errCode, "error", streamErr.Message)
+		} else if writeErr != nil {
+			decision = "error"
+			errCode = "client_write_error"
+			logger.Debugw("Gateway stream client write interrupted", "provider", target.name, "error", writeErr)
+		} else {
+			if fErr := enc.Finish(); fErr != nil {
+				decision = "error"
+				errCode = "client_write_error"
+				logger.Debugw("Gateway stream finish write failed", "provider", target.name, "error", fErr)
 			}
 		}
-		_ = wrappedStream.Close()
-		_ = enc.Finish()
 
-		if ingressProtocol == api.GatewayProtocolOpenAIResponses && accumText.Len() > 0 {
-			history := append(cloneMessages(canReq.Messages), Message{
-				Role:    "assistant",
-				Content: []ContentBlock{{Type: ContentText, Text: accumText.String()}},
-			})
-			g.cache.PutResponseHistory(meta.SessionID, target.trustZone, enc.ResponseID(), history)
+		if streamErr == nil && writeErr == nil && ingressProtocol == api.GatewayProtocolOpenAIResponses {
+			if content := enc.AssistantContent(); len(content) > 0 {
+				history := append(cloneMessages(canReq.Messages), Message{
+					Role:    "assistant",
+					Content: content,
+				})
+				g.cache.PutResponseHistory(meta.SessionID, target.trustZone, enc.ResponseID(), history)
+			}
 		}
 
 		g.emitRecord(usage.Record{
@@ -457,8 +646,9 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 			Usage:            enc.FinalUsage(),
 			TTFTMs:           ttftMs,
 			DurationMs:       time.Since(start).Milliseconds(),
-			HTTPStatus:       http.StatusOK,
-			Decision:         "allow",
+			HTTPStatus:       httpStatus,
+			Decision:         decision,
+			ErrorCode:        errCode,
 		})
 		return
 	}
@@ -466,12 +656,30 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 	if lastErr == nil {
 		lastErr = &CanonicalError{StatusCode: http.StatusServiceUnavailable, Code: "no_available_provider", Message: "all eligible providers failed"}
 	}
+	g.emitRecord(usage.Record{
+		EventTime:       start.UTC(),
+		RequestID:       meta.RequestID,
+		SessionID:       meta.SessionID,
+		Client:          meta.Client,
+		Principal:       meta.Principal,
+		ActorNode:       meta.ActorNode,
+		MeshRoles:       meta.MeshRoles,
+		MeshTask:        meta.MeshTask,
+		TrustZone:       trustZoneForMode(effMode),
+		RequestedModel:  reqModel,
+		IngressProtocol: ingressProtocol,
+		Failovers:       failovers,
+		DurationMs:      time.Since(start).Milliseconds(),
+		HTTPStatus:      lastErr.StatusCode,
+		Decision:        "error",
+		ErrorCode:       lastErr.Code,
+	})
 	WriteError(w, ingressProtocol, lastErr.StatusCode, lastErr.Code, lastErr.Message)
 }
 
-func (g *Gateway) clientForTarget(ctx context.Context, target resolvedTarget) (*http.Client, *auth.Credentials) {
+func (g *Gateway) clientForTarget(ctx context.Context, target resolvedTarget) (*http.Client, *auth.Credentials, error) {
 	if target.meshTarget != nil && target.meshTarget.Client != nil {
-		return target.meshTarget.Client, nil
+		return target.meshTarget.Client, nil, nil
 	}
 	g.mu.RLock()
 	cp := g.providersByName[target.cfg.Name]
@@ -482,20 +690,49 @@ func (g *Gateway) clientForTarget(ctx context.Context, target resolvedTarget) (*
 	if cp != nil && cp.httpClient != nil {
 		httpClient = cp.httpClient
 	} else {
-		httpClient = HardenedHTTPClient(api.IsLoopbackURL(target.baseURL), target.trustZone == api.TrustZonePrivate)
+		isLocal := api.IsLoopbackURL(target.baseURL)
+		isPrivate := target.trustZone == api.TrustZonePrivate
+		switch {
+		case isLocal && isPrivate:
+			httpClient = g.fallbackLocalPrivate
+		case isLocal:
+			httpClient = g.fallbackLocalPublic
+		case isPrivate:
+			httpClient = g.fallbackRemotePrivate
+		default:
+			httpClient = g.fallbackRemotePublic
+		}
 	}
 
 	var gcpCreds *auth.Credentials
-	if target.cfg.Auth == api.GatewayAuthBorderJWT && mesh != nil {
-		if creds, err := mesh.BorderCredentials(ctx, target.cfg.Name, ""); err == nil {
-			gcpCreds = creds
+	if target.cfg.Auth == api.GatewayAuthBorderJWT {
+		if mesh == nil {
+			logger.Warnw("Border JWT auth requested without attached mesh", "provider", target.cfg.Name)
+			return nil, nil, &CanonicalError{
+				StatusCode: http.StatusServiceUnavailable,
+				Code:       "border_jwt_unavailable",
+				Message:    fmt.Sprintf("provider %q requires border_jwt auth, but no Agent Mesh is attached", target.cfg.Name),
+			}
 		}
+		creds, err := mesh.BorderCredentials(ctx, target.cfg.Name, "")
+		if err != nil {
+			logger.Warnw("Border JWT credential exchange failed", "provider", target.cfg.Name, "error", err)
+			return nil, nil, &CanonicalError{
+				StatusCode: http.StatusBadGateway,
+				Code:       "border_jwt_failed",
+				Message:    fmt.Sprintf("provider %q: border JWT credential exchange failed", target.cfg.Name),
+			}
+		}
+		gcpCreds = creds
 	}
-	return httpClient, gcpCreds
+	return httpClient, gcpCreds, nil
 }
 
 func (g *Gateway) invokeTranslatedUpstream(ctx context.Context, target resolvedTarget, req *CanonicalRequest, meta RequestMeta) (*CanonicalResponse, UpstreamStream, error) {
-	httpClient, gcpCreds := g.clientForTarget(ctx, target)
+	httpClient, gcpCreds, err := g.clientForTarget(ctx, target)
+	if err != nil {
+		return nil, nil, err
+	}
 	switch target.cfg.Protocol {
 	case api.GatewayProtocolAnthropic:
 		client, err := buildAnthropicClient(ctx, target.cfg, target.apiKey, httpClient, gcpCreds)
@@ -541,7 +778,9 @@ func asCanonicalError(err error) *CanonicalError {
 
 func newRequestID() string {
 	var b [8]byte
-	_, _ = rand.Read(b[:])
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("crypto/rand.Read failed: " + err.Error())
+	}
 	return "req_" + hex.EncodeToString(b[:])
 }
 

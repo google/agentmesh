@@ -16,13 +16,16 @@ package node
 
 import (
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/eclipse-biscuit/biscuit-go/v2/parser"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/llmgateway"
 	"gopkg.in/yaml.v2"
 )
 
@@ -124,8 +127,11 @@ func CompleteNodeConfig(config api.NodeConfig) (*NodeConfigComplete, error) {
 			return nil, fmt.Errorf("workspaces[%d]: path is required", i)
 		}
 		m, err := api.ParseGatewayMode(ws.Mode)
-		if err != nil || m == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+		if err != nil {
 			return nil, fmt.Errorf("workspaces[%d] (%q): %w", i, ws.Path, err)
+		}
+		if m == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+			return nil, fmt.Errorf("workspaces[%d] (%q): mode is required", i, ws.Path)
 		}
 		if ws.Preference != "" {
 			if _, err := api.ParseRoutePreference(ws.Preference); err != nil {
@@ -225,6 +231,21 @@ func validateGatewayConfig(cfg api.GatewayConfig) error {
 	if cfg.MaxBodyMiB < 0 {
 		return fmt.Errorf("invalid gateway.max_body_mib: must be non-negative")
 	}
+	if ep := strings.TrimSpace(cfg.Usage.OTLP.Endpoint); ep != "" {
+		if _, _, err := llmgateway.ValidateUpstreamBaseURL(ep); err != nil {
+			return fmt.Errorf("invalid gateway.usage.otlp.endpoint: %w", err)
+		}
+	}
+	for model, rate := range cfg.Usage.Pricing {
+		if rate.InputPerMillion < 0 || rate.OutputPerMillion < 0 || rate.CacheReadPerMillion < 0 || rate.CacheWritePerMillion < 0 {
+			return fmt.Errorf("invalid gateway.usage.pricing[%q]: rates must be non-negative", model)
+		}
+	}
+	for i, entry := range cfg.EgressProxy.AllowHosts {
+		if err := validateEgressAllowHostEntry(entry); err != nil {
+			return fmt.Errorf("invalid gateway.egress_proxy.allow_hosts[%d] (%q): %w", i, entry, err)
+		}
+	}
 	seen := make(map[string]bool, len(cfg.Providers))
 	for _, p := range cfg.Providers {
 		if err := api.ValidateGatewayProviderConfig(p); err != nil {
@@ -238,48 +259,80 @@ func validateGatewayConfig(cfg api.GatewayConfig) error {
 	return nil
 }
 
+func validateEgressAllowHostEntry(entry string) error {
+	e := strings.ToLower(strings.TrimSpace(entry))
+	if e == "" {
+		return fmt.Errorf("entry must not be empty")
+	}
+	host := e
+	if h, pStr, err := net.SplitHostPort(e); err == nil {
+		p, pErr := strconv.Atoi(pStr)
+		if pErr != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("invalid port %q", pStr)
+		}
+		host = h
+	}
+	if strings.HasPrefix(host, "*.") {
+		host = strings.TrimPrefix(host, "*.")
+		if host == "" || strings.Contains(host, "*") {
+			return fmt.Errorf("invalid wildcard host %q", entry)
+		}
+	}
+	return api.ValidateEgressName(api.NormalizeMeshHost(host))
+}
+
 // DefaultManagedPolicyPath is the root-owned OS managed policy path checked
 // automatically at startup when present.
 const DefaultManagedPolicyPath = "/etc/agentmesh/managed-policy.yaml"
 
-// LoadManagedPolicy loads an optional OS managed policy file. A missing file
-// returns (nil, nil). Unknown YAML keys are rejected strictly.
+// LoadManagedPolicy loads an optional root-owned OS managed policy file. A
+// missing file returns (nil, nil). Unknown YAML keys and symlinks/non-root
+// files are rejected strictly.
 func LoadManagedPolicy(path string) (*api.ManagedPolicy, error) {
 	if path == "" {
 		return nil, nil
 	}
-	data, err := os.ReadFile(path) // #nosec G304 -- managed policy path supplied by OS/operator
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("reading managed policy %s: %w", path, err)
+	data, ok, err := readManagedPolicyFile(path)
+	if err != nil || !ok {
+		return nil, err
 	}
+	return ParseManagedPolicy(data, path)
+}
+
+// ParseManagedPolicy strictly decodes and validates managed policy YAML bytes.
+func ParseManagedPolicy(data []byte, source string) (*api.ManagedPolicy, error) {
 	var mp api.ManagedPolicy
 	if err := yaml.UnmarshalStrict(data, &mp); err != nil {
-		return nil, fmt.Errorf("invalid managed policy %s: %w", path, err)
+		return nil, fmt.Errorf("invalid managed policy %s: %w", source, err)
 	}
 	if mp.LockedMode != "" {
-		if _, err := api.ParseGatewayMode(mp.LockedMode); err != nil {
-			return nil, fmt.Errorf("managed policy %s locked_mode: %w", path, err)
+		m, err := api.ParseGatewayMode(mp.LockedMode)
+		if err != nil || m == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+			return nil, fmt.Errorf("managed policy %s locked_mode: invalid mode %q", source, mp.LockedMode)
 		}
 	}
-	for _, m := range mp.AllowedModes {
-		if _, err := api.ParseGatewayMode(m); err != nil {
-			return nil, fmt.Errorf("managed policy %s allowed_modes: %w", path, err)
+	for _, rawMode := range mp.AllowedModes {
+		m, err := api.ParseGatewayMode(rawMode)
+		if err != nil || m == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+			return nil, fmt.Errorf("managed policy %s allowed_modes: invalid mode %q", source, rawMode)
 		}
 	}
 	if len(mp.MandatoryEgressFloor) > 0 {
 		if err := api.ValidateLabels(mp.MandatoryEgressFloor); err != nil {
-			return nil, fmt.Errorf("managed policy %s mandatory_egress_floor: %w", path, err)
+			return nil, fmt.Errorf("managed policy %s mandatory_egress_floor: %w", source, err)
 		}
 	}
 	for i, ws := range mp.Workspaces {
 		if strings.TrimSpace(ws.Path) == "" {
-			return nil, fmt.Errorf("managed policy %s workspaces[%d]: path is required", path, i)
+			return nil, fmt.Errorf("managed policy %s workspaces[%d]: path is required", source, i)
 		}
 		if m, err := api.ParseGatewayMode(ws.Mode); err != nil || m == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
-			return nil, fmt.Errorf("managed policy %s workspaces[%d]: invalid mode %q", path, i, ws.Mode)
+			return nil, fmt.Errorf("managed policy %s workspaces[%d]: invalid mode %q", source, i, ws.Mode)
+		}
+		if ws.Preference != "" {
+			if _, err := api.ParseRoutePreference(ws.Preference); err != nil {
+				return nil, fmt.Errorf("managed policy %s workspaces[%d]: %w", source, i, err)
+			}
 		}
 	}
 	return &mp, nil

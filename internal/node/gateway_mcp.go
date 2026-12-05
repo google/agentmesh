@@ -16,7 +16,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -35,39 +34,39 @@ Routing mode and provider switching are strictly operator-controlled (never muta
   agentmesh-node use <provider>[:<model>] | auto
 or suggest switching via /model <provider>:<model> (or /model mesh:<model>).`
 
+type mcpPinnedNodeContextKey struct{}
+
 // newGatewayMCPHandler builds a dynamic Streamable HTTP MCP handler that:
 //  1. Always exposes read-only, trust-zone-scoped gateway tools (get_gateway_status,
 //     list_inference_providers, get_usage_stats).
 //  2. Exposes remote mesh tools ONLY when a meshSession is attached AND the
-//     caller's session mode permits private-zone traffic (blocking confused-deputy
-//     mesh MCP access from public-only sessions).
+//     caller's effective mode (clamped by policy lock) permits private-zone
+//     traffic, keeping the meshSession acquired for the full duration of the
+//     MCP HTTP call so DetachMesh drains active tool calls cleanly.
 func newGatewayMCPHandler(rt *GatewayRuntime) http.Handler {
 	streamable := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		meta := llmgateway.RequestMetaFromContext(r.Context())
-		effMode := rt.gateway.Mode()
-		if meta.SessionMode != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
-			effMode = meta.SessionMode
-		}
-		allowMesh := api.ModeAllowsTrustZone(effMode, api.TrustZonePrivate)
-
-		var activeNode *AgentMeshNode
-		if allowMesh {
-			if ms := rt.acquireMesh(); ms != nil {
-				if ms.node != nil && ms.node.IsConnected() {
-					activeNode = ms.node
-				}
-				rt.releaseMesh(ms)
-			}
-		}
-		return buildGatewayMCPServer(rt, activeNode, effMode, meta.SessionID)
+		effMode := rt.EffectiveModeForCaller(meta.SessionMode)
+		activeNode, _ := r.Context().Value(mcpPinnedNodeContextKey{}).(*AgentMeshNode)
+		return buildGatewayMCPServer(rt, activeNode, effMode, meta)
 	}, streamableOptions)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		meta := llmgateway.RequestMetaFromContext(r.Context())
+		effMode := rt.EffectiveModeForCaller(meta.SessionMode)
+		if api.ModeAllowsTrustZone(effMode, api.TrustZonePrivate) {
+			if ms := rt.acquireMesh(); ms != nil {
+				defer rt.releaseMesh(ms)
+				if ms.node != nil && ms.node.IsConnected() {
+					r = r.WithContext(context.WithValue(r.Context(), mcpPinnedNodeContextKey{}, ms.node))
+				}
+			}
+		}
 		streamable.ServeHTTP(w, r)
 	})
 }
 
-func buildGatewayMCPServer(rt *GatewayRuntime, activeNode *AgentMeshNode, effMode api.GatewayMode, sessionID string) *mcp.Server {
+func buildGatewayMCPServer(rt *GatewayRuntime, activeNode *AgentMeshNode, effMode api.GatewayMode, meta llmgateway.RequestMeta) *mcp.Server {
 	instr := gatewayMCPInstructions
 	if activeNode != nil {
 		instr = meshInstructions + "\n\n" + gatewayMCPInstructions
@@ -82,24 +81,7 @@ func buildGatewayMCPServer(rt *GatewayRuntime, activeNode *AgentMeshNode, effMod
 		Name:        "get_gateway_status",
 		Description: "Read-only status of the local Agent Mesh gateway: active trust-zone mode (mesh, public, both, offline), active provider override, and last served backend.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
-		st := rt.Status(ctx)
-		// Privacy/topology filter: hide private peer IDs and control-plane URL from public/offline sessions.
-		if !api.ModeAllowsTrustZone(effMode, api.TrustZonePrivate) {
-			st.PeerId = ""
-			st.ControlPlaneUrl = ""
-			st.MeshModelCount = 0
-			st.EffectivePolicy = nil
-			st.Sessions = nil
-		}
-		filteredProvs := make([]*api.GatewayProviderStatus, 0, len(st.Providers))
-		for _, p := range st.Providers {
-			if api.ModeAllowsTrustZone(effMode, p.TrustZone) {
-				filteredProvs = append(filteredProvs, p)
-			}
-		}
-		st.Providers = filteredProvs
-		st.Mode = effMode
-
+		st := rt.ScopedStatus(ctx, effMode, meta.SessionID, meta.PinnedProvider, meta.PinnedModel)
 		b, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(st)
 		if err != nil {
 			return nil, nil, err
@@ -112,10 +94,11 @@ func buildGatewayMCPServer(rt *GatewayRuntime, activeNode *AgentMeshNode, effMod
 		Description: "Read-only list of inference providers and model IDs reachable in the current session's trust zone.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ map[string]any) (*mcp.CallToolResult, any, error) {
 		models := rt.gateway.ListVisibleModels(ctx, effMode)
-		b, err := json.Marshal(map[string]any{
-			"mode":   api.GatewayModeString(effMode),
-			"models": models,
-		})
+		resp := &api.GatewayVisibleModelsResponse{
+			Mode:   effMode,
+			Models: models,
+		}
+		b, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(resp)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -140,7 +123,7 @@ func buildGatewayMCPServer(rt *GatewayRuntime, activeNode *AgentMeshNode, effMod
 		filter := usage.QueryFilter{
 			Start:     now.Add(-window),
 			End:       now,
-			SessionID: sessionID,
+			SessionID: meta.SessionID,
 			GroupBy:   params.GroupBy,
 		}
 		switch effMode {

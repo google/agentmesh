@@ -62,6 +62,9 @@ var legacyKeys = []string{
 	"control_plane_url",
 }
 
+// ErrNoIdentity is returned by LoadIdentity when no enrolled identity is stored yet.
+var ErrNoIdentity = errors.New("no identity found")
+
 // Store is the node's persistent state: its private key and its
 // api.MemberCredential, in a bbolt database whose file lock also tells a
 // second agentmesh-node that this data directory is in use.
@@ -268,7 +271,7 @@ func (s *Store) LoadIdentity() ([]byte, error) {
 		return nil, err
 	}
 	if len(val) == 0 {
-		return nil, fmt.Errorf("no identity found")
+		return nil, ErrNoIdentity
 	}
 	return val, nil
 }

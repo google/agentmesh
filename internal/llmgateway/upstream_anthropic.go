@@ -19,6 +19,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -41,6 +42,7 @@ import (
 // is never loaded implicitly.
 func buildAnthropicClient(ctx context.Context, cfg api.GatewayProviderConfig, apiKey string, httpClient *http.Client, gcpCreds *auth.Credentials) (anthropic.Client, error) {
 	opts := []option.RequestOption{
+		option.WithoutEnvironmentDefaults(),
 		option.WithHTTPClient(httpClient),
 		option.WithMaxRetries(0),
 	}
@@ -57,7 +59,14 @@ func buildAnthropicClient(ctx context.Context, cfg api.GatewayProviderConfig, ap
 			}
 			opts = append(opts, vertex.WithCredentials(ctx, region, cfg.Project, gCreds))
 		} else {
-			opts = append(opts, vertex.WithGoogleAuth(ctx, region, cfg.Project))
+			if cfg.Auth == api.GatewayAuthBorderJWT {
+				return anthropic.Client{}, fmt.Errorf("provider %q: border_jwt auth requires mesh border credentials (refusing ambient ADC fallback)", cfg.Name)
+			}
+			gCreds, err := google.FindDefaultCredentials(ctx, "https://www.googleapis.com/auth/cloud-platform")
+			if err != nil {
+				return anthropic.Client{}, fmt.Errorf("vertex default credentials: %w", err)
+			}
+			opts = append(opts, vertex.WithCredentials(ctx, region, cfg.Project, gCreds))
 		}
 	case api.GatewayBackendBedrock:
 		var awsOpts []func(*config.LoadOptions) error
@@ -67,7 +76,11 @@ func buildAnthropicClient(ctx context.Context, cfg api.GatewayProviderConfig, ap
 		if cfg.AWSProfile != "" {
 			awsOpts = append(awsOpts, config.WithSharedConfigProfile(cfg.AWSProfile))
 		}
-		opts = append(opts, bedrock.WithLoadDefaultConfig(ctx, awsOpts...))
+		awsCfg, err := config.LoadDefaultConfig(ctx, awsOpts...)
+		if err != nil {
+			return anthropic.Client{}, fmt.Errorf("bedrock AWS config: %w", err)
+		}
+		opts = append(opts, bedrock.WithConfig(awsCfg))
 	default:
 		if cfg.BaseURL != "" {
 			opts = append(opts, option.WithBaseURL(strings.TrimRight(cfg.BaseURL, "/")))
@@ -119,8 +132,21 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 	if len(req.StopSequences) > 0 {
 		params.StopSequences = req.StopSequences
 	}
-	if req.Reasoning != nil && req.Reasoning.BudgetToken > 0 {
-		params.Thinking = anthropic.ThinkingConfigParamOfEnabled(int64(req.Reasoning.BudgetToken))
+	if req.Reasoning != nil {
+		budget := req.Reasoning.BudgetToken
+		if budget <= 0 {
+			switch strings.ToLower(req.Reasoning.Effort) {
+			case "low":
+				budget = 1024
+			case "medium":
+				budget = 4096
+			case "high":
+				budget = 16384
+			}
+		}
+		if budget > 0 {
+			params.Thinking = anthropic.ThinkingConfigParamOfEnabled(int64(budget))
+		}
 	}
 
 	for _, m := range req.Messages {
@@ -169,13 +195,26 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 	for _, t := range req.Tools {
 		schema := anthropic.ToolInputSchemaParam{}
 		if len(t.InputSchema) > 0 {
-			var parsed struct {
-				Properties any      `json:"properties"`
-				Required   []string `json:"required"`
-			}
-			if err := json.Unmarshal(t.InputSchema, &parsed); err == nil {
-				schema.Properties = parsed.Properties
-				schema.Required = parsed.Required
+			var full map[string]any
+			if err := json.Unmarshal(t.InputSchema, &full); err == nil && full != nil {
+				if props, ok := full["properties"]; ok {
+					schema.Properties = props
+					delete(full, "properties")
+				}
+				if rawReq, ok := full["required"]; ok {
+					if arr, ok := rawReq.([]any); ok {
+						for _, item := range arr {
+							if s, ok := item.(string); ok {
+								schema.Required = append(schema.Required, s)
+							}
+						}
+					}
+					delete(full, "required")
+				}
+				delete(full, "type")
+				if len(full) > 0 {
+					schema.ExtraFields = full
+				}
 			}
 		}
 		tp := anthropic.ToolParam{
@@ -186,6 +225,18 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 			tp.Description = anthropic.String(t.Description)
 		}
 		params.Tools = append(params.Tools, anthropic.ToolUnionParam{OfTool: &tp})
+	}
+	switch req.ToolChoice.Mode {
+	case "auto":
+		params.ToolChoice = anthropic.ToolChoiceUnionParam{OfAuto: &anthropic.ToolChoiceAutoParam{}}
+	case "required":
+		params.ToolChoice = anthropic.ToolChoiceUnionParam{OfAny: &anthropic.ToolChoiceAnyParam{}}
+	case "none":
+		params.ToolChoice = anthropic.ToolChoiceUnionParam{OfNone: &anthropic.ToolChoiceNoneParam{}}
+	case "tool":
+		if req.ToolChoice.Name != "" {
+			params.ToolChoice = anthropic.ToolChoiceParamOfTool(req.ToolChoice.Name)
+		}
 	}
 	return params
 }
@@ -347,14 +398,15 @@ func classifyAnthropicError(err error) error {
 		return &CanonicalError{
 			StatusCode: apiErr.StatusCode,
 			Code:       anthropicErrorType(apiErr.StatusCode, ""),
-			Message:    scrubErrorMessage(apiErr.Error()),
+			Message:    scrubErrorMessage(fmt.Sprintf("upstream anthropic error (%d)", apiErr.StatusCode)),
 			Retryable:  IsRetryableStatus(apiErr.StatusCode) || apiErr.StatusCode == 529,
 		}
 	}
+	retryable := !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
 	return &CanonicalError{
 		StatusCode: http.StatusBadGateway,
 		Code:       "upstream_error",
 		Message:    scrubErrorMessage(err.Error()),
-		Retryable:  true,
+		Retryable:  retryable,
 	}
 }

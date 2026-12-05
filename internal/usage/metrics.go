@@ -65,11 +65,12 @@ var (
 		[]string{"trust_zone", "provider"},
 	)
 
-	gatewayUsageDroppedTotal = promauto.NewCounter(
+	gatewayUsageDroppedTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "agentmesh_gateway_usage_dropped_total",
-			Help: "Usage records dropped because the async ledger queue was full",
+			Help: "Usage records dropped because an async telemetry queue was full or closed",
 		},
+		[]string{"sink"},
 	)
 
 	gatewayModeGauge = promauto.NewGaugeVec(
@@ -105,7 +106,7 @@ func NewPrometheusSink() *PrometheusSink { return &PrometheusSink{} }
 func (p *PrometheusSink) Record(rec Record) {
 	zone := fallbackLabel(rec.TrustZone)
 	provider := fallbackLabel(rec.Provider)
-	model := fallbackLabel(firstNonEmpty(rec.ServedModel, rec.RequestedModel))
+	model := prometheusModelLabel(rec)
 	client := fallbackLabel(rec.Client)
 	inProto := fallbackLabel(rec.IngressProtocol)
 	upProto := fallbackLabel(rec.UpstreamProtocol)
@@ -154,4 +155,19 @@ func firstNonEmpty(a, b string) string {
 		return a
 	}
 	return b
+}
+
+// prometheusModelLabel prevents unbounded time-series cardinality from arbitrary
+// client-supplied model strings on denied or rejected requests.
+func prometheusModelLabel(rec Record) string {
+	if rec.ServedModel != "" {
+		return rec.ServedModel
+	}
+	if rec.Decision == "deny" || rec.HTTPStatus == 400 || rec.HTTPStatus == 401 || rec.HTTPStatus == 403 || rec.HTTPStatus == 404 {
+		return "denied"
+	}
+	if len(rec.RequestedModel) > 64 {
+		return rec.RequestedModel[:64]
+	}
+	return fallbackLabel(rec.RequestedModel)
 }

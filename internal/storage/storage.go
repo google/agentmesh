@@ -349,7 +349,7 @@ type Store interface {
 	// GetAttestedClaims loads PolicyConfig.attested_claims in deterministic order.
 	GetAttestedClaims(ctx context.Context) ([]string, error)
 
-	// GetGatewayPolicy loads the optional enterprise gateway policy, returning
+	// GetGatewayPolicy loads the optional mesh gateway policy, returning
 	// (nil, nil) when none is configured.
 	GetGatewayPolicy(ctx context.Context) (*api.GatewayPolicy, error)
 

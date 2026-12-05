@@ -217,17 +217,21 @@ func serviceTypeLabel(t api.ServiceType) string {
 	return strings.ToLower(strings.TrimPrefix(t.String(), "SERVICE_TYPE_"))
 }
 
+func (n *AgentMeshNode) metricsGatherer() prometheus.Gatherer {
+	n.metricsOnce.Do(func() {
+		n.metricsRegistry = prometheus.NewRegistry()
+		n.metricsRegistry.MustRegister(newNodeStateCollector(n))
+	})
+	return n.metricsRegistry
+}
+
 // metricsHandler serves the process-wide registry, which carries the request
 // and inference counters and the Go runtime, alongside this node's own state.
 // The state collector is per node so two nodes in one process (tests,
 // agentmesh-one) never fight over a registration.
 func (n *AgentMeshNode) metricsHandler() http.Handler {
-	n.metricsOnce.Do(func() {
-		n.metricsRegistry = prometheus.NewRegistry()
-		n.metricsRegistry.MustRegister(newNodeStateCollector(n))
-	})
 	return promhttp.HandlerFor(
-		prometheus.Gatherers{prometheus.DefaultGatherer, n.metricsRegistry},
+		prometheus.Gatherers{prometheus.DefaultGatherer, n.metricsGatherer()},
 		promhttp.HandlerOpts{},
 	)
 }

@@ -64,16 +64,16 @@ type NodeConfig struct {
 // in the operator's config or OS managed policy, never inside untrusted repos.
 type WorkspaceRule struct {
 	Path       string `yaml:"path"`
-	Mode       string `yaml:"mode"`                 // enterprise | public | both | offline
-	Preference string `yaml:"preference,omitempty"` // enterprise-first | public-first
+	Mode       string `yaml:"mode"`                 // mesh | public | both | offline
+	Preference string `yaml:"preference,omitempty"` // mesh-first | public-first
 	Mesh       string `yaml:"mesh,omitempty"`       // optional expected control plane host
 }
 
 // GatewayConfig configures the local-first multi-protocol LLM and egress proxy.
 type GatewayConfig struct {
 	Enabled         bool                     `yaml:"enabled,omitempty"`
-	Mode            string                   `yaml:"mode,omitempty"`       // public | enterprise | both | offline
-	Preference      string                   `yaml:"preference,omitempty"` // enterprise-first | public-first
+	Mode            string                   `yaml:"mode,omitempty"`       // public | mesh | both | offline
+	Preference      string                   `yaml:"preference,omitempty"` // mesh-first | public-first
 	DefaultProvider string                   `yaml:"default_provider,omitempty"`
 	MaxBodyMiB      int                      `yaml:"max_body_mib,omitempty"`
 	Providers       []GatewayProviderConfig  `yaml:"providers,omitempty"`
@@ -88,7 +88,7 @@ type GatewayProviderConfig struct {
 	Name                string            `yaml:"name"`
 	Protocol            string            `yaml:"protocol"`             // openai-chat | openai-responses | anthropic | gemini
 	Backend             string            `yaml:"backend,omitempty"`    // direct (default) | vertex | bedrock | azure
-	TrustZone           string            `yaml:"trust_zone,omitempty"` // enterprise | public | on-device
+	TrustZone           string            `yaml:"trust_zone,omitempty"` // private | public | on-device
 	BaseURL             string            `yaml:"base_url,omitempty"`
 	Auth                string            `yaml:"auth,omitempty"` // api_key | passthrough | adc | aws_default | border_jwt | none
 	APIKeyPath          string            `yaml:"api_key_path,omitempty"`
@@ -106,7 +106,7 @@ type GatewayProviderConfig struct {
 	Labels              map[string]string `yaml:"labels,omitempty"`
 }
 
-// GatewayUsageConfig controls local SQLite metering, pricing, and enterprise OTLP export.
+// GatewayUsageConfig controls local SQLite metering, pricing, and private OTLP export.
 type GatewayUsageConfig struct {
 	Disabled      bool                           `yaml:"disabled,omitempty"`
 	RetentionDays int                            `yaml:"retention_days,omitempty"`
@@ -122,9 +122,9 @@ type GatewayModelPricing struct {
 	CacheWritePerMillion float64 `yaml:"cache_write_per_million,omitempty"`
 }
 
-// GatewayOTLPConfig configures push-based OpenTelemetry export for enterprise usage.
-// The exporter strictly filters trust_zone == "enterprise" so personal usage
-// never leaves the workstation.
+// GatewayOTLPConfig configures push-based OpenTelemetry export for private usage.
+// The exporter strictly filters trust_zone == "private" so public and on-device
+// usage never leaves the workstation.
 type GatewayOTLPConfig struct {
 	Endpoint    string            `yaml:"endpoint,omitempty"`
 	HeadersPath string            `yaml:"headers_path,omitempty"`
@@ -132,7 +132,7 @@ type GatewayOTLPConfig struct {
 }
 
 // GatewayEgressProxyConfig controls cooperative HTTP(S)_PROXY forwarding for
-// non-LLM traffic in public and both modes. In enterprise mode, control-plane
+// non-LLM traffic in public and both modes. In mesh mode, control-plane
 // egress:// policy governs exclusively.
 type GatewayEgressProxyConfig struct {
 	Enabled    bool     `yaml:"enabled,omitempty"`

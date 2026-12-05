@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -505,7 +506,7 @@ func main() {
 					return nil, err
 				}
 				priv := node.GetOrGenerateKey(store)
-				enrollCtx, enrollCancel := context.WithCancel(context.Background())
+				enrollCtx, enrollCancel := context.WithTimeout(attachCtx, 2*time.Minute)
 				enrollNode, err := node.NewAgentMeshNode(buildRuntimeNodeOptions(priv, nil, nil))
 				if err != nil {
 					enrollCancel()
@@ -527,9 +528,13 @@ func main() {
 				if err != nil {
 					return nil, fmt.Errorf("enrollment failed: %w", err)
 				}
-				_ = store.SaveControlPlaneURL(targetCP)
+				if err := store.SaveControlPlaneURL(targetCP); err != nil {
+					logger.Warnf("Failed to persist control plane URL after attach: %v", err)
+				}
 				if oidc := req.GetOidcSession(); oidc != nil && oidc.GetIssuer() != "" {
-					_ = store.SaveOIDCConfig(oidc.GetIssuer(), oidc.GetClientId(), oidc.GetAudience())
+					if err := store.SaveOIDCConfig(oidc.GetIssuer(), oidc.GetClientId(), oidc.GetAudience()); err != nil {
+						logger.Warnf("Failed to persist OIDC config after attach: %v", err)
+					}
 				}
 				cpPub, addrs, err := store.LoadMeshConfig()
 				if err != nil {
@@ -542,20 +547,23 @@ func main() {
 				if err := attached.SyncControlPlane(attachCtx); err != nil {
 					logger.Warnf("Control plane sync after attach failed (using enrollment config): %v", err)
 				}
-				if err := attached.Start(ctx); err != nil {
+				if err := attached.Start(attachCtx); err != nil {
 					return nil, fmt.Errorf("starting attached mesh node: %w", err)
 				}
 				if nodeConfig != nil && len(nodeConfig.Services) > 0 {
-					if err := attached.RegisterStaticServices(ctx, nodeConfig.Services); err != nil {
+					if err := attached.RegisterStaticServices(attachCtx, nodeConfig.Services); err != nil {
 						logger.Warnf("Failed to register static services on attach: %v", err)
 					}
 				}
-				attached.StartRenewalLoop(ctx, oidcIssuerFlag, clientIDFlag, clientSecretFlag, jwtPathFlag)
+				attached.StartRenewalLoop(attachCtx, oidcIssuerFlag, clientIDFlag, clientSecretFlag, jwtPathFlag)
 				return attached, nil
 			}
 
 			if jwtStr == "" && bootstrapTokenFlag == "" {
-				token, _ := store.LoadIdentity()
+				token, idErr := store.LoadIdentity()
+				if idErr != nil && !errors.Is(idErr, node.ErrNoIdentity) {
+					logger.Warnf("Failed to load stored identity: %v", idErr)
+				}
 				if len(token) == 0 {
 					if wantLocalGateway {
 						dataDir := resolveDataDir()
@@ -565,8 +573,13 @@ func main() {
 								logger.Fatalf("Failed to ensure gateway API token: %v", tokErr)
 							}
 							if tokPath != "" {
-								if rawTok, rErr := os.ReadFile(tokPath); rErr == nil {
-									apiTokenFlag = strings.TrimSpace(string(rawTok))
+								rawTok, rErr := os.ReadFile(tokPath) // #nosec G304 -- daemon token file inside dataDir
+								if rErr != nil {
+									logger.Fatalf("Failed to read gateway API token %s: %v", tokPath, rErr)
+								}
+								apiTokenFlag = strings.TrimSpace(string(rawTok))
+								if apiTokenFlag == "" {
+									logger.Fatalf("Gateway API token file %s is empty", tokPath)
 								}
 							}
 						}
@@ -596,8 +609,12 @@ func main() {
 							}
 							_ = rt.Close(shutdownCtx)
 						}()
-						fmt.Printf("Agent Mesh Gateway Online (local-first).\nMode: %s\nEndpoint: http://%s\nOperator Socket: %s\n",
-							api.GatewayModeString(rt.Gateway().Mode()), rt.BoundHTTPAddr, rt.BoundOperatorSocketPath)
+						scheme := "http"
+						if rt.BoundTLS {
+							scheme = "https"
+						}
+						fmt.Printf("Agent Mesh Gateway Online (local-first).\nMode: %s\nEndpoint: %s://%s\nOperator Socket: %s\n",
+							api.GatewayModeString(rt.Gateway().Mode()), scheme, rt.BoundHTTPAddr, rt.BoundOperatorSocketPath)
 						<-ctx.Done()
 						fmt.Println("Shutting down...")
 						return

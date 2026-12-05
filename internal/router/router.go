@@ -1357,9 +1357,6 @@ func (r *Router) syncPolicy() error {
 	if err != nil {
 		return err
 	}
-	if len(resp.ProtoReflect().GetUnknown()) > 0 {
-		return fmt.Errorf("control plane %s predates datalog_rules in its policy response; upgrade the control plane", r.config.ControlPlaneURL)
-	}
 	rules, err := api.ParseDatalogRules(resp.DatalogRules)
 	if err != nil {
 		return fmt.Errorf("mesh policy carries an unparseable rule: %w", err)

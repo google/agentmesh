@@ -18,12 +18,14 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/agentmesh/api"
@@ -52,10 +54,16 @@ type Ledger struct {
 	pricer        *Pricer
 	retentionDays int
 
-	ch        chan Record
-	flushCh   chan chan struct{}
-	done      chan struct{}
-	closeOnce sync.Once
+	closeMu      sync.RWMutex
+	closed       bool
+	workerCtx    context.Context
+	workerCancel context.CancelFunc
+
+	ch      chan Record
+	flushCh chan chan struct{}
+	resetCh chan chan error
+	done    chan struct{}
+	dropped atomic.Int64
 
 	mu           sync.RWMutex
 	recent       []Record
@@ -91,10 +99,14 @@ func OpenLedger(dir string, pricer *Pricer, retentionDays int) (*Ledger, error) 
 	if err != nil {
 		return nil, fmt.Errorf("creating usage ledger file: %w", err)
 	}
-	_ = f.Close()
-	_ = os.Chmod(dbPath, 0600)
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("closing usage ledger file: %w", err)
+	}
+	if err := os.Chmod(dbPath, 0600); err != nil {
+		return nil, fmt.Errorf("securing usage ledger file permissions: %w", err)
+	}
 
-	writeDSN := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", dbPath)
+	writeDSN := sqliteFileDSN(dbPath, "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
 	writeDB, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("opening usage ledger writer: %w", err)
@@ -106,8 +118,9 @@ func OpenLedger(dir string, pricer *Pricer, retentionDays int) (*Ledger, error) 
 		_ = writeDB.Close()
 		return nil, err
 	}
+	tightenSQLiteSidecarPerms(dbPath)
 
-	readDSN := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)", dbPath)
+	readDSN := sqliteFileDSN(dbPath, "mode=ro&_pragma=busy_timeout(5000)")
 	readDB, err := sql.Open("sqlite", readDSN)
 	if err != nil {
 		_ = writeDB.Close()
@@ -115,19 +128,43 @@ func OpenLedger(dir string, pricer *Pricer, retentionDays int) (*Ledger, error) 
 	}
 	readDB.SetMaxOpenConns(4)
 
+	workerCtx, workerCancel := context.WithCancel(context.Background())
 	l := &Ledger{
 		path:          dbPath,
 		writeDB:       writeDB,
 		readDB:        readDB,
 		pricer:        pricer,
 		retentionDays: retentionDays,
+		workerCtx:     workerCtx,
+		workerCancel:  workerCancel,
 		ch:            make(chan Record, writeQueueSize),
 		flushCh:       make(chan chan struct{}, 16),
+		resetCh:       make(chan chan error, 4),
 		done:          make(chan struct{}),
 		recent:        make([]Record, 0, recentRingCap),
 	}
 	go l.writerLoop()
 	return l, nil
+}
+
+func sqliteFileDSN(dbPath, rawQuery string) string {
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     dbPath,
+		RawQuery: rawQuery,
+	}
+	return u.String()
+}
+
+func tightenSQLiteSidecarPerms(dbPath string) {
+	for _, suffix := range []string{"-wal", "-shm"} {
+		sidecar := dbPath + suffix
+		if _, err := os.Stat(sidecar); err == nil {
+			if err := os.Chmod(sidecar, 0600); err != nil {
+				logger.Warnf("[Usage] failed to set 0600 permissions on %s: %v", sidecar, err)
+			}
+		}
+	}
 }
 
 func initLedgerSchema(db *sql.DB) error {
@@ -204,12 +241,22 @@ func (l *Ledger) Record(rec Record) {
 	}
 	l.mu.Unlock()
 
+	l.closeMu.RLock()
+	if l.closed {
+		l.closeMu.RUnlock()
+		gatewayUsageDroppedTotal.WithLabelValues("ledger").Inc()
+		return
+	}
 	select {
 	case l.ch <- rec:
 	default:
-		gatewayUsageDroppedTotal.Inc()
-		logger.Warn("[Usage] async ledger queue full; dropping usage record")
+		n := l.dropped.Add(1)
+		gatewayUsageDroppedTotal.WithLabelValues("ledger").Inc()
+		if n == 1 || n%100 == 0 {
+			logger.Warnf("[Usage] async ledger queue full; dropped %d usage records", n)
+		}
 	}
+	l.closeMu.RUnlock()
 }
 
 // Live returns the most recently served backend and remap/translation flags.
@@ -240,10 +287,14 @@ func (l *Ledger) RecentEvents(limit int, trustZone string) []*api.GatewayRecentE
 	snap := append([]Record(nil), l.recent...)
 	l.mu.RUnlock()
 
+	normZone := ""
+	if trustZone != "" {
+		normZone = api.NormalizeTrustZone(trustZone)
+	}
 	out := make([]*api.GatewayRecentEvent, 0, min(limit, len(snap)))
 	for i := len(snap) - 1; i >= 0 && len(out) < limit; i-- {
 		r := snap[i]
-		if trustZone != "" && r.TrustZone != trustZone {
+		if normZone != "" && api.NormalizeTrustZone(r.TrustZone) != normZone {
 			continue
 		}
 		out = append(out, &api.GatewayRecentEvent{
@@ -302,13 +353,27 @@ func (l *Ledger) Close(ctx context.Context) error {
 	if l == nil {
 		return nil
 	}
-	l.closeOnce.Do(func() { close(l.ch) })
+	l.closeMu.Lock()
+	if !l.closed {
+		l.closed = true
+		close(l.ch)
+	}
+	l.closeMu.Unlock()
+
+	var waitErr error
 	select {
 	case <-l.done:
 	case <-ctx.Done():
+		waitErr = ctx.Err()
+		l.workerCancel()
+		<-l.done
 	}
+	l.workerCancel()
 	errR := l.readDB.Close()
 	errW := l.writeDB.Close()
+	if waitErr != nil {
+		return waitErr
+	}
 	if errW != nil {
 		return errW
 	}
@@ -322,15 +387,35 @@ func (l *Ledger) writerLoop() {
 	pruneTicker := time.NewTicker(1 * time.Hour)
 	defer pruneTicker.Stop()
 
+	// Run an initial retention sweep on startup so short CLI sessions still
+	// bound usage.db growth.
+	if err := l.Prune(l.workerCtx); err != nil && l.workerCtx.Err() == nil {
+		logger.Warnf("[Usage] startup retention prune failed: %v", err)
+	}
+
 	batch := make([]Record, 0, 128)
 	flush := func() {
 		if len(batch) == 0 {
 			return
 		}
-		if err := l.insertBatch(batch); err != nil {
+		if err := l.insertBatch(l.workerCtx, batch); err != nil {
 			logger.Warnf("[Usage] failed to persist %d usage records: %v", len(batch), err)
 		}
 		batch = batch[:0]
+	}
+
+	drainQueued := func() bool {
+		for {
+			select {
+			case rec, ok := <-l.ch:
+				if !ok {
+					return true
+				}
+				batch = append(batch, rec)
+			default:
+				return false
+			}
+		}
 	}
 
 	for {
@@ -345,42 +430,52 @@ func (l *Ledger) writerLoop() {
 				flush()
 			}
 		case reply := <-l.flushCh:
-			// Drain any records already buffered in l.ch before persisting.
-		drain:
-			for {
-				select {
-				case rec, ok := <-l.ch:
-					if !ok {
-						flush()
-						close(reply)
-						return
-					}
-					batch = append(batch, rec)
-				default:
-					break drain
-				}
-			}
+			closed := drainQueued()
 			flush()
 			close(reply)
+			if closed {
+				return
+			}
+		case reply := <-l.resetCh:
+			closed := drainQueued()
+			batch = batch[:0]
+			l.mu.Lock()
+			l.recent = l.recent[:0]
+			l.lastBackend = ""
+			l.lastModel = ""
+			l.lastRemapped = false
+			l.lastXlated = false
+			l.mu.Unlock()
+			_, err := l.writeDB.ExecContext(l.workerCtx, `DELETE FROM gateway_usage`)
+			if err == nil {
+				if _, cpErr := l.writeDB.ExecContext(l.workerCtx, `PRAGMA wal_checkpoint(TRUNCATE)`); cpErr != nil {
+					logger.Warnf("[Usage] WAL checkpoint after reset failed: %v", cpErr)
+				}
+			}
+			reply <- err
+			close(reply)
+			if closed {
+				return
+			}
 		case <-flushTicker.C:
 			flush()
 		case <-pruneTicker.C:
 			flush()
-			if err := l.Prune(context.Background()); err != nil {
+			if err := l.Prune(l.workerCtx); err != nil && l.workerCtx.Err() == nil {
 				logger.Warnf("[Usage] retention prune failed: %v", err)
 			}
 		}
 	}
 }
 
-func (l *Ledger) insertBatch(batch []Record) error {
-	tx, err := l.writeDB.Begin()
+func (l *Ledger) insertBatch(ctx context.Context, batch []Record) error {
+	tx, err := l.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.Prepare(`INSERT INTO gateway_usage (
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO gateway_usage (
 		event_time_ms, request_id, session_id, client, principal, actor_node, mesh_task,
 		trust_zone, route_kind, provider, requested_model, served_model,
 		ingress_protocol, upstream_protocol, translated, failovers,
@@ -397,7 +492,7 @@ func (l *Ledger) insertBatch(batch []Record) error {
 		if r.Translated {
 			xlated = 1
 		}
-		if _, err := stmt.Exec(
+		if _, err := stmt.ExecContext(ctx,
 			r.EventTime.UTC().UnixMilli(), r.RequestID, r.SessionID, r.Client, r.Principal, r.ActorNode, r.MeshTask,
 			r.TrustZone, r.RouteKind, r.Provider, r.RequestedModel, r.ServedModel,
 			r.IngressProtocol, r.UpstreamProtocol, xlated, r.Failovers,
@@ -419,24 +514,34 @@ func (l *Ledger) Prune(ctx context.Context) error {
 	if _, err := l.writeDB.ExecContext(ctx, `DELETE FROM gateway_usage WHERE event_time_ms < ?`, cutoff); err != nil {
 		return err
 	}
-	_, _ = l.writeDB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	if _, err := l.writeDB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil && ctx.Err() == nil {
+		logger.Warnf("[Usage] WAL checkpoint after prune failed: %v", err)
+	}
 	return nil
 }
 
-// Reset clears all stored usage records and resets the in-memory ring.
+// Reset clears all stored usage records and resets the in-memory ring and live
+// status snapshot, serialized through writerLoop so in-flight writes do not race.
 func (l *Ledger) Reset(ctx context.Context) error {
 	if l == nil {
 		return nil
 	}
-	_ = l.Flush(ctx)
-	l.mu.Lock()
-	l.recent = l.recent[:0]
-	l.mu.Unlock()
-	if _, err := l.writeDB.ExecContext(ctx, `DELETE FROM gateway_usage`); err != nil {
-		return err
+	reply := make(chan error, 1)
+	select {
+	case l.resetCh <- reply:
+	case <-l.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	_, _ = l.writeDB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
-	return nil
+	select {
+	case err := <-reply:
+		return err
+	case <-l.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // QueryFilter controls time window, trust zone, session, and grouping.
@@ -453,23 +558,22 @@ func (l *Ledger) QueryStats(ctx context.Context, f QueryFilter) (*api.GatewaySta
 	if l == nil {
 		return &api.GatewayStatsResponse{}, nil
 	}
-	_ = l.Flush(ctx)
+	if err := l.Flush(ctx); err != nil {
+		return nil, fmt.Errorf("flushing usage ledger before query: %w", err)
+	}
 	if f.End.IsZero() {
 		f.End = time.Now().UTC()
 	}
 	if f.Start.IsZero() {
 		f.Start = f.End.Add(-24 * time.Hour)
 	}
-	groupBy := strings.ToLower(strings.TrimSpace(f.GroupBy))
-	if groupBy == "" {
-		groupBy = "provider"
-	}
+	groupBy := normalizeGroupBy(f.GroupBy)
 
 	args := []any{f.Start.UTC().UnixMilli(), f.End.UTC().UnixMilli()}
 	where := "event_time_ms >= ? AND event_time_ms <= ?"
 	if f.TrustZone != "" {
 		where += " AND trust_zone = ?"
-		args = append(args, f.TrustZone)
+		args = append(args, api.NormalizeTrustZone(f.TrustZone))
 	}
 	if f.SessionID != "" {
 		where += " AND session_id = ?"
@@ -490,6 +594,7 @@ func (l *Ledger) QueryStats(ctx context.Context, f QueryFilter) (*api.GatewaySta
 
 	type acc struct {
 		bucket        *api.GatewayUsageBucket
+		mixedZone     bool
 		ttftSum       int64
 		ttftCount     int64
 		durationSum   int64
@@ -571,6 +676,9 @@ func (l *Ledger) QueryStats(ctx context.Context, f QueryFilter) (*api.GatewaySta
 		if !ok {
 			ga = newAcc(gKey, zone)
 			byGroup[gKey] = ga
+		} else if !ga.mixedZone && ga.bucket.TrustZone != zone {
+			ga.mixedZone = true
+			ga.bucket.TrustZone = ""
 		}
 		addRow(ga, inTok, outTok, cacheRead, cacheCreate, reasonTok, cost, saved, ttft, dur, status, decision, translated, failovers)
 	}
@@ -611,6 +719,21 @@ func (l *Ledger) QueryStats(ctx context.Context, f QueryFilter) (*api.GatewaySta
 		Buckets:     buckets,
 		ByTrustZone: zoneMap,
 	}, nil
+}
+
+func normalizeGroupBy(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "provider":
+		return "provider"
+	case "day", "daily":
+		return "daily"
+	case "5h", "blocks":
+		return "blocks"
+	case "trust_zone", "zone":
+		return "zone"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
 }
 
 func groupKeyFor(groupBy string, tsMs int64, sessionID, client, zone, provider, model string) string {

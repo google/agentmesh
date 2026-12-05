@@ -16,6 +16,7 @@ package api
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"slices"
@@ -197,8 +198,13 @@ func ValidateGatewayPolicy(p *GatewayPolicy) error {
 			return fmt.Errorf("gateway_policy.mandatory_egress_floor: %w", err)
 		}
 	}
-	if p.GetMaxSessionTtl() != nil && p.GetMaxSessionTtl().AsDuration() <= 0 {
-		return fmt.Errorf("gateway_policy.max_session_ttl must be positive")
+	if ttl := p.GetMaxSessionTtl(); ttl != nil {
+		if err := ttl.CheckValid(); err != nil {
+			return fmt.Errorf("gateway_policy.max_session_ttl is invalid: %w", err)
+		}
+		if ttl.AsDuration() <= 0 {
+			return fmt.Errorf("gateway_policy.max_session_ttl must be positive")
+		}
 	}
 	return nil
 }
@@ -213,7 +219,8 @@ func ValidateGatewayProviderConfig(p GatewayProviderConfig) error {
 	if strings.ContainsAny(name, "/: \t\r\n") {
 		return fmt.Errorf("provider name %q must not contain '/', ':', or whitespace", name)
 	}
-	if name == "mesh" || name == "auto" {
+	lowerName := strings.ToLower(name)
+	if lowerName == "mesh" || lowerName == "auto" {
 		return fmt.Errorf("provider name %q is reserved", name)
 	}
 
@@ -275,7 +282,7 @@ func ValidateGatewayProviderConfig(p GatewayProviderConfig) error {
 		default:
 			return fmt.Errorf("provider %q: invalid auth mode %q", name, p.Auth)
 		}
-		if p.Auth == GatewayAuthPassthrough && NormalizeTrustZone(p.TrustZone) == TrustZonePrivate {
+		if p.Auth == GatewayAuthPassthrough && InferProviderTrustZone(p) == TrustZonePrivate {
 			return fmt.Errorf("provider %q: passthrough auth is permitted in public mode only", name)
 		}
 	}
@@ -315,7 +322,11 @@ func IsLoopbackURL(rawURL string) bool {
 		return false
 	}
 	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	return h == "localhost" || h == "127.0.0.1" || h == "::1" || strings.HasPrefix(h, "127.")
+	if h == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.Unmap().IsLoopback()
 }
 
 // MatchWorkspaceRule evaluates workspace rules against cwd (normalized against
@@ -325,7 +336,7 @@ func MatchWorkspaceRule(cwd, homeDir string, rules []WorkspaceRule) (WorkspaceRu
 		return WorkspaceRule{}, false
 	}
 	cleanCWD := filepath.Clean(cwd)
-	bestLen := -1
+	bestScore := -1
 	var best WorkspaceRule
 	for _, r := range rules {
 		pat := strings.TrimSpace(r.Path)
@@ -338,14 +349,17 @@ func MatchWorkspaceRule(cwd, homeDir string, rules []WorkspaceRule) (WorkspaceRu
 			pat = homeDir
 		}
 		if matchDirPattern(cleanCWD, pat) {
-			specificity := len(strings.TrimRight(pat, "/*"))
-			if specificity > bestLen {
-				bestLen = specificity
+			specificity := len(strings.TrimRight(pat, "/*")) * 2
+			if !strings.ContainsAny(pat, "*?[") {
+				specificity++
+			}
+			if specificity > bestScore {
+				bestScore = specificity
 				best = r
 			}
 		}
 	}
-	if bestLen < 0 {
+	if bestScore < 0 {
 		return WorkspaceRule{}, false
 	}
 	return best, true
@@ -353,7 +367,14 @@ func MatchWorkspaceRule(cwd, homeDir string, rules []WorkspaceRule) (WorkspaceRu
 
 func matchDirPattern(cwd, pattern string) bool {
 	if strings.HasSuffix(pattern, "/**") {
-		prefix := filepath.Clean(strings.TrimSuffix(pattern, "/**"))
+		rawPrefix := strings.TrimSuffix(pattern, "/**")
+		if rawPrefix == "" {
+			return strings.HasPrefix(cwd, string(filepath.Separator))
+		}
+		prefix := filepath.Clean(rawPrefix)
+		if prefix == string(filepath.Separator) {
+			return strings.HasPrefix(cwd, prefix)
+		}
 		return cwd == prefix || strings.HasPrefix(cwd, prefix+string(filepath.Separator))
 	}
 	cleanPat := filepath.Clean(pattern)
@@ -387,23 +408,34 @@ func EffectiveGatewayPolicy(managed *ManagedPolicy, cp *GatewayPolicy) *GatewayP
 	}
 	if managed != nil {
 		if managed.LockedMode != "" {
-			if m, err := ParseGatewayMode(managed.LockedMode); err == nil {
+			if m, err := ParseGatewayMode(managed.LockedMode); err == nil && m != GatewayMode_GATEWAY_MODE_UNSPECIFIED {
 				locked = strictestLockedMode(locked, m)
+			} else {
+				// Fail closed on invalid managed locked_mode.
+				locked = strictestLockedMode(locked, GatewayMode_GATEWAY_MODE_OFFLINE)
 			}
 		}
 		if len(managed.AllowedModes) > 0 {
-			// If allowed_modes omits public and both, tighten lock to mesh/offline.
 			hasPublic := slices.ContainsFunc(managed.AllowedModes, func(s string) bool {
-				m, _ := ParseGatewayMode(s)
-				return m == GatewayMode_GATEWAY_MODE_PUBLIC || m == GatewayMode_GATEWAY_MODE_BOTH
+				m, err := ParseGatewayMode(s)
+				return err == nil && m == GatewayMode_GATEWAY_MODE_PUBLIC
+			})
+			hasBoth := slices.ContainsFunc(managed.AllowedModes, func(s string) bool {
+				m, err := ParseGatewayMode(s)
+				return err == nil && m == GatewayMode_GATEWAY_MODE_BOTH
 			})
 			hasMesh := slices.ContainsFunc(managed.AllowedModes, func(s string) bool {
-				m, _ := ParseGatewayMode(s)
-				return m == GatewayMode_GATEWAY_MODE_MESH
+				m, err := ParseGatewayMode(s)
+				return err == nil && m == GatewayMode_GATEWAY_MODE_MESH
 			})
-			if !hasPublic && hasMesh {
+			switch {
+			case !hasPublic && hasBoth:
+				locked = strictestLockedMode(locked, GatewayMode_GATEWAY_MODE_BOTH)
+			case !hasPublic && !hasBoth && hasMesh:
 				locked = strictestLockedMode(locked, GatewayMode_GATEWAY_MODE_MESH)
-			} else if !hasPublic && !hasMesh {
+			case hasPublic && !hasBoth && !hasMesh:
+				locked = strictestLockedMode(locked, GatewayMode_GATEWAY_MODE_PUBLIC)
+			case !hasPublic && !hasBoth && !hasMesh:
 				locked = strictestLockedMode(locked, GatewayMode_GATEWAY_MODE_OFFLINE)
 			}
 		}
@@ -421,6 +453,18 @@ func EffectiveGatewayPolicy(managed *ManagedPolicy, cp *GatewayPolicy) *GatewayP
 	}
 	out.LockedMode = locked
 	return out
+}
+
+// ModeAllowedByManagedModes reports whether requested is allowed by an explicit
+// ManagedPolicy.AllowedModes list. An empty list imposes no extra restriction.
+func ModeAllowedByManagedModes(requested GatewayMode, allowed []string) bool {
+	if len(allowed) == 0 || requested == GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+		return true
+	}
+	return slices.ContainsFunc(allowed, func(s string) bool {
+		m, err := ParseGatewayMode(s)
+		return err == nil && m == requested
+	})
 }
 
 func strictestLockedMode(a, b GatewayMode) GatewayMode {

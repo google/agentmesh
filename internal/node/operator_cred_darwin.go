@@ -38,18 +38,44 @@ func peerCredsFromConn(c net.Conn) (uid int, pid int, ok bool) {
 	if err := raw.Control(func(fd uintptr) {
 		xucred, uErr = unix.GetsockoptXucred(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
 		peerPID, pErr = unix.GetsockoptInt(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERPID)
-	}); err != nil || uErr != nil || xucred == nil {
+	}); err != nil || uErr != nil || xucred == nil || pErr != nil || peerPID <= 0 {
 		return 0, 0, false
-	}
-	if pErr != nil {
-		peerPID = 0
 	}
 	return int(xucred.Uid), peerPID, true
 }
 
+// isDescendantOfAny walks kern.proc.pid parent PIDs on macOS to report whether
+// pid is equal to or descended from any tracked wrapped coding-agent PID.
+// Fails closed (returns true) when blocked PIDs exist and ancestry cannot be
+// verified.
 func isDescendantOfAny(pid int, blocked map[int]bool) bool {
-	if pid <= 1 || len(blocked) == 0 {
+	if len(blocked) == 0 {
 		return false
 	}
-	return blocked[pid]
+	if pid <= 1 {
+		return true
+	}
+	cur := pid
+	for range 64 {
+		if blocked[cur] {
+			return true
+		}
+		ppid, ok := parentPIDDarwin(cur)
+		if !ok {
+			return true
+		}
+		if ppid <= 1 || ppid == cur {
+			return false
+		}
+		cur = ppid
+	}
+	return true
+}
+
+func parentPIDDarwin(pid int) (int, bool) {
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || kp == nil {
+		return 0, false
+	}
+	return int(kp.Eproc.Ppid), true
 }

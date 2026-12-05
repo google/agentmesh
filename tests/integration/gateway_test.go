@@ -119,7 +119,11 @@ func TestGatewayLocalFirstToPrivateMeshHotAttachCUJ(t *testing.T) {
 	var otlpMu sync.Mutex
 	var otlpPayloads []string
 	otlpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		otlpMu.Lock()
 		otlpPayloads = append(otlpPayloads, string(b))
 		otlpMu.Unlock()
@@ -234,16 +238,22 @@ func TestGatewayLocalFirstToPrivateMeshHotAttachCUJ(t *testing.T) {
 	waitForGatewayHTTP(t, consAddr, 10*time.Second)
 
 	// Step A: Unenrolled Anthropic /v1/messages call succeeds against public provider.
-	pubReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+consAddr+"/v1/messages",
+	pubReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+consAddr+"/v1/messages",
 		strings.NewReader(`{"model":"gpt-4.1-mini","max_tokens":64,"messages":[{"role":"user","content":"hi public"}]}`))
+	if err != nil {
+		t.Fatalf("new public request: %v", err)
+	}
 	pubReq.Header.Set("Authorization", "Bearer "+consToken)
 	pubReq.Header.Set("Content-Type", "application/json")
 	pubResp, err := http.DefaultClient.Do(pubReq)
 	if err != nil {
 		t.Fatalf("public /v1/messages: %v", err)
 	}
-	pubBody, _ := io.ReadAll(pubResp.Body)
+	pubBody, err := io.ReadAll(pubResp.Body)
 	_ = pubResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read public /v1/messages body: %v", err)
+	}
 	if pubResp.StatusCode != http.StatusOK || !strings.Contains(string(pubBody), "hello from public cloud") {
 		t.Fatalf("public /v1/messages = %d body=%s", pubResp.StatusCode, string(pubBody))
 	}
@@ -276,8 +286,11 @@ func TestGatewayLocalFirstToPrivateMeshHotAttachCUJ(t *testing.T) {
 	}
 
 	// Explicit public call in MESH mode MUST fail closed with 403!
-	blockReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+consAddr+"/v1/messages",
+	blockReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+consAddr+"/v1/messages",
 		strings.NewReader(`{"model":"openai:gpt-4.1-mini","max_tokens":64,"messages":[{"role":"user","content":"blocked"}]}`))
+	if err != nil {
+		t.Fatalf("new blocked request: %v", err)
+	}
 	blockReq.Header.Set("Authorization", "Bearer "+consToken)
 	blockReq.Header.Set("Content-Type", "application/json")
 	blockResp, err := http.DefaultClient.Do(blockReq)
@@ -293,30 +306,42 @@ func TestGatewayLocalFirstToPrivateMeshHotAttachCUJ(t *testing.T) {
 	// then call it via BOTH Anthropic /v1/messages AND OpenAI Responses /v1/responses!
 	waitForFacadeModel(t, consAddr, consToken, "qwen3-coder")
 
-	meshAnthroReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+consAddr+"/v1/messages",
+	meshAnthroReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+consAddr+"/v1/messages",
 		strings.NewReader(`{"model":"mesh:qwen3-coder","max_tokens":64,"messages":[{"role":"user","content":"hi mesh"}]}`))
+	if err != nil {
+		t.Fatalf("new mesh anthro request: %v", err)
+	}
 	meshAnthroReq.Header.Set("Authorization", "Bearer "+consToken)
 	meshAnthroReq.Header.Set("Content-Type", "application/json")
 	meshAnthroResp, err := http.DefaultClient.Do(meshAnthroReq)
 	if err != nil {
 		t.Fatalf("mesh /v1/messages: %v", err)
 	}
-	meshAnthroBody, _ := io.ReadAll(meshAnthroResp.Body)
+	meshAnthroBody, err := io.ReadAll(meshAnthroResp.Body)
 	_ = meshAnthroResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read mesh /v1/messages body: %v", err)
+	}
 	if meshAnthroResp.StatusCode != http.StatusOK || !strings.Contains(string(meshAnthroBody), "hello from private mesh") {
 		t.Fatalf("mesh /v1/messages = %d body=%s", meshAnthroResp.StatusCode, string(meshAnthroBody))
 	}
 
-	meshRespReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+consAddr+"/v1/responses",
+	meshRespReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+consAddr+"/v1/responses",
 		strings.NewReader(`{"model":"qwen3-coder","input":"hi codex"}`))
+	if err != nil {
+		t.Fatalf("new mesh responses request: %v", err)
+	}
 	meshRespReq.Header.Set("Authorization", "Bearer "+consToken)
 	meshRespReq.Header.Set("Content-Type", "application/json")
 	meshRespResp, err := http.DefaultClient.Do(meshRespReq)
 	if err != nil {
 		t.Fatalf("mesh /v1/responses: %v", err)
 	}
-	meshRespBody, _ := io.ReadAll(meshRespResp.Body)
+	meshRespBody, err := io.ReadAll(meshRespResp.Body)
 	_ = meshRespResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read mesh /v1/responses body: %v", err)
+	}
 	if meshRespResp.StatusCode != http.StatusOK || !strings.Contains(string(meshRespBody), "hello from private mesh") {
 		t.Fatalf("mesh /v1/responses = %d body=%s", meshRespResp.StatusCode, string(meshRespBody))
 	}

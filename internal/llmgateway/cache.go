@@ -24,6 +24,9 @@ import (
 const (
 	defaultCorrelationCacheSize = 1000
 	defaultCorrelationTTL       = 1 * time.Hour
+	maxCorrelationCacheBytes    = 64 << 20 // 64 MiB total history byte cap
+	maxCachedEntryBytes         = 4 << 20  // 4 MiB per response history entry
+	maxCachedImageBytes         = 256 << 10
 )
 
 type cacheKey struct {
@@ -34,6 +37,7 @@ type cacheKey struct {
 
 type historyEntry struct {
 	messages []Message
+	size     int
 	expires  time.Time
 }
 
@@ -52,10 +56,12 @@ type thoughtSigEntry struct {
 //  2. Preserving Gemini 3+ `thoughtSignature` bytes keyed by tool_call_id so
 //     Claude Code and Codex CLI multi-turn tool loops do not hit HTTP 400.
 type CorrelationCache struct {
-	mu          sync.Mutex
-	ttl         time.Duration
-	responses   *lru.Cache[cacheKey, historyEntry]
-	thoughtSigs *lru.Cache[cacheKey, thoughtSigEntry]
+	mu           sync.Mutex
+	ttl          time.Duration
+	maxBytes     int
+	curRespBytes int
+	responses    *lru.Cache[cacheKey, historyEntry]
+	thoughtSigs  *lru.Cache[cacheKey, thoughtSigEntry]
 }
 
 // NewCorrelationCache allocates a bounded in-memory CorrelationCache.
@@ -63,29 +69,58 @@ func NewCorrelationCache(maxEntries int, ttl time.Duration) *CorrelationCache {
 	if maxEntries <= 0 {
 		maxEntries = defaultCorrelationCacheSize
 	}
+	if maxEntries > 100_000 {
+		maxEntries = 100_000
+	}
 	if ttl <= 0 {
 		ttl = defaultCorrelationTTL
 	}
-	respCache, _ := lru.New[cacheKey, historyEntry](maxEntries)
-	sigCache, _ := lru.New[cacheKey, thoughtSigEntry](maxEntries * 4)
-	return &CorrelationCache{
-		ttl:         ttl,
-		responses:   respCache,
-		thoughtSigs: sigCache,
+	c := &CorrelationCache{
+		ttl:      ttl,
+		maxBytes: maxCorrelationCacheBytes,
 	}
+	respCache, err := lru.NewWithEvict[cacheKey, historyEntry](maxEntries, func(_ cacheKey, v historyEntry) {
+		c.curRespBytes -= v.size
+		if c.curRespBytes < 0 {
+			c.curRespBytes = 0
+		}
+	})
+	if err != nil {
+		panic("creating response correlation cache: " + err.Error())
+	}
+	sigCache, err := lru.New[cacheKey, thoughtSigEntry](maxEntries * 4)
+	if err != nil {
+		panic("creating thought-signature correlation cache: " + err.Error())
+	}
+	c.responses = respCache
+	c.thoughtSigs = sigCache
+	return c
 }
 
 // PutResponseHistory stores the conversation messages up to responseID under
-// (sessionID, trustZone).
+// (sessionID, trustZone), enforcing per-entry and total byte budgets.
 func (c *CorrelationCache) PutResponseHistory(sessionID, trustZone, responseID string, msgs []Message) {
 	if c == nil || responseID == "" || len(msgs) == 0 {
 		return
 	}
-	cloned := cloneMessages(msgs)
+	cloned, size := cloneMessagesForCache(msgs)
+	if size > maxCachedEntryBytes {
+		logger.Debugw("Skipping oversized response history cache entry", "session_id", sessionID, "response_id", responseID, "bytes", size)
+		return
+	}
+	key := cacheKey{sessionID: sessionID, trustZone: trustZone, id: responseID}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.responses.Add(cacheKey{sessionID: sessionID, trustZone: trustZone, id: responseID}, historyEntry{
+	if prev, ok := c.responses.Peek(key); ok {
+		c.curRespBytes -= prev.size
+	}
+	for c.curRespBytes+size > c.maxBytes && c.responses.Len() > 0 {
+		c.responses.RemoveOldest()
+	}
+	c.curRespBytes += size
+	c.responses.Add(key, historyEntry{
 		messages: cloned,
+		size:     size,
 		expires:  time.Now().Add(c.ttl),
 	})
 }
@@ -112,6 +147,9 @@ func (c *CorrelationCache) GetResponseHistory(sessionID, trustZone, responseID s
 // PutThoughtSignature records a Gemini thoughtSignature for a tool call ID.
 func (c *CorrelationCache) PutThoughtSignature(sessionID, trustZone, toolCallID string, sig []byte) {
 	if c == nil || toolCallID == "" || len(sig) == 0 {
+		return
+	}
+	if len(sig) > maxCachedImageBytes {
 		return
 	}
 	c.mu.Lock()
@@ -159,6 +197,39 @@ func (c *CorrelationCache) EvictSession(sessionID string) {
 			c.thoughtSigs.Remove(k)
 		}
 	}
+}
+
+func cloneMessagesForCache(in []Message) ([]Message, int) {
+	out := make([]Message, len(in))
+	total := 0
+	for i, m := range in {
+		blocks := make([]ContentBlock, 0, len(m.Content))
+		for _, b := range m.Content {
+			cp := b
+			if b.Type == ContentImage && len(b.ImageData) > maxCachedImageBytes {
+				// Replace huge historical images with a lightweight placeholder so
+				// multi-turn Responses caches do not grow quadratically in memory.
+				cp = ContentBlock{Type: ContentText, Text: "[image omitted from cached history]"}
+			} else {
+				if len(b.ImageData) > 0 {
+					cp.ImageData = append([]byte(nil), b.ImageData...)
+				}
+				if len(b.ThoughtSignature) > 0 {
+					cp.ThoughtSignature = append([]byte(nil), b.ThoughtSignature...)
+				}
+				if len(b.ToolInput) > 0 {
+					cp.ToolInput = append([]byte(nil), b.ToolInput...)
+				}
+				if len(b.Parts) > 0 {
+					cp.Parts = append([]ContentBlock(nil), b.Parts...)
+				}
+			}
+			total += len(cp.Text) + len(cp.Thinking) + len(cp.Signature) + len(cp.ImageData) + len(cp.ThoughtSignature) + len(cp.ToolInput) + len(cp.ToolID) + len(cp.ToolName) + 64
+			blocks = append(blocks, cp)
+		}
+		out[i] = Message{Role: m.Role, Content: blocks}
+	}
+	return out, total
 }
 
 func cloneMessages(in []Message) []Message {

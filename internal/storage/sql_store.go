@@ -29,6 +29,7 @@ import (
 	"github.com/google/agentmesh/api"
 	log "github.com/ipfs/go-log/v2"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	// Register PG and SQLite drivers
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -609,7 +610,7 @@ var migrations = []migration{
 		},
 	},
 	{
-		// Optional enterprise gateway guardrails (PolicyConfig.gateway_policy).
+		// Optional mesh gateway guardrails (PolicyConfig.gateway_policy).
 		version: 23,
 		postgres: []string{
 			`CREATE TABLE IF NOT EXISTS gateway_policy (
@@ -1503,7 +1504,7 @@ func (s *SQLStore) saveGatewayPolicyTx(ctx context.Context, tx *sql.Tx, gp *api.
 	if _, err := tx.ExecContext(ctx, "DELETE FROM gateway_policy"); err != nil {
 		return err
 	}
-	if gp == nil {
+	if gp == nil || proto.Equal(gp, &api.GatewayPolicy{}) {
 		return nil
 	}
 	data, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(gp)
@@ -1514,7 +1515,7 @@ func (s *SQLStore) saveGatewayPolicyTx(ctx context.Context, tx *sql.Tx, gp *api.
 	return err
 }
 
-// GetGatewayPolicy loads the optional enterprise gateway policy.
+// GetGatewayPolicy loads the optional mesh gateway policy.
 func (s *SQLStore) GetGatewayPolicy(ctx context.Context) (*api.GatewayPolicy, error) {
 	var raw string
 	err := s.db.QueryRowContext(ctx, "SELECT config_json FROM gateway_policy WHERE id = 1").Scan(&raw)
