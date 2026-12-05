@@ -95,9 +95,15 @@ func TestBuildSnapshotModesModelsAndOrgLock(t *testing.T) {
 		{ID: "mesh:qwen3-coder", OwnedBy: "agentmesh"},
 		{ID: "mesh:deepseek-r1", OwnedBy: "agentmesh"},
 		{ID: "ollama:llama3.2", OwnedBy: "ollama"},
+		{ID: "gemma3:1b", OwnedBy: "ollama"}, // bare Ollama tag must NOT become provider "gemma3"
 	}
 
 	snap := BuildSnapshot(st, stats, models, nil)
+	for _, m := range snap.ModelOptions {
+		if m.Provider == "gemma3" {
+			t.Errorf("bare Ollama tag gemma3:1b was misclassified as a provider: %+v", m)
+		}
+	}
 	if !snap.Connected || snap.Visual != StateMesh || snap.MenuTitle != "MESH" {
 		t.Fatalf("unexpected connected snapshot: %+v", snap)
 	}

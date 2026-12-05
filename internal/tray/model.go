@@ -248,6 +248,12 @@ func buildModelOptions(st *api.GatewayStatusResponse, models []ModelEntry) []Mod
 		})
 	}
 
+	knownProviders := make(map[string]string, len(st.GetProviders()))
+	for _, p := range st.GetProviders() {
+		knownProviders[p.GetName()] = api.NormalizeTrustZone(p.GetTrustZone())
+	}
+	providerHasConcrete := map[string]bool{}
+
 	// 1. Concrete discovered models from /v1/models (includes mesh:* and local Ollama).
 	sortedModels := append([]ModelEntry(nil), models...)
 	sort.Slice(sortedModels, func(i, j int) bool {
@@ -263,13 +269,22 @@ func buildModelOptions(st *api.GatewayStatusResponse, models []ModelEntry) []Mod
 			addOpt(&meshOpts, "mesh", name, "[Mesh] "+name, "Pin private Agent Mesh model "+id)
 			continue
 		}
-		if strings.HasPrefix(id, "ollama:") {
-			name := strings.TrimPrefix(id, "ollama:")
-			addOpt(&localOpts, "ollama", name, "[Local] "+name, "Pin local Ollama model "+name)
-			continue
-		}
 		if prov, name, ok := strings.Cut(id, ":"); ok && prov != "" && name != "" {
-			addOpt(&cloudOpts, prov, name, fmt.Sprintf("[%s] %s", prov, name), "Pin "+id)
+			zone, known := knownProviders[prov]
+			if !known {
+				// Ignore bare model tags containing ':' (e.g. Ollama "gemma3:1b")
+				// when the prefix is not a configured provider name.
+				continue
+			}
+			providerHasConcrete[prov] = true
+			switch zone {
+			case api.TrustZonePrivate:
+				addOpt(&meshOpts, prov, name, fmt.Sprintf("[Private] %s:%s", prov, name), "Pin private model "+id)
+			case api.TrustZoneOnDevice:
+				addOpt(&localOpts, prov, name, fmt.Sprintf("[Local] %s:%s", prov, name), "Pin local on-device model "+id)
+			default:
+				addOpt(&cloudOpts, prov, name, fmt.Sprintf("[Cloud] %s:%s", prov, name), "Pin cloud model "+id)
+			}
 		}
 	}
 
@@ -280,10 +295,13 @@ func buildModelOptions(st *api.GatewayStatusResponse, models []ModelEntry) []Mod
 			continue
 		}
 		name := p.GetName()
+		if providerHasConcrete[name] {
+			continue
+		}
 		zone := api.NormalizeTrustZone(p.GetTrustZone())
 		switch zone {
 		case api.TrustZonePrivate:
-			addOpt(&meshOpts, name, "", fmt.Sprintf("[Private] %s (provider)", name), "Pin private provider "+name)
+			addOpt(&meshOpts, name, "", fmt.Sprintf("[Private] %s", name), "Pin private provider "+name)
 		case api.TrustZoneOnDevice:
 			if len(p.GetModels()) > 0 {
 				for _, m := range p.GetModels() {
