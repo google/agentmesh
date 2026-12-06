@@ -23,6 +23,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -427,6 +429,130 @@ func TestForwardConnectTunnelOverLimitedRelay(t *testing.T) {
 		}
 		if reply != "PONG\n" {
 			t.Fatalf("got reply %q, want PONG\\n", reply)
+		}
+	})
+}
+
+func TestStartIngressServer_PreservesEgressTunnelPortAcrossHeaderStrip(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	provider, cleanupProvider := startBareNode(t, ctx)
+	defer cleanupProvider()
+	caller, cleanupCaller := startBareNode(t, ctx)
+	defer cleanupCaller()
+
+	enrollUnderRoot(t, provider, caller)
+
+	if err := caller.Host.Connect(ctx, peer.AddrInfo{ID: provider.Host.ID(), Addrs: provider.Host.Addrs()}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if err := caller.VerifyProvider(ctx, provider.Host.ID(), nil, ""); err != nil {
+		t.Fatalf("VerifyProvider handshake: %v", err)
+	}
+
+	var upstreamHits atomic.Int32
+	tlsAddr, rootPool := startTestTLSServer(t, "t3-devbox.internal", &upstreamHits)
+	tcpSvc, err := newEgressServiceForNode(provider, &api.EgressDestination{
+		Name:      "t3-devbox.internal",
+		Mode:      api.EgressMode_EGRESS_MODE_TCP,
+		Ports:     []uint32{8443},
+		TargetUrl: "https://" + tlsAddr,
+	}, t.TempDir())
+	if err != nil {
+		t.Fatalf("newEgressServiceForNode: %v", err)
+	}
+	if err := tcpSvc.Init(ctx); err != nil {
+		t.Fatalf("tcpSvc.Init: %v", err)
+	}
+	provider.services.insertService(tcpSvc)
+
+	callerBiscuit, err := caller.Store.LoadIdentity()
+	if err != nil {
+		t.Fatalf("LoadIdentity: %v", err)
+	}
+
+	t.Run("allowed logical port succeeds even when target_url uses a different local port", func(t *testing.T) {
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			forwardConnectTunnelToPeer(caller, w, r, provider.Host.ID(), "t3-devbox.internal", 8443, callerBiscuit)
+		}))
+		defer proxySrv.Close()
+
+		conn, err := net.DialTimeout("tcp", strings.TrimPrefix(proxySrv.URL, "http://"), 5*time.Second)
+		if err != nil {
+			t.Fatalf("Dial proxy: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+
+		req := &http.Request{
+			Method: http.MethodConnect,
+			URL:    &url.URL{Opaque: "t3-devbox.internal:8443"},
+			Host:   "t3-devbox.internal:8443",
+			Header: make(http.Header),
+		}
+		if err := req.Write(conn); err != nil {
+			t.Fatalf("Write CONNECT: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), req)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+		}
+
+		tlsConn := tls.Client(conn, &tls.Config{
+			ServerName: "t3-devbox.internal",
+			RootCAs:    rootPool,
+		})
+		if err := tlsConn.Handshake(); err != nil {
+			t.Fatalf("TLS handshake failed: %v", err)
+		}
+		if _, err := io.WriteString(tlsConn, "PING\n"); err != nil {
+			t.Fatalf("Write PING: %v", err)
+		}
+		reply, err := bufio.NewReader(tlsConn).ReadString('\n')
+		if err != nil {
+			t.Fatalf("Read PONG: %v", err)
+		}
+		if reply != "PONG\n" {
+			t.Fatalf("got reply %q, want PONG\\n", reply)
+		}
+	})
+
+	t.Run("disallowed logical port is rejected with 403", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodConnect, "http://t3-devbox.internal:3773", nil)
+		req.Host = "t3-devbox.internal:3773"
+		forwardConnectTunnelToPeer(caller, rec, req, provider.Host.ID(), "t3-devbox.internal", 3773, callerBiscuit)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("got status %d (%q), want 403", rec.Code, strings.TrimSpace(rec.Body.String()))
+		}
+	})
+
+	t.Run("missing X-Mesh-Egress-Port header is rejected with 400", func(t *testing.T) {
+		meshConn, err := gostream.Dial(ctx, caller.Host, provider.Host.ID(), "/libp2p-http")
+		if err != nil {
+			t.Fatalf("gostream.Dial: %v", err)
+		}
+		defer func() { _ = meshConn.Close() }()
+
+		rawReq := fmt.Sprintf("GET /egress/t3-devbox.internal HTTP/1.1\r\nHost: t3-devbox.internal:8443\r\nConnection: Upgrade\r\nUpgrade: %s\r\n%s: %s\r\n\r\n",
+			HeaderMeshTunnelUpgrade,
+			api.HeaderMeshBiscuit,
+			base64.StdEncoding.EncodeToString(callerBiscuit),
+		)
+		if _, err := io.WriteString(meshConn, rawReq); err != nil {
+			t.Fatalf("WriteString: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(meshConn), &http.Request{Method: http.MethodGet})
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("got status %d, want 400", resp.StatusCode)
 		}
 	})
 }

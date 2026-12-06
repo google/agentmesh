@@ -48,6 +48,21 @@ const (
 	clientHelloReadTimeout = 5 * time.Second
 )
 
+type egressTunnelPortKey struct{}
+
+// WithEgressTunnelPort attaches the verified requested TCP destination port to
+// the request context before ingress strips caller X-Mesh-* headers.
+func WithEgressTunnelPort(ctx context.Context, port int) context.Context {
+	return context.WithValue(ctx, egressTunnelPortKey{}, port)
+}
+
+// EgressTunnelPortFromContext returns the verified TCP tunnel port carried on
+// ctx, if any.
+func EgressTunnelPortFromContext(ctx context.Context) (int, bool) {
+	p, ok := ctx.Value(egressTunnelPortKey{}).(int)
+	return p, ok
+}
+
 func (s *EgressService) isAllowedTCPPort(port int) bool {
 	if port <= 0 || port > 65535 {
 		return false

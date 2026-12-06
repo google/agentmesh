@@ -2724,14 +2724,22 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 				// here so it can never be the routing prefix.
 				HTTP: &HTTPRequestFacts{Method: r.Method, Path: "/" + upstreamPath},
 			}
+			var tunnelPort int
+			var isTCPTunnel bool
 			if serviceType == api.ServiceType_SERVICE_TYPE_EGRESS {
 				if svc, ok := n.services.GetTyped(serviceType, serviceName); ok {
 					reqCtx.Egress = egressFactsFor(svc)
 				}
 				if strings.EqualFold(r.Header.Get("Upgrade"), HeaderMeshTunnelUpgrade) {
-					reqPort, _ := strconv.Atoi(r.Header.Get(HeaderMeshEgressPort))
+					p, pErr := strconv.Atoi(strings.TrimSpace(r.Header.Get(HeaderMeshEgressPort)))
+					if pErr != nil || p <= 0 || p > 65535 {
+						refuse(w, http.StatusBadRequest, "Invalid X-Mesh-Egress-Port header", proxyStatusDenied)
+						return
+					}
+					tunnelPort = p
+					isTCPTunnel = true
 					reqCtx.HTTP = &HTTPRequestFacts{Method: http.MethodConnect, Path: ""}
-					reqCtx.Egress = &EgressFacts{Host: serviceName, Port: reqPort}
+					reqCtx.Egress = &EgressFacts{Host: serviceName, Port: tunnelPort}
 				}
 			}
 			if serviceType == api.ServiceType_SERVICE_TYPE_MCP {
@@ -2776,6 +2784,9 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 			r.Header.Set(api.HeaderPeerID, remotePeer.String())
 			r.Header.Set(api.HeaderMeshOrigin, api.MeshOriginRemote)
 			reqCtxWithCaller := WithCallerBiscuit(r.Context(), biscuitBytes)
+			if isTCPTunnel {
+				reqCtxWithCaller = WithEgressTunnelPort(reqCtxWithCaller, tunnelPort)
+			}
 			claims, cErr := n.VerifyLocalBiscuit(biscuitBytes)
 			if cErr != nil {
 				logger.Warnf("[Ingress] VerifyLocalBiscuit failed for %s (%s): %v", remotePeer, truncateForLog(target), cErr)
