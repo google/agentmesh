@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -56,9 +57,14 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	ln, err := net.Listen("tcp", *bindAddr)
+	if err != nil {
+		log.Fatalf("Web app server error: %v", err)
+	}
+
 	go func() {
-		log.Printf("Agent Mesh web app listening on %s", *bindAddr)
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Printf("Agent Mesh web app listening on %s", ln.Addr().String())
+		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("Web app server error: %v", err)
 		}
 	}()

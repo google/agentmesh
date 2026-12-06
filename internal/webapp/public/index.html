@@ -19,6 +19,7 @@
     <svg class="sprite" aria-hidden="true">
       <symbol id="i-mesh" viewBox="0 0 24 24"><circle cx="12" cy="5.5" r="2.25"/><circle cx="5.5" cy="17" r="2.25"/><circle cx="18.5" cy="17" r="2.25"/><path d="M10.5 8.1 7 14.4M13.5 8.1l3.5 6.3M8.5 17h7"/></symbol>
       <symbol id="i-dashboard" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="8" rx="1.75"/><rect x="13.5" y="3.5" width="7" height="5" rx="1.75"/><rect x="13.5" y="11.5" width="7" height="9" rx="1.75"/><rect x="3.5" y="14.5" width="7" height="6" rx="1.75"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="m8 10 3 2.5L8 15M13 15h3.5"/></symbol>
       <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
       <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m10.9 12.1 8.6-8.6M16.5 6.5 19 9M14 9l2 2"/></symbol>
       <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.8v12.4l10-6.2z" fill="currentColor"/></symbol>
@@ -139,6 +140,92 @@
         </div>
       </section>
 
+      <section id="tab-acp" hidden>
+        <div class="acp-layout">
+          <div class="card acp-connect-card">
+            <div class="acp-card-head">
+              <div>
+                <h3>Remote coding agents</h3>
+                <p class="help">Supervise an ACP coding agent on a remote devbox directly over the mesh.</p>
+              </div>
+              <div class="acp-badges">
+                <span id="acp-auth-badge" class="acp-pill" data-tone="muted">Disconnected</span>
+                <button id="acp-toggle-connect" class="btn quiet acp-compact-btn" type="button" hidden>Change host</button>
+              </div>
+            </div>
+
+            <div id="acp-offline-note" class="status-line" hidden>
+              <svg class="icon i-info"><use href="#i-info"/></svg>
+              <p>Start this node on the Dashboard tab before connecting to a remote agent.</p>
+            </div>
+
+            <form id="acp-connect-form" class="acp-connect-form" autocomplete="off">
+              <div class="acp-field-row">
+                <label class="field acp-target-field">
+                  <span>Remote host (&lt;peer-id&gt;/&lt;service&gt; or acp://&lt;service&gt;)</span>
+                  <input id="acp-target" class="mono" type="text" placeholder="acp://devbox or 12D3KooW…/devbox" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false">
+                </label>
+                <label class="field acp-code-field">
+                  <span>Pair code (first time only)</span>
+                  <input id="acp-pair-code" class="mono" type="password" placeholder="Optional" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false">
+                </label>
+              </div>
+              <div class="acp-connect-actions">
+                <button id="acp-connect-btn" class="btn primary" type="submit">Connect</button>
+                <button id="acp-discover-btn" class="btn secondary" type="button">Discover</button>
+              </div>
+              <div id="acp-discovered" class="acp-discovered" aria-label="Discovered ACP hosts" hidden></div>
+            </form>
+
+            <div id="acp-host-strip" class="acp-host-strip" hidden>
+              <div class="acp-host-meta">
+                <div><span class="acp-meta-label">Service</span><span id="acp-host-service" class="mono"></span></div>
+                <div><span class="acp-meta-label">Root</span><span id="acp-host-root" class="mono"></span></div>
+                <div><span class="acp-meta-label">Gateway</span><span id="acp-host-gateway" class="mono"></span></div>
+              </div>
+              <div class="acp-session-controls">
+                <label class="field acp-agent-field">
+                  <span>Agent</span>
+                  <select id="acp-agent-select"></select>
+                </label>
+                <button id="acp-new-session" class="btn primary" type="button">New session</button>
+                <button id="acp-refresh-sessions" class="btn secondary" type="button">Refresh</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="acp-alert" class="status-line" role="status" hidden>
+            <svg class="icon i-info"><use href="#i-info"/></svg><svg class="icon i-alert"><use href="#i-alert"/></svg>
+            <p id="acp-alert-text"></p>
+          </div>
+
+          <div id="acp-workspace" class="card acp-workspace" hidden>
+            <div class="acp-session-bar">
+              <div id="acp-session-tabs" class="acp-session-tabs" role="tablist" aria-label="Remote ACP sessions"></div>
+              <div class="acp-session-state">
+                <span id="acp-session-status" class="acp-pill" data-tone="muted">idle</span>
+                <span id="acp-seq-badge" class="acp-pill mono" data-tone="muted">seq 0</span>
+                <button id="acp-cancel-turn" class="btn danger-soft acp-compact-btn" type="button" hidden>Cancel</button>
+              </div>
+            </div>
+
+            <div id="acp-timeline" class="acp-timeline" aria-live="polite">
+              <p id="acp-empty-state" class="help acp-empty">Select a session above or start a new session to talk to your remote coding agent.</p>
+            </div>
+
+            <div id="acp-permissions-dock" class="acp-permissions-dock" aria-label="Pending permission approvals" hidden></div>
+
+            <form id="acp-prompt-form" class="acp-composer" autocomplete="off">
+              <label class="acp-composer-field">
+                <span class="sr-only">Prompt for remote agent</span>
+                <textarea id="acp-prompt-input" rows="2" placeholder="Ask the remote coding agent…" disabled></textarea>
+              </label>
+              <button id="acp-send-btn" class="btn primary" type="submit" disabled>Send</button>
+            </form>
+          </div>
+        </div>
+      </section>
+
       <section id="tab-config" hidden>
         <div class="config-grid">
           <div class="card">
@@ -187,6 +274,7 @@
 
     <nav id="nav" class="navigation-bar" aria-label="Sections" hidden>
       <button type="button" data-tab="dashboard"><span class="nav-icon"><svg class="icon"><use href="#i-dashboard"/></svg><span class="nav-dot"></span></span><span>Dashboard</span></button>
+      <button type="button" data-tab="acp"><span class="nav-icon"><svg class="icon"><use href="#i-terminal"/></svg><span id="nav-acp-dot" class="nav-alert-dot" hidden></span></span><span>Agents<span id="nav-acp-badge" class="nav-badge" hidden></span></span></button>
       <button type="button" data-tab="config"><span class="nav-icon"><svg class="icon"><use href="#i-settings"/></svg></span><span>Config</span></button>
     </nav>
 

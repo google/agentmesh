@@ -13,7 +13,8 @@
 // limitations under the License.
 
 // Strings from the network reach the DOM through textContent only.
-import { NODE_SHORT_TITLE, NODE_TITLE, classify, createMachine, lockRefusal, parseLabels, parseOffer, parseServer, agentCallTarget, agentPrompt, pairWithToken, relayInstallCommand, relayServerConfig, withPairedAgent, retryDelayMs, shouldRefreshBeforeJoin, signInUrl, takeFragmentOffer, takeSignInReturn } from "./model.js";
+import { NODE_SHORT_TITLE, NODE_TITLE, classify, createMachine, lockRefusal, parseLabels, parseOffer, parseServer, agentCallTarget, agentPrompt, pairWithToken, relayInstallCommand, relayServerConfig, withPairedAgent, retryDelayMs, shouldRefreshBeforeJoin, signInUrl, takeFragmentACP, takeFragmentOffer, takeSignInReturn } from "./model.js";
+import { createACPController } from "./acp.js";
 
 // The provider's answer to a sign-in arrives in the query; strip it as the token below.
 let signInReturn = takeSignInReturn(location.search);
@@ -81,6 +82,18 @@ let signInLookup;
 let signInError;
 let selectedTab = "dashboard";
 
+const acp = createACPController({
+  onPendingPermsChange(count) {
+    const dot = document.getElementById("nav-acp-dot");
+    const badge = document.getElementById("nav-acp-badge");
+    if (dot) dot.hidden = count === 0;
+    if (badge) {
+      badge.hidden = count === 0;
+      badge.textContent = count > 0 ? String(count) : "";
+    }
+  },
+});
+
 const machine = createMachine({ kind: "boot" }, { enter, leave, changed });
 /** @param {import("./model.js").AppEvent} event */
 const dispatch = (event) => machine.dispatch(event);
@@ -119,6 +132,7 @@ async function leave(prev, next) {
   if (prev.kind === "online") {
     const closing = session;
     session = undefined;
+    acp.setSession(undefined);
     syncAgentTools();
     await closing?.close();
   }
@@ -150,18 +164,23 @@ async function boot(steal, send) {
     // The saved credential names its control plane, so the lock follows it, and a link is checked against it below.
     writePrefs({ keyKept: true, server: loaded.credential.controlPlaneUrl });
   }
-  let offer = linkOffer(fragment);
+  const { offer: linkOfferVal, rejected } = parseLinkOffer(fragment);
+  let offer = linkOfferVal;
+  const hadACP = !rejected && linkACP(fragment);
   fragment = "";
   if (signInReturn !== undefined) {
     const returned = signInReturn;
     signInReturn = undefined;
+    if (acp.restorePendingFromSignIn()) selectedTab = "acp";
     try {
       offer = await finishSignIn(returned);
     } catch (err) {
       signInError = messageOf(err);
     }
+  } else if (!hadACP && loaded !== undefined && acp.hasSavedTarget()) {
+    selectedTab = "acp";
   }
-  send({ type: "booted", peerId: loaded?.peerId, online: readPrefs().online, offer });
+  send({ type: "booted", peerId: loaded?.peerId, online: readPrefs().online || hadACP, offer });
 }
 
 function holdLock(steal) {
@@ -208,17 +227,36 @@ async function enroll(offer, signal, send) {
 
 /**
  * A join link's offer. A link with only #server=… fills in the mesh address, so that mesh's Sign in shows.
- * @param {string} hash @returns {import("./model.js").Offer | undefined}
+ * @param {string} hash @returns {{ offer: import("./model.js").Offer | undefined, rejected: boolean }}
  */
-function linkOffer(hash) {
+function parseLinkOffer(hash) {
   const taken = takeFragmentOffer(hash, readPrefs().server);
-  if (taken === undefined) return undefined;
-  if ("error" in taken) showOfferError(taken.error);
+  if (taken === undefined) return { offer: undefined, rejected: false };
+  if ("error" in taken) {
+    showOfferError(taken.error);
+    return { offer: undefined, rejected: true };
+  }
   if ("server" in taken) serverInput.value = taken.server;
-  if (!("offer" in taken)) return undefined;
+  if (!("offer" in taken)) return { offer: undefined, rejected: false };
   // A failed join keeps the link's mesh in the field, for the next token.
   serverInput.value = taken.offer.server;
-  return taken.offer;
+  return { offer: taken.offer, rejected: false };
+}
+
+/**
+ * Applies an #acp=<peer>/<service>[&session=...][&pair_code=...] deep link from a scanned QR code.
+ * @param {string} hash
+ */
+function linkACP(hash) {
+  const taken = takeFragmentACP(hash);
+  if (taken === undefined) return false;
+  if ("error" in taken) {
+    showOfferError(taken.error);
+    return false;
+  }
+  acp.applyDeepLink(taken);
+  selectedTab = "acp";
+  return true;
 }
 
 /** The mesh this device belongs to, or else the valid address in the field. */
@@ -296,6 +334,7 @@ async function startSignIn() {
     signInError = `This browser did not keep the sign-in: ${messageOf(err)}`;
     return render(machine.state);
   }
+  acp.savePendingForSignIn();
   location.assign(signInUrl(signIn, APP_URL, state, challenge));
 }
 
@@ -348,6 +387,7 @@ async function join(attempt, signal, send) {
     const joined = await mesh.join({ signal });
     if (signal.aborted) return void (await joined.close());
     session = joined;
+    acp.setSession(joined, sdk);
     syncAgentTools();
     send({ type: "joined", stats: statsOf(joined) });
   } catch (err) {
@@ -375,6 +415,8 @@ async function forget(keepIdentity, send) {
     if (!keepIdentity) writePrefs({ keyKept: false, server: undefined });
     mesh = undefined;
     signInError = undefined;
+    acp.reset();
+    selectedTab = "dashboard";
     writeAgents([]);
     setPairing(false);
     send({ type: "forgotten", keepIdentity });
@@ -616,7 +658,7 @@ function render(s) {
   // Before enrollment the welcome view is the whole app, labels included.
   const tab = enrolled ? selectedTab : "dashboard";
 
-  for (const name of ["dashboard", "config"]) {
+  for (const name of ["dashboard", "acp", "config"]) {
     $(`tab-${name}`).hidden = name !== tab;
   }
   $("nav").hidden = !enrolled;
@@ -924,9 +966,18 @@ addEventListener("hashchange", () => {
   const hash = takeFragment();
   if (hash === "") return;
   if (machine.state.kind === "boot" || machine.state.kind === "blocked") return void (fragment = hash);
-  const offer = linkOffer(hash);
+  const { offer, rejected } = parseLinkOffer(hash);
+  const hadACP = !rejected && linkACP(hash);
   if (offer !== undefined) dispatch({ type: "offer", offer });
-  else if (machine.state.kind === "welcome") {
+  else if (hadACP) {
+    if (machine.state.kind === "stopped" && machine.state.refused !== true) {
+      writePrefs({ online: true });
+      dispatch({ type: "start" });
+    } else if (machine.state.kind === "welcome") {
+      lookUpSignIn();
+    }
+    render(machine.state);
+  } else if (machine.state.kind === "welcome") {
     lookUpSignIn();
     render(machine.state);
   }
@@ -939,6 +990,7 @@ document.addEventListener("visibilitychange", () => {
     // A frozen page's relay check is overdue; run the SDK's own recovery now.
     session?.keepRelay().catch(() => {});
     report();
+    acp.onWake();
   }
   if (machine.state.kind === "reconnecting") dispatch({ type: "retry" });
 });
