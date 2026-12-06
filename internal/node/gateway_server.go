@@ -146,8 +146,12 @@ func StartGatewaySidecarServer(
 		defer rt.releaseMesh(ms)
 		return evaluateExtAuthz(ctx, ms.node, in)
 	})
-	envoyGW.TrustedTransport = fromTrustedTransport
-	envoyGW.RegisterRoutes(mux)
+	envoyGW.TrustedTransport = func(r *http.Request) bool {
+		return fromTrustedTransport(r) && !rt.isWrappedAgentRequest(r)
+	}
+	envoyGW.RegisterRoutesWrapped(mux, func(h http.Handler) http.Handler {
+		return rejectWrappedAgentOnSocket(rt, h)
+	})
 
 	// Prometheus metrics: includes process-wide metrics, gateway runtime gauges,
 	// and attached mesh node gauges.
@@ -921,9 +925,18 @@ func withGatewayAuth(rt *GatewayRuntime, staticToken string, next http.Handler) 
 			}
 		}
 
-		// 4. Local Unix socket (excluding wrapped agent PIDs) or mTLS (empty staticToken) authenticates transport.
-		if !authenticated && ((fromLocalSocket(r) && !rt.isWrappedAgentRequest(r)) || staticToken == "") {
-			authenticated = true
+		// 4. Local Unix socket (excluding wrapped agent PIDs) or TCP mTLS
+		// (verified client certificate) authenticates transport. Never fall
+		// back on an empty staticToken, which would admit wrapped agents on
+		// agentmesh.sock with empty RequestMeta in socket-only or mTLS mode.
+		if !authenticated {
+			if fromLocalSocket(r) {
+				if !rt.isWrappedAgentRequest(r) {
+					authenticated = true
+				}
+			} else if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 {
+				authenticated = true
+			}
 		}
 
 		if !authenticated {
