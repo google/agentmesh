@@ -32,6 +32,7 @@ import (
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/ratelimit"
 	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
@@ -696,5 +697,116 @@ func TestVerifyProviderRejectsRevokedBiscuitAndPurgesCache(t *testing.T) {
 	err := caller.VerifyProvider(ctx, provider.Host.ID(), nil, "")
 	if err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("VerifyProvider after revoking provider biscuit = %v, want revoked error", err)
+	}
+}
+
+func TestEffectiveEgressFloorEnforcesCPAndMDMAndFailsClosedOnConflict(t *testing.T) {
+	cpPub, cpPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	providerPeer := peer.ID("provider-floor-peer")
+	mintWithLabels := func(labels map[string]string) []byte {
+		tok, err := identity.MintBootstrapBiscuitToken(cpPriv, providerPeer, api.RoleNode, time.Now().Add(time.Hour), nil, labels)
+		if err != nil {
+			t.Fatalf("mint: %v", err)
+		}
+		return tok
+	}
+
+	node := &AgentMeshNode{
+		trustedKeys:    []TrustedKey{{Key: cpPub, ReceivedAt: time.Now()}},
+		BiscuitTimeout: 500 * time.Millisecond,
+	}
+
+	euOnly := mintWithLabels(map[string]string{"residency": "eu"})
+	euProd := mintWithLabels(map[string]string{"residency": "eu", "tier": "prod"})
+	usProd := mintWithLabels(map[string]string{"residency": "us", "tier": "prod"})
+
+	// 1. Control-plane mandatory_egress_floor enforced without local egress.require_labels.
+	node.gatewayPolicy = &api.GatewayPolicy{
+		MandatoryEgressFloor: map[string]string{"residency": "eu"},
+	}
+	if err := node.checkPeerLabels(usProd, providerPeer, nil); !errors.Is(err, ErrLabelsNotSatisfied) {
+		t.Fatalf("CP floor check(usProd) = %v, want ErrLabelsNotSatisfied", err)
+	}
+	if err := node.checkPeerLabels(euOnly, providerPeer, nil); err != nil {
+		t.Fatalf("CP floor check(euOnly) = %v, want nil", err)
+	}
+
+	// 2. OS/MDM mandatory_egress_floor conjoins with CP floor.
+	node.SetManagedPolicy(&api.ManagedPolicy{
+		MandatoryEgressFloor: map[string]string{"tier": "prod"},
+	})
+	if err := node.checkPeerLabels(euOnly, providerPeer, nil); !errors.Is(err, ErrLabelsNotSatisfied) {
+		t.Fatalf("CP+MDM floor check(euOnly) = %v, want ErrLabelsNotSatisfied", err)
+	}
+	if err := node.checkPeerLabels(euProd, providerPeer, nil); err != nil {
+		t.Fatalf("CP+MDM floor check(euProd) = %v, want nil", err)
+	}
+
+	// 3. Conflicting local egress.require_labels vs org mandatory_egress_floor fails closed.
+	node.nodeConfig = &NodeConfigComplete{
+		EgressRequireLabels: map[string]string{"residency": "us"},
+	}
+	if err := node.checkPeerLabels(euProd, providerPeer, nil); !errors.Is(err, ErrLabelsNotSatisfied) {
+		t.Fatalf("conflicting floor check(euProd) = %v, want ErrLabelsNotSatisfied", err)
+	}
+	if err := node.checkPeerLabels(usProd, providerPeer, nil); !errors.Is(err, ErrLabelsNotSatisfied) {
+		t.Fatalf("conflicting floor check(usProd) = %v, want ErrLabelsNotSatisfied", err)
+	}
+}
+
+func TestFilterDiscoveredProvidersByLabels_OrderDedupAndInvalid(t *testing.T) {
+	newPeerID := func() peer.ID {
+		t.Helper()
+		_, pub, err := crypto.GenerateEd25519Key(nil)
+		if err != nil {
+			t.Fatalf("GenerateEd25519Key: %v", err)
+		}
+		pid, err := peer.IDFromPublicKey(pub)
+		if err != nil {
+			t.Fatalf("IDFromPublicKey: %v", err)
+		}
+		return pid
+	}
+
+	p1 := newPeerID()
+	p2 := newPeerID()
+	p3 := newPeerID()
+
+	cache, err := lru.New[string, time.Time](16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	floor := map[string]string{"residency": "eu"}
+	required := map[string]string{"tier": "prod"}
+	cache.Add(labelGateKey(p1, required, floor)+"=svc=", time.Now().Add(time.Minute))
+	cache.Add(labelGateKey(p3, required, floor)+"=svc=", time.Now().Add(time.Minute))
+
+	node := &AgentMeshNode{
+		BiscuitTimeout: 500 * time.Millisecond,
+		nodeConfig:     &NodeConfigComplete{EgressRequireLabels: floor},
+		peerLabelGate:  cache,
+	}
+
+	in := []*api.DiscoveredProvider{
+		nil,
+		{PeerId: "not-a-valid-peer-id", SrvName: "bad-peer"},
+		{PeerId: p1.String(), SrvName: "svc-a"},
+		{PeerId: p2.String(), SrvName: "svc-b"},
+		{PeerId: p3.String(), SrvName: "svc-c"},
+		{PeerId: p1.String(), SrvName: "svc-d"},
+	}
+
+	got := node.filterDiscoveredProvidersByLabels(context.Background(), in, required)
+	want := []string{"svc-a", "svc-c", "svc-d"}
+	if len(got) != len(want) {
+		t.Fatalf("got %d providers (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i, w := range want {
+		if got[i].GetSrvName() != w {
+			t.Fatalf("got[%d].SrvName = %q, want %q", i, got[i].GetSrvName(), w)
+		}
 	}
 }

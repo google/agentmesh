@@ -419,9 +419,13 @@ func (n *AgentMeshNode) ConnectMCPSession(ctx context.Context, targetPeer peer.I
 // fetchRemoteServiceCatalog calls the remote peer's list_local_services
 // MCP tool with the type filter and returns the parsed catalog.
 func (n *AgentMeshNode) fetchRemoteServiceCatalog(ctx context.Context, peerID peer.ID, typeStr string) ([]*api.ServiceInfo, error) {
+	return n.fetchRemoteServiceCatalogWithLabels(ctx, peerID, typeStr, nil)
+}
+
+func (n *AgentMeshNode) fetchRemoteServiceCatalogWithLabels(ctx context.Context, peerID peer.ID, typeStr string, requiredLabels map[string]string) ([]*api.ServiceInfo, error) {
 	n.preparePeerAddrs(ctx, peerID)
 
-	session, cleanup, err := n.ConnectMCPSession(ctx, peerID, "system://"+api.CatalogTarget, nil)
+	session, cleanup, err := n.ConnectMCPSession(ctx, peerID, "system://"+api.CatalogTarget, requiredLabels)
 	if err != nil {
 		return nil, err
 	}

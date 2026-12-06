@@ -378,6 +378,13 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	floor, floorErr := node.effectiveEgressFloor()
+	if floorErr != nil {
+		recordEgressDecision(host, egressOutcomeDeny)
+		refuse(w, http.StatusForbidden, "Forbidden: provider does not attest the egress floor", proxyStatusDenied)
+		return
+	}
+
 	// 1. If this node serves egress://<host> locally and satisfies any caller
 	// label requirement and the operator's egress floor, authorize and serve directly.
 	var localLabelFailed bool
@@ -388,7 +395,7 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 				refuse(w, http.StatusNotFound, "invalid egress service", proxyStatusDestinationNotFound)
 				return
 			}
-			if outsideLabels(requiredLabels, node.labels(), true) || outsideLabels(node.egressFloor(), node.labels(), true) {
+			if outsideLabels(requiredLabels, node.labels(), true) || outsideLabels(floor, node.labels(), true) {
 				localLabelFailed = true
 			} else {
 				var localPID peer.ID

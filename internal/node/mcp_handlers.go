@@ -76,13 +76,27 @@ type DiscoverRemoteServicesParams struct {
 
 // handleDiscoverRemoteServices implements the discover_remote_services tool.
 func (n *AgentMeshNode) handleDiscoverRemoteServices(ctx context.Context, req *mcp.CallToolRequest, params DiscoverRemoteServicesParams) (*mcp.CallToolResult, any, error) {
+	return n.handleDiscoverRemoteServicesWithLabels(ctx, req, params, nil)
+}
+
+func (n *AgentMeshNode) handleDiscoverRemoteServicesWithLabels(ctx context.Context, req *mcp.CallToolRequest, params DiscoverRemoteServicesParams, requiredLabels map[string]string) (*mcp.CallToolResult, any, error) {
 	serviceType, err := api.ParseServiceType(params.Type)
 	if err != nil || serviceType == api.ServiceType_SERVICE_TYPE_UNSPECIFIED {
 		return nil, nil, fmt.Errorf("invalid or unspecified service type: %s", params.Type)
 	}
+	floor, err := n.effectiveEgressFloor()
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := api.MergeLabelRequirements(requiredLabels, floor); err != nil {
+		return nil, nil, err
+	}
 	providers, err := n.DiscoverRemoteServices(ctx, serviceType, params.Name)
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(requiredLabels) > 0 || len(floor) > 0 {
+		providers = n.filterDiscoveredProvidersByLabels(ctx, providers, requiredLabels)
 	}
 
 	limit := params.Limit
@@ -115,6 +129,78 @@ func (n *AgentMeshNode) handleDiscoverRemoteServices(ctx context.Context, req *m
 	return &mcp.CallToolResult{
 		Content: content,
 	}, nil, nil
+}
+
+// filterDiscoveredProvidersByLabels verifies each discovered peer's attested
+// labels concurrently (bounded concurrency) while preserving the input order
+// so offset/limit pagination remains deterministic.
+func (n *AgentMeshNode) filterDiscoveredProvidersByLabels(ctx context.Context, providers []*api.DiscoveredProvider, requiredLabels map[string]string) []*api.DiscoveredProvider {
+	if len(providers) == 0 {
+		return providers
+	}
+	const maxConcurrent = 8
+	sem := make(chan struct{}, maxConcurrent)
+
+	// Deduplicate peer IDs so a peer hosting multiple services is verified once.
+	uniquePeers := make([]peer.ID, 0, len(providers))
+	seen := make(map[peer.ID]struct{}, len(providers))
+	decoded := make([]peer.ID, len(providers))
+	for i, p := range providers {
+		if p == nil {
+			continue
+		}
+		pid, err := peer.Decode(p.GetPeerId())
+		if err != nil {
+			logger.Debugf("[Discovery] hiding provider with invalid peer ID %q from discover_remote_services: %v", p.GetPeerId(), err)
+			continue
+		}
+		decoded[i] = pid
+		if _, ok := seen[pid]; !ok {
+			seen[pid] = struct{}{}
+			uniquePeers = append(uniquePeers, pid)
+		}
+	}
+
+	var (
+		mu      sync.Mutex
+		allowed = make(map[peer.ID]bool, len(uniquePeers))
+		wg      sync.WaitGroup
+	)
+	for _, pid := range uniquePeers {
+		wg.Add(1)
+		go func(pid peer.ID) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				logger.Debugf("[Discovery] hiding provider %s from discover_remote_services: %v", pid, ctx.Err())
+				return
+			}
+			peerCtx := ctx
+			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				var cancel context.CancelFunc
+				peerCtx, cancel = context.WithTimeout(ctx, labelGateDialTimeout)
+				defer cancel()
+			}
+			if vErr := n.VerifyPeerLabels(peerCtx, pid, requiredLabels); vErr != nil {
+				logger.Debugf("[Discovery] hiding provider %s from discover_remote_services: %v", pid, vErr)
+				return
+			}
+			mu.Lock()
+			allowed[pid] = true
+			mu.Unlock()
+		}(pid)
+	}
+	wg.Wait()
+
+	filtered := make([]*api.DiscoveredProvider, 0, len(providers))
+	for i, p := range providers {
+		if p != nil && decoded[i] != "" && allowed[decoded[i]] {
+			filtered = append(filtered, p)
+		}
+	}
+	return filtered
 }
 
 // GetMeshInfoParams defines the parameters for the get_mesh_info tool.
@@ -170,14 +256,22 @@ type CallRemoteToolParams struct {
 
 // handleCallRemoteTool implements the call_remote_tool tool.
 func (n *AgentMeshNode) handleCallRemoteTool(ctx context.Context, req *mcp.CallToolRequest, params CallRemoteToolParams) (*mcp.CallToolResult, any, error) {
+	return n.handleCallRemoteToolWithLabels(ctx, req, params, nil)
+}
+
+func (n *AgentMeshNode) handleCallRemoteToolWithLabels(ctx context.Context, req *mcp.CallToolRequest, params CallRemoteToolParams, extraRequiredLabels map[string]string) (*mcp.CallToolResult, any, error) {
 	logger.Infof("[MCP] call_remote_tool called for peer %s, tool %s", params.PeerID, params.ToolName)
 	targetPeer, err := peer.Decode(params.PeerID)
 	if err != nil {
 		return nil, nil, err
 	}
-	requiredLabels, err := parseRequiredLabels(params.RequiredLabels)
+	paramLabels, err := parseRequiredLabels(params.RequiredLabels)
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid required_labels: %w", err)
+	}
+	requiredLabels, err := api.MergeLabelRequirements(extraRequiredLabels, paramLabels)
+	if err != nil {
+		return nil, nil, fmt.Errorf("required_labels conflict: %w", err)
 	}
 	res, err := n.CallMCPTool(ctx, targetPeer, params.ToolName, params.Arguments, requiredLabels)
 	if err != nil {
@@ -219,6 +313,10 @@ type remoteToolRow struct {
 //   - Otherwise params.Intent ranks the authorized results by word overlap in
 //     names and descriptions, retaining nonmatching tools and error rows.
 func (n *AgentMeshNode) handleFindRemoteTools(ctx context.Context, req *mcp.CallToolRequest, params FindRemoteToolsParams) (*mcp.CallToolResult, any, error) {
+	return n.handleFindRemoteToolsWithLabels(ctx, req, params, nil)
+}
+
+func (n *AgentMeshNode) handleFindRemoteToolsWithLabels(ctx context.Context, req *mcp.CallToolRequest, params FindRemoteToolsParams, requiredLabels map[string]string) (*mcp.CallToolResult, any, error) {
 	serviceFilter, err := normalizeServiceFilter(params.ServiceName)
 	if err != nil {
 		return nil, nil, err
@@ -234,7 +332,7 @@ func (n *AgentMeshNode) handleFindRemoteTools(ctx context.Context, req *mcp.Call
 		if pid == n.Host.ID() {
 			return nil, nil, fmt.Errorf("peer_id %q is this node; cross-mesh discovery cannot target self", params.PeerID)
 		}
-		peerRows, err := n.fetchRemoteToolCatalogue(ctx, pid, serviceFilter)
+		peerRows, err := n.fetchRemoteToolCatalogueWithLabels(ctx, pid, serviceFilter, requiredLabels)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -258,7 +356,7 @@ func (n *AgentMeshNode) handleFindRemoteTools(ctx context.Context, req *mcp.Call
 			peerIDs = append(peerIDs, pid)
 		}
 
-		rows = n.fanOutFetch(ctx, peerIDs, serviceFilter)
+		rows = n.fanOutFetchWithLabels(ctx, peerIDs, serviceFilter, requiredLabels)
 	}
 
 	if params.ToolName != "" {
@@ -393,7 +491,11 @@ func toolSearchTerms(text string) map[string]struct{} {
 // requested filter.
 // serviceNameFilter must already be canonical; see normalizeServiceFilter.
 func (n *AgentMeshNode) fetchRemoteToolCatalogue(ctx context.Context, targetPeer peer.ID, serviceNameFilter string) ([]remoteToolRow, error) {
-	services, err := n.fetchRemoteServiceCatalog(ctx, targetPeer, "MCP")
+	return n.fetchRemoteToolCatalogueWithLabels(ctx, targetPeer, serviceNameFilter, nil)
+}
+
+func (n *AgentMeshNode) fetchRemoteToolCatalogueWithLabels(ctx context.Context, targetPeer peer.ID, serviceNameFilter string, requiredLabels map[string]string) ([]remoteToolRow, error) {
+	services, err := n.fetchRemoteServiceCatalogWithLabels(ctx, targetPeer, "MCP", requiredLabels)
 	if err != nil {
 		return nil, fmt.Errorf("fetch remote service catalog: %w", err)
 	}
@@ -420,23 +522,24 @@ func (n *AgentMeshNode) fetchRemoteToolCatalogue(ctx context.Context, targetPeer
 			return nil, err
 		}
 
-		rows = append(rows, n.fetchToolsForRemoteService(ctx, targetPeer, connectService, targetService, serviceNameFilter)...)
+		rows = append(rows, n.fetchToolsForRemoteServiceWithLabels(ctx, targetPeer, connectService, targetService, serviceNameFilter, requiredLabels)...)
 	}
 
 	return rows, nil
 }
 
-// fetchToolsForRemoteService opens one MCP session to a single remote service,
-// lists its tools, and returns the matching rows. Per-service failures are
-// encoded as error rows (or omitted for AuthRejected); the session is always
-// closed when the function returns.
-func (n *AgentMeshNode) fetchToolsForRemoteService(
+// fetchToolsForRemoteServiceWithLabels opens one MCP session to a single remote
+// service, lists its tools, and returns the matching rows. Per-service failures
+// are encoded as error rows (or omitted for AuthRejected); the session is
+// always closed when the function returns.
+func (n *AgentMeshNode) fetchToolsForRemoteServiceWithLabels(
 	ctx context.Context,
 	targetPeer peer.ID,
 	connectService, targetService, serviceNameFilter string,
+	requiredLabels map[string]string,
 ) []remoteToolRow {
 	n.preparePeerAddrs(ctx, targetPeer)
-	session, cleanup, err := n.ConnectMCPSession(ctx, targetPeer, connectService, nil)
+	session, cleanup, err := n.ConnectMCPSession(ctx, targetPeer, connectService, requiredLabels)
 	if err != nil {
 		if errors.Is(err, ErrAuthRejected) {
 			// Not authorized for this service: omit it entirely rather than
@@ -489,6 +592,10 @@ func (n *AgentMeshNode) fetchToolsForRemoteService(
 // small cap and returns the filtered rows. Per-peer failures are
 // logged at debug level and skipped — best-effort mesh-wide fetch.
 func (n *AgentMeshNode) fanOutFetch(ctx context.Context, peers []peer.ID, serviceName string) []remoteToolRow {
+	return n.fanOutFetchWithLabels(ctx, peers, serviceName, nil)
+}
+
+func (n *AgentMeshNode) fanOutFetchWithLabels(ctx context.Context, peers []peer.ID, serviceName string, requiredLabels map[string]string) []remoteToolRow {
 	const maxConcurrent = 8
 	sem := make(chan struct{}, maxConcurrent)
 
@@ -509,7 +616,7 @@ func (n *AgentMeshNode) fanOutFetch(ctx context.Context, peers []peer.ID, servic
 			peerCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 
-			peerRows, err := n.fetchRemoteToolCatalogue(peerCtx, pid, serviceName)
+			peerRows, err := n.fetchRemoteToolCatalogueWithLabels(peerCtx, pid, serviceName, requiredLabels)
 			if err != nil {
 				logger.Debugf("[find_remote_tools] peer %s skipped: %v", pid, err)
 				mu.Lock()
@@ -553,7 +660,7 @@ type DescribeRemoteToolParams struct {
 	ToolName string `json:"tool_name" jsonschema:"Namespaced server name as returned by find_remote_tools (e.g. 'mcp://code-reviewer/review_pr'). Required."`
 }
 
-func (n *AgentMeshNode) fetchRemoteToolDescription(ctx context.Context, pid peer.ID, toolName string) (*remoteToolDescription, error) {
+func (n *AgentMeshNode) fetchRemoteToolDescriptionWithLabels(ctx context.Context, pid peer.ID, toolName string, requiredLabels map[string]string) (*remoteToolDescription, error) {
 	serviceName, actualToolName, err := api.SplitToolName(toolName)
 	if err != nil {
 		return nil, err
@@ -563,7 +670,7 @@ func (n *AgentMeshNode) fetchRemoteToolDescription(ctx context.Context, pid peer
 	}
 	n.preparePeerAddrs(ctx, pid)
 
-	session, cleanup, err := n.ConnectMCPSession(ctx, pid, serviceName, nil)
+	session, cleanup, err := n.ConnectMCPSession(ctx, pid, serviceName, requiredLabels)
 	if err != nil {
 		return nil, err
 	}
@@ -592,6 +699,10 @@ func (n *AgentMeshNode) fetchRemoteToolDescription(ctx context.Context, pid peer
 
 // handleDescribeRemoteTool implements the describe_remote_tool client-facing tool.
 func (n *AgentMeshNode) handleDescribeRemoteTool(ctx context.Context, req *mcp.CallToolRequest, params DescribeRemoteToolParams) (*mcp.CallToolResult, any, error) {
+	return n.handleDescribeRemoteToolWithLabels(ctx, req, params, nil)
+}
+
+func (n *AgentMeshNode) handleDescribeRemoteToolWithLabels(ctx context.Context, req *mcp.CallToolRequest, params DescribeRemoteToolParams, requiredLabels map[string]string) (*mcp.CallToolResult, any, error) {
 	if params.PeerID == "" {
 		return nil, nil, fmt.Errorf("peer_id is required")
 	}
@@ -604,7 +715,7 @@ func (n *AgentMeshNode) handleDescribeRemoteTool(ctx context.Context, req *mcp.C
 		return nil, nil, fmt.Errorf("invalid peer_id: %w", err)
 	}
 
-	payload, err := n.fetchRemoteToolDescription(ctx, pid, params.ToolName)
+	payload, err := n.fetchRemoteToolDescriptionWithLabels(ctx, pid, params.ToolName, requiredLabels)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -267,6 +267,7 @@ type AgentMeshNode struct {
 	MeshPolicyRules       []biscuit.Rule
 	meshPolicyTexts       []string
 	gatewayPolicy         *api.GatewayPolicy
+	managedPolicy         *api.ManagedPolicy
 	onGatewayPolicyChange func(*api.GatewayPolicy)
 	MeshPolicyMu          sync.RWMutex
 	// pendingEgress holds assignments that arrived before Start created the
@@ -640,6 +641,7 @@ func NewAgentMeshNode(cfg Options) (*AgentMeshNode, error) {
 		authenticatedRouters:    make(map[peer.ID]bool),
 		directory:               api.DefaultDirectorySettings(),
 		nodeConfig:              cfg.NodeConfig,
+		managedPolicy:           cfg.ManagedPolicy,
 		AllowLoopback:           cfg.AllowLoopback,
 		authSuccess:             make(chan struct{}),
 		reprovideTrigger:        make(chan struct{}, 1),
@@ -3261,6 +3263,28 @@ func (n *AgentMeshNode) GatewayPolicy() *api.GatewayPolicy {
 		return nil
 	}
 	return proto.Clone(gp).(*api.GatewayPolicy)
+}
+
+// SetManagedPolicy installs or clears the OS/MDM-managed policy enforced by
+// this node's egress label gate.
+func (n *AgentMeshNode) SetManagedPolicy(mp *api.ManagedPolicy) {
+	if n == nil {
+		return
+	}
+	n.MeshPolicyMu.Lock()
+	n.managedPolicy = mp
+	n.MeshPolicyMu.Unlock()
+}
+
+// ManagedPolicy returns the OS/MDM-managed policy attached to this node, or nil.
+func (n *AgentMeshNode) ManagedPolicy() *api.ManagedPolicy {
+	if n == nil {
+		return nil
+	}
+	n.MeshPolicyMu.RLock()
+	mp := n.managedPolicy
+	n.MeshPolicyMu.RUnlock()
+	return mp
 }
 
 // reportNodeCatalog self-reports this node's local service list to the

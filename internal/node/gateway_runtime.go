@@ -362,6 +362,12 @@ func (rt *GatewayRuntime) SetManagedPolicy(mp *api.ManagedPolicy) {
 	rt.policyMu.Lock()
 	rt.managedPolicy = mp
 	rt.policyMu.Unlock()
+	if ms := rt.acquireMesh(); ms != nil {
+		if ms.node != nil {
+			ms.node.SetManagedPolicy(mp)
+		}
+		rt.releaseMesh(ms)
+	}
 	if rt.gateway != nil {
 		var allowedModes []string
 		if mp != nil {
@@ -431,6 +437,7 @@ func (rt *GatewayRuntime) attachNodeWithCancel(n *AgentMeshNode, initialMode api
 	if rt.BoundSocketPath != "" {
 		n.BoundSocketPath = rt.BoundSocketPath
 	}
+	n.SetManagedPolicy(rt.getManagedPolicy())
 
 	if cancel == nil {
 		_, cancel = context.WithCancel(context.Background())

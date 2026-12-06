@@ -39,13 +39,21 @@ const (
 	reasonAttemptsExceeded    = "attempts_exceeded"
 )
 
-// floor returns the operator's egress floor, or nil when the seam is unset
-// (tests) or no floor is configured.
-func (f *openAIFacade) floor() map[string]string {
-	if f.egressFloor == nil {
-		return nil
+// floorState returns the operator's egress floor and any conflict error.
+func (f *openAIFacade) floorState() (map[string]string, error) {
+	if f.egressFloor != nil {
+		return f.egressFloor(), nil
 	}
-	return f.egressFloor()
+	if f.effectiveEgressFloor != nil {
+		return f.effectiveEgressFloor()
+	}
+	return nil, nil
+}
+
+// floor returns the operator's egress floor for logging/diagnostics.
+func (f *openAIFacade) floor() map[string]string {
+	fl, _ := f.floorState()
+	return fl
 }
 
 // outsideLabels reports whether a provider's claimed labels rule it out
@@ -70,6 +78,7 @@ func outsideLabels(required, claimed map[string]string, local bool) bool {
 // load information look idle — without telemetry this degrades to rotation
 // among equals. Every exclusion is accounted per reason.
 func (f *openAIFacade) rankProviders(providers []modelProvider, requiredLabels map[string]string) []modelProvider {
+	floor, floorErr := f.floorState()
 	var locals, remotes []modelProvider
 	for _, p := range providers {
 		labels := p.labels
@@ -90,8 +99,9 @@ func (f *openAIFacade) rankProviders(providers []modelProvider, requiredLabels m
 			continue
 		}
 		// The operator's egress floor, which the caller cannot waive; the same
-		// rule, accounted separately.
-		if outsideLabels(f.floor(), labels, p.peerID == "") {
+		// rule, accounted separately. A conflicting floor fails closed for every
+		// provider.
+		if floorErr != nil || outsideLabels(floor, labels, p.peerID == "") {
 			recordFacadeRejection(reasonEgressFloorMismatch)
 			continue
 		}

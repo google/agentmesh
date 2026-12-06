@@ -967,3 +967,39 @@ func TestGatewayMetricsIncludeStateGauges(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayMCPPropagatesRequiredLabelsAndMDMFloor(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// 1. Conflicting X-Mesh-Required-Labels vs call_remote_tool required_labels fails closed.
+	provider, cleanupProvider := startBareNode(t, ctx)
+	defer cleanupProvider()
+	caller, cleanupCaller := startBareNode(t, ctx)
+	defer cleanupCaller()
+	enrollUnderRoot(t, provider, caller)
+
+	_, _, err := caller.handleCallRemoteToolWithLabels(ctx, &mcp.CallToolRequest{}, CallRemoteToolParams{
+		PeerID:         provider.Host.ID().String(),
+		ToolName:       "mcp://svc/tool",
+		RequiredLabels: "region=us",
+	}, map[string]string{"region": "eu"})
+	if err == nil || !strings.Contains(err.Error(), "conflict") {
+		t.Fatalf("handleCallRemoteToolWithLabels(conflict) = %v, want conflict error", err)
+	}
+
+	// 2. GatewayRuntime.SetManagedPolicy propagates mandatory_egress_floor into attached node.
+	rt, err := NewGatewayRuntime(ctx, GatewayRuntimeOptions{HomeDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("NewGatewayRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+	rt.AttachNode(caller, api.GatewayMode_GATEWAY_MODE_BOTH)
+	rt.SetManagedPolicy(&api.ManagedPolicy{
+		MandatoryEgressFloor: map[string]string{"residency": "eu"},
+	})
+	floor, fErr := caller.effectiveEgressFloor()
+	if fErr != nil || floor["residency"] != "eu" {
+		t.Fatalf("attached node effectiveEgressFloor = (%v, %v), want residency=eu", floor, fErr)
+	}
+}
