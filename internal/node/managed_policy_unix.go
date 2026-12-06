@@ -29,6 +29,10 @@ import (
 
 const maxManagedPolicyBytes = 1 << 20
 
+func defaultManagedPolicyPath() string {
+	return "/etc/agentmesh/managed-policy.yaml"
+}
+
 // readManagedPolicyFile opens path without following symlinks and, when the
 // file exists, verifies that both the file and its containing directory are
 // root-owned, non-symlinks, and not group/world-writable. A missing file

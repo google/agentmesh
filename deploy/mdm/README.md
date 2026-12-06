@@ -11,8 +11,11 @@ Puppet).
    (`.deb`, `.rpm`, Homebrew, or `install.ps1`) and run continuously as a user
    service (`launchd`, `systemd --user`, or Windows Task Scheduler) listening on
    `127.0.0.1:8080` and `agentmesh.sock` / `operator.sock`.
-2. **Root-Owned Policy Ceiling (`managed-policy.yaml`):** Deployed to
-   `/etc/agentmesh/managed-policy.yaml` (`root:root` / `root:wheel`, mode `0644`).
+2. **Admin/Root-Owned Policy Ceiling (`managed-policy.yaml`):** Deployed to
+   `/etc/agentmesh/managed-policy.yaml` (`root:root` / `root:wheel`, mode `0644`)
+   on Linux/macOS, or `%ProgramData%\agentmesh\managed-policy.yaml` (owned by
+   `BUILTIN\Administrators` or `NT AUTHORITY\SYSTEM`, with write ACLs granted
+   only to Administrators/SYSTEM) on Windows.
    Enforces `locked_mode: mesh`, `forbid_static_local_api_keys: true`,
    `forbid_mesh_detach: true`, attested `mandatory_egress_floor` labels, and
    workspace routing rules. User configs cannot weaken this policy, and the
@@ -36,7 +39,7 @@ Puppet).
 
 | File | Target Path | Purpose |
 | :--- | :--- | :--- |
-| `managed-policy.yaml` | `/etc/agentmesh/managed-policy.yaml` | Root-owned Agent Mesh trust-zone lock & workspace policy |
+| `managed-policy.yaml` | `/etc/agentmesh/managed-policy.yaml` (Linux/macOS), `%ProgramData%\agentmesh\managed-policy.yaml` (Windows) | Admin/root-owned Agent Mesh trust-zone lock & workspace policy |
 | `antigravity-admin-settings.json` | Antigravity managed `admin_settings.json` | Enforces local gateway URL for Google Antigravity |
 | `claude-managed-settings.json` | Claude Code `managed-settings.json` | Enforces `ANTHROPIC_BASE_URL` and status line for Claude Code |
 
