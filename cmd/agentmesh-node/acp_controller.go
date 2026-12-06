@@ -429,14 +429,14 @@ func newRuntimeGatewayHook(rt *node.GatewayRuntime) acp.GatewayHook {
 }
 
 func (h *runtimeGatewayHook) CreateSession(_ context.Context, client, cwd string, mode api.GatewayMode, pinnedProvider, pinnedModel string, allowRemoteMCPTools bool) (*acp.GatewaySession, error) {
-	resp, err := h.rt.CreateWrapSession(&api.CreateWrapSessionRequest{
+	resp, err := h.rt.CreateWrapSessionWithWrapperPID(&api.CreateWrapSessionRequest{
 		Client:            client,
 		Cwd:               cwd,
 		Mode:              mode,
 		PinnedProvider:    pinnedProvider,
 		PinnedModel:       pinnedModel,
 		RestrictRemoteMcp: !allowRemoteMCPTools,
-	})
+	}, os.Getpid())
 	if err != nil {
 		return nil, err
 	}

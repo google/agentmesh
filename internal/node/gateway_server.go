@@ -507,7 +507,11 @@ func buildOperatorServer(rt *GatewayRuntime) *http.Server {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		resp, err := rt.CreateWrapSession(&req)
+		var wrapperPID int
+		if creds, ok := r.Context().Value(operatorPeerContextKey{}).(operatorPeerCreds); ok && creds.ok && creds.pid > 0 {
+			wrapperPID = creds.pid
+		}
+		resp, err := rt.CreateWrapSessionWithWrapperPID(&req, wrapperPID)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return

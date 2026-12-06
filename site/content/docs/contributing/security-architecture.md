@@ -100,6 +100,20 @@ Agent Mesh provides the cryptographic task authority that those sandboxes consum
 control-plane-signed Delegated Session Biscuits (`POST /token/exchange`) and
 sealed offline task attenuations (`tar_block` + `Seal()`).
 
+Local `agentmesh-node wrap` sessions enforce defense-in-depth process-tree
+isolation on `operator.sock` and `agentmesh.sock` using kernel peer credentials
+(`SO_PEERCRED` on Linux, `LOCAL_PEERCRED`/`LOCAL_PEERPID` on macOS). On Linux,
+both `agentmesh-node wrap` and `agentmesh-node run` enable
+`PR_SET_CHILD_SUBREAPER` and match peer PID, process group (`pgrp`), session
+(`sid`), and strict descendants of the wrapper PID so double-forked descendants
+cannot escape to `operator.sock` while the wrap session is active. On macOS, the
+kernel has no `PR_SET_CHILD_SUBREAPER` equivalent: a same-UID process that
+double-forks and starts a new session (`setsid()`) is reparented to `launchd`
+(PID 1) and falls outside same-UID ancestry tracking. When running untrusted
+code locally on macOS (or against hostile local same-UID attackers on any OS),
+pair Agent Mesh with an OS or container sandbox (OpenShell, Docker Sandbox, or
+gVisor/Kata).
+
 ### 3.2 Replacing an existing cluster gateway
 
 Where a cluster already runs `agentgateway`, Istio, Envoy AI Gateway, or

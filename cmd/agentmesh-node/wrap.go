@@ -76,6 +76,12 @@ func newWrapCmd() *cobra.Command {
 			if err := ensureGatewayDaemonRunning(dataDir, opSock); err != nil {
 				return err
 			}
+			// Mark this wrap process as a Linux child subreaper before creating the
+			// wrap session and spawning the agent so double-forked descendants
+			// reparent to this wrapper PID instead of PID 1.
+			if err := node.EnableChildSubreaper(); err != nil {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: unable to enable child subreaper: %v\n", err)
+			}
 
 			var st api.GatewayStatusResponse
 			if err := operatorProtoJSON(cmd.Context(), opSock, http.MethodGet, "/gateway/status", nil, &st, 5*time.Second); err != nil {

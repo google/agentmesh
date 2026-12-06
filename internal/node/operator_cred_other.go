@@ -18,6 +18,11 @@ package node
 
 import "net"
 
+// EnableChildSubreaper is a no-op on non-Linux platforms.
+func EnableChildSubreaper() error { return nil }
+
 func peerCredsFromConn(net.Conn) (int, int, bool) { return 0, 0, false }
 
-func isDescendantOfAny(_ int, blocked map[int]bool) bool { return len(blocked) > 0 }
+func isDescendantOfAny(_ int, blocked, wrapperPIDs map[int]bool) bool {
+	return len(blocked) > 0 || len(wrapperPIDs) > 0
+}

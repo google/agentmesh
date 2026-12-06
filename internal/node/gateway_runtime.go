@@ -82,6 +82,7 @@ type wrapSession struct {
 	client            string
 	cwd               string
 	pid               int
+	wrapperPID        int
 	mode              api.GatewayMode
 	pinnedProvider    string
 	pinnedModel       string
@@ -139,6 +140,7 @@ type GatewayRuntime struct {
 	llmTokens     map[[32]byte]*wrapSession
 	proxyTokens   map[[32]byte]*wrapSession
 	wrappedPIDs   map[int]int // pid -> refcount
+	wrapperPIDs   map[int]int // wrapper/subreaper pid -> refcount (strict descendants blocked)
 	spawnInFlight int         // count of children between cmd.Start and BindPID
 
 	uiMu       sync.Mutex
@@ -257,6 +259,7 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 		llmTokens:   map[[32]byte]*wrapSession{},
 		proxyTokens: map[[32]byte]*wrapSession{},
 		wrappedPIDs: map[int]int{},
+		wrapperPIDs: map[int]int{},
 		uiHandoffs:  map[[32]byte]time.Time{},
 		uiCookies:   map[[32]byte]time.Time{},
 	}
@@ -1048,6 +1051,15 @@ func (rt *GatewayRuntime) QueryUsage(ctx context.Context, window string) (*api.G
 // tokens (amw_llm_ for LLM routes, optional amw_proxy_ for CONNECT/HTTP proxy).
 // Plaintext tokens are returned once; only SHA-256 hashes are stored in RAM.
 func (rt *GatewayRuntime) CreateWrapSession(req *api.CreateWrapSessionRequest) (*api.CreateWrapSessionResponse, error) {
+	return rt.CreateWrapSessionWithWrapperPID(req, 0)
+}
+
+// CreateWrapSessionWithWrapperPID mints a wrap session and records the caller's
+// wrapper/subreaper PID so strict descendants of that wrapper are blocked on
+// operator.sock and agentmesh.sock from process creation (closing the window
+// before BindWrapSessionPID and catching Linux PR_SET_CHILD_SUBREAPER reparents)
+// while keeping the wrapper process itself authorized.
+func (rt *GatewayRuntime) CreateWrapSessionWithWrapperPID(req *api.CreateWrapSessionRequest, wrapperPID int) (*api.CreateWrapSessionResponse, error) {
 	effPolicy := rt.EffectivePolicy()
 	mp := rt.getManagedPolicy()
 
@@ -1116,6 +1128,7 @@ func (rt *GatewayRuntime) CreateWrapSession(req *api.CreateWrapSessionRequest) (
 		client:            strings.TrimSpace(req.GetClient()),
 		cwd:               strings.TrimSpace(req.GetCwd()),
 		pid:               int(req.GetPid()),
+		wrapperPID:        wrapperPID,
 		mode:              effMode,
 		pinnedProvider:    pinnedProv,
 		pinnedModel:       pinnedModel,
@@ -1136,6 +1149,9 @@ func (rt *GatewayRuntime) CreateWrapSession(req *api.CreateWrapSessionRequest) (
 	}
 	if ws.pid > 0 {
 		rt.wrappedPIDs[ws.pid]++
+	}
+	if ws.wrapperPID > 0 {
+		rt.wrapperPIDs[ws.wrapperPID]++
 	}
 	rt.sessMu.Unlock()
 
@@ -1173,6 +1189,13 @@ func (rt *GatewayRuntime) purgeExpiredSessionsLocked(now time.Time) []string {
 					delete(rt.wrappedPIDs, ws.pid)
 				} else {
 					rt.wrappedPIDs[ws.pid]--
+				}
+			}
+			if ws.wrapperPID > 0 {
+				if rt.wrapperPIDs[ws.wrapperPID] <= 1 {
+					delete(rt.wrapperPIDs, ws.wrapperPID)
+				} else {
+					rt.wrapperPIDs[ws.wrapperPID]--
 				}
 			}
 			evicted = append(evicted, id)
@@ -1234,6 +1257,13 @@ func (rt *GatewayRuntime) RevokeWrapSession(sessionID string) {
 				delete(rt.wrappedPIDs, ws.pid)
 			} else {
 				rt.wrappedPIDs[ws.pid]--
+			}
+		}
+		if ws.wrapperPID > 0 {
+			if rt.wrapperPIDs[ws.wrapperPID] <= 1 {
+				delete(rt.wrapperPIDs, ws.wrapperPID)
+			} else {
+				rt.wrapperPIDs[ws.wrapperPID]--
 			}
 		}
 	}
@@ -1306,7 +1336,7 @@ func (rt *GatewayRuntime) lookupProxyToken(raw string) (wrapSessionSnapshot, boo
 
 func (rt *GatewayRuntime) isWrappedAgentPID(pid int) bool {
 	rt.sessMu.RLock()
-	if len(rt.wrappedPIDs) == 0 {
+	if len(rt.wrappedPIDs) == 0 && len(rt.wrapperPIDs) == 0 {
 		rt.sessMu.RUnlock()
 		return false
 	}
@@ -1314,8 +1344,12 @@ func (rt *GatewayRuntime) isWrappedAgentPID(pid int) bool {
 	for p := range rt.wrappedPIDs {
 		blocked[p] = true
 	}
+	wrappers := make(map[int]bool, len(rt.wrapperPIDs))
+	for p := range rt.wrapperPIDs {
+		wrappers[p] = true
+	}
 	rt.sessMu.RUnlock()
-	return isDescendantOfAny(pid, blocked)
+	return isDescendantOfAny(pid, blocked, wrappers)
 }
 
 func (rt *GatewayRuntime) isWrappedAgentRequest(r *http.Request) bool {
@@ -1323,10 +1357,14 @@ func (rt *GatewayRuntime) isWrappedAgentRequest(r *http.Request) bool {
 		return false
 	}
 	rt.sessMu.RLock()
-	hasWrapped := len(rt.wrappedPIDs) > 0
+	spawnInFlight := rt.spawnInFlight > 0
+	hasWrapped := spawnInFlight || len(rt.wrappedPIDs) > 0 || len(rt.wrapperPIDs) > 0
 	rt.sessMu.RUnlock()
 	if !hasWrapped {
 		return false
+	}
+	if spawnInFlight {
+		return true
 	}
 	creds, ok := r.Context().Value(operatorPeerContextKey{}).(operatorPeerCreds)
 	if !ok || !creds.ok || creds.pid <= 0 {
