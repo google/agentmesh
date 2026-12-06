@@ -31,6 +31,7 @@ func testFiles() fstest.MapFS {
 	return fstest.MapFS{
 		"index.html":              {Data: []byte(`<html><footer>Agent Mesh __AGENTMESH_VERSION__</footer></html>`)},
 		"app.js":                  {Data: []byte(`import "./model.js";`)},
+		"acp.js":                  {Data: []byte(`export {};`)},
 		"model.js":                {Data: []byte(`export {};`)},
 		"style.css":               {Data: []byte(`body {}`)},
 		"manifest.json":           {Data: []byte(`{}`)},
@@ -65,7 +66,7 @@ func serve(h http.Handler, method, target string, header http.Header) *httptest.
 
 func TestHandlerSetsSecurityHeadersOnEveryResponse(t *testing.T) {
 	h := newTestHandler(t, testFiles())
-	for _, target := range []string{"/", "/app.js", "/missing.js"} {
+	for _, target := range []string{"/", "/app.js", "/acp.js", "/missing.js"} {
 		rec := serve(h, http.MethodGet, target, nil)
 		csp := rec.Header().Get("Content-Security-Policy")
 		for _, want := range []string{"default-src 'none'", "script-src 'self' 'wasm-unsafe-eval'", "connect-src 'self' ws: wss: https: http://localhost:* http://127.0.0.1:*;", "frame-ancestors 'none'"} {
@@ -86,6 +87,7 @@ func TestHandlerContentTypes(t *testing.T) {
 	for target, want := range map[string]string{
 		"/":                        "text/html; charset=utf-8",
 		"/app.js":                  "text/javascript; charset=utf-8",
+		"/acp.js":                  "text/javascript; charset=utf-8",
 		"/style.css":               "text/css; charset=utf-8",
 		"/manifest.json":           "application/json",
 		"/sdk/biscuit_bg.wasm":     "application/wasm",
@@ -165,7 +167,7 @@ func TestHandlerRejectsOtherMethods(t *testing.T) {
 
 func TestEmbeddedAppIsComplete(t *testing.T) {
 	files := public()
-	for _, name := range []string{"index.html", "app.js", "model.js", "style.css", "manifest.json", "apple-touch-icon.png", "favicon.png"} {
+	for _, name := range []string{"index.html", "app.js", "acp.js", "model.js", "style.css", "manifest.json", "apple-touch-icon.png", "favicon.png"} {
 		if _, err := fs.Stat(files, name); err != nil {
 			t.Errorf("embedded app lacks %s: %v", name, err)
 		}
