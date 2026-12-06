@@ -1818,3 +1818,106 @@ func TestSTSTokenValidatesAndNormalizesDestination(t *testing.T) {
 		})
 	}
 }
+
+type failingRevocationStore struct {
+	storage.Store
+	failIsRevoked   atomic.Bool
+	failListRevoked atomic.Bool
+	failSaveRevoked atomic.Bool
+	failSaveOIDC    atomic.Bool
+}
+
+func (f *failingRevocationStore) IsBiscuitRevoked(ctx context.Context, id string, now time.Time) (bool, error) {
+	if f.failIsRevoked.Load() {
+		return false, errors.New("db unavailable")
+	}
+	return f.Store.IsBiscuitRevoked(ctx, id, now)
+}
+
+func (f *failingRevocationStore) ListRevokedBiscuits(ctx context.Context, now time.Time) (map[string]time.Time, error) {
+	if f.failListRevoked.Load() {
+		return nil, errors.New("db unavailable")
+	}
+	return f.Store.ListRevokedBiscuits(ctx, now)
+}
+
+func (f *failingRevocationStore) SaveRevokedBiscuit(ctx context.Context, revID string, expiry time.Time) error {
+	if f.failSaveRevoked.Load() {
+		return errors.New("db unavailable")
+	}
+	return f.Store.SaveRevokedBiscuit(ctx, revID, expiry)
+}
+
+func (f *failingRevocationStore) SaveInitialOIDCKey(ctx context.Context, kid string, privKey, pubKey []byte) error {
+	if f.failSaveOIDC.Load() {
+		return errors.New("db unavailable")
+	}
+	return f.Store.SaveInitialOIDCKey(ctx, kid, privKey, pubKey)
+}
+
+func TestSTSRevocationAndOIDCKeyringFailClosedOnStoreErrors(t *testing.T) {
+	issuer, mintOIDC := startCustomMockOIDC(t)
+	dbPath := filepath.Join(t.TempDir(), "cp.db")
+	sqlStore, err := storage.NewSQLStore("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLStore: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlStore.Close() })
+
+	// 1. Failing SaveInitialOIDCKey must return an error rather than running with an ephemeral key.
+	failInit := &failingRevocationStore{Store: sqlStore}
+	failInit.failSaveOIDC.Store(true)
+	if _, err := NewLocalES256SignerWithStore(failInit); err == nil {
+		t.Fatal("NewLocalES256SignerWithStore succeeded despite SaveInitialOIDCKey error, want error")
+	}
+
+	// 2. Start control plane backed by failingRevocationStore and verify /sts/token fails closed (500).
+	store := &failingRevocationStore{Store: sqlStore}
+	srv, err := NewServer(Options{
+		ListenAddr:            "127.0.0.1:0",
+		DriverName:            "sqlite",
+		DataSourceName:        dbPath,
+		OIDCIssuer:            issuer,
+		AllowedAudiences:      []string{"agentmesh-audience"},
+		LeaseDuration:         10 * time.Second,
+		KeyRotationInterval:   12 * time.Hour,
+		KeyGracePeriod:        10 * time.Minute,
+		InsecureSkipTLSVerify: true,
+		BiscuitTimeout:        10 * time.Second,
+	}, store)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	baseURL := "http://" + srv.listener.Addr().String()
+
+	ctx := context.Background()
+	if err := store.SavePolicyDocument(ctx,
+		[]*api.PolicyRole{{Name: api.RoleNode, AllowedServices: []string{"egress://bigquery.googleapis.com"}, AllowedTargets: []string{"*"}}},
+		[]*api.PolicyBinding{{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}}},
+		nil,
+	); err != nil {
+		t.Fatalf("SavePolicyDocument: %v", err)
+	}
+	nodePriv, nodeID, nodeBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+
+	store.failIsRevoked.Store(true)
+	if status, _ := postSTSToken(t, baseURL, nodePriv, nodeID, nodeBiscuit, "bigquery.googleapis.com", ""); status != http.StatusInternalServerError {
+		t.Fatalf("POST /sts/token with failing IsBiscuitRevoked returned %d, want 500 (fail closed)", status)
+	}
+	store.failIsRevoked.Store(false)
+
+	store.failListRevoked.Store(true)
+	if _, err := srv.listRevokedBiscuitIDs(ctx, nil); err == nil {
+		t.Fatal("listRevokedBiscuitIDs succeeded despite ListRevokedBiscuits DB error, want error")
+	}
+	store.failListRevoked.Store(false)
+
+	store.failSaveRevoked.Store(true)
+	if _, err := srv.RevokeBiscuitToken(nodeBiscuit, time.Now().Add(time.Hour)); err == nil {
+		t.Fatal("RevokeBiscuitToken succeeded despite SaveRevokedBiscuit DB error, want error")
+	}
+}
