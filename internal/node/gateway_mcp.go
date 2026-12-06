@@ -23,6 +23,7 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/llmgateway"
 	"github.com/google/agentmesh/internal/usage"
+	"github.com/google/agentmesh/internal/version"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -73,7 +74,7 @@ func buildGatewayMCPServer(rt *GatewayRuntime, activeNode *AgentMeshNode, effMod
 	}
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "agentmesh-gateway-mcp",
-		Version: "0.2.0",
+		Version: version.String(),
 	}, &mcp.ServerOptions{Instructions: instr})
 
 	// Read-only gateway visibility tools (filtered strictly to caller's trust zone).

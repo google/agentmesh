@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/version"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
@@ -67,7 +68,7 @@ Never print that token or echo it into the transcript. 'Authorization: Bearer <u
 func NewMCPServer(node *AgentMeshNode) *mcp.Server {
 	mcpServer := mcp.NewServer(&mcp.Implementation{
 		Name:    "agentmesh-node-mcp",
-		Version: "0.1.0",
+		Version: version.String(),
 	}, &mcp.ServerOptions{Instructions: meshInstructions})
 
 	// Add list_local_services tool
@@ -113,7 +114,7 @@ func NewMCPServer(node *AgentMeshNode) *mcp.Server {
 func NewUnauthenticatedMCPServer(controlPlaneURL string) *mcp.Server {
 	mcpServer := mcp.NewServer(&mcp.Implementation{
 		Name:    "agentmesh-node-mcp-unauth",
-		Version: "0.1.0",
+		Version: version.String(),
 	}, &mcp.ServerOptions{Instructions: "This node is unauthenticated. Use the get_login_instructions tool or help_user_login prompt."})
 
 	joinCmd := "agentmesh-node join"
@@ -405,7 +406,7 @@ func (n *AgentMeshNode) ConnectMCPSession(ctx context.Context, targetPeer peer.I
 
 	// Handoff to SDK using custom transport
 	transport := NewStreamTransport(s)
-	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "agentmesh-node-mcp-client", Version: "0.1.0"}, nil)
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "agentmesh-node-mcp-client", Version: version.String()}, nil)
 
 	session, err := mcpClient.Connect(ctx, transport, nil)
 	if err != nil {
