@@ -14,14 +14,17 @@
 
 package dev.agentmesh.connect
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.WindowInsets
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -33,6 +36,10 @@ import java.io.FileNotFoundException
 /** One WebView that runs the web app bundled in the APK. */
 class MainActivity : Activity() {
     private lateinit var web: WebView
+
+    // The enrollment the page was last opened with, loaded again once the local network is allowed.
+    private var fragment: String? = null
+    private var askedForLocalNetwork = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,12 +59,27 @@ class MainActivity : Activity() {
         setContentView(web)
         // Keeps a pasted token out of the Recents thumbnail.
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
-        web.loadUrl(PAGE_URL + (if (savedInstanceState == null) enrollment(intent) else null).orEmpty())
+        fragment = if (savedInstanceState == null) enrollment(intent) else null
+        web.loadUrl(PAGE_URL + fragment.orEmpty())
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        enrollment(intent)?.let { web.loadUrl(PAGE_URL + it) }
+        enrollment(intent)?.let {
+            fragment = it
+            web.loadUrl(PAGE_URL + it)
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        if (requestCode != REQUEST_LOCAL_NETWORK) return
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            Log.i(TAG, "local network allowed; reloading the page")
+            web.loadUrl(PAGE_URL + fragment.orEmpty())
+        } else {
+            Log.w(TAG, "local network refused; a mesh on the LAN stays unreachable")
+            Toast.makeText(this, "To reach a mesh on your local network, allow Nearby devices for this app in Settings.", Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onDestroy() {
@@ -104,11 +126,20 @@ class MainActivity : Activity() {
             startActivity(Intent(Intent.ACTION_VIEW, request.url))
             return true
         }
+
+        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+            val granted = checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+            if (!asksForLocalNetwork(error.description, granted, askedForLocalNetwork)) return
+            askedForLocalNetwork = true
+            Log.i(TAG, "Android refused a request to the local network; asking for the permission")
+            requestPermissions(arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK), REQUEST_LOCAL_NETWORK)
+        }
     }
 
     companion object {
         const val EXTRA_ENROLLMENT = "dev.agentmesh.connect.ENROLLMENT"
         private const val TAG = "AgentMesh"
+        private const val REQUEST_LOCAL_NETWORK = 1
         private val PAGE_URL = "https://${WebViewAssetLoader.DEFAULT_DOMAIN}/index.html"
 
         // The content types internal/webapp/app.go serves the page with.

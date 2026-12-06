@@ -17,6 +17,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Android 17 refuses LAN addresses without it; the app asks only after a mesh on the LAN is refused. -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK"/>
 
     <!-- Neither backup nor a phone-to-phone transfer may copy the member's key. -->
     <application
