@@ -21,6 +21,9 @@
 
 $ErrorActionPreference = "Stop"
 
+# Ensure TLS 1.2+ on Windows PowerShell 5.1 (older .NET defaults to TLS 1.0/1.1).
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
 $Repo = "google/agentmesh"
 $InstallDir = if ($env:AGENTMESH_INSTALL_DIR) {
     $env:AGENTMESH_INSTALL_DIR
@@ -30,22 +33,44 @@ $InstallDir = if ($env:AGENTMESH_INSTALL_DIR) {
 
 Write-Host "Installing Agent Mesh from $Repo..."
 
-# Detect Windows CPU architecture.
-$ArchName = switch ($env:PROCESSOR_ARCHITECTURE) {
+# Detect Windows CPU architecture (honoring WOW64 PROCESSOR_ARCHITEW6432 when
+# running inside 32-bit PowerShell on a 64-bit Windows host).
+$RawArch = if ($env:PROCESSOR_ARCHITEW6432) {
+    $env:PROCESSOR_ARCHITEW6432
+} else {
+    $env:PROCESSOR_ARCHITECTURE
+}
+$ArchName = switch ($RawArch.ToUpperInvariant()) {
     "AMD64" { "x86_64" }
     "ARM64" { "arm64" }
-    default { throw "Unsupported Windows architecture: $($env:PROCESSOR_ARCHITECTURE)" }
+    default { throw "Unsupported Windows architecture: $RawArch" }
 }
 
-# Resolve latest release tag unless explicitly pinned.
+# Resolve latest release tag via GitHub redirect (avoids api.github.com rate
+# limits on shared NATs), falling back to the GitHub API if needed.
 $Version = $env:AGENTMESH_VERSION
 if (-not $Version) {
     Write-Host "Fetching latest release information..."
-    $ReleaseInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "agentmesh-installer" }
-    $Version = $ReleaseInfo.tag_name
+    try {
+        $LatestReq = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+        $LatestReq.AllowAutoRedirect = $false
+        $LatestReq.UserAgent = "agentmesh-installer"
+        $LatestResp = $LatestReq.GetResponse()
+        $Location = $LatestResp.Headers["Location"]
+        $LatestResp.Close()
+        if ($Location -and $Location -match '/tag/([^/?#]+)$') {
+            $Version = $Matches[1]
+        }
+    } catch {
+        # Fall back to GitHub API below.
+    }
+    if (-not $Version) {
+        $ReleaseInfo = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "agentmesh-installer" }
+        $Version = $ReleaseInfo.tag_name
+    }
 }
-if (-not $Version) {
-    throw "Could not determine the latest Agent Mesh release tag."
+if (-not $Version -or $Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
+    throw "Invalid or unavailable Agent Mesh release tag: '$Version'"
 }
 Write-Host "Found version: $Version"
 
