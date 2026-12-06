@@ -182,7 +182,7 @@ Act 3 proves that an LLM or compromised harness cannot bypass enterprise guardra
 
 ### Act 4: Correlated Audit Trail & Mesh-Wide Revocation
 
-Every `ALLOW` and `DENY` decision across the GPU and Vault sidecars is emitted as structured JSON (`Audit Traceability`) and summarized by `audit.py`, followed by an immediate mesh-wide ban of the unauthorized external peer via `POST /admin/ban`:
+Every `ALLOW` and `DENY` decision across the GPU and Vault sidecars is emitted as structured JSON (`Audit Traceability`) and summarized by `audit.py`, followed by an immediate mesh-wide ban of the unauthorized external peer via `POST /admin/revoke`:
 
 ```text
 --> Correlated ALLOW / DENY decisions across GPU and Vault Sidecars (audit.py):
