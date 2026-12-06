@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -560,12 +561,21 @@ func TestStore_ResetMeshIdentity(t *testing.T) {
 	}
 }
 func TestGetDefaultDataDir(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("AGENTMESH_DATA_DIR", "")
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpHome, ".config"))
+	t.Setenv("AppData", filepath.Join(tmpHome, "AppData", "Roaming"))
+
 	dir, err := GetDefaultDataDir()
 	if err != nil {
 		t.Fatalf("GetDefaultDataDir failed: %v", err)
 	}
 	if dir == "" {
 		t.Error("Expected non-empty directory path")
+	}
+	if !strings.HasPrefix(dir, tmpHome) {
+		t.Fatalf("GetDefaultDataDir = %q, expected path under isolated temp dir %q", dir, tmpHome)
 	}
 
 	custom := filepath.Join(t.TempDir(), "custom-agentmesh-dir")
