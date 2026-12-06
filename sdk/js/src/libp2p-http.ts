@@ -327,9 +327,14 @@ async function sendOverStream(conn: Connection, biscuit: Uint8Array, request: Re
   // headers timeout only until the response headers are in.
   const ctl = new AbortController();
   let headersIn = false;
-  const forward = (s: AbortSignal | undefined) => s?.addEventListener("abort", () => ctl.abort(s.reason), { once: true });
-  forward(options.signal);
-  forward(request.signal);
+  const onOptionsAbort = () => ctl.abort(options.signal?.reason);
+  const onRequestAbort = () => ctl.abort(request.signal.reason);
+  options.signal?.addEventListener("abort", onOptionsAbort, { once: true });
+  request.signal.addEventListener("abort", onRequestAbort, { once: true });
+  const removeListeners = () => {
+    options.signal?.removeEventListener("abort", onOptionsAbort);
+    request.signal.removeEventListener("abort", onRequestAbort);
+  };
   let headerTimer: ReturnType<typeof setTimeout> | undefined;
   if (options.signal === undefined) {
     headerTimer = setTimeout(() => {
@@ -345,7 +350,8 @@ async function sendOverStream(conn: Connection, biscuit: Uint8Array, request: Re
     stream = await conn.newStream(HTTP_PROTOCOL, { signal, runOnLimitedConnection: true });
   } catch (err) {
     clearTimeout(headerTimer);
-    throw err;
+    removeListeners();
+    throw signal.aborted ? (signal.reason ?? err) : err;
   }
   const asError = (reason: unknown) => (reason instanceof Error ? reason : new Error(String(reason)));
   const abortStream = () => stream.abort(asError(signal.reason));
@@ -383,6 +389,7 @@ async function sendOverStream(conn: Connection, biscuit: Uint8Array, request: Re
     const framing = responseBodyFraming(request.method, head);
     const done = (err?: Error) => {
       signal.removeEventListener("abort", abortStream);
+      removeListeners();
       if (err !== undefined) {
         stream.abort(err);
       } else {
@@ -399,6 +406,7 @@ async function sendOverStream(conn: Connection, biscuit: Uint8Array, request: Re
   } catch (err) {
     clearTimeout(headerTimer);
     signal.removeEventListener("abort", abortStream);
+    removeListeners();
     stream.abort(asError(err));
     throw signal.aborted ? (signal.reason ?? err) : err;
   }
