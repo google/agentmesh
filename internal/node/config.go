@@ -27,6 +27,7 @@ import (
 	"github.com/eclipse-biscuit/biscuit-go/v2/parser"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/llmgateway"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"gopkg.in/yaml.v2"
 )
 
@@ -241,6 +242,11 @@ func validateGatewayConfig(cfg api.GatewayConfig) error {
 	if ep := strings.TrimSpace(cfg.Usage.OTLP.Endpoint); ep != "" {
 		if _, _, err := llmgateway.ValidateUpstreamBaseURL(ep); err != nil {
 			return fmt.Errorf("invalid gateway.usage.otlp.endpoint: %w", err)
+		}
+		if caPath := strings.TrimSpace(cfg.Usage.OTLP.CACertPath); caPath != "" {
+			if err := tlsconfig.ValidateCACertURL(caPath, ep); err != nil {
+				return fmt.Errorf("invalid gateway.usage.otlp.ca_cert_path: %w", err)
+			}
 		}
 	}
 	for model, rate := range cfg.Usage.Pricing {

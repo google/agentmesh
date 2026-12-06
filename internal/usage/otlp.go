@@ -18,8 +18,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -28,6 +32,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	golog "github.com/ipfs/go-log/v2"
 )
 
@@ -58,28 +63,169 @@ type OTLPSink struct {
 	filtered atomic.Int64
 }
 
+// NewOTLPHTTPClient builds an *http.Client tailored for enterprise OTLP
+// collectors: it permits private corporate networks (RFC1918, ULA, CGNAT) and
+// public unicast addresses while blocking cloud IMDS (169.254.169.254),
+// link-local, multicast, tunneling prefixes, and unexpected loopback dials.
+// Redirects are disabled so auth headers never leak across origins.
+func NewOTLPHTTPClient(allowLoopback bool, caCertPath string) (*http.Client, error) {
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return dialSafeOTLPTCP(ctx, addr, allowLoopback)
+		},
+	}
+	if strings.TrimSpace(caCertPath) != "" {
+		tlsCfg, err := tlsconfig.ClientTLSConfig(caCertPath)
+		if err != nil {
+			return nil, fmt.Errorf("loading OTLP ca_cert_path: %w", err)
+		}
+		tr.TLSClientConfig = tlsCfg
+	}
+	return &http.Client{
+		Timeout:   otlpAttemptTimeout,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}, nil
+}
+
+var forbiddenOTLPIPv6Prefixes = []netip.Prefix{
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("2001::/32"),
+}
+
+func isForbiddenOTLPAddr(addr netip.Addr, allowLoopback bool) bool {
+	ip := addr.Unmap()
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return true
+	}
+	if allowLoopback {
+		// Loopback endpoints must resolve only to loopback so DNS rebinding cannot
+		// pivot to link-local IMDS or arbitrary internal hosts.
+		return !ip.IsLoopback()
+	}
+	if ip.IsLoopback() || !ip.IsGlobalUnicast() {
+		return true
+	}
+	if ip.Is4() {
+		b := ip.As4()
+		if b[0] == 0 || b[0] >= 240 {
+			return true
+		}
+	}
+	if ip.Is6() {
+		for _, pfx := range forbiddenOTLPIPv6Prefixes {
+			if pfx.Contains(ip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func dialSafeOTLPTCP(ctx context.Context, addr string, allowLoopback bool) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	var ips []netip.Addr
+	if parsed, pErr := netip.ParseAddr(host); pErr == nil {
+		ips = []netip.Addr{parsed}
+	} else {
+		resolved, rErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if rErr != nil {
+			return nil, rErr
+		}
+		ips = resolved
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP addresses resolved for OTLP collector %s", host)
+	}
+	var allowed []netip.Addr
+	for _, ip := range ips {
+		if !isForbiddenOTLPAddr(ip, allowLoopback) {
+			allowed = append(allowed, ip)
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, fmt.Errorf("OTLP dial to %s refused: resolved IP is in a forbidden range", host)
+	}
+	var d net.Dialer
+	d.Timeout = 10 * time.Second
+	d.KeepAlive = 30 * time.Second
+	var lastErr error
+	for _, ip := range allowed {
+		conn, dErr := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.Unmap().String(), port))
+		if dErr == nil {
+			return conn, nil
+		}
+		lastErr = dErr
+	}
+	return nil, lastErr
+}
+
+func buildOTLPMetricsURL(endpoint string) (targetURL, logURL string, err error) {
+	u, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", "", errors.New("invalid OTLP endpoint URL")
+	}
+	if u.User != nil {
+		return "", "", errors.New("OTLP endpoint URL must not carry inline credentials")
+	}
+	trimmedPath := strings.TrimRight(u.Path, "/")
+	if !strings.HasSuffix(trimmedPath, "/v1/metrics") {
+		u.Path = trimmedPath + "/v1/metrics"
+	} else {
+		u.Path = trimmedPath
+	}
+	u.RawPath = ""
+	u.Fragment = ""
+	logURL = u.Scheme + "://" + u.Host + u.Path
+	return u.String(), logURL, nil
+}
+
+func sanitizeOTLPError(err error, logEndpoint string) string {
+	if err == nil {
+		return "<nil>"
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Sprintf("%s %s: %v", ue.Op, logEndpoint, ue.Err)
+	}
+	return err.Error()
+}
+
 // NewOTLPSink starts a background OTLP/HTTP JSON exporter. Passing an empty
 // endpoint or an insecure non-loopback HTTP endpoint returns nil.
 func NewOTLPSink(endpoint string, headers map[string]string, client *http.Client) *OTLPSink {
-	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	endpoint = strings.TrimSpace(endpoint)
 	if endpoint == "" {
 		return nil
 	}
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		logger.Warnf("[Usage/OTLP] ignoring invalid OTLP endpoint %q", endpoint)
+	targetURL, logEndpoint, err := buildOTLPMetricsURL(endpoint)
+	if err != nil {
+		logger.Warnf("[Usage/OTLP] ignoring invalid OTLP endpoint: %v", err)
 		return nil
 	}
-	if u.Scheme == "http" && !api.IsLoopbackURL(endpoint) {
+	u, _ := url.Parse(targetURL)
+	if u.Scheme == "http" && !api.IsLoopbackURL(targetURL) {
 		logger.Warnf("[Usage/OTLP] refusing plaintext HTTP OTLP endpoint %s (require https:// for non-loopback hosts)", u.Host)
 		return nil
 	}
 	if client == nil {
-		client = &http.Client{
-			Timeout: otlpAttemptTimeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+		client, err = NewOTLPHTTPClient(api.IsLoopbackURL(targetURL), "")
+		if err != nil {
+			logger.Warnf("[Usage/OTLP] failed to initialize OTLP HTTP client: %v", err)
+			return nil
 		}
 	}
 	hdrs := make(map[string]string, len(headers))
@@ -87,9 +233,8 @@ func NewOTLPSink(endpoint string, headers map[string]string, client *http.Client
 		hdrs[k] = v
 	}
 	exportCtx, exportCancel := context.WithCancel(context.Background())
-	logEndpoint := u.Scheme + "://" + u.Host + u.Path
 	s := &OTLPSink{
-		endpoint:     endpoint,
+		endpoint:     targetURL,
 		logEndpoint:  logEndpoint,
 		headers:      hdrs,
 		client:       client,
@@ -201,9 +346,6 @@ func (s *OTLPSink) sendBatch(batch []Record) {
 		return
 	}
 	targetURL := s.endpoint
-	if !strings.HasSuffix(targetURL, "/v1/metrics") {
-		targetURL += "/v1/metrics"
-	}
 	// Retry up to 3 times with short cancelable backoff.
 	backoff := 200 * time.Millisecond
 	var lastStatus int
@@ -213,7 +355,7 @@ func (s *OTLPSink) sendBatch(batch []Record) {
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 		if err != nil {
 			cancel()
-			logger.Warnf("[Usage/OTLP] failed to build OTLP request for %s: %v", s.logEndpoint, err)
+			logger.Warnf("[Usage/OTLP] failed to build OTLP request for %s: %s", s.logEndpoint, sanitizeOTLPError(err, s.logEndpoint))
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
@@ -252,7 +394,7 @@ func (s *OTLPSink) sendBatch(batch []Record) {
 			backoff *= 2
 		}
 	}
-	logger.Warnf("[Usage/OTLP] failed to export %d private usage records to %s (status=%d err=%v)", len(batch), s.logEndpoint, lastStatus, lastErr)
+	logger.Warnf("[Usage/OTLP] failed to export %d private usage records to %s (status=%d err=%s)", len(batch), s.logEndpoint, lastStatus, sanitizeOTLPError(lastErr, s.logEndpoint))
 }
 
 func buildOTLPMetricsPayload(batch []Record) (map[string]any, bool) {

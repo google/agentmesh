@@ -21,6 +21,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -655,5 +657,80 @@ func TestPricerBedrockAndPrefixBoundaries(t *testing.T) {
 	pricer.Apply(&match)
 	if match.EstimatedCostUSD <= 0 {
 		t.Fatalf("gpt-4o-2024-08-06 did not match gpt-4o pricing")
+	}
+}
+
+func TestOTLPPrivateNetworkPolicyQueryURLAndErrorRedaction(t *testing.T) {
+	addrTests := []struct {
+		name          string
+		ip            string
+		allowLoopback bool
+		wantForbidden bool
+	}{
+		{"RFC1918 10/8 allowed", "10.20.30.40", false, false},
+		{"RFC1918 172.16/12 allowed", "172.16.5.9", false, false},
+		{"RFC1918 192.168/16 allowed", "192.168.1.50", false, false},
+		{"CGNAT 100.64/10 allowed", "100.64.10.2", false, false},
+		{"IPv6 ULA allowed", "fd12:3456::1", false, false},
+		{"public IP allowed", "8.8.8.8", false, false},
+		{"cloud IMDS blocked", "169.254.169.254", false, true},
+		{"cloud IMDS blocked even with allowLoopback", "169.254.169.254", true, true},
+		{"IPv6 link-local blocked", "fe80::1", false, true},
+		{"NAT64 IMDS blocked", "64:ff9b::169.254.169.254", false, true},
+		{"loopback blocked when remote", "127.0.0.1", false, true},
+		{"loopback allowed when local", "127.0.0.1", true, false},
+		{"RFC1918 blocked when allowLoopback", "10.0.0.1", true, true},
+	}
+	for _, tc := range addrTests {
+		t.Run(tc.name, func(t *testing.T) {
+			ip := netip.MustParseAddr(tc.ip)
+			if got := isForbiddenOTLPAddr(ip, tc.allowLoopback); got != tc.wantForbidden {
+				t.Fatalf("isForbiddenOTLPAddr(%s, allowLoopback=%v) = %v, want %v", tc.ip, tc.allowLoopback, got, tc.wantForbidden)
+			}
+		})
+	}
+
+	target, logURL, err := buildOTLPMetricsURL("https://otel.corp.internal:4318?api_key=super-secret")
+	if err != nil {
+		t.Fatalf("buildOTLPMetricsURL: %v", err)
+	}
+	if target != "https://otel.corp.internal:4318/v1/metrics?api_key=super-secret" {
+		t.Fatalf("targetURL = %q, want query preserved after /v1/metrics", target)
+	}
+	if strings.Contains(logURL, "super-secret") {
+		t.Fatalf("logURL leaked query secret: %q", logURL)
+	}
+
+	// Verify sanitizeOTLPError redacts query secrets inside *url.Error.
+	rawErr := &url.Error{Op: "Post", URL: target, Err: io.EOF}
+	redacted := sanitizeOTLPError(rawErr, logURL)
+	if strings.Contains(redacted, "super-secret") {
+		t.Fatalf("sanitizeOTLPError leaked secret: %q", redacted)
+	}
+	if !strings.Contains(redacted, "https://otel.corp.internal:4318/v1/metrics") {
+		t.Fatalf("sanitizeOTLPError missing clean endpoint: %q", redacted)
+	}
+
+	// End-to-end delivery with query params preserved on /v1/metrics.
+	var gotPath, gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	sink := NewOTLPSink(srv.URL+"?token=topsecret", nil, srv.Client())
+	sink.Record(Record{
+		EventTime: time.Now().UTC(),
+		TrustZone: api.TrustZonePrivate,
+		Provider:  "mesh",
+		Usage:     TokenUsage{InputTokens: 10},
+	})
+	if err := sink.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if gotPath != "/v1/metrics" || gotQuery != "token=topsecret" {
+		t.Fatalf("delivered request path=%q query=%q, want /v1/metrics & token=topsecret", gotPath, gotQuery)
 	}
 }

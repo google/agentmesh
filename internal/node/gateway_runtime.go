@@ -223,7 +223,18 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 				hdrs[k] = v
 			}
 		}
-		otlpSink = usage.NewOTLPSink(ep, hdrs, llmgateway.HardenedHTTPClient(api.IsLoopbackURL(ep), true))
+		caPath := strings.TrimSpace(gwCfg.Usage.OTLP.CACertPath)
+		if strings.HasPrefix(caPath, "~/") && opts.HomeDir != "" {
+			caPath = filepath.Join(opts.HomeDir, strings.TrimPrefix(caPath, "~/"))
+		}
+		otlpClient, err := usage.NewOTLPHTTPClient(api.IsLoopbackURL(ep), caPath)
+		if err != nil {
+			if ledger != nil {
+				_ = ledger.Close(context.Background())
+			}
+			return nil, fmt.Errorf("configuring gateway.usage.otlp client: %w", err)
+		}
+		otlpSink = usage.NewOTLPSink(ep, hdrs, otlpClient)
 	}
 	sink := usage.NewMultiSink(ledger, usage.NewPrometheusSink(), otlpSink)
 
