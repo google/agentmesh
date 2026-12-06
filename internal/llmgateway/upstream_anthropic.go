@@ -253,6 +253,7 @@ func convertAnthropicResponse(msg *anthropic.Message) *CanonicalResponse {
 			CacheCreationTokens: msg.Usage.CacheCreationInputTokens,
 		},
 	}
+	out.Usage.Sanitize()
 	for _, b := range msg.Content {
 		switch blk := b.AsAny().(type) {
 		case anthropic.TextBlock:
@@ -296,6 +297,7 @@ func (s *anthropicStream) Next() bool {
 				CacheReadTokens:     v.Message.Usage.CacheReadInputTokens,
 				CacheCreationTokens: v.Message.Usage.CacheCreationInputTokens,
 			}
+			u.Sanitize()
 			s.current = StreamEvent{
 				Type:       EventMessageStart,
 				ResponseID: v.Message.ID,
@@ -359,6 +361,7 @@ func (s *anthropicStream) Next() bool {
 				CacheReadTokens:     v.Usage.CacheReadInputTokens,
 				CacheCreationTokens: v.Usage.CacheCreationInputTokens,
 			}
+			u.Sanitize()
 			s.current = StreamEvent{
 				Type:       EventMessageDelta,
 				Model:      s.model,

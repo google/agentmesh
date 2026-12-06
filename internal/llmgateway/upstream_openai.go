@@ -265,12 +265,14 @@ func convertOpenAIChatUsage(u openai.CompletionUsage) usage.TokenUsage {
 	if reasoning > 0 && reasoning <= out {
 		out -= reasoning
 	}
-	return usage.TokenUsage{
+	res := usage.TokenUsage{
 		InputTokens:     in,
 		OutputTokens:    out,
 		CacheReadTokens: cached,
 		ReasoningTokens: reasoning,
 	}
+	res.Sanitize()
+	return res
 }
 
 type openAIChatStream struct {
@@ -589,12 +591,14 @@ func convertOpenAIResponsesUsage(u responses.ResponseUsage) usage.TokenUsage {
 	if reasoning > 0 && reasoning <= out {
 		out -= reasoning
 	}
-	return usage.TokenUsage{
+	res := usage.TokenUsage{
 		InputTokens:     in,
 		OutputTokens:    out,
 		CacheReadTokens: cached,
 		ReasoningTokens: reasoning,
 	}
+	res.Sanitize()
+	return res
 }
 
 type openAIResponsesStream struct {

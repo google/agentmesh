@@ -104,6 +104,7 @@ type PrometheusSink struct{}
 func NewPrometheusSink() *PrometheusSink { return &PrometheusSink{} }
 
 func (p *PrometheusSink) Record(rec Record) {
+	rec.Sanitize()
 	zone := fallbackLabel(rec.TrustZone)
 	provider := fallbackLabel(rec.Provider)
 	model := prometheusModelLabel(rec)

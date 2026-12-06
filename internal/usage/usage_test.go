@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -732,5 +733,88 @@ func TestOTLPPrivateNetworkPolicyQueryURLAndErrorRedaction(t *testing.T) {
 	}
 	if gotPath != "/v1/metrics" || gotQuery != "token=topsecret" {
 		t.Fatalf("delivered request path=%q query=%q, want /v1/metrics & token=topsecret", gotPath, gotQuery)
+	}
+}
+
+func TestOpenLedgerQuarantinesCorruptDatabaseAndRecovers(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, LedgerFile)
+	if err := os.WriteFile(dbPath, []byte("this is definitely not a valid sqlite database header"), 0600); err != nil {
+		t.Fatalf("write corrupt db: %v", err)
+	}
+
+	ledger, err := OpenLedger(dir, NewPricer(nil), 30)
+	if err != nil {
+		t.Fatalf("OpenLedger on corrupt usage.db failed instead of recovering: %v", err)
+	}
+	t.Cleanup(func() { _ = ledger.Close(context.Background()) })
+
+	// Verify corrupt file was quarantined alongside recreated clean usage.db.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	foundBackup := false
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), LedgerFile+".corrupt.") {
+			foundBackup = true
+		}
+	}
+	if !foundBackup {
+		t.Fatalf("expected quarantined %s.corrupt.* backup file in %s", LedgerFile, dir)
+	}
+
+	// Verify recreated ledger persists records normally.
+	ledger.Record(Record{
+		EventTime:   time.Now().UTC(),
+		TrustZone:   api.TrustZonePublic,
+		Provider:    "openai",
+		ServedModel: "gpt-4o",
+		Usage:       TokenUsage{InputTokens: 100, OutputTokens: 50},
+		HTTPStatus:  200,
+		Decision:    "allow",
+	})
+	stats, err := ledger.QueryStats(context.Background(), QueryFilter{})
+	if err != nil {
+		t.Fatalf("QueryStats after recovery: %v", err)
+	}
+	if stats.GetTotals().GetRequests() != 1 || stats.GetTotals().GetInputTokens() != 100 {
+		t.Fatalf("unexpected stats after recovery: %+v", stats.GetTotals())
+	}
+}
+
+func TestPricingValidationAndNegativeTokenSanitization(t *testing.T) {
+	badRates := []api.GatewayModelPricing{
+		{InputPerMillion: math.NaN()},
+		{OutputPerMillion: math.Inf(1)},
+		{CacheReadPerMillion: math.Inf(-1)},
+		{CacheWritePerMillion: -0.5},
+	}
+	for i, r := range badRates {
+		if err := ValidateModelPricing(r); err == nil {
+			t.Errorf("case %d (%+v): expected ValidateModelPricing error", i, r)
+		}
+	}
+
+	// NewPricer must ignore invalid NaN/Inf overrides and keep finite defaults.
+	pricer := NewPricer(map[string]api.GatewayModelPricing{
+		"gpt-4o": {InputPerMillion: math.NaN(), OutputPerMillion: math.Inf(1)},
+	})
+	rec := Record{
+		TrustZone:         api.TrustZonePublic,
+		ServedModel:       "gpt-4o",
+		Usage:             TokenUsage{InputTokens: -500, OutputTokens: 1_000_000, CacheReadTokens: -10, ReasoningTokens: -5},
+		EstimatedCostUSD:  math.NaN(),
+		EstimatedSavedUSD: math.Inf(1),
+	}
+	pricer.Apply(&rec)
+	if rec.Usage.InputTokens != 0 || rec.Usage.CacheReadTokens != 0 || rec.Usage.ReasoningTokens != 0 {
+		t.Fatalf("negative tokens not clamped: %+v", rec.Usage)
+	}
+	if math.IsNaN(rec.EstimatedCostUSD) || math.IsInf(rec.EstimatedCostUSD, 0) || rec.EstimatedCostUSD < 9.99 || rec.EstimatedCostUSD > 10.01 {
+		t.Fatalf("EstimatedCostUSD = %v, want ~10.0 from fallback default rate", rec.EstimatedCostUSD)
+	}
+	if rec.EstimatedSavedUSD != 0 {
+		t.Fatalf("non-finite EstimatedSavedUSD not sanitized: %v", rec.EstimatedSavedUSD)
 	}
 }

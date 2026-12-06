@@ -195,7 +195,10 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 		var err error
 		ledger, err = usage.OpenLedger(opts.DataDir, pricer, gwCfg.Usage.RetentionDays)
 		if err != nil {
-			return nil, fmt.Errorf("opening usage ledger: %w", err)
+			// Degrade gracefully rather than bricking daemon startup if disk is
+			// read-only or usage.db cannot be created.
+			logger.Errorf("[Gateway] usage ledger unavailable (continuing without SQLite persistence): %v", err)
+			ledger = nil
 		}
 	}
 

@@ -20,6 +20,7 @@ package usage
 import (
 	"context"
 	"errors"
+	"math"
 	"time"
 )
 
@@ -33,9 +34,57 @@ type TokenUsage struct {
 	ReasoningTokens     int64
 }
 
+// Sanitize clamps any negative token counts to zero so malformed upstream
+// responses cannot subtract from totals or poison metering sinks.
+func (u *TokenUsage) Sanitize() {
+	if u == nil {
+		return
+	}
+	if u.InputTokens < 0 {
+		u.InputTokens = 0
+	}
+	if u.OutputTokens < 0 {
+		u.OutputTokens = 0
+	}
+	if u.CacheReadTokens < 0 {
+		u.CacheReadTokens = 0
+	}
+	if u.CacheCreationTokens < 0 {
+		u.CacheCreationTokens = 0
+	}
+	if u.ReasoningTokens < 0 {
+		u.ReasoningTokens = 0
+	}
+}
+
 // Total returns total billed/accounted tokens across all categories.
 func (u TokenUsage) Total() int64 {
+	u.Sanitize()
 	return u.InputTokens + u.OutputTokens + u.CacheReadTokens + u.CacheCreationTokens + u.ReasoningTokens
+}
+
+// Sanitize clamps negative token/duration counts and non-finite/negative USD
+// estimates to zero so SQLite batches and Prometheus counters stay valid.
+func (r *Record) Sanitize() {
+	if r == nil {
+		return
+	}
+	r.Usage.Sanitize()
+	if math.IsNaN(r.EstimatedCostUSD) || math.IsInf(r.EstimatedCostUSD, 0) || r.EstimatedCostUSD < 0 {
+		r.EstimatedCostUSD = 0
+	}
+	if math.IsNaN(r.EstimatedSavedUSD) || math.IsInf(r.EstimatedSavedUSD, 0) || r.EstimatedSavedUSD < 0 {
+		r.EstimatedSavedUSD = 0
+	}
+	if r.TTFTMs < 0 {
+		r.TTFTMs = 0
+	}
+	if r.DurationMs < 0 {
+		r.DurationMs = 0
+	}
+	if r.Failovers < 0 {
+		r.Failovers = 0
+	}
 }
 
 // Record holds non-sensitive metadata and token/cost telemetry for one gateway
