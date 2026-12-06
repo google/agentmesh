@@ -483,3 +483,78 @@ func TestSupervisorHTTP_PairCodeHeaderOnlyAndScopedSessionFilter(t *testing.T) {
 		t.Fatalf("scoped caller calling session/new status = %d, want 403", st)
 	}
 }
+
+func TestHandleGetSSE_RejectsOverflowAfterSeqAndChecksRevocationDuringReplay(t *testing.T) {
+	dir := t.TempDir()
+	autoDetect := false
+	sup, err := NewSupervisor(SupervisorOptions{
+		ServiceName: "ssebox",
+		PeerID:      "12D3KooWBox",
+		OwnerEmail:  "alice@example.com",
+		Config: api.ACPConfig{
+			Enabled:          true,
+			AllowedRoots:     []string{dir},
+			AutoDetectAgents: &autoDetect,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sup.Close() }()
+
+	if err := sup.store.UpsertSession(&SessionSummary{
+		SessionID:   "acp_hist_1",
+		ServiceName: "ssebox",
+		AgentID:     "claude",
+		CWD:         dir,
+		Status:      SessionStatusExited,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sup.store.AppendEvent(&Event{
+		SessionID:      "acp_hist_1",
+		Kind:           EventKindSessionUpdate,
+		JSONRPCPayload: []byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"acp_hist_1","update":{"sessionUpdate":"agent_message_chunk"}}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. afterSeq > math.MaxInt64 must return 400 Bad Request (no infinite replay loop).
+	req := httptest.NewRequest(http.MethodGet, "/acp?sessionId=acp_hist_1&afterSeq=18446744073709551615", nil)
+	req = req.WithContext(WithCallerIdentity(req.Context(), CallerIdentity{PeerID: "12D3KooWPhone", Email: "alice@example.com"}))
+	rec := httptest.NewRecorder()
+	sup.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("afterSeq=MaxUint64 status = %d, want 400", rec.Code)
+	}
+
+	// 2. Last-Event-ID > math.MaxInt64 must also return 400 Bad Request.
+	req2 := httptest.NewRequest(http.MethodGet, "/acp?sessionId=acp_hist_1", nil)
+	req2.Header.Set("Last-Event-ID", "18446744073709551615")
+	req2 = req2.WithContext(WithCallerIdentity(req2.Context(), CallerIdentity{PeerID: "12D3KooWPhone", Email: "alice@example.com"}))
+	rec2 := httptest.NewRecorder()
+	sup.Handler().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusBadRequest {
+		t.Fatalf("Last-Event-ID=MaxUint64 status = %d, want 400", rec2.Code)
+	}
+
+	// 3. Revocation triggered after authorizeHTTP stops replay before writing events.
+	checks := 0
+	req3 := httptest.NewRequest(http.MethodGet, "/acp?sessionId=acp_hist_1&afterSeq=0", nil)
+	req3 = req3.WithContext(WithCallerIdentity(req3.Context(), CallerIdentity{
+		PeerID: "12D3KooWPhone",
+		Email:  "alice@example.com",
+		CheckRevoked: func() error {
+			checks++
+			if checks >= 2 {
+				return errors.New("revoked mid-replay")
+			}
+			return nil
+		},
+	}))
+	rec3 := httptest.NewRecorder()
+	sup.Handler().ServeHTTP(rec3, req3)
+	if rec3.Body.Len() != 0 {
+		t.Fatalf("expected revoked replay to emit 0 events, got %q", rec3.Body.String())
+	}
+}

@@ -15,6 +15,7 @@
 package acp
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -250,5 +251,10 @@ func TestStore_ServiceNameIsolation(t *testing.T) {
 	evsA, _, err := st.EventsAfterPageForService("svc-a", "acp_svc_a", 0, 100)
 	if err != nil || len(evsA) != 1 {
 		t.Fatalf("EventsAfterPageForService(svc-a, acp_svc_a) = (%d, %v), want (1, nil)", len(evsA), err)
+	}
+
+	// Overflowing afterSeq (> math.MaxInt64) must fail closed instead of wrapping to negative int64.
+	if _, _, err := st.EventsAfterPage("acp_svc_a", math.MaxUint64, 10); err == nil {
+		t.Fatal("EventsAfterPage(MaxUint64) succeeded, want error")
 	}
 }

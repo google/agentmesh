@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -573,15 +574,27 @@ func (s *Supervisor) handleGetSSE(w http.ResponseWriter, r *http.Request) {
 	var afterSeq uint64
 	if raw := strings.TrimSpace(firstNonEmpty(q.Get("afterSeq"), q.Get("after_seq"))); raw != "" {
 		v, err := strconv.ParseUint(raw, 10, 64)
-		if err != nil {
+		if err != nil || v > math.MaxInt64 {
 			http.Error(w, "invalid afterSeq parameter", http.StatusBadRequest)
 			return
 		}
 		afterSeq = v
 	} else if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
-		if v, err := strconv.ParseUint(raw, 10, 64); err == nil {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err == nil {
+			if v > math.MaxInt64 {
+				http.Error(w, "invalid Last-Event-ID header", http.StatusBadRequest)
+				return
+			}
 			afterSeq = v
 		}
+	}
+
+	sseCtx := r.Context()
+	var sseCancel context.CancelFunc
+	if !caller.ExpiresAt.IsZero() {
+		sseCtx, sseCancel = context.WithDeadline(sseCtx, caller.ExpiresAt)
+		defer sseCancel()
 	}
 
 	sub, err := s.Subscribe(sessionID, afterSeq)
@@ -625,7 +638,21 @@ func (s *Supervisor) handleGetSSE(w http.ResponseWriter, r *http.Request) {
 	replayed := sub.Replayed
 	hasMore := sub.HasMore
 	for {
+		if sseCtx.Err() != nil || s.ctx.Err() != nil {
+			return
+		}
+		if caller.CheckRevoked != nil {
+			if err := caller.CheckRevoked(); err != nil {
+				logger.Warnw("ACP SSE replay stopped: caller revoked",
+					"service", s.serviceName, "session_id", sessionID, "error", err.Error())
+				return
+			}
+		}
+		prevMax := maxReplayed
 		for _, ev := range replayed {
+			if sseCtx.Err() != nil || s.ctx.Err() != nil {
+				return
+			}
 			if err := writeEvent(ev, true); err != nil {
 				return
 			}
@@ -634,6 +661,11 @@ func (s *Supervisor) handleGetSSE(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !hasMore || s.store == nil {
+			break
+		}
+		if maxReplayed <= prevMax {
+			logger.Warnw("ACP SSE replay cursor did not advance; stopping replay",
+				"service", s.serviceName, "session_id", sessionID, "cursor", maxReplayed)
 			break
 		}
 		var pErr error
@@ -647,13 +679,6 @@ func (s *Supervisor) handleGetSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	if sub.LiveCh == nil {
 		return
-	}
-
-	sseCtx := r.Context()
-	var sseCancel context.CancelFunc
-	if !caller.ExpiresAt.IsZero() {
-		sseCtx, sseCancel = context.WithDeadline(sseCtx, caller.ExpiresAt)
-		defer sseCancel()
 	}
 
 	ticker := time.NewTicker(sseKeepalivePeriod)
