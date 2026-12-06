@@ -180,13 +180,13 @@ func (m *MCPService) Tools(ctx context.Context) ([]string, error) {
 	}
 	defer func() { _ = session.Close() }()
 	names := make([]string, 0)
-	for t, err := range session.Tools(ctx, nil) {
-		if err != nil {
-			return nil, fmt.Errorf("list tools of %q: %w", m.info.GetName(), err)
-		}
-		if t != nil && t.Name != "" {
+	if err := listToolsBounded(ctx, session, func(t *mcp.Tool) bool {
+		if t.Name != "" {
 			names = append(names, t.Name)
 		}
+		return false
+	}); err != nil {
+		return nil, fmt.Errorf("list tools of %q: %w", m.info.GetName(), err)
 	}
 	sort.Strings(names)
 	m.cachedTools = names
