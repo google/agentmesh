@@ -85,8 +85,8 @@ func TestRenderLaunchdPlistValidXML(t *testing.T) {
 func TestRenderSystemdUnitEscaping(t *testing.T) {
 	cfg := Config{
 		BinaryPath:   "/opt/my bin/agentmesh-node",
-		DataDir:      "/home/alice/.config/agentmesh",
-		ConfigPath:   "/home/alice/my config/node.yaml",
+		DataDir:      "/home/alice/.config/100%agentmesh",
+		ConfigPath:   "/home/alice/my config/%h-node.yaml",
 		BindAddr:     "127.0.0.1:8080",
 		Mode:         "both",
 		APITokenPath: "/home/alice/.config/agentmesh/api-token",
@@ -102,7 +102,8 @@ func TestRenderSystemdUnitEscaping(t *testing.T) {
 		"[Service]",
 		"[Install]",
 		`"/opt/my bin/agentmesh-node"`,
-		`"/home/alice/my config/node.yaml"`,
+		`/home/alice/.config/100%%agentmesh`,
+		`"/home/alice/my config/%%h-node.yaml"`,
 		"run --gateway",
 		"NoNewPrivileges=true",
 		"WantedBy=default.target",
@@ -113,27 +114,65 @@ func TestRenderSystemdUnitEscaping(t *testing.T) {
 	}
 }
 
-func TestRenderWindowsLauncherScript(t *testing.T) {
+func TestNormalizeConfigRejectsInjectionAndInvalidInputs(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  Config
+	}{
+		{"newline in data_dir", Config{BinaryPath: "/bin/node", DataDir: "/tmp/x\nExecStart=/bin/evil"}},
+		{"CR in config_path", Config{BinaryPath: "/bin/node", ConfigPath: "/tmp/x\revil"}},
+		{"NUL in binary_path", Config{BinaryPath: "/bin/node\x00evil"}},
+		{"invalid mode", Config{BinaryPath: "/bin/node", Mode: "bogus"}},
+		{"invalid bind_addr", Config{BinaryPath: "/bin/node", BindAddr: "not-a-host-port"}},
+		{"out-of-range port", Config{BinaryPath: "/bin/node", BindAddr: "127.0.0.1:99999"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := NormalizeConfig(tc.cfg); err == nil {
+				t.Fatalf("NormalizeConfig(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestRenderWindowsTaskXML(t *testing.T) {
 	cfg := Config{
 		BinaryPath:   `C:\Program Files\AgentMesh\agentmesh-node.exe`,
-		DataDir:      `C:\Users\Alice\AppData\Roaming\agentmesh`,
+		DataDir:      `C:\Users\Alice & Bob\AppData\Roaming\agentmesh|calc&%TEMP%`,
 		BindAddr:     "127.0.0.1:8080",
-		APITokenPath: `C:\Users\Alice\AppData\Roaming\agentmesh\api-token`,
-		HomeDir:      `C:\Users\Alice`,
+		APITokenPath: `C:\Users\Alice & Bob\AppData\Roaming\agentmesh\api-token`,
+		HomeDir:      `C:\Users\Alice & Bob`,
 	}
-	script, err := RenderWindowsLauncherScript(cfg)
+	taskXML, err := RenderWindowsTaskXML(cfg)
 	if err != nil {
-		t.Fatalf("RenderWindowsLauncherScript returned error: %v", err)
+		t.Fatalf("RenderWindowsTaskXML returned error: %v", err)
 	}
-	if !strings.HasPrefix(script, "@echo off\r\n") {
-		t.Errorf("expected CRLF @echo off header, got %q", script)
+	dec := xml.NewDecoder(strings.NewReader(taskXML))
+	for {
+		if _, err := dec.Token(); err != nil {
+			if err.Error() == "EOF" {
+				break
+			}
+			t.Fatalf("generated Windows task XML is not valid XML: %v\n%s", err, taskXML)
+		}
 	}
-	if !strings.Contains(script, `"C:\Program Files\AgentMesh\agentmesh-node.exe"`) {
-		t.Errorf("expected quoted binary path, got %q", script)
+	for _, want := range []string{
+		`<Command>C:\Program Files\AgentMesh\agentmesh-node.exe</Command>`,
+		`<RunLevel>LeastPrivilege</RunLevel>`,
+		`<LogonTrigger>`,
+		`Alice &amp; Bob`,
+		`%TEMP%`,
+	} {
+		if !strings.Contains(taskXML, want) {
+			t.Errorf("task XML missing %q:\n%s", want, taskXML)
+		}
 	}
-	args := BuildWindowsSchtasksCreateArgs(`C:\Users\Alice\AppData\Roaming\agentmesh\agentmesh-node-service.cmd`)
+	if strings.Contains(taskXML, "cmd.exe") || strings.Contains(taskXML, "@echo") {
+		t.Errorf("task XML must invoke binary directly without cmd.exe:\n%s", taskXML)
+	}
+	args := BuildWindowsSchtasksCreateArgs(`C:\Users\Alice\AppData\Roaming\agentmesh\agentmesh-node-task.xml`)
 	joined := strings.Join(args, " ")
-	for _, want := range []string{"/Create", "/TN AgentMeshNode", "/SC ONLOGON", "/RL LIMITED"} {
+	for _, want := range []string{"/Create", "/TN AgentMeshNode", "/XML ", "/F"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("schtasks args missing %q: %s", want, joined)
 		}
