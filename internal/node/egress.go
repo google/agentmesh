@@ -284,7 +284,9 @@ func (s *EgressService) Init(ctx context.Context) error {
 	s.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodConnect || strings.EqualFold(r.Header.Get("Upgrade"), HeaderMeshTunnelUpgrade) {
 			reqPort := s.port()
-			if pStr := r.Header.Get(HeaderMeshEgressPort); pStr != "" {
+			if p, ok := EgressTunnelPortFromContext(r.Context()); ok {
+				reqPort = p
+			} else if pStr := r.Header.Get(HeaderMeshEgressPort); pStr != "" {
 				if p, err := strconv.Atoi(pStr); err == nil {
 					reqPort = p
 				}
