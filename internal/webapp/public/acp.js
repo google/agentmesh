@@ -147,7 +147,7 @@ export function createACPController(hooks = {}) {
     const running = label === "running" || label === "waiting_permission";
     $("acp-cancel-turn").hidden = !running;
     if (activeSessionId) {
-      const active = sessions.find((s) => s.sessionId === activeSessionId);
+      const active = sessions.find((s) => s && s.sessionId === activeSessionId);
       if (active) {
         active._meta = active._meta || {};
         active._meta.agentmesh = active._meta.agentmesh || {};
@@ -337,9 +337,10 @@ export function createACPController(hooks = {}) {
       const toolCall = params.toolCall || {};
       const title = String(toolCall.title || params.title || "Tool execution requires approval");
       const detail = summarizeACPTool(toolCall);
+      const rawOptions = Array.isArray(params.options) ? params.options.filter((opt) => opt && typeof opt === "object") : [];
       const options =
-        Array.isArray(params.options) && params.options.length > 0
-          ? params.options
+        rawOptions.length > 0
+          ? rawOptions
           : [
               { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
               { optionId: "reject_once", name: "Reject", kind: "reject_once" },
@@ -376,9 +377,9 @@ export function createACPController(hooks = {}) {
       const actions = document.createElement("div");
       actions.className = "acp-perm-actions";
       for (const opt of options) {
-        const optId = String(opt.optionId || "");
-        const optLabel = String(opt.name || optId);
-        const isReject = /reject|deny|cancel/i.test(`${opt.kind || ""} ${optId} ${optLabel}`);
+        const optId = String(opt?.optionId || "");
+        const optLabel = String(opt?.name || optId);
+        const isReject = /reject|deny|cancel/i.test(String(opt?.kind || "") + " " + optId + " " + optLabel);
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = isReject ? "btn danger-soft" : "btn primary";
@@ -395,14 +396,15 @@ export function createACPController(hooks = {}) {
 
   function renderSessionTabs() {
     const wrap = $("acp-session-tabs");
-    if (sessions.length === 0) {
+    const valid = sessions.filter((s) => s && typeof s === "object");
+    if (valid.length === 0) {
       const empty = document.createElement("span");
       empty.className = "help";
       empty.textContent = "No sessions yet";
       wrap.replaceChildren(empty);
       return;
     }
-    const buttons = sessions.map((s) => {
+    const buttons = valid.map((s) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.role = "tab";
@@ -521,8 +523,11 @@ export function createACPController(hooks = {}) {
         break;
       case "plan":
         if (Array.isArray(u.entries) && u.entries.length > 0) {
-          const lines = u.entries.map((e) => `[${e.status || "pending"}] ${e.content}`).join("\n");
-          appendSystemLine(`Plan:\n${lines}`);
+          const lines = u.entries
+            .filter((e) => e && typeof e.content === "string")
+            .map((e) => "[" + (e.status || "pending") + "] " + e.content)
+            .join("\n");
+          if (lines) appendSystemLine(`Plan:\n${lines}`);
         }
         break;
       case "agentmesh_status": {
@@ -643,7 +648,7 @@ export function createACPController(hooks = {}) {
 
   async function refreshSessions() {
     const res = await rpcCall("session/list", {});
-    sessions = Array.isArray(res.sessions) ? res.sessions : [];
+    sessions = Array.isArray(res.sessions) ? res.sessions.filter((s) => s && typeof s === "object") : [];
     renderSessionTabs();
     return sessions;
   }
@@ -762,7 +767,7 @@ export function createACPController(hooks = {}) {
       $("acp-host-root").textContent = (Array.isArray(hostInfo.allowedRoots) && hostInfo.allowedRoots[0]) || "/";
       $("acp-host-gateway").textContent = String(hostInfo.gatewayMode || "default");
 
-      const allAgents = Array.isArray(hostInfo.agents) ? hostInfo.agents : [];
+      const allAgents = Array.isArray(hostInfo.agents) ? hostInfo.agents.filter((a) => a && typeof a === "object") : [];
       const detected = allAgents.filter((a) => a.detected);
       const choices = detected.length > 0 ? detected : allAgents;
       agentSelect.replaceChildren(
@@ -783,8 +788,8 @@ export function createACPController(hooks = {}) {
       const list = await refreshSessions();
       const targetSession =
         desiredSessionId ||
-        (list.find((s) => s._meta?.agentmesh?.status === "waiting_permission")?.sessionId ??
-          list.find((s) => s._meta?.agentmesh?.status === "running")?.sessionId ??
+        (list.find((s) => s && s._meta?.agentmesh?.status === "waiting_permission")?.sessionId ??
+          list.find((s) => s && s._meta?.agentmesh?.status === "running")?.sessionId ??
           "");
 
       writeSaved(activePeerId, activeService, targetSession);

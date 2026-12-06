@@ -491,6 +491,15 @@ test("parseSSEBuffer handles chunked frames, CRLF, comments and multi-line data"
   const second = parseSSEBuffer(first.rest + "\n\n");
   assert.deepEqual(second.events, [{ id: 9, data: "partial" }]);
   assert.equal(second.rest, "");
+
+  // A CRLF split across chunk boundaries must not prematurely trigger an event separator.
+  const split1 = parseSSEBuffer("id: 10\r\ndata: line1\r");
+  assert.deepEqual(split1.events, []);
+  const split2 = parseSSEBuffer(split1.rest + "\ndata: line2\r\n\r");
+  assert.deepEqual(split2.events, []);
+  const split3 = parseSSEBuffer(split2.rest + "\n");
+  assert.deepEqual(split3.events, [{ id: 10, data: "line1\nline2" }]);
+  assert.equal(split3.rest, "");
 });
 
 test("summarizeACPTool formats inputs, diffs and outputs as plain text", () => {

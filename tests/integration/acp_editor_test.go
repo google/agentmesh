@@ -320,7 +320,7 @@ func TestACPEditorAttach_StdioLifecycleDiscoveryAndReplay(t *testing.T) {
 	})
 
 	var sawBuildGreen, sawEndTurn bool
-	for !(sawBuildGreen && sawEndTurn) {
+	for !sawBuildGreen || !sawEndTurn {
 		msg := editor.readUntil(5*time.Second, "build green and end_turn", func(m map[string]any) bool {
 			raw, _ := json.Marshal(m)
 			if m["method"] == "session/update" && strings.Contains(string(raw), "build green") {
@@ -384,7 +384,7 @@ func TestACPEditorAttach_StdioLifecycleDiscoveryAndReplay(t *testing.T) {
 	}
 
 	var replayedAnalyze, replayedGreen bool
-	for !(replayedAnalyze && replayedGreen) {
+	for !replayedAnalyze || !replayedGreen {
 		msg := handoff.readUntil(5*time.Second, "replayed buffered updates", func(m map[string]any) bool {
 			return m["method"] == "session/update"
 		})

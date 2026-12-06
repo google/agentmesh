@@ -635,7 +635,10 @@ export function takeFragmentACP(hash) {
  * @returns {{ events: { id: number, data: string }[], rest: string }}
  */
 export function parseSSEBuffer(buffer) {
-  let normalized = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  // Hold back a trailing CR so a CRLF split across chunks is not turned into "\n\n".
+  const trailingCR = buffer.endsWith("\r");
+  const head = trailingCR ? buffer.slice(0, -1) : buffer;
+  let normalized = head.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   /** @type {{ id: number, data: string }[]} */
   const events = [];
   let sep;
@@ -659,7 +662,7 @@ export function parseSSEBuffer(buffer) {
       events.push({ id, data: dataLines.join("\n") });
     }
   }
-  return { events, rest: normalized };
+  return { events, rest: normalized + (trailingCR ? "\r" : "") };
 }
 
 /**
