@@ -839,8 +839,11 @@ jobs:
               kubectl logs -n ${CANARY_NAMESPACE} -l app=${lang}-a2a-canary-${ENV_NAME} -c caller --tail=-1 || true
 
               echo "Rolling back ${lang} A2A canary deployment..."
-              kubectl rollout undo deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE}
-              kubectl rollout status deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} || true
+              if kubectl rollout undo deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE}; then
+                kubectl rollout status deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --timeout=120s || true
+              else
+                echo "No previous revision to roll back to for ${lang}-a2a-canary-${ENV_NAME}."
+              fi
               exit 1
             }
           done

@@ -118,6 +118,11 @@ function fakeProvider(req: http.IncomingMessage, res: http.ServerResponse): void
       res.end("no card");
       return;
     }
+    if (path === `/${AGENT_CARD_PATH}` && req.headers["x-card"] === "stall") {
+      res.writeHead(200, { "content-type": "application/json", "content-length": "100" });
+      res.write('{"name":"stalled"');
+      return;
+    }
     if (path === `/${AGENT_CARD_PATH}`) {
       const grpcOnly = req.headers["x-card"] === "grpc-only";
       const supportedInterfaces = STOCK_CARD.supportedInterfaces.filter((i) => !grpcOnly || i.protocolBinding === "GRPC");
@@ -256,6 +261,25 @@ test("the card of an agent behind a node comes back rewritten for the mesh, as a
 
   const other = await fetchOverStream(conn, callerBiscuit, new Request(`${base}/card`));
   assert.deepEqual(await other.json(), { path: "/card", echo: "" });
+});
+
+test("a stalled agent card body is cut off by the caller's signal", async () => {
+  const conn = await dial();
+  const base = meshURL(agent.peerId.toString(), "a2a://agent");
+  for (const source of ["options", "request"] as const) {
+    const started = Date.now();
+    const signal = AbortSignal.timeout(250);
+    const req = new Request(`${base}/${AGENT_CARD_PATH}`, {
+      headers: { "x-card": "stall" },
+      ...(source === "request" ? { signal } : {}),
+    });
+    await assert.rejects(
+      fetchOverStream(conn, callerBiscuit, req, source === "options" ? { signal } : {}),
+      (err: unknown) => err instanceof Error && err.name === "TimeoutError",
+    );
+    const took = Date.now() - started;
+    assert.ok(took < 3_000, `${source} signal took ${took}ms to abort stalled agent card read`);
+  }
 });
 
 test("rewriteAgentCard keeps only what the mesh carries", () => {

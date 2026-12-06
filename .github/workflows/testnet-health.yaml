@@ -71,9 +71,10 @@ jobs:
           bad() { rows+=("| :x: | $1 | $2 |"); fails=$((fails + 1)); }
 
           # 1. The public enrollment surface, as a new node sees it. /info is
-          #    protobuf; router peer ids are ASCII inside it.
+          #    protobuf; Ed25519 peer IDs are 52 base58 chars (12D3KooW + 44)
+          #    and must not swallow adjacent protobuf field tag bytes.
           code=$(curl -s -m 20 -o info.bin -w '%{http_code}' "https://${HOST}/info" || echo 000)
-          routers_public=$(grep -aoE '/p2p/12D3Koo[A-Za-z0-9]+' info.bin 2>/dev/null | sort -u | wc -l)
+          routers_public=$(grep -aoE '/p2p/12D3KooW[1-9A-HJ-NP-Za-km-z]{44}' info.bin 2>/dev/null | sort -u | wc -l)
           if [[ "${code}" == "200" && "${routers_public}" -ge 1 ]]; then
             ok "Public \`/info\`" "HTTP 200, ${routers_public} router(s) advertised"
           else

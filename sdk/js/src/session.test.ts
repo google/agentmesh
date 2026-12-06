@@ -1207,3 +1207,157 @@ test("join holds two routers chosen by load and labels, handles /mesh/goaway/1.0
   }
 });
 
+test("unjoined routers are raced concurrently so a silent router does not block reaching a peer", async () => {
+  const silent = await silentRouter();
+  const routerB = await createLibp2p({
+    addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+    transports: [tcp()],
+    connectionEncrypters: [tls()],
+    streamMuxers: [yamux()],
+    services: { identify: identify(), relay: circuitRelayServer() },
+  });
+  try {
+    const routerBBiscuit = mint(routerB.peerId.toString(), ROLE_ROUTER);
+    const handshakesB: string[] = [];
+    await routerB.handle(
+      AUTH_PROTOCOL,
+      authStreamHandler({ ownBiscuit: () => routerBBiscuit, trustedKeys: () => [cpKey], onAuthenticated: (p) => handshakesB.push(p) }),
+    );
+    const silentAddr = (silent.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
+    const routerBAddr = (routerB.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
+    // Put the silent router ahead of routerB; a serial fallback would block
+    // for AUTH_HANDSHAKE_TIMEOUT_MS before even attempting routerB.
+    const listed = [routerAddr, silentAddr, routerBAddr];
+
+    const agent = await relayedNode(routerBAddr);
+    const agentId = agent.peerId.toString();
+    const caller = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane(listed) });
+    const callerSession = await caller.join({ refreshLeadMs: 0, routerAddresses: [routerAddr] });
+    try {
+      const started = Date.now();
+      const verified = await callerSession.authenticate(agentId, AbortSignal.timeout(15_000));
+      const took = Date.now() - started;
+      assert.equal(verified.peerId, agentId);
+      assert.ok(took < AUTH_HANDSHAKE_TIMEOUT_MS, `cross-router connect took ${took}ms, want concurrent admission to finish well before ${AUTH_HANDSHAKE_TIMEOUT_MS}ms`);
+      assert.deepEqual(handshakesB, [caller.peerId]);
+      assert.ok(callerSession.routers.some((r) => r.peerId === routerB.peerId.toString()), "routerB should stay admitted");
+      assert.equal(callerSession.routers.some((r) => r.peerId === silent.peerId.toString()), false, "silent router must not be admitted");
+    } finally {
+      await callerSession.close();
+      await agent.stop();
+    }
+  } finally {
+    await Promise.all([silent.stop(), routerB.stop()]);
+  }
+});
+
+test("unjoined router admission honors the caller's abort signal during auth handshake", async () => {
+  const offline = "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB";
+  const silent = await silentRouter();
+  try {
+    const silentAddr = (silent.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
+    const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr, silentAddr]) });
+    const session = await mesh.join({ refreshLeadMs: 0, routerAddresses: [routerAddr] });
+    try {
+      const started = Date.now();
+      await assert.rejects(session.connect(offline, AbortSignal.timeout(500)), /cannot reach/);
+      const took = Date.now() - started;
+      assert.ok(took < AUTH_HANDSHAKE_TIMEOUT_MS, `connect took ${took}ms, want caller signal to cut off silent router admission before ${AUTH_HANDSHAKE_TIMEOUT_MS}ms`);
+      assert.equal(session.routers.some((r) => r.peerId === silent.peerId.toString()), false, "silent router must not be admitted");
+    } finally {
+      await session.close();
+    }
+  } finally {
+    await silent.stop();
+  }
+});
+
+test("multi-address unjoined routers are grouped and dialed once per router", async () => {
+  const routerB = await createLibp2p({
+    addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+    transports: [tcp()],
+    connectionEncrypters: [tls()],
+    streamMuxers: [yamux()],
+    services: { identify: identify(), relay: circuitRelayServer() },
+  });
+  try {
+    const routerBId = routerB.peerId.toString();
+    const routerBBiscuit = mint(routerBId, ROLE_ROUTER);
+    const handshakesB: string[] = [];
+    await routerB.handle(
+      AUTH_PROTOCOL,
+      authStreamHandler({ ownBiscuit: () => routerBBiscuit, trustedKeys: () => [cpKey], onAuthenticated: (p) => handshakesB.push(p) }),
+    );
+    const routerBAddr = (routerB.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
+    const undialableRouterBAddr = `/ip4/127.0.0.1/udp/9/quic-v1/webtransport/p2p/${routerBId}`;
+
+    const agent = await relayedNode(routerBAddr);
+    const agentId = agent.peerId.toString();
+    const caller = await AgentMesh.enroll({
+      controlPlaneUrl: "http://127.0.0.1:1",
+      bootstrapToken: "sbt",
+      fetch: fakeControlPlane([routerAddr, undialableRouterBAddr, routerBAddr]),
+    });
+    const callerSession = await caller.join({ refreshLeadMs: 0, routerAddresses: [routerAddr] });
+    try {
+      const verified = await callerSession.authenticate(agentId, AbortSignal.timeout(10_000));
+      assert.equal(verified.peerId, agentId);
+      assert.deepEqual(handshakesB, [caller.peerId]);
+    } finally {
+      await callerSession.close();
+      await agent.stop();
+    }
+  } finally {
+    await routerB.stop();
+  }
+});
+
+test("session.fetch honors an aborted Request signal and connects concurrently without an init signal", async () => {
+  const silent = await silentRouter();
+  const routerB = await createLibp2p({
+    addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+    transports: [tcp()],
+    connectionEncrypters: [tls()],
+    streamMuxers: [yamux()],
+    services: { identify: identify(), relay: circuitRelayServer() },
+  });
+  try {
+    const routerBBiscuit = mint(routerB.peerId.toString(), ROLE_ROUTER);
+    await routerB.handle(AUTH_PROTOCOL, authStreamHandler({ ownBiscuit: () => routerBBiscuit, trustedKeys: () => [cpKey] }));
+    const silentAddr = (silent.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
+    const routerBAddr = (routerB.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
+
+    const agent = await relayedNode(routerBAddr);
+    await serveHTTP(agent);
+    const agentId = agent.peerId.toString();
+
+    const caller = await AgentMesh.enroll({
+      controlPlaneUrl: "http://127.0.0.1:1",
+      bootstrapToken: "sbt",
+      fetch: fakeControlPlane([routerAddr, silentAddr, routerBAddr]),
+    });
+    const session = await caller.join({ refreshLeadMs: 0, routerAddresses: [routerAddr] });
+    try {
+      const cardURL = MeshSession.meshURL(agentId, "a2a://agent", "/card");
+      const reason = new Error("caller aborted");
+      await assert.rejects(
+        session.fetch()(new Request(cardURL, { signal: AbortSignal.abort(reason) })),
+        (err: unknown) => err === reason,
+      );
+      assert.equal(session.routers.some((r) => r.peerId === routerB.peerId.toString()), false, "aborted Request must not trigger unjoined router admission");
+
+      const started = Date.now();
+      const res = await session.fetch()(cardURL);
+      const took = Date.now() - started;
+      assert.equal(res.status, 200);
+      assert.ok(took < AUTH_HANDSHAKE_TIMEOUT_MS, `session.fetch took ${took}ms, want concurrent connect without blocking on silent router`);
+      assert.ok(session.routers.some((r) => r.peerId === routerB.peerId.toString()), "routerB should be admitted after fetch");
+    } finally {
+      await session.close();
+      await agent.stop();
+    }
+  } finally {
+    await Promise.all([silent.stop(), routerB.stop()]);
+  }
+});
+
