@@ -139,6 +139,50 @@ func writeImmediateResponse(w http.ResponseWriter, imm *extprocv3.ImmediateRespo
 	}
 }
 
+type parsedContentEncoding int
+
+const (
+	contentEncodingNone parsedContentEncoding = iota
+	contentEncodingGzip
+	contentEncodingUnsupported
+)
+
+// parseContentEncoding inspects every Content-Encoding header value (splitting
+// comma-separated coding tokens per RFC 9110 §8.4) and classifies the body as
+// uncompressed (absent or only "identity"), single-layer "gzip"/"x-gzip", or
+// unsupported (stacked codings, multiple headers mixing identity and another
+// coding, blank/malformed values, or unknown codings).
+func parseContentEncoding(h http.Header) (parsedContentEncoding, string) {
+	vals := h.Values("Content-Encoding")
+	if len(vals) == 0 {
+		return contentEncodingNone, ""
+	}
+	var allTokens []string
+	var nonIdentity []string
+	for _, raw := range vals {
+		if strings.TrimSpace(raw) == "" {
+			return contentEncodingUnsupported, strings.Join(vals, ", ")
+		}
+		for _, part := range strings.Split(raw, ",") {
+			tok := strings.ToLower(strings.TrimSpace(part))
+			if tok == "" {
+				return contentEncodingUnsupported, strings.Join(vals, ", ")
+			}
+			allTokens = append(allTokens, tok)
+			if tok != "identity" {
+				nonIdentity = append(nonIdentity, tok)
+			}
+		}
+	}
+	if len(nonIdentity) == 0 {
+		return contentEncodingNone, ""
+	}
+	if len(allTokens) == 1 && (nonIdentity[0] == "gzip" || nonIdentity[0] == "x-gzip") {
+		return contentEncodingGzip, nonIdentity[0]
+	}
+	return contentEncodingUnsupported, strings.Join(allTokens, ", ")
+}
+
 // serveInspectedEgress executes the configured Inspection chain (ModelArmor and
 // ExtProc) around the upstream ReverseProxy. Inspectors run BEFORE the
 // credential broker resolves and injects Authorization, so a blocked prompt
@@ -206,29 +250,28 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 	}
 
 	if (hasModelArmor || len(transforms) > 0) && len(reqBody) > 0 {
-		if ce := strings.TrimSpace(r.Header.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, "identity") {
-			if strings.EqualFold(ce, "gzip") {
-				gz, gzErr := gzip.NewReader(bytes.NewReader(reqBody))
-				if gzErr != nil {
-					logger.Warnf("[Egress] %s: invalid gzip request body: %v", s.info.Name, gzErr)
-					refuse(w, http.StatusBadRequest, "invalid gzip request body", proxyStatusDenied)
-					return
-				}
-				decompressed, readErr := io.ReadAll(io.LimitReader(gz, maxBytes+1))
-				_ = gz.Close()
-				if readErr != nil || int64(len(decompressed)) > maxBytes {
-					logger.Warnf("[Egress] %s: decompressed gzip request body failed or exceeded %d bytes: %v", s.info.Name, maxBytes, readErr)
-					refuse(w, http.StatusRequestEntityTooLarge, "decompressed request body exceeds max_buffered_bytes", proxyStatusDenied)
-					return
-				}
-				reqBody = decompressed
-				r.Header.Del("Content-Encoding")
-				r.Header.Del("Content-Length")
-			} else {
-				logger.Warnf("[Egress] %s: refusing unsupported Content-Encoding %q with egress inspection/transforms", s.info.Name, ce)
-				refuse(w, http.StatusUnsupportedMediaType, fmt.Sprintf("unsupported Content-Encoding %q with egress inspection/transforms", ce), proxyStatusDenied)
+		switch ceKind, ceRaw := parseContentEncoding(r.Header); ceKind {
+		case contentEncodingGzip:
+			gz, gzErr := gzip.NewReader(bytes.NewReader(reqBody))
+			if gzErr != nil {
+				logger.Warnf("[Egress] %s: invalid gzip request body: %v", s.info.Name, gzErr)
+				refuse(w, http.StatusBadRequest, "invalid gzip request body", proxyStatusDenied)
 				return
 			}
+			decompressed, readErr := io.ReadAll(io.LimitReader(gz, maxBytes+1))
+			_ = gz.Close()
+			if readErr != nil || int64(len(decompressed)) > maxBytes {
+				logger.Warnf("[Egress] %s: decompressed gzip request body failed or exceeded %d bytes: %v", s.info.Name, maxBytes, readErr)
+				refuse(w, http.StatusRequestEntityTooLarge, "decompressed request body exceeds max_buffered_bytes", proxyStatusDenied)
+				return
+			}
+			reqBody = decompressed
+			r.Header.Del("Content-Encoding")
+			r.Header.Del("Content-Length")
+		case contentEncodingUnsupported:
+			logger.Warnf("[Egress] %s: refusing unsupported Content-Encoding %q with egress inspection/transforms", s.info.Name, ceRaw)
+			refuse(w, http.StatusUnsupportedMediaType, fmt.Sprintf("unsupported Content-Encoding %q with egress inspection/transforms", ceRaw), proxyStatusDenied)
+			return
 		}
 	}
 
@@ -459,8 +502,9 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 		if ma == nil || ma.GetResponse() != api.ResponseInspection_RESPONSE_INSPECTION_BUFFERED {
 			continue
 		}
-		if ce := strings.TrimSpace(respHeader.Get("Content-Encoding")); ce != "" && !strings.EqualFold(ce, "identity") && len(respBody) > 0 {
-			if strings.EqualFold(ce, "gzip") {
+		if len(respBody) > 0 {
+			switch ceKind, ceRaw := parseContentEncoding(respHeader); ceKind {
+			case contentEncodingGzip:
 				gz, gzErr := gzip.NewReader(bytes.NewReader(respBody))
 				if gzErr != nil {
 					if !ma.GetFailOpen() {
@@ -485,9 +529,11 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 						respHeader.Del("Content-Length")
 					}
 				}
-			} else if !ma.GetFailOpen() {
-				refuse(w, http.StatusBadGateway, fmt.Sprintf("unsupported upstream Content-Encoding %q for Model Armor response inspection", ce), proxyStatusDenied)
-				return
+			case contentEncodingUnsupported:
+				if !ma.GetFailOpen() {
+					refuse(w, http.StatusBadGateway, fmt.Sprintf("unsupported upstream Content-Encoding %q for Model Armor response inspection", ceRaw), proxyStatusDenied)
+					return
+				}
 			}
 		}
 		var blocked bool
