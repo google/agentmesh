@@ -350,6 +350,20 @@ func main() {
 			if err != nil {
 				logger.Fatalf("Failed to load managed policy %s: %v", node.DefaultManagedPolicyPath, err)
 			}
+			storedCP, _ := store.LoadControlPlaneURL()
+			if controlPlaneAddr != "" {
+				if err := checkManagedControlPlane(managedPolicy, controlPlaneAddr); err != nil {
+					logger.Fatalf("%v", err)
+				}
+			}
+			if storedCP != "" {
+				if err := checkManagedControlPlane(managedPolicy, storedCP); err != nil {
+					logger.Fatalf("Stored mesh enrollment conflicts with OS managed policy: %v", err)
+				}
+			}
+			if controlPlaneAddr == "" && storedCP == "" && managedPolicy != nil && strings.TrimSpace(managedPolicy.ControlPlaneURL) != "" {
+				controlPlaneAddr = normalizeControlPlaneURL(managedPolicy.ControlPlaneURL)
+			}
 			if gatewayModeFlag != "" {
 				parsedMode, mErr := api.ParseGatewayMode(gatewayModeFlag)
 				if mErr != nil {
@@ -429,6 +443,9 @@ func main() {
 				case joinFallbackNoTTY:
 					logger.Warn("--join set but no interactive terminal available; falling back to out-of-band enrollment via the unauthenticated MCP sidecar")
 				case joinNeedsConfirmSwitch:
+					if err := checkManagedMeshSwitchAllowed(managedPolicy, stored, controlPlaneAddr); err != nil {
+						logger.Fatalf("%v", err)
+					}
 					fmt.Printf("This node is currently enrolled with %s. Switching to %s replaces its stored identity (keeping the same PeerID). Continue? [y/N]: ", stored, controlPlaneAddr)
 					reader := bufio.NewReader(os.Stdin)
 					resp, _ := reader.ReadString('\n')
@@ -902,9 +919,16 @@ func main() {
 		Args:  cobra.MaximumNArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			ctx := cmd.Context()
+			managedPolicy, err := node.LoadManagedPolicy(node.DefaultManagedPolicyPath)
+			if err != nil {
+				logger.Fatalf("Failed to load managed policy %s: %v", node.DefaultManagedPolicyPath, err)
+			}
 			targetControlPlane := ""
 			if len(args) > 0 {
 				targetControlPlane = args[0]
+			}
+			if targetControlPlane == "" && managedPolicy != nil && strings.TrimSpace(managedPolicy.ControlPlaneURL) != "" {
+				targetControlPlane = managedPolicy.ControlPlaneURL
 			}
 
 			if targetControlPlane == "" {
@@ -912,6 +936,9 @@ func main() {
 			}
 
 			targetControlPlane = normalizeControlPlaneURL(targetControlPlane)
+			if err := checkManagedControlPlane(managedPolicy, targetControlPlane); err != nil {
+				logger.Fatalf("%v", err)
+			}
 			if err := tlsconfig.ValidateCACertURL(caCertFlag, targetControlPlane); err != nil {
 				logger.Fatalf("Invalid --ca-cert configuration: %v", err)
 			}
@@ -968,6 +995,12 @@ func main() {
 			store, err := node.NewStore(resolveDataDir())
 			if err != nil {
 				logger.Fatalf("Failed to open store: %v", err)
+			}
+			if storedCP, _ := store.LoadControlPlaneURL(); storedCP != "" {
+				if err := checkManagedMeshSwitchAllowed(managedPolicy, storedCP, targetControlPlane); err != nil {
+					_ = store.Close()
+					logger.Fatalf("%v", err)
+				}
 			}
 
 			nodeConfig, err := node.LoadNodeConfig(configFile)
@@ -1084,6 +1117,14 @@ func main() {
 			"in its data directory, including the key behind its PeerID, so the next\n" +
 			"start behaves like a first start.",
 		Run: func(cmd *cobra.Command, args []string) {
+			managedPolicy, err := node.LoadManagedPolicy(node.DefaultManagedPolicyPath)
+			if err != nil {
+				logger.Fatalf("Failed to load managed policy %s: %v", node.DefaultManagedPolicyPath, err)
+			}
+			if err := checkManagedResetAllowed(managedPolicy); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
 			dataDir := resolveDataDir()
 			if resetAllFlag {
 				if err := confirmPurge(dataDir); err != nil {
@@ -1253,4 +1294,31 @@ func resolveSocketPath(cmd *cobra.Command) string {
 		return socketPathFlag
 	}
 	return filepath.Join(resolveDataDir(), node.DefaultSocketName)
+}
+
+func checkManagedControlPlane(mp *api.ManagedPolicy, targetURL string) error {
+	if mp == nil || strings.TrimSpace(mp.ControlPlaneURL) == "" {
+		return nil
+	}
+	if !api.ControlPlaneURLMatches(targetURL, mp.ControlPlaneURL) {
+		return fmt.Errorf("control plane %q is forbidden by OS managed policy (required: %s)", targetURL, mp.ControlPlaneURL)
+	}
+	return nil
+}
+
+func checkManagedResetAllowed(mp *api.ManagedPolicy) error {
+	if mp != nil && mp.ForbidMeshDetach {
+		return fmt.Errorf("reset is forbidden by OS managed policy (forbid_mesh_detach is set)")
+	}
+	return nil
+}
+
+func checkManagedMeshSwitchAllowed(mp *api.ManagedPolicy, storedURL, targetURL string) error {
+	if err := checkManagedControlPlane(mp, targetURL); err != nil {
+		return err
+	}
+	if mp != nil && mp.ForbidMeshDetach && storedURL != "" && !api.ControlPlaneURLMatches(storedURL, targetURL) {
+		return fmt.Errorf("switching from enrolled mesh %q to %q is forbidden by OS managed policy (forbid_mesh_detach is set)", storedURL, targetURL)
+	}
+	return nil
 }

@@ -417,3 +417,28 @@ func TestCLIGatewayCommandsAgainstLiveRuntime(t *testing.T) {
 		t.Fatalf("shell-init output = %q", out.String())
 	}
 }
+
+func TestManagedPolicyCLIGuards(t *testing.T) {
+	mp := &api.ManagedPolicy{
+		ControlPlaneURL:  "https://corp.example.com",
+		ForbidMeshDetach: true,
+	}
+	if err := checkManagedControlPlane(mp, "https://corp.example.com:443/"); err != nil {
+		t.Fatalf("expected mandated control plane to pass: %v", err)
+	}
+	if err := checkManagedControlPlane(mp, "https://rogue.example.com"); err == nil {
+		t.Fatalf("expected rogue control plane to be rejected")
+	}
+	if err := checkManagedResetAllowed(mp); err == nil {
+		t.Fatalf("expected reset to be rejected when forbid_mesh_detach is true")
+	}
+	if err := checkManagedMeshSwitchAllowed(mp, "https://corp.example.com", "https://other.example.com"); err == nil {
+		t.Fatalf("expected mesh switch to be rejected")
+	}
+	if err := checkManagedMeshSwitchAllowed(&api.ManagedPolicy{ForbidMeshDetach: true}, "https://corp.example.com", "https://other.example.com"); err == nil {
+		t.Fatalf("expected mesh switch to be rejected under forbid_mesh_detach alone")
+	}
+	if err := checkManagedResetAllowed(nil); err != nil {
+		t.Fatalf("expected nil managed policy to allow reset: %v", err)
+	}
+}

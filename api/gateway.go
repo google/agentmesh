@@ -16,6 +16,7 @@ package api
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"path/filepath"
@@ -386,7 +387,7 @@ func isValidCloudRegion(region string) bool {
 	}
 	for i := 0; i < len(region); i++ {
 		c := region[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
 			return false
 		}
 	}
@@ -529,6 +530,94 @@ func ModeAllowedByManagedModes(requested GatewayMode, allowed []string) bool {
 		m, err := ParseGatewayMode(s)
 		return err == nil && m == requested
 	})
+}
+
+// StrictestAllowedMode picks the strictest GatewayMode permitted by both locked
+// and allowedModes. If no mode satisfies both (for example a contradictory
+// policy), it fails closed to GATEWAY_MODE_OFFLINE.
+func StrictestAllowedMode(allowedModes []string, locked GatewayMode) GatewayMode {
+	order := []GatewayMode{
+		GatewayMode_GATEWAY_MODE_OFFLINE,
+		GatewayMode_GATEWAY_MODE_MESH,
+		GatewayMode_GATEWAY_MODE_BOTH,
+		GatewayMode_GATEWAY_MODE_PUBLIC,
+	}
+	for _, candidate := range order {
+		if ModeAllowedByLock(candidate, locked) && ModeAllowedByManagedModes(candidate, allowedModes) {
+			return candidate
+		}
+	}
+	return GatewayMode_GATEWAY_MODE_OFFLINE
+}
+
+// ControlPlaneURLMatches reports whether actual refers to the same control plane
+// endpoint as expected (normalizing scheme/host case, default ports, and
+// trailing slashes). Returns false when either URL is empty or malformed.
+func ControlPlaneURLMatches(actual, expected string) bool {
+	na, okA := normalizeComparableURL(actual)
+	ne, okE := normalizeComparableURL(expected)
+	return okA && okE && na == ne
+}
+
+// MeshHostMatches reports whether an attached controlPlaneURL matches a
+// WorkspaceRule.Mesh target (either a full URL with scheme or a hostname[:port]).
+func MeshHostMatches(controlPlaneURL, expectedMesh string) bool {
+	exp := strings.TrimSpace(expectedMesh)
+	if exp == "" {
+		return true
+	}
+	if strings.Contains(exp, "://") {
+		return ControlPlaneURLMatches(controlPlaneURL, exp)
+	}
+	act := strings.TrimSpace(controlPlaneURL)
+	if act == "" {
+		return false
+	}
+	if !strings.Contains(act, "://") {
+		act = "https://" + act
+	}
+	u, err := url.Parse(act)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	expClean := strings.ToLower(strings.TrimSuffix(exp, "."))
+	if _, _, splitErr := net.SplitHostPort(expClean); splitErr == nil {
+		scheme := u.Scheme
+		if scheme == "" {
+			scheme = "https"
+		}
+		return ControlPlaneURLMatches(scheme+"://"+u.Host, scheme+"://"+expClean)
+	}
+	return strings.EqualFold(strings.TrimSuffix(u.Hostname(), "."), expClean)
+}
+
+func normalizeComparableURL(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	authority := host
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		authority = "[" + host + "]"
+	}
+	if port != "" {
+		authority = net.JoinHostPort(host, port)
+	}
+	p := strings.TrimRight(u.Path, "/")
+	return scheme + "://" + authority + p, true
 }
 
 func strictestLockedMode(a, b GatewayMode) GatewayMode {

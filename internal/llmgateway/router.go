@@ -131,6 +131,7 @@ type Gateway struct {
 	providersByName  map[string]*configuredProvider
 	localEgressFloor map[string]string
 	effectivePolicy  *api.GatewayPolicy
+	allowedModes     []string
 
 	mesh   MeshBackend
 	cache  *CorrelationCache
@@ -150,6 +151,7 @@ type Options struct {
 	Config           api.GatewayConfig
 	LocalEgressFloor map[string]string
 	EffectivePolicy  *api.GatewayPolicy
+	AllowedModes     []string
 	HomeDir          string
 	Mesh             MeshBackend
 	Sink             usage.Sink
@@ -209,6 +211,7 @@ func New(ctx context.Context, opts Options) (*Gateway, error) {
 		providersByName:       map[string]*configuredProvider{},
 		localEgressFloor:      clonedFloor,
 		effectivePolicy:       clonedPolicy,
+		allowedModes:          append([]string(nil), opts.AllowedModes...),
 		mesh:                  opts.Mesh,
 		cache:                 NewCorrelationCache(defaultCorrelationCacheSize, defaultCorrelationTTL),
 		sink:                  opts.Sink,
@@ -229,12 +232,8 @@ func New(ctx context.Context, opts Options) (*Gateway, error) {
 		}
 	}
 
-	// Enforce locked_mode immediately at boot if managed/control-plane policy demands it.
-	if locked := g.effectivePolicy.GetLockedMode(); locked != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
-		if !api.ModeAllowedByLock(g.mode, locked) {
-			g.mode = locked
-		}
-	}
+	// Enforce locked_mode and allowed_modes immediately at boot if managed/control-plane policy demands it.
+	g.clampModeToPolicyLocked()
 	usage.SetGatewayModeMetric(g.mode)
 	return g, nil
 }
@@ -286,15 +285,32 @@ func (g *Gateway) UpdateEffectivePolicy(p *api.GatewayPolicy) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.effectivePolicy = cloned
-	if locked := cloned.GetLockedMode(); locked != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
-		if !api.ModeAllowedByLock(g.mode, locked) {
-			logger.Warnf("[Gateway] policy locked_mode=%s tightened active mode from %s",
-				api.GatewayModeString(locked), api.GatewayModeString(g.mode))
-			g.mode = locked
-			usage.SetGatewayModeMetric(g.mode)
-			g.clearIncompatiblePinLocked()
-		}
+	g.clampModeToPolicyLocked()
+}
+
+// UpdateAllowedModes atomically updates the exact OS ManagedPolicy.AllowedModes
+// set enforced alongside locked_mode, clamping the active mode if needed.
+func (g *Gateway) UpdateAllowedModes(allowed []string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.allowedModes = append([]string(nil), allowed...)
+	g.clampModeToPolicyLocked()
+}
+
+func (g *Gateway) clampModeToPolicyLocked() {
+	locked := g.effectivePolicy.GetLockedMode()
+	if api.ModeAllowedByLock(g.mode, locked) && api.ModeAllowedByManagedModes(g.mode, g.allowedModes) {
+		return
 	}
+	next := locked
+	if next == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED || !api.ModeAllowedByManagedModes(next, g.allowedModes) {
+		next = api.StrictestAllowedMode(g.allowedModes, locked)
+	}
+	logger.Warnf("[Gateway] policy tightened active mode from %s to %s",
+		api.GatewayModeString(g.mode), api.GatewayModeString(next))
+	g.mode = next
+	usage.SetGatewayModeMetric(g.mode)
+	g.clearIncompatiblePinLocked()
 }
 
 func (g *Gateway) clearIncompatiblePinLocked() {
@@ -338,6 +354,10 @@ func (g *Gateway) SetRoute(req *api.SetGatewayRouteRequest) error {
 		if locked := g.effectivePolicy.GetLockedMode(); !api.ModeAllowedByLock(req.GetMode(), locked) {
 			return fmt.Errorf("mode %q is forbidden by mesh policy (locked to %s)",
 				api.GatewayModeString(req.GetMode()), api.GatewayModeString(locked))
+		}
+		if !api.ModeAllowedByManagedModes(req.GetMode(), g.allowedModes) {
+			return fmt.Errorf("mode %q is forbidden by OS managed policy allowed_modes",
+				api.GatewayModeString(req.GetMode()))
 		}
 		g.mode = req.GetMode()
 		usage.SetGatewayModeMetric(g.mode)
@@ -538,6 +558,7 @@ func (g *Gateway) ListVisibleModelEntries(ctx context.Context, sessionMode api.G
 		mode = g.mode
 	}
 	effPolicy := g.effectivePolicy
+	allowedModes := append([]string(nil), g.allowedModes...)
 	provs := append([]*configuredProvider(nil), g.providers...)
 	mesh := g.mesh
 	g.mu.RUnlock()
@@ -546,6 +567,9 @@ func (g *Gateway) ListVisibleModelEntries(ctx context.Context, sessionMode api.G
 		if !api.ModeAllowedByLock(mode, locked) {
 			return nil
 		}
+	}
+	if !api.ModeAllowedByManagedModes(mode, allowedModes) {
+		return nil
 	}
 
 	seen := map[string]bool{}
@@ -614,6 +638,7 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 	}
 	pref := g.preference
 	effPolicy := g.effectivePolicy
+	allowedModes := append([]string(nil), g.allowedModes...)
 	localFloor := g.localEgressFloor
 	pinProv := meta.PinnedProvider
 	pinModel := meta.PinnedModel
@@ -627,7 +652,7 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 	mesh := g.mesh
 	g.mu.RUnlock()
 
-	// Step 1: Org policy lock ceiling.
+	// Step 1: Org policy lock ceiling and exact OS allowed_modes set.
 	if locked := effPolicy.GetLockedMode(); locked != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
 		if !api.ModeAllowedByLock(effMode, locked) {
 			return nil, effMode, &CanonicalError{
@@ -635,6 +660,13 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 				Code:       "gateway_policy_locked",
 				Message:    fmt.Sprintf("mode %q blocked by mesh policy (locked to %s)", api.GatewayModeString(effMode), api.GatewayModeString(locked)),
 			}
+		}
+	}
+	if !api.ModeAllowedByManagedModes(effMode, allowedModes) {
+		return nil, effMode, &CanonicalError{
+			StatusCode: http.StatusForbidden,
+			Code:       "gateway_policy_locked",
+			Message:    fmt.Sprintf("mode %q blocked by OS managed policy allowed_modes", api.GatewayModeString(effMode)),
 		}
 	}
 

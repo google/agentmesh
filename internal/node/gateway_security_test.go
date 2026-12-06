@@ -769,6 +769,68 @@ func TestLoadManagedPolicyRejectsNonRootAndSymlink(t *testing.T) {
 	if _, err := ParseManagedPolicy([]byte("workspaces:\n  - path: ~/x\n    mode: mesh\n    preference: bogus\n"), "test"); err == nil {
 		t.Fatalf("expected invalid workspace preference to be rejected")
 	}
+	if _, err := ParseManagedPolicy([]byte("version: v999\nlocked_mode: mesh\n"), "test"); err == nil {
+		t.Fatalf("expected unsupported managed policy version v999 to be rejected")
+	}
+	if _, err := ParseManagedPolicy([]byte("control_plane_url: ftp://bad.example.com\n"), "test"); err == nil {
+		t.Fatalf("expected non-http(s) control_plane_url to be rejected")
+	}
+}
+
+func TestManagedControlPlaneURLAndWorkspaceMeshEnforcement(t *testing.T) {
+	home := t.TempDir()
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err := store.SaveControlPlaneURL("https://corp.example.com"); err != nil {
+		t.Fatalf("SaveControlPlaneURL: %v", err)
+	}
+
+	rt, opClient, _, _ := startTestGatewayServer(t, GatewayRuntimeOptions{
+		HomeDir: home,
+		Store:   store,
+		ManagedPolicy: &api.ManagedPolicy{
+			Version:         api.NodeConfigVersionV1Alpha1,
+			ControlPlaneURL: "https://corp.example.com",
+			Workspaces: []api.WorkspaceRule{
+				{Path: "~/work/**", Mode: "mesh", Mesh: "corp.example.com"},
+			},
+		},
+		AttachFn: func(_ context.Context, req *api.GatewayMeshAttachRequest) (*AgentMeshNode, error) {
+			return &AgentMeshNode{Store: store}, nil
+		},
+	})
+
+	// 1. HotAttach to a rogue control plane MUST fail with 403.
+	code, body := doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/mesh/attach",
+		&api.GatewayMeshAttachRequest{ControlPlaneUrl: "https://rogue.example.com"}, nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("HotAttach to rogue CP status = %d, want 403 (body=%s)", code, string(body))
+	}
+
+	// 2. Workspace with mesh: corp.example.com MUST reject wrap session while detached.
+	if _, err := rt.CreateWrapSession(&api.CreateWrapSessionRequest{
+		Client: "claude",
+		Cwd:    filepath.Join(home, "work", "payments"),
+	}); err == nil {
+		t.Fatalf("expected workspace mesh binding to fail when detached")
+	}
+
+	// 3. HotAttach to the mandated control plane succeeds, then workspace wrap succeeds.
+	var st api.GatewayStatusResponse
+	code, body = doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/mesh/attach",
+		&api.GatewayMeshAttachRequest{ControlPlaneUrl: "https://corp.example.com"}, &st)
+	if code != http.StatusOK {
+		t.Fatalf("HotAttach to mandated CP status = %d, want 200 (body=%s)", code, string(body))
+	}
+	if _, err := rt.CreateWrapSession(&api.CreateWrapSessionRequest{
+		Client: "claude",
+		Cwd:    filepath.Join(home, "work", "payments"),
+	}); err != nil {
+		t.Fatalf("CreateWrapSession after attaching mandated mesh failed: %v", err)
+	}
 }
 
 func TestLocalHandlerRoundTripperEarlyCloseAndAbortPanic(t *testing.T) {

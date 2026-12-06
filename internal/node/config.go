@@ -17,6 +17,7 @@ package node
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -311,6 +312,15 @@ func ParseManagedPolicy(data []byte, source string) (*api.ManagedPolicy, error) 
 	if err := yaml.UnmarshalStrict(data, &mp); err != nil {
 		return nil, fmt.Errorf("invalid managed policy %s: %w", source, err)
 	}
+	if !api.SupportedNodeConfigVersions[mp.Version] {
+		return nil, fmt.Errorf("managed policy %s: unsupported version %q (supported: %q)", source, mp.Version, api.NodeConfigVersionV1Alpha1)
+	}
+	if cpURL := strings.TrimSpace(mp.ControlPlaneURL); cpURL != "" {
+		u, err := url.Parse(cpURL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+			return nil, fmt.Errorf("managed policy %s control_plane_url: invalid URL %q", source, mp.ControlPlaneURL)
+		}
+	}
 	if mp.LockedMode != "" {
 		m, err := api.ParseGatewayMode(mp.LockedMode)
 		if err != nil || m == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
@@ -339,6 +349,9 @@ func ParseManagedPolicy(data []byte, source string) (*api.ManagedPolicy, error) 
 			if _, err := api.ParseRoutePreference(ws.Preference); err != nil {
 				return nil, fmt.Errorf("managed policy %s workspaces[%d]: %w", source, i, err)
 			}
+		}
+		if ws.Mesh != "" && strings.ContainsAny(ws.Mesh, " \t\r\n") {
+			return nil, fmt.Errorf("managed policy %s workspaces[%d]: invalid mesh %q", source, i, ws.Mesh)
 		}
 	}
 	return &mp, nil
