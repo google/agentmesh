@@ -1026,12 +1026,18 @@ func (s *Server) HandleSTSToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Read the egress policy once. The served_by check, the audience and the
-	// Biscuit authorization below must decide on the same data, and none of
-	// them can decide without it.
+	// Biscuit authorization below must decide on the same canonical host name,
+	// and none of them can decide without it.
 	destHost := api.NormalizeMeshHost(strings.TrimPrefix(strings.TrimSpace(req.Destination), api.EgressServicePrefix))
+	if err := api.ValidateEgressName(destHost); err != nil {
+		reason := fmt.Sprintf("invalid egress destination %q: %v", req.Destination, err)
+		logSTSDenyBeforeBiscuit(nodeRecord.PeerID, &req, reason)
+		http.Error(w, reason, http.StatusBadRequest)
+		return
+	}
 	egressList, err := s.store.GetEgressDestinations(r.Context())
 	if err != nil && !errors.Is(err, storage.ErrNotFound) {
-		logger.Errorw("STS token refused: egress policy not read", "actor_node", nodeRecord.PeerID, "destination", req.Destination, "error", err)
+		logger.Errorw("STS token refused: egress policy not read", "actor_node", nodeRecord.PeerID, "destination", destHost, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1060,7 +1066,7 @@ func (s *Server) HandleSTSToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claims, status, err := s.authorizeBiscuitForEgress(r.Context(), req.Biscuit, req.Destination, egressList)
+	claims, status, err := s.authorizeBiscuitForEgress(r.Context(), req.Biscuit, destHost, egressList)
 	if err == nil && claims.NodePeerID != "" && len(claims.TaskRules) == 0 {
 		clientPID, decErr := peer.Decode(claims.ClientPeerID)
 		nodePID, nodeDecErr := peer.Decode(nodeRecord.PeerID)
@@ -1081,7 +1087,7 @@ func (s *Server) HandleSTSToken(w http.ResponseWriter, r *http.Request) {
 			"actor_node", nodeRecord.PeerID,
 			"client_peer_id", clientPeerID,
 			"audience", audience,
-			"destination", req.Destination,
+			"destination", destHost,
 			"reason", err.Error(),
 		)
 		http.Error(w, err.Error(), status)
@@ -1143,7 +1149,7 @@ func (s *Server) HandleSTSToken(w http.ResponseWriter, r *http.Request) {
 		"client_peer_id", claims.ClientPeerID,
 		"subject", subject,
 		"audience", audience,
-		"destination", req.Destination,
+		"destination", destHost,
 		"claims", api.FormatClaims(claims.Claims),
 		"labels", api.FormatLabels(claims.Labels),
 		"task", taskName,
