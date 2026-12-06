@@ -458,3 +458,90 @@ func TestCheckCallerRevokedEnforcesBiscuitRevocation(t *testing.T) {
 		t.Fatalf("checkCallerRevoked after biscuit revocation = %v, want revoked error", err)
 	}
 }
+
+func TestACPService_TeardownCancelsActivePassThroughAndReleasesSlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	r := newFakeRouter(t, "/ip4/127.0.0.1/tcp/0")
+	prov := r.startNode(t, ctx, r.routerAddrs)
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSvc, err := NewServiceFromRequest(&api.RegisterServiceRequest{
+		Service: &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_ACP, Name: "tdbox"},
+		Backend: &api.RegisterServiceRequest_Command{
+			Command: &api.CommandBackend{
+				Command: []string{exe, "-test.run=TestFakeNodeACPCommandHelper"},
+				Env:     map[string]string{"GO_WANT_FAKE_NODE_ACP_CMD": "1", "ACP_TEST_TAG": "td"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acpSvc := rawSvc.(*ACPService)
+	if err := prov.Services().Register(ctx, acpSvc); err != nil {
+		t.Fatal(err)
+	}
+
+	callerHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = callerHost.Close() })
+	if err := callerHost.Connect(ctx, peer.AddrInfo{ID: prov.Host.ID(), Addrs: prov.Host.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+
+	b := biscuit.NewBuilder(r.cpPriv)
+	for _, f := range []biscuit.Fact{
+		{Predicate: biscuit.Predicate{Name: api.FactNode, IDs: []biscuit.Term{biscuit.String(callerHost.ID().String())}}},
+		{Predicate: biscuit.Predicate{Name: api.FactClientPeerID, IDs: []biscuit.Term{biscuit.String(callerHost.ID().String())}}},
+		{Predicate: biscuit.Predicate{Name: api.FactRole, IDs: []biscuit.Term{biscuit.String(api.RoleNode)}}},
+		{Predicate: biscuit.Predicate{Name: api.FactExpiration, IDs: []biscuit.Term{biscuit.Date(time.Now().Add(time.Hour))}}},
+		api.MarkerFact(api.FactTargetUnrestricted),
+		{Predicate: biscuit.Predicate{Name: api.FactGrantedServiceExact, IDs: []biscuit.Term{biscuit.String("acp"), biscuit.String("tdbox")}}},
+	} {
+		if err := b.AddAuthorityFact(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tok, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokBytes, err := tok.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := callerHost.NewStream(ctx, prov.Host.ID(), api.ACPProtocolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	authBytes, _ := proto.Marshal(&api.AuthFrame{Biscuit: tokBytes, TargetService: "acp://tdbox"})
+	if err := msgio.NewVarintWriter(s).WriteMsg(authBytes); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := msgio.NewVarintReaderSize(s, 64*1024).ReadMsg(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(s, `{"ping":1}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bufio.NewReader(s).ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+
+	// Teardown must cancel the active pass-through stream and release the slot promptly.
+	if err := acpSvc.Teardown(); err != nil {
+		t.Fatalf("Teardown: %v", err)
+	}
+	if got := len(acpSvc.sessionSlots()); got != 0 {
+		t.Fatalf("session slots still occupied after Teardown: %d, want 0", got)
+	}
+}

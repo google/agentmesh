@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
@@ -35,10 +36,17 @@ const (
 	// acpCommandSessionLimit caps concurrent command-backed ACP subprocesses
 	// per service, matching MCPService.commandSessionLimit so an authorized peer
 	// cannot fork-bomb the host node.
-	acpCommandSessionLimit  = 16
-	acpChildCloseGraceTime  = 500 * time.Millisecond
-	acpRevocationPollPeriod = 10 * time.Second
+	acpCommandSessionLimit   = 16
+	acpChildCloseGraceTime   = 500 * time.Millisecond
+	acpPostExitPipeDrainTime = 250 * time.Millisecond
+	acpRevocationPollPeriod  = 10 * time.Second
 )
+
+// acpStreamDrainTimeout bounds how long HandleStreamPassThrough waits after
+// closing our write half (FIN) for the remote client to read the final bytes
+// and close its write half before closing the yamux stream. A var so tests can
+// tighten it.
+var acpStreamDrainTimeout = 1 * time.Second
 
 // ACPService is a thin, protocol-agnostic pass-through service for Agent Client
 // Protocol (ACP) endpoints inside the mesh, mirroring MCPService and A2AService:
@@ -52,6 +60,12 @@ type ACPService struct {
 
 	sessionsOnce sync.Once
 	sessions     chan struct{}
+
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	stopMu   sync.Mutex
+	stopped  bool
+	activeWG sync.WaitGroup
 }
 
 var (
@@ -70,6 +84,43 @@ func (s *ACPService) sessionSlots() chan struct{} {
 		}
 	})
 	return s.sessions
+}
+
+func (s *ACPService) stopChan() <-chan struct{} {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	if s.stopCh == nil {
+		s.stopCh = make(chan struct{})
+		if s.stopped {
+			close(s.stopCh)
+		}
+	}
+	return s.stopCh
+}
+
+// Teardown signals all active command-backed /mesh/acp/1.0.0 streams to
+// terminate their child process groups and release session slots promptly.
+func (s *ACPService) Teardown() error {
+	s.stopMu.Lock()
+	s.stopped = true
+	if s.stopCh == nil {
+		s.stopCh = make(chan struct{})
+	}
+	ch := s.stopCh
+	s.stopMu.Unlock()
+	s.stopOnce.Do(func() { close(ch) })
+
+	done := make(chan struct{})
+	go func() {
+		s.activeWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		logger.Warnw("[ACPService] Timed out waiting for active streams during Teardown", "service", s.info.GetName())
+	}
+	return s.baseService.Teardown()
 }
 
 // Init configures the ingress handler for the ACP backend.
@@ -118,6 +169,9 @@ func (s *ACPService) HandleStreamPassThrough(stream network.Stream, reqCtx Reque
 
 	slots := s.sessionSlots()
 	select {
+	case <-s.stopChan():
+		_ = stream.Reset()
+		return
 	case slots <- struct{}{}:
 		defer func() { <-slots }()
 	default:
@@ -127,34 +181,54 @@ func (s *ACPService) HandleStreamPassThrough(stream network.Stream, reqCtx Reque
 		return
 	}
 
+	s.activeWG.Add(1)
+	defer s.activeWG.Done()
+
 	cmdSpec := cmdBackend.Command
 	cmd := exec.Command(cmdSpec.Command[0], cmdSpec.Command[1:]...) // #nosec G204 -- operator-configured command backend
 	cmd.Env = backendEnv(cmdSpec.Env)
 	configureACPChildProcess(cmd)
 
-	stdin, err := cmd.StdinPipe()
+	// Allocate explicit os.Pipe pairs so cmd.Wait() returns as soon as the
+	// direct child exits and a setsid()-detached grandchild holding stdout or
+	// stderr cannot pin one of the 16 command session slots indefinitely.
+	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		logger.Errorf("[ACPService] %s: stdin pipe: %v", s.info.GetName(), err)
 		_ = stream.Reset()
 		return
 	}
-	stdout, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
-		_ = stdin.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
 		logger.Errorf("[ACPService] %s: stdout pipe: %v", s.info.GetName(), err)
 		_ = stream.Reset()
 		return
 	}
-	stderr, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
-		_ = stdin.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		logger.Errorf("[ACPService] %s: stderr pipe: %v", s.info.GetName(), err)
 		_ = stream.Reset()
 		return
 	}
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
-	if err := cmd.Start(); err != nil {
-		logger.Errorf("[ACPService] %s: start command %q: %v", s.info.GetName(), cmdSpec.Command[0], err)
+	startErr := cmd.Start()
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	if startErr != nil {
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		logger.Errorf("[ACPService] %s: start command %q: %v", s.info.GetName(), cmdSpec.Command[0], startErr)
 		_ = stream.Reset()
 		return
 	}
@@ -165,12 +239,18 @@ func (s *ACPService) HandleStreamPassThrough(stream network.Stream, reqCtx Reque
 		"pid", cmd.Process.Pid,
 	)
 
-	// Drain stderr so child logging never blocks the pipe.
-	var stderrWG sync.WaitGroup
-	stderrWG.Add(1)
+	// Wait on the direct child process immediately so exit detection does not
+	// depend on detached grandchildren closing inherited pipe descriptors.
+	waitDone := make(chan error, 1)
 	go func() {
-		defer stderrWG.Done()
-		_, _ = io.Copy(io.Discard, stderr)
+		waitDone <- cmd.Wait()
+	}()
+
+	// Drain stderr so child logging never blocks the pipe.
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		_, _ = io.Copy(io.Discard, stderrR)
 	}()
 
 	doneWatch := make(chan struct{})
@@ -178,102 +258,153 @@ func (s *ACPService) HandleStreamPassThrough(stream network.Stream, reqCtx Reque
 	stopWatch := func() { stopWatchOnce.Do(func() { close(doneWatch) }) }
 	defer stopWatch()
 
-	// Enforce live Biscuit/TAR expiration and peer revocation during long-lived streams.
-	if !reqCtx.EffectiveExp.IsZero() || checkRevoked != nil {
-		go func() {
-			var expC <-chan time.Time
-			if !reqCtx.EffectiveExp.IsZero() {
-				d := time.Until(reqCtx.EffectiveExp)
-				if d <= 0 {
-					logger.Warnw("ACP pass-through stream closed: caller credential expired",
-						"service", s.info.GetName(), "peer_id", reqCtx.PeerID.String())
+	// Enforce live Biscuit/TAR expiration, peer/token revocation, and service
+	// Teardown during long-lived streams.
+	go func() {
+		var expC <-chan time.Time
+		if !reqCtx.EffectiveExp.IsZero() {
+			d := time.Until(reqCtx.EffectiveExp)
+			if d <= 0 {
+				logger.Warnw("ACP pass-through stream closed: caller credential expired",
+					"service", s.info.GetName(), "peer_id", reqCtx.PeerID.String())
+				_ = stream.Reset()
+				return
+			}
+			timer := time.NewTimer(d)
+			defer timer.Stop()
+			expC = timer.C
+		}
+		var revTicker *time.Ticker
+		var revC <-chan time.Time
+		if checkRevoked != nil {
+			revTicker = time.NewTicker(acpRevocationPollPeriod)
+			defer revTicker.Stop()
+			revC = revTicker.C
+		}
+		for {
+			select {
+			case <-doneWatch:
+				return
+			case <-s.stopChan():
+				logger.Infow("ACP pass-through stream closed: service tearing down",
+					"service", s.info.GetName(), "peer_id", reqCtx.PeerID.String())
+				_ = stream.Reset()
+				return
+			case <-expC:
+				logger.Warnw("ACP pass-through stream closed: caller credential expired",
+					"service", s.info.GetName(), "peer_id", reqCtx.PeerID.String())
+				_ = stream.Reset()
+				return
+			case <-revC:
+				if err := checkRevoked(); err != nil {
+					logger.Warnw("ACP pass-through stream closed: caller revoked",
+						"service", s.info.GetName(), "peer_id", reqCtx.PeerID.String(), "error", err.Error())
 					_ = stream.Reset()
 					return
 				}
-				timer := time.NewTimer(d)
-				defer timer.Stop()
-				expC = timer.C
 			}
-			var revTicker *time.Ticker
-			var revC <-chan time.Time
-			if checkRevoked != nil {
-				revTicker = time.NewTicker(acpRevocationPollPeriod)
-				defer revTicker.Stop()
-				revC = revTicker.C
-			}
-			for {
-				select {
-				case <-doneWatch:
-					return
-				case <-expC:
-					logger.Warnw("ACP pass-through stream closed: caller credential expired",
-						"service", s.info.GetName(), "peer_id", reqCtx.PeerID.String())
-					_ = stream.Reset()
-					return
-				case <-revC:
-					if err := checkRevoked(); err != nil {
-						logger.Warnw("ACP pass-through stream closed: caller revoked",
-							"service", s.info.GetName(), "peer_id", reqCtx.PeerID.String(), "error", err.Error())
-						_ = stream.Reset()
-						return
-					}
-				}
-			}
-		}()
-	}
+		}
+	}()
 
 	inDone := make(chan error, 1)
-	outDone := make(chan error, 1)
+	outDone := make(chan struct{})
 
 	go func() {
-		_, err := io.Copy(stdin, stream)
-		_ = stdin.Close()
+		_, err := io.Copy(stdinW, stream)
+		_ = stdinW.Close()
 		inDone <- err
 	}()
 	go func() {
-		_, err := io.Copy(stream, stdout)
+		defer close(outDone)
+		_, _ = io.Copy(stream, stdoutR)
 		_ = stream.CloseWrite()
-		outDone <- err
 	}()
 
-	// Wait for either direction to finish, then tear down the remaining leg cleanly.
-	select {
-	case <-inDone:
-		// Client closed write side; give child a brief grace period to flush final stdout.
+	waitForChildExit := func(alreadyExited bool) {
+		if alreadyExited {
+			return
+		}
+		select {
+		case err := <-waitDone:
+			logACPWaitErr(s.info.GetName(), err)
+			return
+		case <-time.After(acpChildCloseGraceTime):
+		}
+		signalACPChildGroup(cmd, false)
+		select {
+		case err := <-waitDone:
+			logACPWaitErr(s.info.GetName(), err)
+			return
+		case <-time.After(acpChildCloseGraceTime):
+		}
+		signalACPChildGroup(cmd, true)
+		logACPWaitErr(s.info.GetName(), <-waitDone)
+	}
+
+	drainPipesAfterExit := func() {
 		select {
 		case <-outDone:
-		case <-time.After(acpChildCloseGraceTime):
-			signalACPChildGroup(cmd, false)
-			select {
-			case <-outDone:
-			case <-time.After(acpChildCloseGraceTime):
-				signalACPChildGroup(cmd, true)
-				<-outDone
-			}
+		case <-time.After(acpPostExitPipeDrainTime):
+			logger.Warnw("[ACPService] Child exited but stdout remained open (detached grandchild); closing read end",
+				"service", s.info.GetName(), "peer_id", reqCtx.PeerID.String())
 		}
+		_ = stdoutR.Close()
+		<-outDone
+
+		select {
+		case <-stderrDone:
+		case <-time.After(acpPostExitPipeDrainTime):
+		}
+		_ = stderrR.Close()
+		<-stderrDone
+	}
+
+	drainStreamForClient := func() {
+		// After stream.CloseWrite() sends FIN, give the client a brief window
+		// to finish reading final yamux frames and close its write half before
+		// stream.Close() tears down the stream.
+		select {
+		case <-inDone:
+			return
+		case <-s.stopChan():
+			_ = stream.Reset()
+		case <-time.After(acpStreamDrainTimeout):
+			_ = stream.Close()
+		}
+		<-inDone
+	}
+
+	// Wait for client close, child exit, stdout EOF, or service teardown.
+	select {
+	case <-inDone:
+		waitForChildExit(false)
+		drainPipesAfterExit()
+	case err := <-waitDone:
+		logACPWaitErr(s.info.GetName(), err)
+		drainPipesAfterExit()
+		drainStreamForClient()
 	case <-outDone:
-		// Child closed stdout; close stream so the inbound copier exits promptly.
-		_ = stream.Close()
+		drainStreamForClient()
+		waitForChildExit(false)
+		drainPipesAfterExit()
+	case <-s.stopChan():
+		_ = stream.Reset()
+		_ = stdinW.Close()
+		waitForChildExit(false)
+		drainPipesAfterExit()
 		<-inDone
 	}
 
 	stopWatch()
-	waitDone := make(chan error, 1)
-	go func() {
-		stderrWG.Wait()
-		waitDone <- cmd.Wait()
-	}()
-	select {
-	case err := <-waitDone:
-		if err != nil {
-			var exitErr *exec.ExitError
-			if !errors.As(err, &exitErr) {
-				logger.Debugf("[ACPService] %s wait error: %v", s.info.GetName(), err)
-			}
-		}
-	case <-time.After(acpChildCloseGraceTime):
-		signalACPChildGroup(cmd, true)
-		<-waitDone
+}
+
+func logACPWaitErr(serviceName string, err error) {
+	if err == nil {
+		return
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		logger.Debugf("[ACPService] %s wait error: %v", serviceName, err)
 	}
 }
 

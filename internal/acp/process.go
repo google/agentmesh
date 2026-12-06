@@ -46,6 +46,7 @@ const (
 	maxPendingPermissions    = 32
 	stdinWriteQueueSize      = 64
 	defaultCloseGraceTime    = 2 * time.Second
+	postExitPipeDrainTimeout = 250 * time.Millisecond
 )
 
 var (
@@ -239,22 +240,38 @@ func spawnSupervisedSession(ctx context.Context, p spawnParams) (*SupervisedSess
 	baseEnv = mergeAgentEnv(baseEnv, p.agent.Env)
 	cmd.Env = baseEnv
 
-	stdin, err := cmd.StdinPipe()
+	// Allocate explicit os.Pipe pairs instead of cmd.StdoutPipe/StderrPipe so
+	// cmd.Wait() returns as soon as the direct child exits and cannot hang on a
+	// setsid()-detached grandchild that inherited stdout/stderr descriptors.
+	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		cleanupWrap()
 		return nil, fmt.Errorf("creating stdin pipe: %w", err)
 	}
-	stdout, err := cmd.StdoutPipe()
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
-		_ = stdin.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
 		cleanupWrap()
 		return nil, fmt.Errorf("creating stdout pipe: %w", err)
 	}
-	stderr, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
-		_ = stdin.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		cleanupWrap()
 		return nil, fmt.Errorf("creating stderr pipe: %w", err)
+	}
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+
+	closeParentPipes := func() {
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
 	}
 
 	// Gate operator.sock while the child starts so there is zero window between
@@ -264,10 +281,15 @@ func spawnSupervisedSession(ctx context.Context, p spawnParams) (*SupervisedSess
 		endSpawn = p.gateway.BeginSpawn()
 	}
 	startErr := cmd.Start()
+	// Always close child-side pipe descriptors in the parent once Start returns.
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
 	if startErr != nil {
 		if endSpawn != nil {
 			endSpawn()
 		}
+		closeParentPipes()
 		cleanupWrap()
 		return nil, fmt.Errorf("starting ACP agent %q: %w", p.agent.ID, startErr)
 	}
@@ -279,6 +301,7 @@ func spawnSupervisedSession(ctx context.Context, p spawnParams) (*SupervisedSess
 			if endSpawn != nil {
 				endSpawn()
 			}
+			closeParentPipes()
 			signalChildGroup(cmd, true)
 			_ = cmd.Wait()
 			cleanupWrap()
@@ -309,7 +332,7 @@ func spawnSupervisedSession(ctx context.Context, p spawnParams) (*SupervisedSess
 		onChange:       p.onChange,
 		onExit:         p.onExit,
 		cmd:            cmd,
-		stdin:          stdin,
+		stdin:          stdinW,
 		stdinCh:        make(chan stdinWriteReq, stdinWriteQueueSize),
 		stdinStop:      make(chan struct{}),
 		notifyCtx:      notifyCtx,
@@ -330,7 +353,7 @@ func spawnSupervisedSession(ctx context.Context, p spawnParams) (*SupervisedSess
 
 	if err := s.persistMetadata(); err != nil {
 		notifyCancel()
-		_ = stdin.Close()
+		closeParentPipes()
 		signalChildGroup(cmd, true)
 		_ = cmd.Wait()
 		cleanupWrap()
@@ -341,20 +364,21 @@ func spawnSupervisedSession(ctx context.Context, p spawnParams) (*SupervisedSess
 	// pipe write can never stall readStdoutLoop or Close().
 	go s.stdinWriterLoop()
 
-	// Start stdout/stderr readers and reaper goroutine.
+	// Start stdout/stderr readers and reaper goroutine. Waiting on cmd.Wait()
+	// first and bounding post-exit pipe draining ensures a detached setsid()
+	// grandchild inheriting stdout/stderr cannot hang Close() indefinitely.
 	var ioWG sync.WaitGroup
 	ioWG.Add(2)
 	go func() {
 		defer ioWG.Done()
-		s.readStdoutLoop(stdout)
+		s.readStdoutLoop(stdoutR)
 	}()
 	go func() {
 		defer ioWG.Done()
-		s.readStderrLoop(stderr)
+		s.readStderrLoop(stderrR)
 	}()
 	go func() {
-		ioWG.Wait()
-		s.reapProcess()
+		s.reapProcess(&ioWG, stdoutR, stderrR)
 	}()
 
 	// Run ACP initialize (+ optional authenticate) + session/new handshakes.
@@ -1412,11 +1436,31 @@ func (s *SupervisedSession) readStderrLoop(r io.Reader) {
 	}
 }
 
-func (s *SupervisedSession) reapProcess() {
-	s.stopStdin()
+func (s *SupervisedSession) reapProcess(ioWG *sync.WaitGroup, stdoutR, stderrR io.Closer) {
 	waitErr := s.cmd.Wait()
+	s.stopStdin()
 	if s.notifyCancel != nil {
 		s.notifyCancel()
+	}
+
+	// Give stdout/stderr loops a bounded window to drain any remaining buffered
+	// child output; if a detached setsid() grandchild still holds the write ends,
+	// close the parent read ends so readers terminate promptly.
+	ioDone := make(chan struct{})
+	go func() {
+		ioWG.Wait()
+		close(ioDone)
+	}()
+	select {
+	case <-ioDone:
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+	case <-time.After(postExitPipeDrainTimeout):
+		logger.Warnw("ACP child exited but stdout/stderr pipes remained open (detached grandchild); closing read ends",
+			"session_id", s.sessionID)
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		<-ioDone
 	}
 
 	var exitCode int32
