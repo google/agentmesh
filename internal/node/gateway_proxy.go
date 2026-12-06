@@ -290,19 +290,18 @@ func (rt *GatewayRuntime) tryMeshConnect(w http.ResponseWriter, r *http.Request,
 	}
 
 	// In BOTH mode, check if any remote mesh peer serves egress://<host>.
-	// Fail closed on discovery error rather than silently bypassing mesh egress.
-	if ms.node.Host != nil {
-		provs, dErr := ms.node.DiscoverRemoteServices(r.Context(), api.ServiceType_SERVICE_TYPE_EGRESS, host)
-		if dErr != nil {
-			logger.Warnw("Gateway BOTH Egress Discovery Failed (Fail-Closed)", "host", host, "error", dErr.Error())
-			rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusServiceUnavailable, "deny", "mesh_discovery_error")
-			refuse(w, http.StatusServiceUnavailable, "mesh egress discovery failed; refusing fallback to public egress", proxyStatusDestinationUnreachable)
-			return true
-		}
-		if len(provs) > 0 {
-			handleConnectTunnel(ms.node, w, r)
-			return true
-		}
+	// Fail closed on mesh disconnect or discovery error rather than silently
+	// falling back to direct public egress.
+	hasRemote, dErr := ms.node.hasRemoteServiceStrict(r.Context(), api.ServiceType_SERVICE_TYPE_EGRESS, host)
+	if dErr != nil {
+		logger.Warnw("Gateway BOTH Egress Discovery Failed (Fail-Closed)", "host", host, "error", dErr.Error())
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusServiceUnavailable, "deny", "mesh_discovery_error")
+		refuse(w, http.StatusServiceUnavailable, "mesh egress discovery failed; refusing fallback to public egress", proxyStatusDestinationUnreachable)
+		return true
+	}
+	if hasRemote {
+		handleConnectTunnel(ms.node, w, r)
+		return true
 	}
 	return false
 }
@@ -407,19 +406,17 @@ func (rt *GatewayRuntime) checkMeshGovernedForwardHTTP(w http.ResponseWriter, r 
 			return true
 		}
 	}
-	if ms.node.Host != nil {
-		provs, dErr := ms.node.DiscoverRemoteServices(r.Context(), api.ServiceType_SERVICE_TYPE_EGRESS, host)
-		if dErr != nil {
-			logger.Warnw("Gateway BOTH Forward-HTTP Egress Discovery Failed (Fail-Closed)", "host", host, "error", dErr.Error())
-			rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusServiceUnavailable, "deny", "mesh_discovery_error")
-			refuse(w, http.StatusServiceUnavailable, "mesh egress discovery failed; refusing plain HTTP forward proxy", proxyStatusDestinationUnreachable)
-			return true
-		}
-		if len(provs) > 0 {
-			rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusForbidden, "deny", "mesh_governed_host")
-			refuse(w, http.StatusForbidden, "destination is governed by Agent Mesh egress; use HTTPS CONNECT", proxyStatusDenied)
-			return true
-		}
+	hasRemote, dErr := ms.node.hasRemoteServiceStrict(r.Context(), api.ServiceType_SERVICE_TYPE_EGRESS, host)
+	if dErr != nil {
+		logger.Warnw("Gateway BOTH Forward-HTTP Egress Discovery Failed (Fail-Closed)", "host", host, "error", dErr.Error())
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusServiceUnavailable, "deny", "mesh_discovery_error")
+		refuse(w, http.StatusServiceUnavailable, "mesh egress discovery failed; refusing plain HTTP forward proxy", proxyStatusDestinationUnreachable)
+		return true
+	}
+	if hasRemote {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusForbidden, "deny", "mesh_governed_host")
+		refuse(w, http.StatusForbidden, "destination is governed by Agent Mesh egress; use HTTPS CONNECT", proxyStatusDenied)
+		return true
 	}
 	return false
 }

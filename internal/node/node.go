@@ -2366,6 +2366,53 @@ func (n *AgentMeshNode) findProviders(ctx context.Context, key []byte) ([]peer.A
 	return providers, nil
 }
 
+// findProvidersStrict asks the directory who provides key and fails closed
+// whenever the node has no connected directory router (never swallowing
+// errNoDirectoryRouter as an empty result).
+func (n *AgentMeshNode) findProvidersStrict(ctx context.Context, key []byte) ([]peer.AddrInfo, error) {
+	if n.Host == nil || !n.IsConnected() || n.AttachedRouters() == 0 {
+		return nil, fmt.Errorf("mesh is disconnected (%w)", errNoDirectoryRouter)
+	}
+	if n.Directory == nil {
+		return nil, fmt.Errorf("the directory is not up")
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, dhtLookupTimeout)
+	defer cancel()
+	found, err := n.Directory.FindProviders(lookupCtx, key, n.config.DHTLookupLimit)
+	if err != nil {
+		return nil, err
+	}
+	providers := make([]peer.AddrInfo, 0, len(found))
+	for _, p := range found {
+		if n.peerIsRevoked(p.ID) {
+			continue
+		}
+		logger.Debugf("[Discovery] Provider %s is reached at %v", p.ID, p.Addrs)
+		rememberAddrs(n.Host.Peerstore(), p)
+		providers = append(providers, p)
+	}
+	return providers, nil
+}
+
+// hasRemoteServiceStrict reports whether any remote mesh peer serves
+// {serviceType, serviceName}, failing closed on disconnect or directory errors.
+func (n *AgentMeshNode) hasRemoteServiceStrict(ctx context.Context, serviceType api.ServiceType, serviceName string) (bool, error) {
+	key, err := api.ServiceKey(serviceType, serviceName)
+	if err != nil {
+		return false, err
+	}
+	peers, err := n.findProvidersStrict(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range peers {
+		if p.ID != n.Host.ID() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // FindProvidersByName returns peers hosting a specific {type, name} service.
 func (n *AgentMeshNode) FindProvidersByName(ctx context.Context, serviceType api.ServiceType, serviceName string) ([]peer.AddrInfo, error) {
 	key, err := api.ServiceKey(serviceType, serviceName)
