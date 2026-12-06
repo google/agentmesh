@@ -55,11 +55,13 @@ func quoteSystemdArg(arg string) string {
 	if arg == "" {
 		return `""`
 	}
-	needsQuote := strings.ContainsAny(arg, " \t\n\"'\\$")
-	if !needsQuote {
-		return arg
+	// Always escape systemd % specifiers (e.g. %h, %u, %i) so paths or
+	// arguments containing '%' are treated literally instead of expanded.
+	escaped := strings.ReplaceAll(arg, `%`, `%%`)
+	if !strings.ContainsAny(escaped, " \t\n\r\"'\\$") {
+		return escaped
 	}
-	escaped := strings.ReplaceAll(arg, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `\`, `\\`)
 	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
 	escaped = strings.ReplaceAll(escaped, `$`, `$$`)
 	return `"` + escaped + `"`

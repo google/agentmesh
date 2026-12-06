@@ -21,11 +21,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+
+	"github.com/google/agentmesh/api"
 )
 
 const (
@@ -118,6 +122,24 @@ func NormalizeConfig(cfg Config) (Config, error) {
 	if strings.TrimSpace(cfg.BinaryPath) == "" {
 		return Config{}, errors.New("binary path is required")
 	}
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{"binary_path", cfg.BinaryPath},
+		{"data_dir", cfg.DataDir},
+		{"config_path", cfg.ConfigPath},
+		{"bind_addr", cfg.BindAddr},
+		{"mode", cfg.Mode},
+		{"api_token_path", cfg.APITokenPath},
+		{"log_path", cfg.LogPath},
+		{"home_dir", cfg.HomeDir},
+		{"xdg_config_dir", cfg.XDGConfigDir},
+	} {
+		if containsControlChar(field.value) {
+			return Config{}, fmt.Errorf("invalid %s: control characters are not permitted", field.name)
+		}
+	}
 	if cfg.HomeDir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -134,10 +156,44 @@ func NormalizeConfig(cfg Config) (Config, error) {
 	if cfg.BindAddr == "" {
 		cfg.BindAddr = DefaultBindAddr
 	}
+	if err := validateBindAddr(cfg.BindAddr); err != nil {
+		return Config{}, fmt.Errorf("invalid bind_addr %q: %w", cfg.BindAddr, err)
+	}
+	if cfg.Mode != "" {
+		m, err := api.ParseGatewayMode(cfg.Mode)
+		if err != nil || m == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+			return Config{}, fmt.Errorf("invalid mode %q: want mesh, public, both, or offline", cfg.Mode)
+		}
+		cfg.Mode = api.GatewayModeString(m)
+	}
 	if cfg.LogPath == "" && cfg.DataDir != "" {
 		cfg.LogPath = filepath.Join(cfg.DataDir, "agentmesh-node.log")
 	}
 	return cfg, nil
+}
+
+func containsControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateBindAddr(addr string) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	if strings.ContainsAny(host, " \t") {
+		return errors.New("host contains whitespace")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("invalid port %q", portStr)
+	}
+	return nil
 }
 
 // BuildRunArgs constructs the command-line arguments passed to agentmesh-node
@@ -186,7 +242,7 @@ func (m *Manager) DefaultUnitPath(cfg Config) (string, error) {
 		if dir == "" {
 			dir = filepath.Join(home, "AppData", "Roaming", "agentmesh")
 		}
-		return filepath.Join(dir, "agentmesh-node-service.cmd"), nil
+		return filepath.Join(dir, "agentmesh-node-task.xml"), nil
 	default:
 		return "", fmt.Errorf("%w: %s", ErrUnsupportedOS, m.goos)
 	}

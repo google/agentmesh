@@ -15,86 +15,156 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-// RenderWindowsLauncherScript generates the .cmd wrapper invoked by Windows
-// Task Scheduler. Keeping the full argument vector in a script avoids the
-// 261-character limit on schtasks /TR.
-func RenderWindowsLauncherScript(cfg Config) (string, error) {
+// RenderWindowsTaskXML generates a Windows Task Scheduler 1.2 XML definition
+// invoking agentmesh-node.exe directly via <Exec><Command> and <Arguments>,
+// avoiding cmd.exe metacharacter interpretation and the 261-char /TR limit.
+func RenderWindowsTaskXML(cfg Config) (string, error) {
 	norm, err := NormalizeConfig(cfg)
 	if err != nil {
 		return "", err
 	}
-	argv := append([]string{norm.BinaryPath}, BuildRunArgs(norm)...)
-	quoted := make([]string, len(argv))
-	for i, a := range argv {
-		quoted[i] = quoteWindowsCmdArg(a)
+	args := BuildRunArgs(norm)
+	quotedArgs := make([]string, len(args))
+	for i, a := range args {
+		quotedArgs[i] = quoteWindowsProcessArg(a)
 	}
-	return "@echo off\r\n" + strings.Join(quoted, " ") + "\r\n", nil
+
+	var cmdBuf, argBuf bytes.Buffer
+	if err := xml.EscapeText(&cmdBuf, []byte(norm.BinaryPath)); err != nil {
+		return "", fmt.Errorf("escaping binary path XML: %w", err)
+	}
+	if err := xml.EscapeText(&argBuf, []byte(strings.Join(quotedArgs, " "))); err != nil {
+		return "", fmt.Errorf("escaping arguments XML: %w", err)
+	}
+
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\r\n")
+	b.WriteString(`<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">` + "\r\n")
+	b.WriteString("  <RegistrationInfo>\r\n")
+	b.WriteString("    <Description>Agent Mesh Local LLM Gateway and Mesh Node</Description>\r\n")
+	b.WriteString("  </RegistrationInfo>\r\n")
+	b.WriteString("  <Triggers>\r\n")
+	b.WriteString("    <LogonTrigger>\r\n")
+	b.WriteString("      <Enabled>true</Enabled>\r\n")
+	b.WriteString("    </LogonTrigger>\r\n")
+	b.WriteString("  </Triggers>\r\n")
+	b.WriteString("  <Principals>\r\n")
+	b.WriteString(`    <Principal id="Author">` + "\r\n")
+	b.WriteString("      <LogonType>InteractiveToken</LogonType>\r\n")
+	b.WriteString("      <RunLevel>LeastPrivilege</RunLevel>\r\n")
+	b.WriteString("    </Principal>\r\n")
+	b.WriteString("  </Principals>\r\n")
+	b.WriteString("  <Settings>\r\n")
+	b.WriteString("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n")
+	b.WriteString("    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n")
+	b.WriteString("    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n")
+	b.WriteString("    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n")
+	b.WriteString("    <Enabled>true</Enabled>\r\n")
+	b.WriteString("  </Settings>\r\n")
+	b.WriteString("  <Actions Context=\"Author\">\r\n")
+	b.WriteString("    <Exec>\r\n")
+	fmt.Fprintf(&b, "      <Command>%s</Command>\r\n", cmdBuf.String())
+	fmt.Fprintf(&b, "      <Arguments>%s</Arguments>\r\n", argBuf.String())
+	b.WriteString("    </Exec>\r\n")
+	b.WriteString("  </Actions>\r\n")
+	b.WriteString("</Task>\r\n")
+	return b.String(), nil
 }
 
-func quoteWindowsCmdArg(arg string) string {
-	escaped := strings.ReplaceAll(arg, `"`, `""`)
-	if strings.ContainsAny(arg, " \t&()[]{}^=;!'+,`~\"") {
-		return `"` + escaped + `"`
+// quoteWindowsProcessArg formats one argv token using Win32 CommandLineToArgvW
+// rules (for CreateProcess directly, without cmd.exe shell parsing).
+func quoteWindowsProcessArg(arg string) string {
+	if arg == "" {
+		return `""`
 	}
-	return escaped
+	if !strings.ContainsAny(arg, " \t\"") {
+		return arg
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	backslashes := 0
+	for i := 0; i < len(arg); i++ {
+		switch arg[i] {
+		case '\\':
+			backslashes++
+		case '"':
+			for range backslashes*2 + 1 {
+				b.WriteByte('\\')
+			}
+			b.WriteByte('"')
+			backslashes = 0
+		default:
+			for range backslashes {
+				b.WriteByte('\\')
+			}
+			backslashes = 0
+			b.WriteByte(arg[i])
+		}
+	}
+	for range backslashes * 2 {
+		b.WriteByte('\\')
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 // BuildWindowsSchtasksCreateArgs returns the arguments for schtasks.exe to
-// register a user-level logon task without requiring administrator elevation.
-func BuildWindowsSchtasksCreateArgs(scriptPath string) []string {
+// register the user-level logon task from an XML definition without requiring
+// administrator elevation.
+func BuildWindowsSchtasksCreateArgs(xmlPath string) []string {
 	return []string{
 		"/Create",
 		"/TN", WindowsTaskName,
-		"/SC", "ONLOGON",
-		"/RL", "LIMITED",
+		"/XML", xmlPath,
 		"/F",
-		"/TR", fmt.Sprintf(`"%s"`, scriptPath),
 	}
 }
 
 func (m *Manager) installWindows(ctx context.Context, cfg Config) (Status, error) {
-	scriptPath, err := m.DefaultUnitPath(cfg)
+	xmlPath, err := m.DefaultUnitPath(cfg)
 	if err != nil {
 		return Status{Manager: "schtasks"}, err
 	}
-	script, err := RenderWindowsLauncherScript(cfg)
+	taskXML, err := RenderWindowsTaskXML(cfg)
 	if err != nil {
-		return Status{Manager: "schtasks", UnitPath: scriptPath}, err
+		return Status{Manager: "schtasks", UnitPath: xmlPath}, err
 	}
-	if err := os.MkdirAll(filepath.Dir(scriptPath), 0o700); err != nil {
-		return Status{Manager: "schtasks", UnitPath: scriptPath}, fmt.Errorf("creating service launcher directory: %w", err)
+	if err := os.MkdirAll(filepath.Dir(xmlPath), 0o700); err != nil {
+		return Status{Manager: "schtasks", UnitPath: xmlPath}, fmt.Errorf("creating service definition directory: %w", err)
 	}
-	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
-		return Status{Manager: "schtasks", UnitPath: scriptPath}, fmt.Errorf("writing %s: %w", scriptPath, err)
+	if err := os.WriteFile(xmlPath, []byte(taskXML), 0o600); err != nil {
+		return Status{Manager: "schtasks", UnitPath: xmlPath}, fmt.Errorf("writing %s: %w", xmlPath, err)
 	}
 
-	createArgs := BuildWindowsSchtasksCreateArgs(scriptPath)
+	createArgs := BuildWindowsSchtasksCreateArgs(xmlPath)
 	if out, err := m.runner.Run(ctx, "schtasks", createArgs...); err != nil {
-		return Status{Manager: "schtasks", Installed: false, UnitPath: scriptPath},
+		return Status{Manager: "schtasks", Installed: false, UnitPath: xmlPath},
 			fmt.Errorf("schtasks /Create failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	if out, err := m.runner.Run(ctx, "schtasks", "/Run", "/TN", WindowsTaskName); err != nil {
-		return Status{Manager: "schtasks", Installed: true, UnitPath: scriptPath},
+		return Status{Manager: "schtasks", Installed: true, UnitPath: xmlPath},
 			fmt.Errorf("schtasks /Run failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return Status{
 		Manager:   "schtasks",
 		Installed: true,
 		Running:   true,
-		UnitPath:  scriptPath,
+		UnitPath:  xmlPath,
 		Detail:    "registered at logon and started via Windows Task Scheduler",
 	}, nil
 }
 
 func (m *Manager) uninstallWindows(ctx context.Context, cfg Config) error {
-	scriptPath, err := m.DefaultUnitPath(cfg)
+	xmlPath, err := m.DefaultUnitPath(cfg)
 	if err != nil {
 		return err
 	}
@@ -106,9 +176,12 @@ func (m *Manager) uninstallWindows(ctx context.Context, cfg Config) error {
 			return fmt.Errorf("schtasks /Delete failed: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
 	}
-	if err := os.Remove(scriptPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("removing %s: %w", scriptPath, err)
+	if err := os.Remove(xmlPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("removing %s: %w", xmlPath, err)
 	}
+	// Clean up legacy .cmd launcher if upgrading from an older installation.
+	legacyCmd := filepath.Join(filepath.Dir(xmlPath), "agentmesh-node-service.cmd")
+	_ = os.Remove(legacyCmd)
 	return nil
 }
 
