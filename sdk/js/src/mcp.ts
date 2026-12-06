@@ -188,7 +188,8 @@ export async function openMCPSession(
   options: MCPSessionOptions = {},
   egressRequireLabels?: Record<string, string>,
 ): Promise<MCPSession> {
-  const signal = options.signal ?? AbortSignal.timeout(AUTH_HANDSHAKE_TIMEOUT_MS);
+  const timeoutSignal = AbortSignal.timeout(AUTH_HANDSHAKE_TIMEOUT_MS);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
   const stream = await conn.newStream(MCP_PROTOCOL, { signal, runOnLimitedConnection: true });
   let provider: VerifiedBiscuit;
   try {
@@ -217,7 +218,13 @@ export async function openMCPSession(
   const transport = new StreamTransport(stream);
   // The default validator, ajv, compiles schemas with new Function, which a page without unsafe-eval in its CSP refuses.
   const client = new Client(MCP_CLIENT_INFO, { jsonSchemaValidator: new CfWorkerJsonSchemaValidator() });
-  await client.connect(transport, { signal });
+  try {
+    await client.connect(transport, { signal });
+  } catch (err) {
+    await client.close().catch(() => {});
+    await transport.close().catch(() => {});
+    throw err;
+  }
   return {
     client,
     provider,

@@ -35,14 +35,18 @@ export function normalizeACPServiceTarget(serviceNameOrURI: string): string {
   if (trimmed === "") {
     throw new Error("ACP service name is required");
   }
-  if (trimmed.startsWith("acp://")) {
-    const name = trimmed.slice("acp://".length).replace(/^\/+|\/+$/g, "");
-    if (name === "") {
-      throw new Error(`invalid ACP target ${JSON.stringify(serviceNameOrURI)}`);
+  let rawName = trimmed;
+  if (trimmed.includes("://")) {
+    if (!trimmed.startsWith("acp://")) {
+      throw new Error(`invalid ACP target ${JSON.stringify(serviceNameOrURI)}: expected acp:// scheme`);
     }
-    return `acp://${name}`;
+    rawName = trimmed.slice("acp://".length);
   }
-  return `acp://${trimmed.replace(/^\/+|\/+$/g, "")}`;
+  const name = rawName.replace(/^\/+|\/+$/g, "");
+  if (name === "" || name.includes("/") || /\s/.test(name)) {
+    throw new Error(`invalid ACP target ${JSON.stringify(serviceNameOrURI)}`);
+  }
+  return `acp://${name}`;
 }
 
 /**
@@ -84,33 +88,70 @@ export class ACPStream {
 
   /** Iterates over raw newline-delimited messages received from the remote ACP command. */
   async *lines(maxLineBytes = MAX_ACP_LINE_BYTES): AsyncGenerator<string, void, undefined> {
-    let buffered = "";
+    if (!Number.isInteger(maxLineBytes) || maxLineBytes <= 0) {
+      throw new Error(`maxLineBytes must be a positive integer, got ${maxLineBytes}`);
+    }
+    const parts: Uint8Array[] = [];
+    let bufferedBytes = 0;
+    const takeBytes = (extra?: Uint8Array): Uint8Array => {
+      const total = bufferedBytes + (extra ? extra.byteLength : 0);
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const p of parts) {
+        out.set(p, offset);
+        offset += p.byteLength;
+      }
+      if (extra && extra.byteLength > 0) {
+        out.set(extra, offset);
+      }
+      parts.length = 0;
+      bufferedBytes = 0;
+      return out;
+    };
+    const stripCR = (buf: Uint8Array): Uint8Array =>
+      buf.byteLength > 0 && buf[buf.byteLength - 1] === 0x0d ? buf.subarray(0, buf.byteLength - 1) : buf;
+
     try {
       for await (const chunk of this.stream) {
-        buffered += this.#decoder.decode(chunk.subarray(), { stream: true });
-        if (buffered.length > maxLineBytes && !buffered.includes("\n")) {
-          throw new Error(`ACP stream line exceeded ${maxLineBytes} bytes`);
-        }
-        let idx = buffered.indexOf("\n");
-        while (idx !== -1) {
-          const line = buffered.slice(0, idx).replace(/\r$/, "");
-          buffered = buffered.slice(idx + 1);
-          if (line.length > maxLineBytes) {
+        let view = chunk.subarray();
+        while (view.byteLength > 0) {
+          const nl = view.indexOf(0x0a);
+          if (nl === -1) {
+            if (bufferedBytes + view.byteLength > maxLineBytes) {
+              throw new Error(`ACP stream line exceeded ${maxLineBytes} bytes`);
+            }
+            parts.push(view.slice());
+            bufferedBytes += view.byteLength;
+            break;
+          }
+          const segment = view.subarray(0, nl);
+          if (bufferedBytes + segment.byteLength > maxLineBytes + 1) {
             throw new Error(`ACP stream line exceeded ${maxLineBytes} bytes`);
           }
+          const rawBytes = parts.length === 0 ? segment : takeBytes(segment);
+          const stripped = stripCR(rawBytes);
+          if (stripped.byteLength > maxLineBytes) {
+            throw new Error(`ACP stream line exceeded ${maxLineBytes} bytes`);
+          }
+          view = view.subarray(nl + 1);
+          const line = this.#decoder.decode(stripped);
           if (line.trim() !== "") {
             yield line;
           }
-          idx = buffered.indexOf("\n");
         }
       }
-      buffered += this.#decoder.decode();
-      const tail = buffered.trim();
-      if (tail !== "") {
-        yield tail;
+      if (bufferedBytes > 0) {
+        const stripped = stripCR(takeBytes());
+        if (stripped.byteLength > maxLineBytes) {
+          throw new Error(`ACP stream line exceeded ${maxLineBytes} bytes`);
+        }
+        const tail = this.#decoder.decode(stripped).trim();
+        if (tail !== "") {
+          yield tail;
+        }
       }
     } finally {
-      this.#closed = true;
+      await this.close();
     }
   }
 
@@ -135,7 +176,8 @@ export async function openACPStream(
   options: ACPStreamOptions = {},
   egressRequireLabels?: Record<string, string>,
 ): Promise<ACPStream> {
-  const signal = options.signal ?? AbortSignal.timeout(AUTH_HANDSHAKE_TIMEOUT_MS);
+  const timeoutSignal = AbortSignal.timeout(AUTH_HANDSHAKE_TIMEOUT_MS);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
   const stream = await conn.newStream(ACP_PROTOCOL, { signal, runOnLimitedConnection: true });
   let provider: VerifiedBiscuit;
   try {
