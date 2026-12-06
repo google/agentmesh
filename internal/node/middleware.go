@@ -77,6 +77,10 @@ type RequestContext struct {
 	EffectiveExp time.Time
 	// ActorNode is the verified actor_node peer ID claim, when present.
 	ActorNode string
+	// RevocationIDs holds the base64url-encoded revocation IDs of every block
+	// in the verified caller Biscuit so long-lived streams can detect mid-stream
+	// token revocation.
+	RevocationIDs []string
 }
 
 // HTTPRequestFacts is what an HTTP request contributes to policy.
@@ -198,6 +202,7 @@ func (n *AgentMeshNode) WithBiscuitAuth(next func(network.Stream, RequestContext
 		reqCtx.TaskRules = verified.taskRules
 		reqCtx.EffectiveExp = verified.effectiveExp
 		reqCtx.ActorNode = verified.actorNode
+		reqCtx.RevocationIDs = verified.revocationIDs
 
 		// Valid. Mutual auth: return our sealed control-plane-minted identity so
 		// the caller can verify this node's attested facts (e.g. region) before
@@ -220,13 +225,26 @@ func (n *AgentMeshNode) WithBiscuitAuth(next func(network.Stream, RequestContext
 }
 
 type verifiedStreamAuth struct {
-	user         string
-	email        string
-	roles        []string
-	claims       map[string][]string
-	taskRules    []*api.TaskAuthorizationRule
-	effectiveExp time.Time
-	actorNode    string
+	user          string
+	email         string
+	roles         []string
+	claims        map[string][]string
+	taskRules     []*api.TaskAuthorizationRule
+	effectiveExp  time.Time
+	actorNode     string
+	revocationIDs []string
+}
+
+func (n *AgentMeshNode) checkCallerRevoked(peerID peer.ID, actorNode string, revocationIDs []string) error {
+	if err := n.checkPeerRevoked(peerID, actorNode); err != nil {
+		return err
+	}
+	for _, id := range revocationIDs {
+		if n.isRevocationIDRevoked(id) {
+			return fmt.Errorf("caller biscuit %s is revoked", id)
+		}
+	}
+	return nil
 }
 
 func (n *AgentMeshNode) checkPeerRevoked(peerID peer.ID, actorNode string) error {
@@ -512,13 +530,14 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 	}
 
 	return &verifiedStreamAuth{
-		user:         userStr,
-		email:        emailStr,
-		roles:        roles,
-		claims:       idClaims,
-		taskRules:    taskRules,
-		effectiveExp: effectiveExp,
-		actorNode:    actorNodeStr,
+		user:          userStr,
+		email:         emailStr,
+		roles:         roles,
+		claims:        idClaims,
+		taskRules:     taskRules,
+		effectiveExp:  effectiveExp,
+		actorNode:     actorNodeStr,
+		revocationIDs: encodeBiscuitRevocationIDs(b),
 	}, nil
 }
 

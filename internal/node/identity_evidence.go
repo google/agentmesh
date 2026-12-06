@@ -276,7 +276,8 @@ func (n *AgentMeshNode) buildPeerEvidence(requested peer.ID, observation peerBis
 	if err != nil {
 		return nil, err
 	}
-	if claims.PeerID != requested.String() || n.peerIsRevoked(requested) || !n.stillTrustsKey(selected) {
+	claimsPID, decErr := peer.Decode(claims.PeerID)
+	if decErr != nil || claimsPID != requested || n.peerIsRevoked(requested) || n.IsBiscuitRevoked(b) || !n.stillTrustsKey(selected) {
 		return nil, fmt.Errorf("peer binding, revocation, or trust state changed during verification")
 	}
 

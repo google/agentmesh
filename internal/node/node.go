@@ -178,6 +178,15 @@ func (n *AgentMeshNode) admitPeer(p peer.ID, expiry time.Time, router bool) {
 func (n *AgentMeshNode) forgetAdmission(p peer.ID) {
 	n.authPeers.Delete(p)
 	n.authRouters.Delete(p)
+	n.authPeerRevIDs.Delete(p)
+}
+
+func (n *AgentMeshNode) recordPeerRevocationIDs(p peer.ID, b *biscuit.Biscuit) {
+	if revIDs := encodeBiscuitRevocationIDs(b); len(revIDs) > 0 {
+		n.authPeerRevIDs.Store(p, revIDs)
+	} else {
+		n.authPeerRevIDs.Delete(p)
+	}
 }
 
 func admissionHolds(m *sync.Map, p peer.ID) bool {
@@ -247,8 +256,12 @@ type AgentMeshNode struct {
 	// keyed by peer.ID, with the instant its admission lapses. authRouters
 	// holds the subset whose credential carried mesh:role:router, with the
 	// same instant, for the protocols only a router may open (routerHost).
+	// authPeerRevIDs maps peer.ID -> []string (base64url revocation IDs) for
+	// the credential presented during admission or router authentication so
+	// RevokeBiscuitID can immediately evict active peers.
 	authPeers             sync.Map
 	authRouters           sync.Map
+	authPeerRevIDs        sync.Map
 	trustedKeys           []TrustedKey
 	keysMu                sync.RWMutex
 	MeshPolicyRules       []biscuit.Rule
@@ -387,7 +400,24 @@ func (n *AgentMeshNode) SetIdentityCache(b []byte) {
 	}
 }
 
-// RevokeBiscuitID records a Biscuit revocation ID (base64url- or hex-encoded) as revoked until expiry.
+func encodeBiscuitRevocationIDs(b *biscuit.Biscuit) []string {
+	if b == nil {
+		return nil
+	}
+	ids := b.RevocationIds()
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, base64.RawURLEncoding.EncodeToString(id))
+	}
+	return out
+}
+
+// RevokeBiscuitID records a Biscuit revocation ID (base64url- or hex-encoded) as revoked until expiry,
+// purges cached provider label verdicts when a new revocation is learned, and evicts admitted peers
+// whose handshake credential carries the revoked ID.
 func (n *AgentMeshNode) RevokeBiscuitID(revocationID string, expiry time.Time) {
 	if revocationID == "" {
 		return
@@ -402,12 +432,72 @@ func (n *AgentMeshNode) RevokeBiscuitID(revocationID string, expiry time.Time) {
 	if expiry.IsZero() {
 		expiry = time.Now().Add(api.BiscuitTokenTTL)
 	}
+	now := time.Now()
+	newlyRevoked := false
 	if n.revokedTokens != nil {
-		n.revokedTokens.Add(revocationID, expiry)
+		addKey := func(k string) {
+			if prev, exists := n.revokedTokens.Get(k); !exists || !now.Before(prev) {
+				newlyRevoked = true
+			}
+			n.revokedTokens.Add(k, expiry)
+		}
+		addKey(revocationID)
 		if raw, err := hex.DecodeString(revocationID); err == nil && len(raw) > 0 {
-			n.revokedTokens.Add(base64.RawURLEncoding.EncodeToString(raw), expiry)
+			addKey(base64.RawURLEncoding.EncodeToString(raw))
 		}
 	}
+	if newlyRevoked {
+		if n.peerLabelGate != nil {
+			n.peerLabelGate.Purge()
+		}
+		n.evictPeersWithRevokedBiscuits()
+	}
+}
+
+func (n *AgentMeshNode) evictPeersWithRevokedBiscuits() {
+	var toEvict []peer.ID
+	n.authPeerRevIDs.Range(func(k, v any) bool {
+		pid, ok := k.(peer.ID)
+		revIDs, revOK := v.([]string)
+		if !ok || !revOK {
+			return true
+		}
+		for _, id := range revIDs {
+			if n.isRevocationIDRevoked(id) {
+				toEvict = append(toEvict, pid)
+				break
+			}
+		}
+		return true
+	})
+	if len(toEvict) == 0 {
+		return
+	}
+	n.mu.Lock()
+	for _, pid := range toEvict {
+		delete(n.authenticatedRouters, pid)
+	}
+	n.mu.Unlock()
+	for _, pid := range toEvict {
+		logger.Warnw("[Revocations] Evicting peer with revoked biscuit", "peer_id", pid.String())
+		n.forgetAdmission(pid)
+		if n.Host != nil {
+			_ = n.Host.Network().ClosePeer(pid)
+		}
+	}
+}
+
+func (n *AgentMeshNode) isRevocationIDRevoked(revID string) bool {
+	if n == nil || n.revokedTokens == nil || revID == "" {
+		return false
+	}
+	if exp, ok := n.revokedTokens.Get(revID); ok {
+		if time.Now().Before(exp) {
+			return true
+		}
+		n.revokedTokens.Remove(revID)
+	}
+	return false
 }
 
 // RevokeBiscuitToken revokes the outermost block of a Biscuit token locally.
@@ -432,14 +522,9 @@ func (n *AgentMeshNode) IsBiscuitRevoked(b *biscuit.Biscuit) bool {
 	if n == nil || n.revokedTokens == nil || b == nil {
 		return false
 	}
-	now := time.Now()
 	for _, id := range b.RevocationIds() {
-		key := base64.RawURLEncoding.EncodeToString(id)
-		if exp, ok := n.revokedTokens.Get(key); ok {
-			if now.Before(exp) {
-				return true
-			}
-			n.revokedTokens.Remove(key)
+		if n.isRevocationIDRevoked(base64.RawURLEncoding.EncodeToString(id)) {
+			return true
 		}
 	}
 	return false
@@ -1638,6 +1723,10 @@ func (n *AgentMeshNode) performRouterAuthHandshake(s network.Stream, biscuitByte
 	if err != nil {
 		return false, fmt.Errorf("%w: failed to verify router biscuit: %w", ErrFatalAuth, err)
 	}
+	if n.IsBiscuitRevoked(b) {
+		logger.Warnf("[AuthN] Rejecting revoked router biscuit from %s", expectedRouter)
+		return false, fmt.Errorf("%w: router biscuit is revoked", ErrFatalAuth)
+	}
 
 	// Enforce role("router") inside the biscuit, under the key that verified:
 	// with several valid keys loaded (rotation grace) the first is not
@@ -1646,6 +1735,7 @@ func (n *AgentMeshNode) performRouterAuthHandshake(s network.Stream, biscuitByte
 		return false, fmt.Errorf("%w: remote peer lacks router authorization role: %w", ErrFatalAuth, err)
 	}
 
+	n.recordPeerRevocationIDs(expectedRouter, b)
 	return true, nil
 }
 
@@ -2271,12 +2361,17 @@ func (n *AgentMeshNode) HandleAuthHandshake(s network.Stream) {
 		logger.Warnf("[AuthN] Authorization failed for %s: %v", remotePeer, err)
 		return
 	}
+	if n.IsBiscuitRevoked(b) {
+		logger.Warnf("[AuthN] Rejecting revoked biscuit from %s", remotePeer)
+		return
+	}
 
 	// A router that connects to this node (to forward external ingress, for
 	// one) is admitted like any peer, and additionally remembered as a router
 	// so routerHost protocols can serve it and refuse everyone else.
 	isRouter := identity.RequireRole(b, verifyingKey, api.RoleRouter, n.BiscuitTimeout) == nil
 	n.admitPeer(remotePeer, expiry, isRouter)
+	n.recordPeerRevocationIDs(remotePeer, b)
 	if isRouter {
 		logger.Infof("[AuthN] Successfully authenticated peer %s as router", remotePeer)
 	} else {
@@ -2865,6 +2960,7 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 			}
 			if verified != nil {
 				actorNode := verified.actorNode
+				revIDs := slices.Clone(verified.revocationIDs)
 				reqCtxWithCaller = WithVerifiedCaller(reqCtxWithCaller, VerifiedCaller{
 					PeerID:    remotePeer.String(),
 					User:      verified.user,
@@ -2873,7 +2969,7 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 					Claims:    verified.claims,
 					ExpiresAt: verified.effectiveExp,
 					CheckRevoked: func() error {
-						return n.checkPeerRevoked(remotePeer, actorNode)
+						return n.checkCallerRevoked(remotePeer, actorNode, revIDs)
 					},
 				})
 			}
