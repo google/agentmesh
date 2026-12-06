@@ -253,6 +253,7 @@ func (s *OTLPSink) Record(rec Record) {
 	if s == nil {
 		return
 	}
+	rec.Sanitize()
 	if rec.TrustZone != api.TrustZonePrivate {
 		s.filtered.Add(1)
 		return

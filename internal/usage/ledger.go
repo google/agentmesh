@@ -82,6 +82,9 @@ type LiveSnapshot struct {
 }
 
 // OpenLedger opens (or creates) usage.db under dir with 0600 file permissions.
+// If an existing usage.db fails PRAGMA quick_check(1) or schema initialization,
+// it is quarantined to usage.db.corrupt.<timestamp> and recreated cleanly so a
+// corrupt telemetry file never bricks gateway startup.
 func OpenLedger(dir string, pricer *Pricer, retentionDays int) (*Ledger, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("creating usage ledger directory: %w", err)
@@ -94,6 +97,34 @@ func OpenLedger(dir string, pricer *Pricer, retentionDays int) (*Ledger, error) 
 	}
 
 	dbPath := filepath.Join(dir, LedgerFile)
+	existed := false
+	if fi, statErr := os.Stat(dbPath); statErr == nil && fi.Size() > 0 {
+		existed = true
+	}
+
+	l, err := openLedgerOnce(dbPath, pricer, retentionDays)
+	if err == nil {
+		return l, nil
+	}
+	if !existed {
+		return nil, err
+	}
+	backupPath := quarantineCorruptLedger(dbPath)
+	logger.Warnf("[Usage] usage ledger %s failed integrity check (%v); quarantined to %s and recreating", dbPath, err, backupPath)
+	return openLedgerOnce(dbPath, pricer, retentionDays)
+}
+
+func quarantineCorruptLedger(dbPath string) string {
+	suffix := fmt.Sprintf(".corrupt.%d", time.Now().UTC().UnixNano())
+	backupPath := dbPath + suffix
+	_ = os.Rename(dbPath, backupPath)
+	for _, sidecar := range []string{"-wal", "-shm"} {
+		_ = os.Rename(dbPath+sidecar, backupPath+sidecar)
+	}
+	return backupPath
+}
+
+func openLedgerOnce(dbPath string, pricer *Pricer, retentionDays int) (*Ledger, error) {
 	// Pre-create with 0600 so permissions are restrictive from the first byte.
 	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0600) // #nosec G304 -- data dir chosen by operator
 	if err != nil {
@@ -113,6 +144,16 @@ func OpenLedger(dir string, pricer *Pricer, retentionDays int) (*Ledger, error) 
 	}
 	writeDB.SetMaxOpenConns(1)
 	writeDB.SetMaxIdleConns(1)
+
+	var checkRes string
+	if err := writeDB.QueryRow(`PRAGMA quick_check(1)`).Scan(&checkRes); err != nil {
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("usage ledger quick_check failed: %w", err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(checkRes), "ok") {
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("usage ledger quick_check reported corruption: %s", checkRes)
+	}
 
 	if err := initLedgerSchema(writeDB); err != nil {
 		_ = writeDB.Close()
@@ -218,12 +259,14 @@ func (l *Ledger) Record(rec Record) {
 	if l == nil {
 		return
 	}
+	rec.Sanitize()
 	if rec.EventTime.IsZero() {
 		rec.EventTime = time.Now().UTC()
 	}
 	if rec.EstimatedCostUSD == 0 && rec.EstimatedSavedUSD == 0 && l.pricer != nil {
 		l.pricer.Apply(&rec)
 	}
+	rec.Sanitize()
 
 	l.mu.Lock()
 	if len(l.recent) >= recentRingCap {

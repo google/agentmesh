@@ -28,6 +28,7 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/llmgateway"
 	"github.com/google/agentmesh/internal/tlsconfig"
+	"github.com/google/agentmesh/internal/usage"
 	"gopkg.in/yaml.v2"
 )
 
@@ -250,8 +251,8 @@ func validateGatewayConfig(cfg api.GatewayConfig) error {
 		}
 	}
 	for model, rate := range cfg.Usage.Pricing {
-		if rate.InputPerMillion < 0 || rate.OutputPerMillion < 0 || rate.CacheReadPerMillion < 0 || rate.CacheWritePerMillion < 0 {
-			return fmt.Errorf("invalid gateway.usage.pricing[%q]: rates must be non-negative", model)
+		if err := usage.ValidateModelPricing(rate); err != nil {
+			return fmt.Errorf("invalid gateway.usage.pricing[%q]: %w", model, err)
 		}
 	}
 	for i, entry := range cfg.EgressProxy.AllowHosts {

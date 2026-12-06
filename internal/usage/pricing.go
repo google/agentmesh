@@ -15,10 +15,30 @@
 package usage
 
 import (
+	"fmt"
+	"math"
 	"strings"
 
 	"github.com/google/agentmesh/api"
 )
+
+// ValidateModelPricing rejects negative, NaN, or infinite USD per-million rates.
+func ValidateModelPricing(rate api.GatewayModelPricing) error {
+	for _, field := range []struct {
+		name string
+		val  float64
+	}{
+		{"input_per_million", rate.InputPerMillion},
+		{"output_per_million", rate.OutputPerMillion},
+		{"cache_read_per_million", rate.CacheReadPerMillion},
+		{"cache_write_per_million", rate.CacheWritePerMillion},
+	} {
+		if math.IsNaN(field.val) || math.IsInf(field.val, 0) || field.val < 0 {
+			return fmt.Errorf("%s must be a finite non-negative number", field.name)
+		}
+	}
+	return nil
+}
 
 // Pricer computes estimated USD spend and avoided cloud spend from token usage.
 type Pricer struct {
@@ -77,6 +97,10 @@ func NewPricer(overrides map[string]api.GatewayModelPricing) *Pricer {
 		rates[strings.ToLower(k)] = v
 	}
 	for k, v := range overrides {
+		if err := ValidateModelPricing(v); err != nil {
+			logger.Warnf("[Usage] ignoring invalid pricing override for %q: %v", k, err)
+			continue
+		}
 		rates[strings.ToLower(strings.TrimSpace(k))] = v
 	}
 	return &Pricer{rates: rates}
@@ -119,7 +143,11 @@ func (p *Pricer) Estimate(model string, u TokenUsage) (float64, bool) {
 // On-device and mesh-peer calls report $0 direct public spend and compute
 // EstimatedSavedUSD against the requested model's cloud rate (or reference rate).
 func (p *Pricer) Apply(rec *Record) {
-	if rec == nil || rec.Usage.Total() == 0 {
+	if rec == nil {
+		return
+	}
+	rec.Sanitize()
+	if rec.Usage.Total() == 0 {
 		return
 	}
 	if rec.TrustZone == api.TrustZoneOnDevice || rec.RouteKind == "mesh-peer" {
@@ -145,11 +173,18 @@ func (p *Pricer) Apply(rec *Record) {
 }
 
 func computeUSD(rate api.GatewayModelPricing, u TokenUsage) float64 {
+	u.Sanitize()
+	if ValidateModelPricing(rate) != nil {
+		return 0
+	}
 	const perMillion = 1_000_000.0
 	cost := float64(u.InputTokens)*rate.InputPerMillion/perMillion +
 		float64(u.OutputTokens+u.ReasoningTokens)*rate.OutputPerMillion/perMillion +
 		float64(u.CacheReadTokens)*rate.CacheReadPerMillion/perMillion +
 		float64(u.CacheCreationTokens)*rate.CacheWritePerMillion/perMillion
+	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
+		return 0
+	}
 	return cost
 }
 

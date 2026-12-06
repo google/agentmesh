@@ -468,3 +468,24 @@ func TestMDMManagedPolicyTemplate(t *testing.T) {
 		t.Errorf("expected ForbidMeshDetach and ForbidStaticLocalAPIKeys enabled in MDM template: %+v", mp)
 	}
 }
+
+func TestLoadNodeConfigRejectsNonFiniteUsagePricing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{"NaN input rate", "version: v1alpha1\ngateway:\n  usage:\n    pricing:\n      gpt-4o:\n        input_per_million: .nan\n"},
+		{"Inf output rate", "version: v1alpha1\ngateway:\n  usage:\n    pricing:\n      gpt-4o:\n        output_per_million: .inf\n"},
+		{"negative cache rate", "version: v1alpha1\ngateway:\n  usage:\n    pricing:\n      gpt-4o:\n        cache_read_per_million: -1.0\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "node.yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0600); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if _, err := LoadNodeConfig(p); err == nil {
+				t.Fatalf("LoadNodeConfig(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+}

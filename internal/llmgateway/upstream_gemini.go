@@ -355,12 +355,14 @@ func convertGeminiUsage(u *genai.GenerateContentResponseUsageMetadata) usage.Tok
 	if cached > 0 && cached <= in {
 		in -= cached
 	}
-	return usage.TokenUsage{
+	res := usage.TokenUsage{
 		InputTokens:     in,
 		OutputTokens:    int64(u.CandidatesTokenCount),
 		CacheReadTokens: cached,
 		ReasoningTokens: int64(u.ThoughtsTokenCount),
 	}
+	res.Sanitize()
+	return res
 }
 
 type geminiStream struct {
