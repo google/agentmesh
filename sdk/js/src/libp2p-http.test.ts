@@ -25,6 +25,7 @@ import { tcp } from "@libp2p/tcp";
 import { tls } from "@libp2p/tls";
 import { createLibp2p } from "libp2p";
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import http from "node:http";
 import { Duplex } from "node:stream";
 import { after, before, test } from "node:test";
@@ -280,6 +281,41 @@ test("a stalled agent card body is cut off by the caller's signal", async () => 
     const took = Date.now() - started;
     assert.ok(took < 3_000, `${source} signal took ${took}ms to abort stalled agent card read`);
   }
+});
+
+test("mesh fetch removes abort listeners from long-lived signals when done or on failure", async () => {
+  const conn = await dial();
+  const base = meshURL(agent.peerId.toString(), "a2a://agent");
+  const ctl = new AbortController();
+
+  // Normal response with body (GET /card) and without body (HEAD /sized).
+  const getReq = new Request(`${base}/card`);
+  const res = await fetchOverStream(conn, callerBiscuit, getReq, { signal: ctl.signal });
+  assert.equal(res.status, 200);
+  await res.text();
+  assert.equal(getEventListeners(ctl.signal, "abort").length, 0, "options.signal abort listener leaked after body completed");
+  assert.equal(getEventListeners(getReq.signal, "abort").length, 0, "request.signal abort listener leaked after body completed");
+
+  const headReq = new Request(`${base}/sized`, { method: "HEAD" });
+  const head = await fetchOverStream(conn, callerBiscuit, headReq, { signal: ctl.signal });
+  assert.equal(head.status, 200);
+  assert.equal(getEventListeners(ctl.signal, "abort").length, 0, "options.signal abort listener leaked after bodiless response");
+  assert.equal(getEventListeners(headReq.signal, "abort").length, 0, "request.signal abort listener leaked after bodiless response");
+
+  // Error path when opening the stream fails.
+  const failingConn = {
+    remotePeer: agent.peerId,
+    async newStream() {
+      throw new Error("stream open failed");
+    },
+  } as unknown as Connection;
+  const failReq = new Request(`${base}/card`);
+  await assert.rejects(
+    fetchOverStream(failingConn, callerBiscuit, failReq, { signal: ctl.signal }),
+    /stream open failed/,
+  );
+  assert.equal(getEventListeners(ctl.signal, "abort").length, 0, "options.signal abort listener leaked after newStream failure");
+  assert.equal(getEventListeners(failReq.signal, "abort").length, 0, "request.signal abort listener leaked after newStream failure");
 });
 
 test("rewriteAgentCard keeps only what the mesh carries", () => {
