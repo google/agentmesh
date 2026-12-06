@@ -399,6 +399,53 @@ func (g *Gateway) ValidateProviderPin(provider string, mode api.GatewayMode) err
 		return fmt.Errorf("provider %q (trust_zone=%s) is not permitted in %s mode",
 			prov, p.trustZone, api.GatewayModeString(mode))
 	}
+	if cErr := localProviderOrgPolicyError(p, mode, g.effectivePolicy); cErr != nil {
+		return fmt.Errorf("%s", cErr.Message)
+	}
+	return nil
+}
+
+// localProviderOrgPolicyError enforces organization-level ceilings against
+// locally configured user YAML providers so self-declared cloud backends or
+// YAML labels cannot bypass attested mesh enforcement.
+func localProviderOrgPolicyError(cp *configuredProvider, effMode api.GatewayMode, effPolicy *api.GatewayPolicy) *CanonicalError {
+	if effPolicy.GetRequireInspectedInference() {
+		return &CanonicalError{
+			StatusCode: http.StatusForbidden,
+			Code:       "inspected_inference_required",
+			Message:    "mesh policy requires inference through attested mesh peers only",
+		}
+	}
+	if len(effPolicy.GetMandatoryEgressFloor()) > 0 {
+		return &CanonicalError{
+			StatusCode: http.StatusForbidden,
+			Code:       "mandatory_egress_floor_requires_mesh",
+			Message:    fmt.Sprintf("provider %q cannot satisfy organization mandatory_egress_floor; only attested mesh peers are permitted", cp.cfg.Name),
+		}
+	}
+	if effPolicy.GetLockedMode() == api.GatewayMode_GATEWAY_MODE_MESH && effMode == api.GatewayMode_GATEWAY_MODE_MESH {
+		return &CanonicalError{
+			StatusCode: http.StatusForbidden,
+			Code:       "mesh_lock_requires_attested_mesh",
+			Message:    fmt.Sprintf("provider %q is blocked under organization locked_mode=mesh; only attested mesh peers are permitted", cp.cfg.Name),
+		}
+	}
+	// Self-declared YAML labels never bypass mesh cryptographic attestation:
+	// direct endpoints cannot claim private trust zone in mesh or both modes.
+	if cp.cfg.Backend == api.GatewayBackendDirect && (effMode == api.GatewayMode_GATEWAY_MODE_MESH || cp.trustZone == api.TrustZonePrivate) {
+		return &CanonicalError{
+			StatusCode: http.StatusForbidden,
+			Code:       "trust_zone_blocked",
+			Message:    fmt.Sprintf("direct provider %q is not permitted in %s trust zone", cp.cfg.Name, cp.trustZone),
+		}
+	}
+	if effPolicy.GetForbidStaticLocalApiKeys() && (cp.cfg.APIKeyPath != "" || cp.cfg.APIKeyEnv != "") && cp.trustZone != api.TrustZoneOnDevice {
+		return &CanonicalError{
+			StatusCode: http.StatusForbidden,
+			Code:       "static_keys_forbidden",
+			Message:    fmt.Sprintf("provider %q uses static API keys forbidden by mesh policy", cp.cfg.Name),
+		}
+	}
 	return nil
 }
 
@@ -534,13 +581,7 @@ func (g *Gateway) ListVisibleModelEntries(ctx context.Context, sessionMode api.G
 		if !api.ModeAllowsTrustZone(mode, cp.trustZone) {
 			continue
 		}
-		if effPolicy.GetRequireInspectedInference() {
-			continue
-		}
-		if cp.cfg.Backend == api.GatewayBackendDirect && cp.trustZone == api.TrustZonePrivate {
-			continue
-		}
-		if effPolicy.GetForbidStaticLocalApiKeys() && (cp.cfg.APIKeyPath != "" || cp.cfg.APIKeyEnv != "") && cp.trustZone != api.TrustZoneOnDevice {
+		if localProviderOrgPolicyError(cp, mode, effPolicy) != nil {
 			continue
 		}
 		for _, m := range cp.listKnownModels(ctx, g.homeDir) {
@@ -608,28 +649,8 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 				Message:    fmt.Sprintf("provider %q (%s) is blocked in %s mode", cp.cfg.Name, cp.trustZone, api.GatewayModeString(effMode)),
 			}
 		}
-		if effPolicy.GetRequireInspectedInference() {
-			return resolvedTarget{}, &CanonicalError{
-				StatusCode: http.StatusForbidden,
-				Code:       "inspected_inference_required",
-				Message:    "mesh policy requires inference through attested mesh peers only",
-			}
-		}
-		// Self-declared YAML labels never bypass mesh cryptographic attestation:
-		// direct endpoints cannot claim private trust zone in mesh or both modes.
-		if cp.cfg.Backend == api.GatewayBackendDirect && (effMode == api.GatewayMode_GATEWAY_MODE_MESH || cp.trustZone == api.TrustZonePrivate) {
-			return resolvedTarget{}, &CanonicalError{
-				StatusCode: http.StatusForbidden,
-				Code:       "trust_zone_blocked",
-				Message:    fmt.Sprintf("direct provider %q is not permitted in %s trust zone", cp.cfg.Name, cp.trustZone),
-			}
-		}
-		if effPolicy.GetForbidStaticLocalApiKeys() && (cp.cfg.APIKeyPath != "" || cp.cfg.APIKeyEnv != "") && cp.trustZone != api.TrustZoneOnDevice {
-			return resolvedTarget{}, &CanonicalError{
-				StatusCode: http.StatusForbidden,
-				Code:       "static_keys_forbidden",
-				Message:    fmt.Sprintf("provider %q uses static API keys forbidden by mesh policy", cp.cfg.Name),
-			}
+		if cErr := localProviderOrgPolicyError(cp, effMode, effPolicy); cErr != nil {
+			return resolvedTarget{}, cErr
 		}
 		if len(reqLabels) > 0 && !api.LabelsSatisfy(reqLabels, cp.cfg.Labels) {
 			return resolvedTarget{}, &CanonicalError{
