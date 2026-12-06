@@ -624,14 +624,16 @@ func TestLoadManagedPolicyRejectsNonRootAndSymlink(t *testing.T) {
 		t.Fatalf("missing managed policy in 0777 dir = (%v, %v), want (nil, nil)", mp, err)
 	}
 
-	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+	if runtime.GOOS != "windows" {
 		dir := t.TempDir()
 		p := filepath.Join(dir, "managed-policy.yaml")
 		if err := os.WriteFile(p, []byte("locked_mode: mesh\n"), 0644); err != nil {
 			t.Fatalf("write temp policy: %v", err)
 		}
-		if _, err := LoadManagedPolicy(p); err == nil {
-			t.Fatalf("expected non-root managed policy file %s to be rejected", p)
+		if os.Geteuid() != 0 {
+			if _, err := LoadManagedPolicy(p); err == nil {
+				t.Fatalf("expected non-root managed policy file %s to be rejected", p)
+			}
 		}
 		link := filepath.Join(dir, "link.yaml")
 		if err := os.Symlink(p, link); err != nil {
