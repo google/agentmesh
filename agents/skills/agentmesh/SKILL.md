@@ -339,11 +339,11 @@ say which peer will receive it.
    `{}` only when the user asked to inventory the mesh or no narrower target
    exists.
 6. Call `describe_remote_tool` with
-   `{"peer_id":"...","tool_name":"service.tool"}`.
+   `{"peer_id":"...","tool_name":"mcp://<service>/<tool>"}`.
 7. Call `call_remote_tool` only when the described tool is read-only and
    low-risk, or after the user approves the exact `peer_id`, `tool_name`, side
    effects, and task-required data being sent:
-   `{"peer_id":"...","tool_name":"service.tool","arguments":{...}}`.
+   `{"peer_id":"...","tool_name":"mcp://<service>/<tool>","arguments":{...}}`.
 
 For a model completion rather than a tool, skip steps 5-7 and follow
 [Use Mesh Inference](#use-mesh-inference) instead; for an A2A agent,

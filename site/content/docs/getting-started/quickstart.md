@@ -206,10 +206,16 @@ address of the running node and exits.
 
 ## 4. Call a tool on the mesh
 
-The node's local API is an MCP server. `mcp-client` is installed together
-with `agentmesh-node` and is the quickest way to talk to it. `mcp-client`
-reads the token from `AGENTMESH_API_TOKEN` or from the file named by
-`-token-path`. Export the token once:
+The node's local API is an MCP server. `mcp-client` is included with the shell
+installers (`install.sh` / `install.ps1`) and `go install`, and is the quickest
+way to talk to it from the command line. If you installed via Homebrew,
+`.deb`/`.rpm`/`.apk`, or Scoop (which ship `agentmesh-node` and
+`agentmesh-tray` only), either install `mcp-client` with
+`go install github.com/google/agentmesh/cmd/mcp-client@latest` or connect any
+MCP client (see [Connecting agents](../../guides/connecting-agents/)).
+
+`mcp-client` reads the token from `AGENTMESH_API_TOKEN` or from the file named
+by `-token-path`. Export the token once:
 
 ```bash
 export AGENTMESH_API_TOKEN=$(cat ~/.config/agentmesh/api-token)

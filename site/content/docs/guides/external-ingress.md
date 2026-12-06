@@ -144,7 +144,8 @@ services:
 ```
 
 When `agentmesh-node` starts and announces the service, it logs the public URL
-from the mesh's router lease and exposes it in `agentmesh-node debug services`:
+from the mesh's router lease and exposes it under `ingress_urls` in
+`agentmesh-node debug mesh-info`:
 
 ```text
 [Ingress] Published a2a://coder at https://bananas.sam-mesh.dev/ingress/12D3KooW.../a2a/coder (auth_mode=edge)

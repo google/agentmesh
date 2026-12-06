@@ -70,6 +70,7 @@ notice.
 | `allowed_services` | list of service patterns | Services that holders may call. |
 | `allowed_publish` | list of service patterns | Services that holders may serve. A router keeps a member's directory record only for a service its credential grants here, and a caller sends a request to a provider it reached by name only when the provider's credential does. If absent, holders may publish nothing but an egress destination whose `served_by` selects them. See [Publishing](#publishing). |
 | `allowed_ingress` | list of ingress grants | Inbound services (`a2a`, `mcp`, `inference`, or `*`) that holders may expose on router HTTP ingress. Each entry has `services` (required) and optional `allowed_auth_modes` (`INGRESS_AUTH_MODE_EDGE`, `INGRESS_AUTH_MODE_PASSTHROUGH`; empty grants `EDGE` only). See the [external ingress guide](../../guides/external-ingress/). |
+| `allow_ingress_documents` | bool | Permits holders to publish signed read-only ingress documents under their peer key in the mesh directory (`/ingress/<peer_id>/<path>`). Egress destinations using `signing.publish_public_key` or `ingress_documents` grant this automatically to their `served_by` nodes. |
 | `allowed_targets` | list of target patterns | Nodes that holders may call. `*` means any node. If absent, holders may call no node. |
 | `allowed_labels` | list of label patterns | Labels that a node holding this role may declare at enrollment. If absent, no labels may be declared. |
 | `custom_datalog` | list of Datalog statements | Facts are minted into the credentials of holders. Rules are distributed to nodes and applied when a holder is verified. |
@@ -77,7 +78,7 @@ notice.
 
 ### Service patterns
 
-`type://name`. The types are `mcp`, `inference`, `a2a`, `egress` and
+`type://name`. The types are `mcp`, `inference`, `a2a`, `acp`, `egress` and
 `system`. The control plane checks the form of an entry and not the type, so
 a type outside this list passes too. `name` is dot-separated labels, each 1
 to 63 characters of `[a-zA-Z0-9_-]` with no leading `-`. A `/path` after the
@@ -310,6 +311,9 @@ their own, and `type: egress` in `agentmesh-node.yaml` is refused.
 | `ports` | Allowed TCP destination ports when `mode` is `EGRESS_MODE_TCP` (for example, `[5432]`). Required in that mode. Each port is from 1 to 65535. |
 | `preserve_host` | Keep the destination hostname (`name`) in the `Host` header when `target_url` points at an operator inspection chain. |
 | `forward_context` | Forward `X-Mesh-Principal`, `X-Mesh-Roles`, `X-Mesh-Claims`, `X-Mesh-Labels`, `X-Mesh-Actor-Node`, and `X-Mesh-Task` to `target_url` when `target_url` is an operator inspection chain. |
+| `signing` | `HTTPMessageSignature` configuring outbound RFC 9421 HTTP message signing (and optional RFC 9530 `Content-Digest` / `Signature-Agent`), applied after inspection, transforms, and credential brokering. See [HTTP message signing](#http-message-signing). |
+| `transforms` | List of `EgressTransform` rules applying stateless header and JSON body mutations after inspection and before credential brokering and signing. See [Request transforms](#request-transforms). |
+| `ingress_documents` | List of `EgressIngressDocument` templates that serving nodes sign and publish into the mesh directory at `GET/HEAD /ingress/<peer_id>/<path>`. See [Ingress documents](#ingress-documents). |
 
 ### Credential brokers
 
@@ -362,6 +366,63 @@ credential:
     `response_trailer_mode`.
   - `allow_mode_override`, `message_timeout` (default `200ms`),
     `failure_mode_allow` (default `false`), `max_buffered_bytes`.
+
+### HTTP message signing
+
+`signing` (`HTTPMessageSignature`) signs outbound HTTP egress requests per
+RFC 9421 after inspection, transforms, and credential brokering:
+
+- **`key`** (`string`, required): file name in `--secrets-dir` holding one or
+  more PEM private keys (ES256 P-256 or Ed25519). The first key signs; all keys
+  publish in JWKS for rotation.
+- **`label`** (`string`): RFC 9421 signature label (default `"sig1"`).
+- **`disable_content_digest`** (`bool`): disable RFC 9530 `Content-Digest`
+  (`sha-256`) on request bodies (default `false`).
+- **`extra_headers`** (`repeated string`): extra lowercase HTTP header names to
+  cover when present (core always covers `@method`, `@authority`, `@path`,
+  `@query`, and `content-digest`, `content-type`, `authorization`, and
+  `signature-agent` when present).
+- **`tag`** (`string`): optional RFC 9421 `tag` parameter (for example
+  `"web-bot-auth"`).
+- **`publish_public_key`** (`bool`): opt-in publishing of
+  `.well-known/jwks.json` and `.well-known/http-message-signatures-directory`
+  under `/ingress/<peer_id>/...` (default `false`).
+- **`key_directory_url`** (`string`): optional URL emitted in `Signature-Agent`
+  (supports `{{ingress_url}}/...`).
+- **`max_body_bytes`** (`uint32`): request body buffer cap for transforms and
+  `Content-Digest` (default 4 MiB; larger bodies fail closed with `413`).
+
+### Request transforms
+
+Each entry of `transforms` (`EgressTransform`) runs after inspection and before
+credential brokering and signing so transforms never see brokered secrets and
+RFC 9421 signatures cover the rewritten request:
+
+- **`match`** (`EgressTransformMatch`): optional filter by `methods`,
+  `path_prefix`, and `json_equals` (dot-separated JSON object paths).
+- **`set_headers`** / **`default_headers`** (`map<string, string>`): set headers
+  unconditionally or only when absent (security-sensitive headers such as
+  `Authorization`, `Cookie`, `Host`, `Signature*`, `Content-Digest`, and
+  `X-Mesh-*` are rejected). Values support `{{ingress_url}}`, `{{peer_id}}`,
+  `{{destination}}`, `{{key_id}}`, and `{{uuid}}`.
+- **`set_json`** (`repeated EgressJSONMutation`): set JSON object fields via
+  `path` segments, `value`, optional `raw_json`, and `only_if_absent`.
+
+### Ingress documents
+
+Each entry of `ingress_documents` (`EgressIngressDocument`) declares a
+read-only document signed and published by the serving node into the mesh
+directory at `GET/HEAD /ingress/<peer_id>/<path>`:
+
+- **`path`** (`string`, required): relative path such as
+  `.well-known/ucp-profile.json`.
+- **`content_type`** (`string`): media type from the non-executable allowlist
+  (default `"application/json"`).
+- **`body_template`** (`string`, required): UTF-8 body template supporting
+  `{{ingress_url}}`, `{{peer_id}}`, `{{destination}}`, `{{key_id}}`,
+  `{{public_jwk}}`, and `{{public_jwks}}`.
+- **`headers`** (`map<string, string>`): optional extra headers from the
+  ingress document allowlist.
 
 ## Gateway policy (`gateway_policy`)
 
@@ -470,6 +531,8 @@ statements.
 | `target_restricted` | `true` | node rules, for a role with an `allowed_targets` entry other than `*` |
 | `granted_service_exact`, `_set`, `_prefix`, `_suffix`, `_all`, `_all_types` | type, name/set/pattern | control plane and node rules |
 | `granted_publish_exact`, `_set`, `_prefix`, `_suffix`, `_all`, `_all_types` | type, name/set/pattern | control plane and node rules, from `allowed_publish` and `served_by` |
+| `granted_ingress_exact`, `_set`, `_prefix`, `_suffix`, `_all`, `_all_types` | type, name/set/pattern, auth mode | control plane and node rules, from `allowed_ingress` |
+| `granted_ingress_documents` | `true` | control plane and node rules, from `allow_ingress_documents` and `served_by` destinations with published keys or ingress documents |
 | `granted_target_exact`, `_set`, `_prefix`, `_suffix`, `_all`, `_all_facts` | fact, value/set/pattern | control plane and node rules |
 | `http_granted_service_exact`, `_prefix`, `_suffix`, `_all`, `_all_types` | type, name/pattern | control plane and node rules, for an `http` entry |
 | `granted_method` | type, key, set | control plane and node rules, for an `http` entry |
@@ -478,6 +541,7 @@ statements.
 | `tar_block` | base64url `TaskAuthorizationRule` | holder, in appended blocks `1..k` |
 | `service` | type, name | destination node, per request |
 | `publish` | type, name | the router before it keeps a directory record, and a caller before it sends to a provider reached by name |
+| `ingress` | type, name, auth mode | the router before accepting or serving an external-ingress directory record (`"edge"` or `"passthrough"`) |
 | `connection_peer_id` | peer ID | destination node, per request |
 | `time` | date | destination node, per request |
 | `method` | string | destination node, on an HTTP request: the method as received; `CONNECT` on a tunnel |
