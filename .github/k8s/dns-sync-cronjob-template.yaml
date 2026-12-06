@@ -14,9 +14,6 @@ rules:
 - apiGroups: [""]
   resources: ["nodes"]
   verbs: ["get", "list", "watch"]
-- apiGroups: [""]
-  resources: ["pods", "pods/proxy"]
-  verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -31,6 +28,30 @@ roleRef:
   name: dns-sync-role-${ENV_NAME}
   apiGroup: rbac.authorization.k8s.io
 ---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: dns-sync-pod-role-${ENV_NAME}
+  namespace: ${NAMESPACE}
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/proxy"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: dns-sync-pod-rolebinding-${ENV_NAME}
+  namespace: ${NAMESPACE}
+subjects:
+- kind: ServiceAccount
+  name: dns-sync-sa
+  namespace: ${NAMESPACE}
+roleRef:
+  kind: Role
+  name: dns-sync-pod-role-${ENV_NAME}
+  apiGroup: rbac.authorization.k8s.io
+---
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -38,111 +59,164 @@ metadata:
   namespace: ${NAMESPACE}
 spec:
   schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
   jobTemplate:
     spec:
       template:
         spec:
           serviceAccountName: dns-sync-sa
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          volumes:
+          - name: tmp
+            emptyDir: {}
           containers:
           - name: sync-dns
-            image: google/cloud-sdk:latest
+            image: gcr.io/google.com/cloudsdktool/google-cloud-cli:520.0.0
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 1000
+              runAsGroup: 1000
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+            env:
+            - name: HOME
+              value: /tmp
+            - name: CLOUDSDK_CONFIG
+              value: /tmp/gcloud
+            volumeMounts:
+            - name: tmp
+              mountPath: /tmp
             command:
             - /bin/bash
             - -c
             - |
-              set -e
+              set -euo pipefail
               # Publish every running router as bootstrap.<env> (A records)
               # and _dnsaddr.bootstrap.<env> (one TXT per listen address,
               # naming the router's peer ID). The peer ID is read from the
               # router's cluster-internal metrics endpoint through the API
               # server proxy, so it does not depend on log retention.
               echo "Finding agentmesh-router pods in ${NAMESPACE}..."
-              PODS=$(kubectl get pods -n ${NAMESPACE} -l app=agentmesh-router-${ENV_NAME} -o jsonpath='{range .items[?(@.status.phase=="Running")]}{.metadata.name}{" "}{.spec.nodeName}{"\n"}{end}')
-              
+              PODS="$(kubectl get pods -n "${NAMESPACE}" -l "app=agentmesh-router-${ENV_NAME}" -o jsonpath='{range .items[?(@.status.phase=="Running")]}{.metadata.name}{" "}{.spec.nodeName}{"\n"}{end}')"
+
               declare -a IP_ARRAY=()
               declare -a TXT_ARRAY=()
               # Set when a router's peer ID could not be read; the TXT set is
               # then left as it is, since rewriting it from a partial view
               # would drop routers that are still serving.
               TXT_INCOMPLETE=""
-              
+
               while read -r pod node; do
                 if [ -z "$pod" ]; then continue; fi
                 echo "Checking pod: $pod on node: $node"
-                IP_LIST=$(kubectl get node $node -o jsonpath='{.status.addresses[?(@.type=="ExternalIP")].address}')
+                IP_LIST="$(kubectl get node "$node" -o jsonpath='{.status.addresses[?(@.type=="ExternalIP")].address}')"
 
-                PEER_ID=$(kubectl get --raw "/api/v1/namespaces/${NAMESPACE}/pods/${pod}:9090/proxy/metrics" 2>/dev/null \
-                  | sed -n 's/^agentmesh_router_info{peer_id="\([A-Za-z0-9]*\)"} 1$/\1/p' | head -n 1 || true)
+                PEER_ID="$(kubectl get --raw "/api/v1/namespaces/${NAMESPACE}/pods/${pod}:9090/proxy/metrics" 2>/dev/null \
+                  | sed -n 's/^agentmesh_router_info{peer_id="\([A-Za-z0-9]*\)"} 1$/\1/p' | head -n 1 || true)"
                 if [ -z "$PEER_ID" ]; then
                   echo "No peer ID from $pod yet; leaving the TXT record set unchanged this run."
                   TXT_INCOMPLETE=1
                 fi
 
                 if [ -n "$IP_LIST" ]; then
-                  echo "Found IP $IP_LIST "
+                  echo "Found IP $IP_LIST"
                   for ip in $IP_LIST; do
+                    if ! [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                      continue
+                    fi
                     IP_ARRAY+=("$ip")
                     if [ -n "$PEER_ID" ]; then
-                      TXT_ARRAY+=("\"dnsaddr=/ip4/$ip/tcp/4501/p2p/$PEER_ID\"")
-                      TXT_ARRAY+=("\"dnsaddr=/ip4/$ip/udp/4501/quic-v1/p2p/$PEER_ID\"")
+                      TXT_ARRAY+=("\"dnsaddr=/ip4/${ip}/tcp/4501/p2p/${PEER_ID}\"")
+                      TXT_ARRAY+=("\"dnsaddr=/ip4/${ip}/udp/4501/quic-v1/p2p/${PEER_ID}\"")
                     fi
                   done
                 fi
               done <<< "$PODS"
 
-              # Unique IPs and TXT records
-              UNIQUE_IPS=$(printf "%s\n" "${IP_ARRAY[@]}" | sort -u | tr '\n' ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-              UNIQUE_TXT=$(printf "%s\n" "${TXT_ARRAY[@]}" | sort -u | tr '\n' ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-              
-              if [ -z "$UNIQUE_IPS" ]; then
+              if [ ${#IP_ARRAY[@]} -eq 0 ]; then
                 echo "No external IPs found for sam-hub nodes."
                 exit 0
               fi
-        
-              OLD_IPS=$(gcloud dns record-sets list --zone=${ENV_NAME} --project=${GCP_PROJECT_ID} --name="bootstrap.${ENV_NAME}.sam-mesh.dev." --type=A --format="value(rrdatas)" 2>/dev/null || true)
-              OLD_IPS_CLEAN=$(echo $OLD_IPS | tr ';' '\n' | sort -u | tr '\n' ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
 
-              OLD_TXT=$(gcloud dns record-sets list --zone=${ENV_NAME} --project=${GCP_PROJECT_ID} --name="_dnsaddr.bootstrap.${ENV_NAME}.sam-mesh.dev." --type=TXT --format="value(rrdatas)" 2>/dev/null || true)
-              OLD_TXT_CLEAN=$(echo $OLD_TXT | tr ';' '\n' | sort -u | tr '\n' ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-
-              if [ -n "$TXT_INCOMPLETE" ]; then
-                UNIQUE_TXT="$OLD_TXT_CLEAN"
+              mapfile -t UNIQUE_IPS_ARR < <(printf '%s\n' "${IP_ARRAY[@]}" | sort -u)
+              declare -a UNIQUE_TXT_ARR=()
+              if [ ${#TXT_ARRAY[@]} -gt 0 ]; then
+                mapfile -t UNIQUE_TXT_ARR < <(printf '%s\n' "${TXT_ARRAY[@]}" | sort -u)
               fi
 
-              if [ "$UNIQUE_IPS" == "$OLD_IPS_CLEAN" ] && [ "$UNIQUE_TXT" == "$OLD_TXT_CLEAN" ]; then
+              UNIQUE_IPS_KEY="$(printf '%s\n' "${UNIQUE_IPS_ARR[@]}")"
+              UNIQUE_TXT_KEY=""
+              if [ ${#UNIQUE_TXT_ARR[@]} -gt 0 ]; then
+                UNIQUE_TXT_KEY="$(printf '%s\n' "${UNIQUE_TXT_ARR[@]}")"
+              fi
+
+              OLD_IPS="$(gcloud dns record-sets list --zone="${ENV_NAME}" --project="${GCP_PROJECT_ID}" --name="bootstrap.${ENV_NAME}.sam-mesh.dev." --type=A --format="value(rrdatas)" 2>/dev/null || true)"
+              declare -a OLD_IPS_ARR=()
+              OLD_IPS_KEY=""
+              if [ -n "$OLD_IPS" ]; then
+                mapfile -t OLD_IPS_ARR < <(printf '%s\n' "$OLD_IPS" | tr ';' '\n' | sed '/^$/d' | sort -u)
+                if [ ${#OLD_IPS_ARR[@]} -gt 0 ]; then
+                  OLD_IPS_KEY="$(printf '%s\n' "${OLD_IPS_ARR[@]}")"
+                fi
+              fi
+
+              OLD_TXT="$(gcloud dns record-sets list --zone="${ENV_NAME}" --project="${GCP_PROJECT_ID}" --name="_dnsaddr.bootstrap.${ENV_NAME}.sam-mesh.dev." --type=TXT --format="value(rrdatas)" 2>/dev/null || true)"
+              declare -a OLD_TXT_ARR=()
+              OLD_TXT_KEY=""
+              if [ -n "$OLD_TXT" ]; then
+                mapfile -t OLD_TXT_ARR < <(printf '%s\n' "$OLD_TXT" | tr ';' '\n' | sed '/^$/d' | sort -u)
+                if [ ${#OLD_TXT_ARR[@]} -gt 0 ]; then
+                  OLD_TXT_KEY="$(printf '%s\n' "${OLD_TXT_ARR[@]}")"
+                fi
+              fi
+
+              if [ -n "$TXT_INCOMPLETE" ]; then
+                UNIQUE_TXT_KEY="$OLD_TXT_KEY"
+              fi
+
+              if [ "$UNIQUE_IPS_KEY" = "$OLD_IPS_KEY" ] && [ "$UNIQUE_TXT_KEY" = "$OLD_TXT_KEY" ]; then
                 echo "DNS records are already up to date. No changes needed."
                 exit 0
               fi
 
               echo "DNS records changed! Updating..."
-              
-              # Start transaction
-              gcloud dns record-sets transaction start --zone=${ENV_NAME} --project=${GCP_PROJECT_ID}
+              cd /tmp
 
-              # Remove old A records if they exist
-              if [ -n "$OLD_IPS" ]; then
-                OLD_IPS_CLEAN_REMV=$(echo $OLD_IPS | tr ';' ' ')
-                gcloud dns record-sets transaction remove --zone=${ENV_NAME} --project=${GCP_PROJECT_ID} --name="bootstrap.${ENV_NAME}.sam-mesh.dev." --type=A --ttl=300 $OLD_IPS_CLEAN_REMV || true
+              gcloud dns record-sets transaction start --zone="${ENV_NAME}" --project="${GCP_PROJECT_ID}"
+
+              if [ ${#OLD_IPS_ARR[@]} -gt 0 ]; then
+                gcloud dns record-sets transaction remove \
+                  --zone="${ENV_NAME}" --project="${GCP_PROJECT_ID}" \
+                  --name="bootstrap.${ENV_NAME}.sam-mesh.dev." --type=A --ttl=300 \
+                  "${OLD_IPS_ARR[@]}" || true
               fi
 
-              # Add new A records
-              gcloud dns record-sets transaction add --zone=${ENV_NAME} --project=${GCP_PROJECT_ID} --name="bootstrap.${ENV_NAME}.sam-mesh.dev." --type=A --ttl=300 $UNIQUE_IPS || true
+              gcloud dns record-sets transaction add \
+                --zone="${ENV_NAME}" --project="${GCP_PROJECT_ID}" \
+                --name="bootstrap.${ENV_NAME}.sam-mesh.dev." --type=A --ttl=300 \
+                "${UNIQUE_IPS_ARR[@]}" || true
 
-              # Remove old TXT records if they exist
-              if [ -n "$OLD_TXT" ] && [ -z "$TXT_INCOMPLETE" ]; then
-                # OLD_TXT could have spaces inside quotes. gcloud transaction remove needs each whole quoted string as separate arg
-                # Let's just remove using the raw semicolon-delimited values by translating ';' to spaces, but careful with inner quotes!
-                # Since TXT records are quoted, tr ';' ' ' works fine as long as there are no semicolons inside the DNSADDR.
-                OLD_TXT_CLEAN_REMV=$(echo $OLD_TXT | tr ';' ' ')
-                gcloud dns record-sets transaction remove --zone=${ENV_NAME} --project=${GCP_PROJECT_ID} --name="_dnsaddr.bootstrap.${ENV_NAME}.sam-mesh.dev." --type=TXT --ttl=300 $OLD_TXT_CLEAN_REMV || true
+              if [ ${#OLD_TXT_ARR[@]} -gt 0 ] && [ -z "$TXT_INCOMPLETE" ]; then
+                gcloud dns record-sets transaction remove \
+                  --zone="${ENV_NAME}" --project="${GCP_PROJECT_ID}" \
+                  --name="_dnsaddr.bootstrap.${ENV_NAME}.sam-mesh.dev." --type=TXT --ttl=300 \
+                  "${OLD_TXT_ARR[@]}" || true
               fi
 
-              # Add new TXT records
-              if [ -n "$UNIQUE_TXT" ] && [ -z "$TXT_INCOMPLETE" ]; then
-                # we just pass $UNIQUE_TXT as arguments (it's already quoted words separated by space)
-                eval "gcloud dns record-sets transaction add --zone=${ENV_NAME} --project=${GCP_PROJECT_ID} --name=\"_dnsaddr.bootstrap.${ENV_NAME}.sam-mesh.dev.\" --type=TXT --ttl=300 $UNIQUE_TXT || true"
+              if [ ${#UNIQUE_TXT_ARR[@]} -gt 0 ] && [ -z "$TXT_INCOMPLETE" ]; then
+                gcloud dns record-sets transaction add \
+                  --zone="${ENV_NAME}" --project="${GCP_PROJECT_ID}" \
+                  --name="_dnsaddr.bootstrap.${ENV_NAME}.sam-mesh.dev." --type=TXT --ttl=300 \
+                  "${UNIQUE_TXT_ARR[@]}" || true
               fi
 
-              # Execute transaction
-              gcloud dns record-sets transaction execute --zone=${ENV_NAME} --project=${GCP_PROJECT_ID}
+              gcloud dns record-sets transaction execute --zone="${ENV_NAME}" --project="${GCP_PROJECT_ID}"
           restartPolicy: OnFailure
