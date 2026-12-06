@@ -50,7 +50,7 @@ Authorization Server.
 | Route | Auth | Purpose |
 |---|---|---|
 | `GET /healthz` | none | `200` while the process is up. |
-| `GET /readyz` | none | `200` once the node is connected to the mesh, that is, holds an authenticated connection to a router. Until then `/readyz`, `/mcp`, `/v1/*`, `/mesh/service/discover`, `/mesh/{peer-id}/...` and `/mesh/peer/*` answer `503`. Every other route answers while the node is disconnected. |
+| `GET /readyz` | none | In mesh-only mode, `200` once connected to a router (until then `/readyz`, `/mcp`, `/v1/*`, `/mesh/service/discover`, `/mesh/{peer-id}/...`, and `/mesh/peer/*` answer `503`). In local-first gateway mode (`--gateway` or `gateway.enabled: true`), `/readyz` returns `200` unless the active mode is `mesh` without a router connection, and `/v1/*` and `/mcp` remain available locally. |
 | `GET /.well-known/oauth-protected-resource` | none | RFC 9728 OAuth 2.1 Protected Resource Metadata naming the Agent Mesh control plane in `authorization_servers`. |
 | `GET /.well-known/oauth-authorization-server` | none | RFC 8414 metadata for this node's token endpoint: the grant types and client authentication methods it accepts. |
 | `POST /oauth/token` | token or client assertion | Token endpoint: RFC 8693 token exchange, RFC 7523 client assertion and JWT authorization grants. Every grant returns a Delegated or Task-Attenuated Biscuit. See [Token endpoint (`/oauth/token`)](#token-endpoint-oauthtoken-and-revocation-oauthrevoke). |
@@ -62,6 +62,8 @@ Authorization Server.
 | `POST /v1/responses`, `POST /responses` | token | OpenAI Responses API inference (Codex CLI and Responses SDKs). |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | token | Anthropic Messages API inference and token counting (Claude Code and Anthropic SDKs). |
 | `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent` | token | Google Gemini API inference (Gemini CLI and Google GenAI SDKs). |
+| `GET /gateway/session-status` | token | Read-only `GatewayStatusResponse` scoped to the caller's wrap session and active trust zone (used by wrapped helpers such as Claude Code `statusLine`). |
+| `GET /gateway/session-stats` | token | Read-only `GatewayStatsResponse` scoped to the caller's wrap session and active trust zone. |
 | `GET /ui`, `POST /ui/api/*` | operator cookie + CSRF | Local embedded gateway dashboard. Authenticated only via an `HttpOnly; SameSite=Strict` cookie minted over `operator.sock` (`agentmesh-node ui`). Rejects non-loopback `Host` headers on loopback listeners. |
 | `GET /mesh/service/discover` | token | Discover services on the mesh. |
 | `ANY /mesh/{peer-id}/{type}/{name}[/{path}]` | token | Reverse proxy to one service on one peer. |
@@ -483,10 +485,15 @@ of the messages in `api/agentmesh.proto`.
 | `POST /gateway/mesh/attach` | `GatewayMeshAttachRequest` → `GatewayStatusResponse` | Hot-attach a live mesh session into the running gateway daemon. |
 | `POST /gateway/mesh/detach` | `GatewayStatusResponse` | Detach the mesh session while keeping local/public routing running. |
 | `POST /gateway/sessions` | `CreateWrapSessionRequest` → `CreateWrapSessionResponse` | Mint ephemeral `amw_llm_*` (and optional `amw_proxy_*`) wrap session tokens. |
-| `POST /gateway/sessions/{id}/pid` | `CreateWrapSessionRequest` (`pid`) | Register wrapped child PID for operator-socket ancestry blocking. |
+| `POST /gateway/sessions/{id}/pid` | `BindWrapSessionPIDRequest` (`pid`) → `204 No Content` | Register wrapped child PID for operator-socket ancestry blocking. |
 | `GET /gateway/sessions/{id}/hold` | streaming `text/plain` | Crash-proof control pipe: closing this connection immediately revokes the session. |
 | `DELETE /gateway/sessions/{id}` | `204 No Content` | Revoke a wrap session immediately. |
 | `POST /gateway/ui-session` | `GatewayUISessionResponse` | Mint a short-lived operator token and `/ui` URL. |
+| `GET /acp/status` | `ACPStatusResponse` | Active ACP services, detected coding agents, and supervised sessions. |
+| `POST /acp/pair` | `ACPPairRequest` → `ACPPairResponse` | Mint a browser/phone pairing deep link (and optional single-use pair code) for an ACP service. |
+| `POST /acp/serve` | `ACPServeRequest` → `ACPServeResponse` | Register an ad-hoc directory-scoped ACP supervisor service on the mesh. |
+| `GET /acp/serve/{name}/hold` | streaming `text/plain` | Crash-proof control pipe: closing this connection unregisters the ad-hoc ACP service. |
+| `DELETE /acp/serve/{name}` | `204 No Content` | Unregister an ad-hoc ACP supervisor service immediately. |
 
 ## Debug
 

@@ -8,8 +8,9 @@ aliases:
 
 `agentmesh-node.yaml` declares what a node is (labels), what it publishes
 (services), what it requires from callers (attenuation), what it requires
-from providers (egress), and how its local multi-protocol LLM gateway routes
-requests (`gateway`, `workspaces`). Both `agentmesh-node join` and `agentmesh-node run` read it from
+from providers (egress), how its local multi-protocol LLM gateway routes
+requests (`gateway`, `workspaces`), and how its local ACP coding-agent
+supervisor runs (`acp`). Both `agentmesh-node join` and `agentmesh-node run` read it from
 `--config`, by default `./agentmesh-node.yaml`. A missing file means an empty
 configuration. Unknown keys are an error, because a typo under `attenuation`
 would otherwise weaken the node without notice.
@@ -79,7 +80,7 @@ A list. Each entry has these keys:
 
 | Key | Required | Meaning |
 |---|---|---|
-| `type` | yes | `mcp`, `inference` or `a2a`. `egress` is refused here: a destination outside the mesh is assigned to nodes by the control plane, in the [egress section](../policy/#egress-destinations) of the mesh policy. |
+| `type` | yes | `mcp`, `inference`, `a2a`, or `acp`. `acp` services cannot set `ingress:` (they are private to the mesh) and are typically managed via the top-level [`acp`](#acp) block or `agentmesh-node acp serve`. `egress` is refused here: a destination outside the mesh is assigned to nodes by the control plane, in the [egress section](../policy/#egress-destinations) of the mesh policy. |
 | `name` | yes | Dot-separated labels, each 1 to 63 characters of `[a-zA-Z0-9_-]` with no leading `-` (`db-reader`, `build.runner`). The node checks the name as a [service pattern](../policy/#service-patterns), so a wildcard form or a `/path` suffix passes too. A name serves one type. The node refuses a second type under the same name. A later entry with the same name and type replaces the earlier one. Policy grants refer to `type://name`. |
 | `description` | no | Shown in discovery results and in the console. |
 | `target_url` | `mcp`: this or `command`; `inference` and `a2a`: yes | Backend URL that the node proxies to. Embedded credentials (`http://user:pass@`) are refused. |
@@ -218,6 +219,29 @@ workspaces:
 | `mode` | yes | Default trust-zone mode for sessions launched inside this directory (`mesh`, `public`, `both`, `offline`). |
 | `preference` | no | Optional `mesh-first` or `public-first` preference for `both` mode. |
 | `mesh` | no | Optional expected control-plane host. |
+
+## `acp`
+
+Configures the built-in Agent Client Protocol (ACP) coding-agent supervisor
+hosted inside `agentmesh-node`. Deny by default: `allowed_roots` must list at
+least one workspace directory whenever `enabled: true`. See the
+[Remote coding agents (ACP) guide](../../guides/acp/).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Start the daemon-mode ACP supervisor on `agentmesh-node run`. |
+| `service_name` | sanitized hostname (fallback `devbox`) | Service name advertised on the mesh as `acp://<service_name>`. |
+| `allowed_roots` | none (required when `enabled: true`) | Explicit list of workspace directories remote sessions may spawn inside. |
+| `allowed_principals` | owner identity only | Optional list of prefixed principals (`email:`, `user:`, `group:`, `idp_role:`, or `node:`) allowed to steer sessions. |
+| `require_pair_code` | `false` | Require a single-use pairing code (`agentmesh-node pair`) before a peer may attach. |
+| `default_gateway_mode` | daemon mode | Default and ceiling gateway trust-zone mode for supervised sessions (`mesh`, `public`, `both`, `offline`). |
+| `allow_remote_mcp_tools` | `false` | Expose remote mesh MCP tools (`call_remote_tool`) to supervised child agents instead of read-only local gateway status/usage tools only. |
+| `webapp_url` | `<control-plane>/node/` | Base web app URL encoded into pairing QR codes and deep links (HTTPS, or loopback HTTP for local testing; no inline credentials). |
+| `auto_detect_agents` | `true` | Auto-detect installed coding-agent binaries (`agy`, `claude-agent-acp`, `codex-acp`, `gemini`) on `PATH`. |
+| `agents` | none | Custom or overridden coding-agent definitions: each entry takes `id` (`^[a-z0-9][a-z0-9._-]{0,31}$`), optional `name`, required `command` (argv list), and optional `env` map. |
+| `max_sessions` | `8` | Maximum concurrent supervised ACP sessions (`0` uses default). |
+| `max_events_per_session` | `5000` | Maximum buffered SSE replay events retained per session in `acp.db` (`0` uses default). |
+| `notifications` | disabled | Strictly content-free permission wake-up push settings: `ntfy_url`, `ntfy_token_path`, `webhook_url`, `webhook_token_path` (HTTPS or loopback HTTP; tokens read from files only, never inline), and `min_interval` (default `30s`). |
 
 ## OS managed policy (`/etc/agentmesh/managed-policy.yaml`)
 

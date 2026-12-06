@@ -187,7 +187,7 @@ The equivalent file entry, where `type` is required:
 
 `claude mcp list` should report the server as connected. Tools load at
 session start. `/mcp` inside a session shows them, and `/skills` shows
-`agentmesh-p2p` once the skill is installed.
+`agentmesh` once the skill is installed.
 
 ## Codex CLI
 
@@ -228,7 +228,7 @@ Or connect over Streamable HTTP directly:
   "mcpServers": {
     "agentmesh": {
       "serverUrl": "http://127.0.0.1:8080/mcp",
-      "headers": { "X-Mesh-Authentication: Bearer <token>" }
+      "headers": { "X-Mesh-Authentication": "Bearer <token>" }
     }
   }
 }
@@ -264,7 +264,7 @@ use the **Start** action shown above the entry, or run **MCP: List Servers**
 from the command palette. A server listed as stopped was read correctly and
 is waiting to be started. If you entered a wrong token, clear it with
 **MCP: Reset Cached Tokens**. New tools may not appear in a chat that is
-already in progress. Start a new chat and check that `agentmesh-p2p` is ticked in
+already in progress. Start a new chat and check that `agentmesh` is ticked in
 the tools picker. To use the server in all workspaces, put the same JSON in
 the user-level configuration (**MCP: Open User Configuration**). Copilot
 reads `~/.claude/skills/`, so the default skill install applies.
