@@ -372,7 +372,7 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	identity := node.GetRequestIdentity(r.Context())
+	identity := node.GetOutboundRequestIdentity(r.Context())
 	if len(identity) == 0 {
 		http.Error(w, "node has no credential yet", http.StatusServiceUnavailable)
 		return

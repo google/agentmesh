@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,6 +55,16 @@ func (n *AgentMeshNode) GetRequestIdentity(ctx context.Context) []byte {
 		return b
 	}
 	return n.GetIdentity()
+}
+
+// GetOutboundRequestIdentity returns the caller Biscuit from ctx when present,
+// falling back to a sealed copy of this node's standing Biscuit so outbound P2P
+// requests never transmit an unsealed Member Biscuit to remote peers.
+func (n *AgentMeshNode) GetOutboundRequestIdentity(ctx context.Context) []byte {
+	if b := CallerBiscuitFromContext(ctx); len(b) > 0 {
+		return b
+	}
+	return n.GetSealedIdentity()
 }
 
 // trustedPublicKeys returns the Control Plane Ed25519 public keys currently
@@ -117,11 +128,17 @@ func (n *AgentMeshNode) verifyLocalCallerBiscuit(rawToken []byte) (*identity.Ver
 	if err != nil {
 		return nil, err
 	}
+	if slices.Contains(claims.Roles, api.RoleRouter) {
+		return nil, errors.New("router biscuits cannot be used as local caller credentials")
+	}
 	if len(claims.TaskRules) == 0 {
-		if localPID, pErr := n.localPeerID(); pErr == nil && localPID != "" {
-			if claims.ClientPeerID != "" && claims.ClientPeerID != localPID.String() {
-				return nil, fmt.Errorf("standing biscuit client_peer_id %s is not bound to this node %s", claims.ClientPeerID, localPID.String())
-			}
+		localPID, pErr := n.localPeerID()
+		if pErr != nil || localPID == "" {
+			return nil, errors.New("cannot verify standing biscuit binding: node peer ID unavailable")
+		}
+		clientPID, decErr := peer.Decode(claims.ClientPeerID)
+		if claims.ClientPeerID == "" || decErr != nil || clientPID != localPID {
+			return nil, fmt.Errorf("standing biscuit client_peer_id %q is not bound to this node %s", claims.ClientPeerID, localPID.String())
 		}
 	}
 	return claims, nil

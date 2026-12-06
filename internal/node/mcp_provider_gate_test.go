@@ -154,8 +154,8 @@ func TestConnectMCPSessionVerifiesProviderBeforeSendingCallerBiscuit(t *testing.
 				if bytes.Equal(f.Biscuit, callerBiscuit) {
 					t.Fatalf("auth frame %d carried the caller's Biscuit, want node A's own", i)
 				}
-				if !bytes.Equal(f.Biscuit, nodeA.GetIdentity()) {
-					t.Fatalf("auth frame %d carried an unknown credential, want node A's own", i)
+				if !bytes.Equal(f.Biscuit, nodeA.GetSealedIdentity()) {
+					t.Fatalf("auth frame %d carried an unknown credential, want node A's sealed identity", i)
 				}
 			}
 		})

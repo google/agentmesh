@@ -462,7 +462,7 @@ func labelGateDialContext(ctx context.Context) context.Context {
 // It preserves the PeerID authenticated by the libp2p stream separately from
 // the requested target so callers can fail closed on any binding mismatch.
 func (n *AgentMeshNode) fetchPeerBiscuitEvidence(ctx context.Context, peerID peer.ID) (peerBiscuitObservation, error) {
-	ourBiscuit := n.GetIdentity()
+	ourBiscuit := n.GetSealedIdentity()
 	if ourBiscuit == nil {
 		return peerBiscuitObservation{}, fmt.Errorf("missing node identity")
 	}

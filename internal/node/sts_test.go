@@ -1027,6 +1027,73 @@ func TestCrossNodeBiscuitAndBannedPeerRejection(t *testing.T) {
 	}
 }
 
+func TestWireBiscuitSealingAndRouterCredentialRejection(t *testing.T) {
+	h := newSTSNodeHarness(t)
+
+	// 1. Sealed wire identity verifies identically, differs from raw unsealed
+	// bytes, and refuses offline tar_block attenuation.
+	sealed := h.node.GetSealedIdentity()
+	if len(sealed) == 0 {
+		t.Fatal("GetSealedIdentity returned empty bytes")
+	}
+	if bytes.Equal(sealed, h.nodeBiscuit) {
+		t.Fatal("GetSealedIdentity returned unsealed identity bytes")
+	}
+	if _, err := identity.AttenuateBiscuit(sealed, &api.TaskAuthorizationRule{
+		Name:  "forged-wildcard",
+		Rules: []*api.TaskRule{{AllowedServices: []string{"*"}}},
+	}); err == nil {
+		t.Fatal("sealed wire identity must reject offline tar_block attenuation")
+	}
+	if _, err := h.node.verifyLocalCallerBiscuit(sealed); err != nil {
+		t.Fatalf("verifyLocalCallerBiscuit rejected local sealed identity: %v", err)
+	}
+	if got := h.node.GetOutboundRequestIdentity(context.Background()); !bytes.Equal(got, sealed) {
+		t.Fatal("GetOutboundRequestIdentity must default to sealed node identity")
+	}
+
+	// 2. Router Biscuits (unattenuated and task-attenuated) must be rejected by
+	// both verifyLocalCallerBiscuit and ext_authz.
+	routerBiscuit, err := identity.MintBootstrapBiscuitToken(
+		h.cpPriv,
+		h.peerID,
+		api.RoleRouter,
+		time.Now().Add(time.Hour),
+		h.policyRoles,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("MintBootstrapBiscuitToken router: %v", err)
+	}
+	attRouterBiscuit, err := identity.AttenuateBiscuit(routerBiscuit, &api.TaskAuthorizationRule{
+		Name:  "router-task",
+		Rules: []*api.TaskRule{{AllowedServices: []string{"mcp://github"}}},
+	})
+	if err != nil {
+		t.Fatalf("AttenuateBiscuit router: %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		token []byte
+	}{
+		{name: "standing router biscuit", token: routerBiscuit},
+		{name: "attenuated router biscuit", token: attRouterBiscuit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := h.node.verifyLocalCallerBiscuit(tc.token); err == nil {
+				t.Fatalf("verifyLocalCallerBiscuit accepted %s", tc.name)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/ext_authz/mesh/mcp/github", nil)
+			req.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(tc.token))
+			rec := httptest.NewRecorder()
+			handleExtAuthzHTTP(h.node, rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("ext_authz status for %s = %d, want 403", tc.name, rec.Code)
+			}
+		})
+	}
+}
+
 // Datalog reads an expiration before 1970 as a far future date, so the Datalog
 // expiration check passes. The enforcement point must also check the
 // expiration in Go, or the Biscuit does not lapse (GHSA-qg99-6frq-2h5m).

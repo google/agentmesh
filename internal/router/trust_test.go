@@ -34,6 +34,7 @@ import (
 
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/identity"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"google.golang.org/protobuf/proto"
@@ -549,6 +550,16 @@ func TestRouterRefreshEnrollmentHardening(t *testing.T) {
 		}
 		if !bytes.Equal(r.credential.biscuit, fresh) {
 			t.Error("a valid refreshed token must replace the current one")
+		}
+		sealed := r.getSealedBiscuit()
+		if len(sealed) == 0 || bytes.Equal(sealed, fresh) {
+			t.Fatal("getSealedBiscuit must return a distinct sealed credential")
+		}
+		if _, err := identity.AttenuateBiscuit(sealed, &api.TaskAuthorizationRule{
+			Name:  "offline-router-attenuation",
+			Rules: []*api.TaskRule{{AllowedServices: []string{"*"}}},
+		}); err == nil {
+			t.Fatal("router wire biscuit must be sealed against offline attenuation")
 		}
 	})
 }

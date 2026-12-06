@@ -1643,3 +1643,124 @@ func TestSTSTokenRefusesWhenEgressPolicyReadFails(t *testing.T) {
 		})
 	}
 }
+
+func TestSTSTokenAndOAuthRejectCrossNodeStandingAndRouterBiscuits(t *testing.T) {
+	issuer, mintOIDC := startCustomMockOIDC(t)
+	srv, store, baseURL := setupTestServer(t, issuer)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ctx := context.Background()
+	roles := []*api.PolicyRole{
+		{Name: api.RoleNode, AllowedServices: []string{"egress://bigquery.googleapis.com"}, AllowedTargets: []string{"*"}},
+	}
+	bindings := []*api.PolicyBinding{
+		{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}},
+	}
+	// Empty served_by: previously any enrolled peer could submit another peer's
+	// standing Member Biscuit observed on /mesh/auth and mint a border JWT as it.
+	egress := []*api.EgressDestination{{
+		Name: "bigquery.googleapis.com",
+		Broker: &api.CredentialBroker{Kind: &api.CredentialBroker_OidcFederation{
+			OidcFederation: &api.OIDCFederation{
+				TokenEndpoint: "https://sts.googleapis.com/v1/token",
+				Audience:      "https://bigquery.googleapis.com",
+			},
+		}},
+	}}
+	if err := store.SavePolicyDocument(ctx, roles, bindings, egress); err != nil {
+		t.Fatalf("SavePolicyDocument: %v", err)
+	}
+
+	victimPriv, victimID, victimBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+	attackerPriv, attackerID, attackerBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+
+	victimSealed, err := identity.SealBiscuitForWire(victimBiscuit)
+	if err != nil {
+		t.Fatalf("SealBiscuitForWire: %v", err)
+	}
+
+	callSTS := func(callerPriv crypto.PrivKey, callerID peer.ID, callerAuth, submitted []byte) int {
+		t.Helper()
+		ts := time.Now().UnixMilli()
+		sig, err := callerPriv.Sign(api.STSTokenChallenge(callerID.String(), ts))
+		if err != nil {
+			t.Fatalf("sign STS challenge: %v", err)
+		}
+		reqBytes, _ := proto.Marshal(&api.STSTokenRequest{
+			Biscuit:            submitted,
+			Destination:        "bigquery.googleapis.com",
+			Audience:           "https://bigquery.googleapis.com",
+			ChallengeUnixMs:    ts,
+			ChallengeSignature: sig,
+		})
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/sts/token", bytes.NewReader(reqBytes))
+		req.Header.Set("Content-Type", "application/x-protobuf")
+		req.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(callerAuth))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /sts/token: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. Cross-node replay of victim's standing Member Biscuit (raw or sealed) is refused.
+	if status := callSTS(attackerPriv, attackerID, attackerBiscuit, victimSealed); status != http.StatusForbidden {
+		t.Fatalf("attacker replaying victim sealed Member Biscuit got %d, want 403", status)
+	}
+	if status := callSTS(attackerPriv, attackerID, attackerBiscuit, victimBiscuit); status != http.StatusForbidden {
+		t.Fatalf("attacker replaying victim unsealed Member Biscuit got %d, want 403", status)
+	}
+
+	// 2. Victim self-minting with its own standing Member Biscuit still succeeds.
+	if status := callSTS(victimPriv, victimID, victimBiscuit, victimBiscuit); status != http.StatusOK {
+		t.Fatalf("victim self-minting on /sts/token got %d, want 200", status)
+	}
+
+	// 3. Router Biscuit submitted inside req.Biscuit is refused on /sts/token and /oauth/token.
+	cpPriv, _, err := store.GetCurrentKey(ctx)
+	if err != nil {
+		t.Fatalf("GetCurrentKey: %v", err)
+	}
+	routerBiscuit, err := identity.MintBootstrapBiscuitToken(cpPriv, attackerID, api.RoleRouter, time.Now().Add(time.Hour), roles, nil)
+	if err != nil {
+		t.Fatalf("MintBootstrapBiscuitToken router: %v", err)
+	}
+	if status := callSTS(attackerPriv, attackerID, attackerBiscuit, routerBiscuit); status != http.StatusForbidden {
+		t.Fatalf("router Biscuit submitted to /sts/token got %d, want 403", status)
+	}
+
+	postOAuthExchange := func(authBiscuit, subjectBiscuit []byte) int {
+		t.Helper()
+		form := url.Values{
+			"grant_type":         {api.GrantTypeTokenExchange},
+			"subject_token":      {base64.StdEncoding.EncodeToString(subjectBiscuit)},
+			"subject_token_type": {api.TokenTypeBiscuit},
+			"resource":           {"egress://bigquery.googleapis.com"},
+		}
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/oauth/token", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if len(authBiscuit) > 0 {
+			req.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(authBiscuit))
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /oauth/token: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if status := postOAuthExchange(nil, victimBiscuit); status != http.StatusForbidden {
+		t.Fatalf("unauthenticated /oauth/token with standing Member Biscuit got %d, want 403", status)
+	}
+	if status := postOAuthExchange(attackerBiscuit, victimBiscuit); status != http.StatusForbidden {
+		t.Fatalf("cross-node /oauth/token with victim Member Biscuit got %d, want 403", status)
+	}
+	if status := postOAuthExchange(attackerBiscuit, routerBiscuit); status != http.StatusForbidden {
+		t.Fatalf("/oauth/token with router Biscuit got %d, want 403", status)
+	}
+	if status := postOAuthExchange(victimBiscuit, victimBiscuit); status != http.StatusOK {
+		t.Fatalf("self-authenticated /oauth/token with own Member Biscuit got %d, want 200", status)
+	}
+}

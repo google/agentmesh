@@ -335,16 +335,10 @@ func (n *AgentMeshNode) ConnectMCPSession(ctx context.Context, targetPeer peer.I
 		}
 	}
 
-	// Load caller's task biscuit from ctx when present, falling back to this node's biscuit
-	biscuitBytes := n.GetRequestIdentity(ctx)
-	if len(biscuitBytes) == 0 && n.Store != nil {
-		var loadErr error
-		biscuitBytes, loadErr = n.Store.LoadIdentity()
-		if loadErr != nil {
-			cleanup()
-			return nil, nil, fmt.Errorf("failed to load identity biscuit: %w", loadErr)
-		}
-	}
+	// Load caller's task biscuit from ctx when present, falling back to a sealed
+	// copy of this node's standing biscuit so outbound peers never see an unsealed
+	// standing credential.
+	biscuitBytes := n.GetOutboundRequestIdentity(ctx)
 	if len(biscuitBytes) == 0 {
 		cleanup()
 		return nil, nil, fmt.Errorf("failed to load identity biscuit: empty credential")

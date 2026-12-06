@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 
@@ -124,6 +125,23 @@ func evaluateExtAuthz(ctx context.Context, node *AgentMeshNode, in extAuthzCheck
 			Allowed:    false,
 			HTTPStatus: http.StatusForbidden,
 			Message:    "Forbidden: unable to resolve target service",
+		}
+	}
+
+	if slices.Contains(claims.Roles, api.RoleRouter) {
+		logger.Warnw("ExtAuthz denied",
+			"stage", "router_role",
+			"method", in.Method,
+			"host", in.Host,
+			"path", in.Path,
+			"target", target,
+			"status", http.StatusForbidden,
+			"reason", "router biscuits cannot be used as ext_authz caller credentials",
+		)
+		return extAuthzCheckResult{
+			Allowed:    false,
+			HTTPStatus: http.StatusForbidden,
+			Message:    "Forbidden: router biscuits cannot be used as ext_authz caller credentials",
 		}
 	}
 
