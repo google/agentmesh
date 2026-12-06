@@ -13,6 +13,13 @@ The app is tested in CI on an Android emulator. Its screens, the on-device
 tools it exposes and the FFI surface may change.
 {{% /alert %}}
 
+{{% alert title="Looking for iOS or remote coding-agent supervision?" color="info" %}}
+To supervise remote coding agents (ACP) from **iOS Safari** or **Android Chrome**
+by scanning a QR code from `agentmesh-node pair`, use the
+[Agent Mesh Connect web app](../webapp/) (**Agents** tab) as described in the
+[Remote coding agents (ACP) mobile guide](../../guides/acp/#mobile-integration-ios-and-android).
+{{% /alert %}}
+
 Agent Mesh Connect is a Flutter app that runs `agentmesh-node` on an Android phone. The Go node is
 compiled into a shared library and driven over Dart FFI. The app is the UI
 around it, plus a small MCP server that exposes the phone's sensors to the

@@ -24,6 +24,9 @@ import {
   parseLabels,
   parseOffer,
   parseServer,
+  parseACPTarget,
+  parseSSEBuffer,
+  summarizeACPTool,
   lockRefusal,
   reduce,
   agentCallTarget,
@@ -37,6 +40,7 @@ import {
   retryDelayMs,
   shouldRefreshBeforeJoin,
   signInUrl,
+  takeFragmentACP,
   takeFragmentOffer,
   takeSignInReturn,
 } from "./public/model.js";
@@ -455,4 +459,48 @@ test("one pairing token pairs one agent, even when two requests overlap while th
   assert.equal(results[0].value, "Claude Code");
   assert.match(results[1].reason.message, /already used or replaced/);
   await assert.rejects(pairWithToken(pairing, { name: "Cursor", relay_nonce: "c", proof: "p" }, 0, answer), /No pairing is open/);
+});
+
+test("parseACPTarget accepts <peer-id>/<service>, acp://<service> and bare service names, and rejects traversal", () => {
+  assert.deepEqual(parseACPTarget("12D3KooWPeer1234/devbox"), { peerId: "12D3KooWPeer1234", service: "devbox" });
+  assert.deepEqual(parseACPTarget("  acp://dev-box_1.0/ "), { peerId: "", service: "dev-box_1.0" });
+  assert.deepEqual(parseACPTarget("devbox"), { peerId: "", service: "devbox" });
+  for (const bad of ["", "   ", "http://devbox", "12D3KooWPeer1234/../etc", "12D3KooWPeer1234/a/b", "short/devbox", "12D3KooWPeer1234/dev box", "acp://..", "12D3KooWPeer1234/dev?x=1"]) {
+    assert.ok("error" in parseACPTarget(bad), `parseACPTarget(${JSON.stringify(bad)}) accepted invalid input`);
+  }
+});
+
+test("takeFragmentACP reads BuildPairDeepLink fragments without touching unrelated fragments", () => {
+  assert.equal(takeFragmentACP(""), undefined);
+  assert.equal(takeFragmentACP("#server=https://cp.example.com&token=mesh_dev_ab"), undefined);
+  assert.deepEqual(
+    takeFragmentACP("#server=https://cp.example.com&acp=12D3KooWPeer1234/devbox&session=sess_42&pair_code=a%2Bb%3Dc"),
+    { peerId: "12D3KooWPeer1234", service: "devbox", sessionId: "sess_42", pairCode: "a+b=c" },
+  );
+  assert.deepEqual(takeFragmentACP("#acp=acp%3A%2F%2Fdevbox"), { peerId: "", service: "devbox", sessionId: "", pairCode: "" });
+  assert.ok("error" in takeFragmentACP("#acp=12D3KooWPeer1234/../secret"));
+});
+
+test("parseSSEBuffer handles chunked frames, CRLF, comments and multi-line data", () => {
+  const first = parseSSEBuffer(": keepalive\r\n\r\nid: 7\r\ndata: {\"a\":1}\r\n\r\nid: 8\ndata: line1\ndata: line2\n\nid: 9\ndata: partial");
+  assert.deepEqual(first.events, [
+    { id: 7, data: '{"a":1}' },
+    { id: 8, data: "line1\nline2" },
+  ]);
+  assert.equal(first.rest, "id: 9\ndata: partial");
+  const second = parseSSEBuffer(first.rest + "\n\n");
+  assert.deepEqual(second.events, [{ id: 9, data: "partial" }]);
+  assert.equal(second.rest, "");
+});
+
+test("summarizeACPTool formats inputs, diffs and outputs as plain text", () => {
+  assert.equal(summarizeACPTool(undefined), "");
+  const text = summarizeACPTool({
+    rawInput: { cmd: "go test ./..." },
+    content: [{ type: "diff", path: "main.go", oldText: "old", newText: "new" }, { text: "ok" }],
+    rawOutput: "PASS",
+  });
+  assert.match(text, /"cmd": "go test \.\//);
+  assert.match(text, /diff main\.go\n- old\n\+ new/);
+  assert.match(text, /PASS/);
 });

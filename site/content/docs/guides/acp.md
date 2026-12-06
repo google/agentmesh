@@ -2,14 +2,15 @@
 title: "Remote coding agents (ACP)"
 linkTitle: "Coding agents (ACP)"
 weight: 4
-description: "Supervise and steer coding agents (Antigravity, Claude Code, Codex, Gemini CLI) on your devbox from a browser or IDE over Agent Mesh with zero inbound ports, pairing codes, cross-mesh MCP tool injection, and disconnect-safe SSE replay."
+description: "Supervise and steer coding agents (Antigravity, Claude Code, Codex, Gemini CLI) on your devbox from a phone (iOS/Android PWA) or editor (Zed, JetBrains, VS Code, Neovim, Emacs) over Agent Mesh with zero inbound ports, pairing codes, cross-mesh MCP tool injection, and disconnect-safe SSE replay."
 ---
 
 Run your coding agent where your code, toolchain, and git credentials live—your
-Linux workstation, remote VM, or build server—and steer it securely from a
-**browser tab**, **phone**, **VS Code**, or **Zed** over an Agent Mesh without
-opening inbound firewall ports, exposing SSH, or trusting a cloud proxy with
-plaintext code.
+Linux workstation, remote VM, or build server—and steer it securely from your
+**phone** (iOS Safari or Android Chrome via the **Agent Mesh Connect** web app)
+or your **editor** (**Zed**, **JetBrains IDEs**, **VS Code**, **Neovim**, or
+**Emacs**) over an Agent Mesh without opening inbound firewall ports, exposing
+SSH, or trusting a cloud proxy with plaintext code.
 
 <video controls playsinline preload="metadata" style="width:100%; border-radius:8px; box-shadow:0 4px 20px rgba(0,0,0,0.4); margin-bottom: 1.5rem;">
   <source src="../../../demo-remote-acp.mp4" type="video/mp4">
@@ -34,8 +35,8 @@ SQLite WAL event history (`acp.db`), held permission prompts, and local
 ```mermaid
 flowchart LR
   subgraph Client["Laptop or Phone (zero inbound ports)"]
-    Browser["Browser Tab (@agentmesh-p2p/sdk)<br/>IndexedDB Biscuit + session.fetch()"]
-    IDE["VS Code / Zed / acp-ui<br/>agentmesh-node acp attach"]
+    Browser["Phone / Browser (Agent Mesh Connect PWA)<br/>IndexedDB Biscuit + session.fetch()"]
+    IDE["Zed / JetBrains / VS Code / Neovim / Emacs<br/>agentmesh-node acp attach (stdio ACP)"]
   end
 
   subgraph Relay["Relay & Control Plane (agentmesh-one)"]
@@ -180,57 +181,217 @@ agentmesh-node pair --data-dir ./devbox-data
 The first remote peer to present that code in the `X-AgentMesh-Pair-Code` header
 spends the code and receives a peer-bound pairing grant persisted in `acp.db`.
 
-### 4. Connect from a browser tab (zero local daemon)
+### 4. Connect from a phone or browser (Agent Mesh Connect PWA)
 
-Bundle and serve the Browser ACP client in
-[`sdk/js/examples/browser-acp/`](https://github.com/google/agentmesh/tree/main/sdk/js/examples/browser-acp):
+The built-in **Agent Mesh Connect** web app (`agentmesh-webapp`, also mounted at
+`/node/` on public testnets such as `https://bananas.sam-mesh.dev/node/`)
+includes an **Agents** tab powered directly by `@agentmesh-p2p/sdk`. It works on
+both **iOS Safari** and **Android Chrome** with no native install and no local
+daemon.
 
-```bash
-cd sdk/js
-npm run build
-node scripts/bundle-browser.mjs examples/browser-acp/app.js /tmp/browser-acp --no-sourcemap
-python3 -m http.server 8095 --bind 127.0.0.1 --directory /tmp/browser-acp
-```
-
-Open `http://127.0.0.1:8095` in Chrome, Safari, or Firefox (or serve it over
-HTTPS for a phone):
-
-1. Enter your `https://<random>.trycloudflare.com` URL and Join Token, then
-   click **1. Join Mesh**. The browser enrolls via `@agentmesh-p2p/sdk` and
-   saves its Biscuit credential in IndexedDB.
-2. Enter your Devbox Peer ID and single-use Pair Code, then click
-   **2. Connect ACP**.
-3. Click **+ New Session**, send a prompt to Antigravity, reload the tab while a
-   permission prompt is held, and verify the browser resumes the same PeerID and
-   replays the session from `acp.db`.
+See [Mobile integration (iOS and Android)](#mobile-integration-ios-and-android)
+below for the QR pairing flow, **Add to Home Screen** setup, and push wake-ups,
+or use the minimal standalone SDK example in
+[`sdk/js/examples/browser-acp/`](https://github.com/google/agentmesh/tree/main/sdk/js/examples/browser-acp)
+when building a custom browser UI.
 
 ---
 
-## Connecting from VS Code, Zed, or `acp-ui`
+## Mobile integration (iOS and Android)
 
-Any desktop ACP client that spawns an ACP stdio command can attach to your
-remote devbox through a local `agentmesh-node` joined to the same mesh:
+Supervise running coding agents from your phone using **Agent Mesh Connect**
+([preview guide](../../preview/webapp/)). Your phone joins the mesh as a
+first-class libp2p peer over WebSocket/WebTransport + Noise, stores its key and
+Biscuit credential in IndexedDB, and talks ACP JSON-RPC 2.0 + SSE directly to
+your devbox.
+
+### 1. Print a pairing QR code on the devbox
+
+If your mesh serves Agent Mesh Connect at `<control-plane>/node/` (such as
+`hub.sam-mesh.dev` or `bananas.sam-mesh.dev`), `agentmesh-node pair` targets it
+automatically. If you run `agentmesh-webapp` at another HTTPS origin, pass
+`--webapp-url` (or set `AGENTMESH_WEBAPP_URL`):
 
 ```bash
-agentmesh-node acp attach <devbox-peer-id>/devbox \
-  --agent agy \
-  --cwd /path/to/your/repo \
-  --pair-code-path ./pair-code
+# Ad-hoc directory supervision + QR code:
+agentmesh-node acp serve --dir . --agent agy --require-pair-code \
+  --webapp-url https://app.example.com/
+
+# Or mint a fresh single-use QR for an already configured daemon:
+agentmesh-node pair --data-dir ./devbox-data --require-pair-code \
+  --webapp-url https://app.example.com/
 ```
 
-For example, in VS Code with the **ACP Client** extension
-(`formulahendry.vscode-acp`):
+The QR code encodes a fragment-only deep link:
+
+```text
+https://app.example.com/#server=https://mesh.example.com&acp=<devbox-peer-id>/devbox&pair_code=<one-time-code>
+```
+
+Because every parameter sits after `#`, browsers never send `pair_code` to an
+HTTP server, and Agent Mesh Connect strips the fragment from the address bar on
+startup before any network request runs.
+
+### 2. Pair and install on your phone
+
+1. **Scan the QR code** with your iPhone or Android camera to open Agent Mesh
+   Connect.
+2. **Enroll once** (if this phone is not on the mesh yet): tap **Sign in** for
+   OIDC-enabled meshes, or paste your mesh enrollment code/token and tap
+   **Join**.
+3. **Install as a PWA** so the browser keeps your PeerID and pairing grant:
+   - **iOS Safari:** tap **Share → Add to Home Screen**. Safari can evict site
+     storage for unpinned tabs after 7 days without a visit.
+   - **Android Chrome:** open the menu and tap **Install app** (or **Add to Home
+     screen**).
+4. **Supervise from the Agents tab:** once the node is online, Agent Mesh
+   Connect opens the **Agents** tab, redeems the single-use `pair_code` from
+   memory (never written to `localStorage` or `sessionStorage`), binds your
+   phone's PeerID in `acp.db`, and clears the code immediately.
+5. You can also tap **Discover** in the **Agents** tab (or type `acp://devbox`)
+   to find ACP hosts on your mesh without scanning a QR code once paired.
+
+### 3. Screen lock, network switches, and push wake-ups
+
+- **Disconnect-safe replay:** Locking your phone, switching between Wi-Fi and
+  5G, or reloading the browser does not interrupt the coding agent on the devbox.
+  When you return, Agent Mesh Connect resumes the same PeerID from IndexedDB,
+  re-attaches to the active session without needing another pair code, and
+  replays buffered events and any held `session/request_permission` card from
+  SQLite WAL (`acp.db`).
+- **Pending approval badge:** When a permission prompt is held on the devbox,
+  the **Agents** tab lights up an indicator dot and pins a touch-friendly
+  **Approval required** card with **Allow once** and **Reject** buttons.
+- **Content-free push wake-ups (`ntfy`):** Configure an `ntfy` topic on the
+  devbox so your phone buzzes while locked. Payloads carry only the service
+  name, session ID, and opaque permission ID—never code, prompts, or diffs:
+
+```yaml
+acp:
+  notifications:
+    ntfy_url: "https://ntfy.sh/my-private-devbox-topic"
+    ntfy_token_path: "/home/me/.config/agentmesh/ntfy.token"
+    min_interval: "15s"
+```
+
+### Choosing between the Mobile PWA and the Android app
+
+| Client | Platforms | Best for |
+| --- | --- | --- |
+| **Agent Mesh Connect (Web / PWA)** ([docs](../../preview/webapp/)) | iOS Safari, Android Chrome, desktop browsers | Remote coding-agent supervision (**Agents** tab), QR deep-link pairing, held permission approvals, zero app-store install. |
+| **Agent Mesh Connect (Android)** ([docs](../../preview/mobile/)) | Android 10+ | Running a native Go `agentmesh-node` in the background to expose `phone-sensors` MCP tools and Android 16 AppFunctions. |
+| **`sdk/js/examples/browser-acp/`** | Any modern browser | Minimal standalone reference app for embedding ACP into your own web UI with `@agentmesh-p2p/sdk`. |
+
+---
+
+## Editor integrations (Zed, JetBrains, VS Code, Neovim, Emacs)
+
+Any ACP-capable editor that spawns a stdio ACP server can attach directly to
+your remote devbox over the mesh via `agentmesh-node acp attach`—no TCP port
+forwarding, SSH tunnel, or blind WebSocket proxy is needed.
+
+### Prerequisites on your laptop
+
+1. Join your laptop's `agentmesh-node` to the same mesh and keep it running in
+   the background:
+
+   ```bash
+   agentmesh-node run --daemonize
+   ```
+
+2. Find the absolute path to `agentmesh-node` (`which agentmesh-node`). GUI
+   editors on macOS and Linux often inherit a minimal `PATH` that omits
+   `/usr/local/bin` or `~/go/bin`, so always use the full path in editor config.
+3. If the devbox enforces `require_pair_code: true`, pair your laptop once from
+   a terminal so you never put secrets inside editor configuration files:
+
+   ```bash
+   # Save the single-use code printed by `agentmesh-node pair` on the devbox:
+   umask 077
+   printf '%s\n' "<PAIR_CODE>" > /tmp/devbox-pair.code
+
+   # Redeem once via an initialize handshake (binds your laptop PeerID in acp.db):
+   printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n' \
+     | agentmesh-node acp attach acp://devbox --pair-code-path /tmp/devbox-pair.code
+   rm -f /tmp/devbox-pair.code
+   ```
+
+4. **Workspace paths (`--cwd` and auto-remap):** Editors pass your local laptop
+   folder as `cwd` in `session/new`. When the devbox exposes a single directory
+   in `acp.allowed_roots`, `acp attach` automatically remaps a mismatched local
+   `cwd` to that remote root. When the devbox exposes multiple roots, pass
+   `--cwd /path/to/remote/repo` explicitly.
+5. **Target form:** Use `acp://devbox` to discover the devbox through the mesh
+   DHT, or `<devbox-peer-id>/devbox` to pin a specific peer ID.
+
+### Zed
+
+Add a custom ACP agent server in `~/.config/zed/settings.json`:
+
+```json
+{
+  "agent_servers": {
+    "Devbox (Agent Mesh)": {
+      "type": "custom",
+      "command": "/usr/local/bin/agentmesh-node",
+      "args": [
+        "acp",
+        "attach",
+        "acp://devbox",
+        "--agent",
+        "agy",
+        "--cwd",
+        "/path/to/your/repo"
+      ]
+    }
+  }
+}
+```
+
+Open the Agent Panel in Zed and select **Devbox (Agent Mesh)**.
+
+### JetBrains IDEs (IntelliJ IDEA, GoLand, PyCharm, WebStorm)
+
+Configure a custom ACP agent in `~/.jetbrains/acp.json`:
+
+```json
+{
+  "agent_servers": {
+    "Devbox (Agent Mesh)": {
+      "type": "custom",
+      "command": "/usr/local/bin/agentmesh-node",
+      "args": [
+        "acp",
+        "attach",
+        "acp://devbox",
+        "--agent",
+        "claude",
+        "--cwd",
+        "/path/to/your/repo"
+      ]
+    }
+  }
+}
+```
+
+Reload the AI Assistant tool window and pick **Devbox (Agent Mesh)** from the
+agent selector.
+
+### VS Code
+
+Install the **ACP Client** extension (`formulahendry.vscode-acp`) and add the
+server in your VS Code `settings.json`:
 
 ```json
 {
   "acp.agents": [
     {
-      "name": "Devbox Antigravity (Agent Mesh)",
-      "command": "agentmesh-node",
+      "name": "Devbox (Agent Mesh)",
+      "command": "/usr/local/bin/agentmesh-node",
       "args": [
         "acp",
         "attach",
-        "<devbox-peer-id>/devbox",
+        "acp://devbox",
         "--agent",
         "agy",
         "--cwd",
@@ -240,6 +401,75 @@ For example, in VS Code with the **ACP Client** extension
   ]
 }
 ```
+
+### Neovim (`codecompanion.nvim`)
+
+Extend a `codecompanion.nvim` ACP adapter so its stdio command runs
+`agentmesh-node acp attach`:
+
+```lua
+require("codecompanion").setup({
+  adapters = {
+    acp = {
+      devbox = function()
+        return require("codecompanion.adapters").extend("claude_code", {
+          commands = {
+            default = {
+              "/usr/local/bin/agentmesh-node",
+              "acp",
+              "attach",
+              "acp://devbox",
+              "--agent",
+              "claude",
+              "--cwd",
+              "/path/to/your/repo",
+            },
+          },
+        })
+      end,
+    },
+  },
+  interactions = {
+    chat = { adapter = "devbox" },
+  },
+})
+```
+
+### Emacs (`agent-shell`)
+
+Register an ACP config in `init.el` with `agent-shell`:
+
+```elisp
+(add-to-list
+ 'agent-shell-agent-configs
+ (agent-shell-make-agent-config
+  :identifier 'devbox-agentmesh
+  :mode-line-name "Devbox (Agent Mesh)"
+  :buffer-name "Devbox (Agent Mesh)"
+  :shell-prompt "devbox> "
+  :client-maker
+  (lambda (buffer)
+    (agent-shell--make-acp-client
+     :command "/usr/local/bin/agentmesh-node"
+     :command-params '("acp" "attach" "acp://devbox"
+                       "--agent" "claude"
+                       "--cwd" "/path/to/your/repo")
+     :context-buffer buffer))))
+```
+
+### IDE ↔ Phone session handoff
+
+Because sessions live inside the devbox supervisor (`acp.db`), you can start a
+task in your editor and keep steering it from your phone—or vice versa—without
+restarting the agent:
+
+- **IDE → Phone:** List active session IDs with `agentmesh-node acp status` on
+  the devbox, then run `agentmesh-node pair --session <session-id>` to print a
+  QR code that opens directly into that live session in Agent Mesh Connect.
+- **Phone → IDE:** Pass `--session <session-id> --after-seq 0` in your editor's
+  `acp attach` args. When the editor sends `session/new`, `acp attach`
+  transparently maps it onto `session/load` for `<session-id>` and replays the
+  buffered transcript from `acp.db`.
 
 ---
 
@@ -269,13 +499,28 @@ override any ACP-compatible command under `acp.agents:`:
 
 ---
 
-## Run the full example locally
+## Run the full example and automated tests
 
 The complete 5-act demo—including `ops-box` (`mcp://ops-telemetry`), `devbox`
-(`acp://devbox` + Antigravity), and the Browser ACP client—lives in
+(`acp://devbox` + Antigravity), and the standalone browser client—lives in
 [`development/examples/remote-coding-acp/`](https://github.com/google/agentmesh/tree/main/development/examples/remote-coding-acp):
 
 ```bash
 export GEMINI_API_KEY="your-key"
 make -C development/examples/remote-coding-acp run
+```
+
+To run the automated unit, editor integration, and mobile PWA tests locally:
+
+```bash
+# Webapp ACP deep-link, SSE parser, and asset/CSP unit tests
+node --test internal/webapp/model.test.mjs
+go test -race ./internal/webapp/... ./internal/acp/...
+
+# Real-binary stdio editor integration test (pairing, cwd auto-remap, DHT discovery, replay)
+go test -v -race -run TestACPEditorAttach ./tests/integration/...
+
+# Mobile-viewport (390x844 touch) Playwright E2E test against real binaries
+make all
+cd tests/ui && npx playwright test acp-mobile.spec.js
 ```

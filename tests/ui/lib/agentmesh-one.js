@@ -104,21 +104,37 @@ async function waitFor(url, what, tries = 100) {
   throw new Error(`timed out waiting for ${what} at ${url}`);
 }
 
-/** Runs bin/agentmesh-webapp on a free loopback port: a page origin apart from every mesh it joins. */
+/** Runs bin/agentmesh-webapp on an OS-assigned loopback port: a page origin apart from every mesh it joins. */
 async function startWebapp() {
-  const port = await freePort();
-  const proc = spawn(path.join(REPO_ROOT, 'bin', 'agentmesh-webapp'), ['--bind-addr', `127.0.0.1:${port}`], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const proc = spawn(path.join(REPO_ROOT, 'bin', 'agentmesh-webapp'), ['--bind-addr', '127.0.0.1:0'], { stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
-  proc.stdout.on('data', (d) => (output += d));
-  proc.stderr.on('data', (d) => (output += d));
-  const url = `http://127.0.0.1:${port}/`;
+  const bound = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timed out waiting for agentmesh-webapp to listen\n${output}`)), 10_000);
+    const onData = (d) => {
+      output += d;
+      const m = /Agent Mesh web app listening on (\S+)/.exec(output);
+      if (m) {
+        clearTimeout(timer);
+        resolve(m[1]);
+      }
+    };
+    proc.stdout.on('data', onData);
+    proc.stderr.on('data', onData);
+    proc.once('exit', (code, signal) => {
+      clearTimeout(timer);
+      reject(new Error(`agentmesh-webapp exited before listening (code=${code}, signal=${signal})\n${output}`));
+    });
+  });
+  let addr;
   try {
+    addr = await bound;
+    const url = `http://${addr}/`;
     await waitFor(url, 'agentmesh-webapp');
+    return { url, stop: () => proc.kill() };
   } catch (err) {
     proc.kill();
     throw new Error(`${err.message}\n${output}`);
   }
-  return { url, stop: () => proc.kill() };
 }
 
 /** Runs bin/agentmesh-one on port, or a free loopback port; externalUrl is what it advertises, and args and env go to it as given. */
