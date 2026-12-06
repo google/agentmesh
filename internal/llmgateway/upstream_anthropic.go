@@ -387,6 +387,13 @@ func mapAnthropicStopReason(r string) StopReason {
 		return StopMaxTokens
 	case "tool_use":
 		return StopToolUse
+	case "refusal":
+		// Anthropic ends a turn with "refusal" when its own classifiers stop
+		// generation. That is the same termination the IR models as
+		// StopContentFilter (OpenAI "content_filter", Gemini SAFETY /
+		// RECITATION); folding it into StopEndTurn would tell a cross-protocol
+		// client the answer completed normally.
+		return StopContentFilter
 	default:
 		return StopEndTurn
 	}
