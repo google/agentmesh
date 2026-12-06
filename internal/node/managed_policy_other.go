@@ -12,14 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !unix
+//go:build !unix && !windows
 
 package node
 
 import (
 	"fmt"
+	"io"
 	"os"
 )
+
+const maxManagedPolicyBytes = 1 << 20
+
+func defaultManagedPolicyPath() string {
+	return "/etc/agentmesh/managed-policy.yaml"
+}
 
 func readManagedPolicyFile(path string) ([]byte, bool, error) {
 	fi, err := os.Lstat(path)
@@ -32,9 +39,17 @@ func readManagedPolicyFile(path string) ([]byte, bool, error) {
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return nil, false, fmt.Errorf("managed policy %s must be a regular non-symlink file", path)
 	}
-	data, err := os.ReadFile(path) // #nosec G304 -- managed policy path supplied by OS/operator
+	f, err := os.Open(path) // #nosec G304 -- managed policy path supplied by OS/operator
+	if err != nil {
+		return nil, false, fmt.Errorf("opening managed policy %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxManagedPolicyBytes+1))
 	if err != nil {
 		return nil, false, fmt.Errorf("reading managed policy %s: %w", path, err)
+	}
+	if len(data) > maxManagedPolicyBytes {
+		return nil, false, fmt.Errorf("managed policy %s exceeds %d bytes", path, maxManagedPolicyBytes)
 	}
 	return data, true, nil
 }

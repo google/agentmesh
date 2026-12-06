@@ -287,9 +287,11 @@ func validateEgressAllowHostEntry(entry string) error {
 	return api.ValidateEgressName(api.NormalizeMeshHost(host))
 }
 
-// DefaultManagedPolicyPath is the root-owned OS managed policy path checked
-// automatically at startup when present.
-const DefaultManagedPolicyPath = "/etc/agentmesh/managed-policy.yaml"
+// DefaultManagedPolicyPath is the OS-managed admin/root-owned policy path
+// checked automatically at startup when present:
+//   - Linux/macOS: /etc/agentmesh/managed-policy.yaml
+//   - Windows:     %ProgramData%\agentmesh\managed-policy.yaml
+var DefaultManagedPolicyPath = defaultManagedPolicyPath()
 
 // LoadManagedPolicy loads an optional root-owned OS managed policy file. A
 // missing file returns (nil, nil). Unknown YAML keys and symlinks/non-root
