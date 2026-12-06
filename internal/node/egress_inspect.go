@@ -130,6 +130,7 @@ func writeImmediateResponse(w http.ResponseWriter, imm *extprocv3.ImmediateRespo
 		"status", status,
 		"details", details,
 	)
+	recordEgressDecision(destName, egressOutcomeInspectionBlocked)
 	w.WriteHeader(status)
 	if len(imm.GetBody()) > 0 {
 		_, _ = w.Write(imm.GetBody())
@@ -268,6 +269,7 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 						"verdict", "error_fail_closed",
 						"error", err.Error(),
 					)
+					recordEgressDecision(s.info.Name, egressOutcomeInspectionUnavailable)
 					refuse(w, http.StatusBadGateway, "Model Armor inspection unavailable", proxyStatusConfigurationError)
 					return
 				}
@@ -286,6 +288,7 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 					"verdict", "block",
 					"phase", "request",
 				)
+				recordEgressDecision(s.info.Name, egressOutcomeInspectionBlocked)
 				w.Header().Set("Proxy-Status", fmt.Sprintf("agentmesh-node; error=%s; details=\"model_armor\"", proxyStatusDenied))
 				http.Error(w, "Request blocked by Model Armor policy", http.StatusForbidden)
 				return
@@ -316,6 +319,7 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 						"verdict", "error_fail_closed",
 						"error", err.Error(),
 					)
+					recordEgressDecision(s.info.Name, egressOutcomeInspectionUnavailable)
 					refuse(w, http.StatusBadGateway, "ext_proc inspector error", proxyStatusConfigurationError)
 					return
 				}
@@ -423,6 +427,7 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 		imm, mutatedBody, err := as.session.RunResponsePhase(respStatus, respHeader, respBody)
 		if err != nil {
 			if !as.cfg.GetFailureModeAllow() {
+				recordEgressDecision(s.info.Name, egressOutcomeInspectionUnavailable)
 				refuse(w, http.StatusBadGateway, "ext_proc response inspection error", proxyStatusConfigurationError)
 				return
 			}
@@ -480,6 +485,7 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 		respBody, blocked, err = s.inspectModelArmorResponse(r.Context(), ma, respBody, callerCtx)
 		if err != nil {
 			if !ma.GetFailOpen() {
+				recordEgressDecision(s.info.Name, egressOutcomeInspectionUnavailable)
 				refuse(w, http.StatusBadGateway, "Model Armor response inspection unavailable", proxyStatusConfigurationError)
 				return
 			}
@@ -491,6 +497,7 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 				"verdict", "block",
 				"phase", "response",
 			)
+			recordEgressDecision(s.info.Name, egressOutcomeInspectionBlocked)
 			w.Header().Set("Proxy-Status", fmt.Sprintf("agentmesh-node; error=%s; details=\"model_armor_response\"", proxyStatusDenied))
 			http.Error(w, "Response blocked by Model Armor policy", http.StatusForbidden)
 			return
