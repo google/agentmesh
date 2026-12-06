@@ -98,8 +98,8 @@ func TestOperatorGuardFailsClosedWithoutPeerCreds(t *testing.T) {
 }
 
 func TestWrappedAgentBlockedOnAgentSocketBypass(t *testing.T) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		t.Skip("peer PID inspection only supported on linux/darwin")
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		t.Skip("peer PID inspection only supported on linux/darwin/windows")
 	}
 	dir, err := os.MkdirTemp("", "amgw-bypass-*")
 	if err != nil {
