@@ -199,10 +199,10 @@ func (n *AgentMeshNode) WithBiscuitAuth(next func(network.Stream, RequestContext
 		reqCtx.EffectiveExp = verified.effectiveExp
 		reqCtx.ActorNode = verified.actorNode
 
-		// Valid. Mutual auth: return our control-plane-minted identity so the
-		// caller can verify this node's attested facts (e.g. region) before
-		// sending request data.
-		resp := &api.AuthResponse{Success: true, Biscuit: n.GetIdentity()}
+		// Valid. Mutual auth: return our sealed control-plane-minted identity so
+		// the caller can verify this node's attested facts (e.g. region) before
+		// sending request data without being able to attenuate it offline.
+		resp := &api.AuthResponse{Success: true, Biscuit: n.GetSealedIdentity()}
 		respBytes, _ := proto.Marshal(resp)
 		if err := writer.WriteMsg(respBytes); err != nil {
 			logger.Errorf("[Auth] Failed to write ACK to %s: %v", remotePeer, err)

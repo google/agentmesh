@@ -30,6 +30,7 @@ import (
 
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/identity"
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
@@ -371,8 +372,17 @@ func TestRefreshEnrollmentReadmitsConnectedRouters(t *testing.T) {
 		t.Fatalf("handshakes after refresh: %d, want 2 (the refreshed credential was not presented)", got)
 	}
 	shown := r.lastBiscuit.Load()
-	if shown == nil || !bytes.Equal(*shown, refreshed) {
-		t.Fatal("router was not shown the refreshed biscuit")
+	if shown == nil || !bytes.Equal(*shown, node.GetSealedIdentity()) {
+		t.Fatal("router was not shown the sealed refreshed biscuit")
+	}
+	if _, err := identity.AttenuateBiscuit(*shown, &api.TaskAuthorizationRule{
+		Name:  "offline-escalation",
+		Rules: []*api.TaskRule{{AllowedServices: []string{"*"}}},
+	}); err == nil {
+		t.Fatal("refreshed biscuit sent on /mesh/auth must be sealed against offline attenuation")
+	}
+	if !bytes.Equal(node.GetIdentity(), refreshed) {
+		t.Fatal("local identity cache did not retain the refreshed biscuit")
 	}
 	if !node.IsConnected() {
 		t.Fatal("node does not report an authenticated router connection after refresh")

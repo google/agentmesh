@@ -811,7 +811,7 @@ func createEgressProxy(node *AgentMeshNode) http.Handler {
 			http.Error(w, "Service Unavailable: Node Not Initialized", http.StatusServiceUnavailable)
 			return
 		}
-		biscuitBytes := node.GetRequestIdentity(r.Context())
+		biscuitBytes := node.GetOutboundRequestIdentity(r.Context())
 		if biscuitBytes == nil {
 			logger.Errorf("[Proxy] Failed to load node identity for egress request, rejecting.")
 			http.Error(w, "Service Unavailable: Missing Node Identity", http.StatusServiceUnavailable)

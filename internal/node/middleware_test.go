@@ -789,8 +789,14 @@ func TestWithBiscuitAuth_MutualBiscuit(t *testing.T) {
 	if !resp.Success {
 		t.Fatalf("handshake failed: %s", resp.Error)
 	}
-	if !bytes.Equal(resp.Biscuit, serverIdentity) {
-		t.Error("mutual auth response must carry the server's identity biscuit")
+	if !bytes.Equal(resp.Biscuit, node.GetSealedIdentity()) {
+		t.Error("mutual auth response must carry the server's sealed identity biscuit")
+	}
+	if _, err := identity.AttenuateBiscuit(resp.Biscuit, &api.TaskAuthorizationRule{
+		Name:  "offline-escalation",
+		Rules: []*api.TaskRule{{AllowedServices: []string{"*"}}},
+	}); err == nil {
+		t.Error("mutual auth response biscuit must be sealed against offline attenuation")
 	}
 
 	// The returned biscuit satisfies the consumer-side label gate.

@@ -295,14 +295,7 @@ func (n *AgentMeshNode) DialACPStream(ctx context.Context, targetPeer peer.ID, t
 		return nil, fmt.Errorf("opening ACP stream to %s: %w", targetPeer, err)
 	}
 
-	biscuitBytes := n.GetRequestIdentity(ctx)
-	if len(biscuitBytes) == 0 && n.Store != nil {
-		biscuitBytes, err = n.Store.LoadIdentity()
-		if err != nil {
-			_ = s.Close()
-			return nil, fmt.Errorf("loading identity biscuit: %w", err)
-		}
-	}
+	biscuitBytes := n.GetOutboundRequestIdentity(ctx)
 	if len(biscuitBytes) == 0 {
 		_ = s.Close()
 		return nil, fmt.Errorf("empty identity biscuit")

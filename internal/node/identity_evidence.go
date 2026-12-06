@@ -215,7 +215,7 @@ func (n *AgentMeshNode) buildIdentityEvidence(checkedAt time.Time) (*api.Identit
 	if n == nil || n.Host == nil || n.Store == nil {
 		return nil, fmt.Errorf("node identity store is unavailable")
 	}
-	biscuitBytes := n.GetIdentity()
+	biscuitBytes := n.GetSealedIdentity()
 	if len(biscuitBytes) == 0 {
 		return nil, fmt.Errorf("node is not enrolled")
 	}

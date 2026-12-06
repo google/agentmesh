@@ -664,9 +664,7 @@ func (r *Router) handleIngressRequest(w http.ResponseWriter, req *http.Request, 
 		return
 	}
 
-	r.keysMu.RLock()
-	routerBiscuit := r.credential.biscuit
-	r.keysMu.RUnlock()
+	routerBiscuit := r.getSealedBiscuit()
 	if len(routerBiscuit) == 0 {
 		routerIngressRequestsTotal.WithLabelValues(modeStr, ingressOutcomeUnavailable).Inc()
 		logger.Warn("[Ingress] Router credential unavailable")
@@ -1110,9 +1108,7 @@ func (r *Router) authenticateIngressMember(ctx context.Context, targetPeer peer.
 	if _, banned := r.bannedPeers.Load(targetPeer); banned {
 		return memberCredential{}, fmt.Errorf("peer %s is banned", targetPeer)
 	}
-	r.keysMu.RLock()
-	ourBiscuit := r.credential.biscuit
-	r.keysMu.RUnlock()
+	ourBiscuit := r.getSealedBiscuit()
 	if len(ourBiscuit) == 0 {
 		return memberCredential{}, errors.New("router has no credential")
 	}

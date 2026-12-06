@@ -33,6 +33,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1060,6 +1061,14 @@ func (s *Server) HandleSTSToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	claims, status, err := s.authorizeBiscuitForEgress(r.Context(), req.Biscuit, req.Destination, egressList)
+	if err == nil && claims.NodePeerID != "" && len(claims.TaskRules) == 0 {
+		clientPID, decErr := peer.Decode(claims.ClientPeerID)
+		nodePID, nodeDecErr := peer.Decode(nodeRecord.PeerID)
+		if decErr != nil || nodeDecErr != nil || clientPID != nodePID {
+			status = http.StatusForbidden
+			err = errors.New("cross-node /sts/token requires a delegated or task-attenuated biscuit; unattenuated standing member biscuits from another peer are refused")
+		}
+	}
 	if err != nil {
 		clientPeerID := ""
 		if claims != nil {
@@ -1247,6 +1256,9 @@ func (s *Server) authorizeBiscuitForEgress(ctx context.Context, rawBiscuit []byt
 	claims, err := identity.InspectVerifiedBiscuit(rawBiscuit, trustedKeys, s.config.BiscuitTimeout)
 	if err != nil {
 		return nil, http.StatusForbidden, fmt.Errorf("invalid caller biscuit: %w", err)
+	}
+	if slices.Contains(claims.Roles, api.RoleRouter) {
+		return claims, http.StatusForbidden, errors.New("router biscuits cannot be used to mint outbound border JWTs")
 	}
 	if status, revErr := s.checkBiscuitRevocationAndBans(ctx, claims); revErr != nil {
 		return claims, status, revErr
@@ -1763,6 +1775,28 @@ func (s *Server) handleOAuthTokenExchangeGrant(w http.ResponseWriter, r *http.Re
 		if err != nil {
 			writeOAuthError(w, http.StatusUnauthorized, "invalid_grant", "Invalid subject biscuit: "+err.Error())
 			return
+		}
+		if slices.Contains(claims.Roles, api.RoleRouter) {
+			writeOAuthError(w, http.StatusForbidden, "access_denied", "Router biscuits cannot be exchanged via /oauth/token")
+			return
+		}
+		if claims.NodePeerID != "" && len(claims.TaskRules) == 0 {
+			admitted, storeErr := s.admittedNode(r)
+			if storeErr != nil {
+				logger.Errorw("Store unavailable while authenticating member on /oauth/token", "path", r.URL.Path, "error", storeErr)
+				writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "control plane store did not answer")
+				return
+			}
+			nodePID, decErr := peer.Decode(claims.NodePeerID)
+			var admittedPID peer.ID
+			var admittedDecErr error
+			if admitted != nil {
+				admittedPID, admittedDecErr = peer.Decode(admitted.PeerID)
+			}
+			if admitted == nil || decErr != nil || admittedDecErr != nil || admittedPID != nodePID {
+				writeOAuthError(w, http.StatusForbidden, "access_denied", "Standing member biscuits require node authentication matching the biscuit peer_id")
+				return
+			}
 		}
 		if status, revErr := s.checkBiscuitRevocationAndBans(r.Context(), claims); revErr != nil {
 			writeOAuthError(w, status, "invalid_grant", revErr.Error())

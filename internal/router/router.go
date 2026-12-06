@@ -261,9 +261,47 @@ func (r *Router) AdmittedUntil(p peer.ID) (until time.Time, admitted bool) {
 // first /keys sync after enrollment pins it, since enrollment hands out one
 // key and the sync learns the rest.
 type credential struct {
-	biscuit     []byte
-	expiration  time.Time
-	issuedUnder []ed25519.PublicKey
+	biscuit       []byte
+	sealedBiscuit []byte
+	sealedForRaw  []byte
+	expiration    time.Time
+	issuedUnder   []ed25519.PublicKey
+}
+
+// getSealedBiscuit returns a cryptographically sealed copy of this router's
+// Biscuit for P2P wire handshakes and ingress forwarding, caching the sealed
+// bytes per raw credential so remote peers cannot attenuate router credentials
+// offline while keeping the raw Biscuit available for control-plane /refresh.
+func (r *Router) getSealedBiscuit() []byte {
+	r.keysMu.RLock()
+	raw := r.credential.biscuit
+	if len(raw) == 0 {
+		r.keysMu.RUnlock()
+		return nil
+	}
+	if len(r.credential.sealedBiscuit) > 0 && bytes.Equal(r.credential.sealedForRaw, raw) {
+		sealed := r.credential.sealedBiscuit
+		r.keysMu.RUnlock()
+		return sealed
+	}
+	rawCopy := append([]byte(nil), raw...)
+	r.keysMu.RUnlock()
+
+	sealed, err := identity.SealBiscuitForWire(rawCopy)
+	if err != nil {
+		if errors.Is(err, identity.ErrNotABiscuit) {
+			return rawCopy
+		}
+		logger.Errorf("[AuthN] Failed to seal router credential for wire transmission: %v", err)
+		return nil
+	}
+	r.keysMu.Lock()
+	if bytes.Equal(r.credential.biscuit, rawCopy) {
+		r.credential.sealedForRaw = rawCopy
+		r.credential.sealedBiscuit = sealed
+	}
+	r.keysMu.Unlock()
+	return sealed
 }
 
 // newCredential builds the router's credential; an unset expire_time is an
@@ -1949,10 +1987,8 @@ func (r *Router) HandleAuthHandshake(s network.Stream) {
 		r.admitPeerRouter(remotePeer)
 	}
 
-	// Send mutual response (our biscuit)
-	r.keysMu.RLock()
-	ourBiscuit := r.credential.biscuit
-	r.keysMu.RUnlock()
+	// Send mutual response (our sealed biscuit)
+	ourBiscuit := r.getSealedBiscuit()
 
 	writer := msgio.NewVarintWriter(s)
 	resp := &api.AuthResponse{
@@ -1973,10 +2009,8 @@ func (r *Router) performMutualAuth(s network.Stream) error {
 	}
 	_ = s.SetDeadline(time.Now().Add(5 * time.Second))
 
-	// Send our biscuit
-	r.keysMu.RLock()
-	ourBiscuit := r.credential.biscuit
-	r.keysMu.RUnlock()
+	// Send our sealed biscuit
+	ourBiscuit := r.getSealedBiscuit()
 	writer := msgio.NewVarintWriter(s)
 	authFrame := &api.AuthFrame{Biscuit: ourBiscuit}
 	data, _ := proto.Marshal(authFrame)

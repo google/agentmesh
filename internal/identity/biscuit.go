@@ -181,6 +181,15 @@ func AttenuateBiscuitWithRand(rng io.Reader, biscuitData []byte, rule *api.TaskA
 
 // SealBiscuit cryptographically seals a Biscuit token so no further blocks can
 // be appended by a downstream holder.
+// ErrNotABiscuit reports that the supplied bytes are not a serialized Biscuit
+// token. Callers that seal real credentials before placing them on a P2P wire
+// distinguish this from a real sealing failure so synthetic non-Biscuit stubs
+// in unit tests remain distinguishable while real Biscuits fail closed.
+var ErrNotABiscuit = errors.New("not a serialized biscuit")
+
+// SealBiscuit seals raw Biscuit bytes so no further blocks can be appended.
+// SealBiscuitWithRand is SealBiscuit with an explicit random source (used by
+// deterministic conformance vector generators).
 func SealBiscuit(biscuitData []byte) ([]byte, error) {
 	return SealBiscuitWithRand(rand.Reader, biscuitData)
 }
@@ -197,6 +206,33 @@ func SealBiscuitWithRand(rng io.Reader, biscuitData []byte) ([]byte, error) {
 		return nil, fmt.Errorf("failed to seal biscuit: %w", err)
 	}
 	return sealed.Serialize()
+}
+
+// SealBiscuitForWire seals a real Biscuit idempotently before sending it over a
+// P2P wire surface so a remote peer cannot append tar_block attenuations
+// offline. Already-sealed Biscuits are returned as-is. If raw is not a
+// serialized Biscuit, ErrNotABiscuit is returned; any failure while sealing a
+// valid Biscuit returns a non-ErrNotABiscuit error so callers fail closed.
+func SealBiscuitForWire(raw []byte) ([]byte, error) {
+	if len(raw) == 0 {
+		return nil, ErrNotABiscuit
+	}
+	b, err := biscuit.Unmarshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrNotABiscuit, err)
+	}
+	sealed, err := b.Seal(rand.Reader)
+	if err != nil {
+		if strings.Contains(err.Error(), "already sealed") {
+			return append([]byte(nil), raw...), nil
+		}
+		return nil, fmt.Errorf("failed to seal biscuit for wire: %w", err)
+	}
+	out, err := sealed.Serialize()
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize sealed biscuit: %w", err)
+	}
+	return out, nil
 }
 
 // ExtractTaskRules validates an inbound Biscuit's appended blocks and returns

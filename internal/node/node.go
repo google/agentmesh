@@ -283,11 +283,12 @@ type AgentMeshNode struct {
 	// refreshMu serializes credential issuance: the control plane redeems
 	// only the last biscuit it issued, so two refreshes in flight would
 	// invalidate each other.
-	refreshMu      sync.Mutex
-	tokenSource    TokenSource
-	BiscuitTimeout time.Duration
-	cachedIdentity atomic.Value
-	logger         *golog.ZapEventLogger
+	refreshMu            sync.Mutex
+	tokenSource          TokenSource
+	BiscuitTimeout       time.Duration
+	cachedIdentity       atomic.Value
+	cachedSealedIdentity atomic.Value
+	logger               *golog.ZapEventLogger
 
 	// metricsRegistry holds this node's state collector; see metricsHandler.
 	metricsOnce     sync.Once
@@ -342,10 +343,47 @@ func (n *AgentMeshNode) GetIdentity() []byte {
 	return nil
 }
 
+type sealedIdentityCache struct {
+	raw    []byte
+	sealed []byte
+}
+
+// GetSealedIdentity returns a cryptographically sealed copy of this node's
+// standing Member Biscuit for P2P wire handshakes and outbound mesh requests.
+// Sealing prevents any remote peer that receives the credential on /mesh/auth
+// or an outbound stream from appending tar_block attenuations offline, while
+// keeping the unsealed credential in local memory/store for local /refresh and
+// explicit operator-approved task attenuation.
+func (n *AgentMeshNode) GetSealedIdentity() []byte {
+	raw := n.GetIdentity()
+	if len(raw) == 0 {
+		return nil
+	}
+	if val := n.cachedSealedIdentity.Load(); val != nil {
+		if entry, ok := val.(sealedIdentityCache); ok && bytes.Equal(entry.raw, raw) && len(entry.sealed) > 0 {
+			return entry.sealed
+		}
+	}
+	sealed, err := identity.SealBiscuitForWire(raw)
+	if err != nil {
+		if errors.Is(err, identity.ErrNotABiscuit) {
+			return raw
+		}
+		logger.Errorf("[AuthN] Failed to seal node identity for wire transmission: %v", err)
+		return nil
+	}
+	n.cachedSealedIdentity.Store(sealedIdentityCache{
+		raw:    append([]byte(nil), raw...),
+		sealed: sealed,
+	})
+	return sealed
+}
+
 // SetIdentityCache explicitly updates the cached identity.
 func (n *AgentMeshNode) SetIdentityCache(b []byte) {
 	if len(b) > 0 {
 		n.cachedIdentity.Store(b)
+		n.cachedSealedIdentity.Store(sealedIdentityCache{})
 	}
 }
 
@@ -1365,7 +1403,12 @@ func (n *AgentMeshNode) loadIdentityForAuth() ([]byte, error) {
 	if len(biscuitBytes) == 0 {
 		return nil, fmt.Errorf("%w: no identity biscuit found in store", ErrFatalAuth)
 	}
-	return biscuitBytes, nil
+	n.SetIdentityCache(biscuitBytes)
+	sealed := n.GetSealedIdentity()
+	if len(sealed) == 0 {
+		return nil, fmt.Errorf("%w: failed to seal identity biscuit for wire authentication", ErrFatalAuth)
+	}
+	return sealed, nil
 }
 
 // authRouter connects to one router over whichever of its addresses answers
@@ -1515,7 +1558,7 @@ func (n *AgentMeshNode) readmitRouters(ctx context.Context) {
 	if n.Host == nil {
 		return
 	}
-	biscuitBytes := n.GetIdentity()
+	biscuitBytes := n.GetSealedIdentity()
 	if len(biscuitBytes) == 0 {
 		return
 	}
@@ -2240,10 +2283,11 @@ func (n *AgentMeshNode) HandleAuthHandshake(s network.Stream) {
 		logger.Infof("[AuthN] Successfully authenticated peer %s", remotePeer)
 	}
 
-	// Mutual response with our identity, mirroring the router handler, so
-	// peers can verify this node's attested facts (e.g. region).
+	// Mutual response with our sealed identity, mirroring the router handler, so
+	// peers can verify this node's attested facts (e.g. region) without ever
+	// receiving an unsealed standing credential they could attenuate offline.
 	writer := msgio.NewVarintWriter(s)
-	respBytes, _ := proto.Marshal(&api.AuthResponse{Success: true, Biscuit: n.GetIdentity()})
+	respBytes, _ := proto.Marshal(&api.AuthResponse{Success: true, Biscuit: n.GetSealedIdentity()})
 	if err := writer.WriteMsg(respBytes); err != nil {
 		logger.Errorf("[AuthN] Failed to write mutual ACK to %s: %v", remotePeer, err)
 	}

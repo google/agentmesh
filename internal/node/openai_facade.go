@@ -158,7 +158,7 @@ func fetchRemoteModels(ctx context.Context, node *AgentMeshNode, client *http.Cl
 	if err != nil {
 		return nil, fmt.Errorf("invalid peer ID %q: %w", peerID, err)
 	}
-	identity := node.GetRequestIdentity(ctx)
+	identity := node.GetOutboundRequestIdentity(ctx)
 	if identity == nil {
 		return nil, fmt.Errorf("missing node identity")
 	}
