@@ -64,7 +64,7 @@ func RenderWindowsTaskXML(cfg Config) (string, error) {
 	b.WriteString("    </Principal>\r\n")
 	b.WriteString("  </Principals>\r\n")
 	b.WriteString("  <Settings>\r\n")
-	b.WriteString("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n")
+	b.WriteString("    <MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>\r\n")
 	b.WriteString("    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n")
 	b.WriteString("    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n")
 	b.WriteString("    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n")
@@ -200,17 +200,32 @@ func (m *Manager) stopWindows(ctx context.Context) error {
 }
 
 func (m *Manager) statusWindows(ctx context.Context, cfg Config) (Status, error) {
-	scriptPath, err := m.DefaultUnitPath(cfg)
+	xmlPath, err := m.DefaultUnitPath(cfg)
 	if err != nil {
 		return Status{Manager: "schtasks"}, err
 	}
 	st := Status{
 		Manager:  "schtasks",
-		UnitPath: scriptPath,
+		UnitPath: xmlPath,
 	}
+
+	// Prefer PowerShell/CIM Get-ScheduledTask because TaskState enum values
+	// (Running/Ready/Disabled or numeric 4/3/1) are locale-independent, unlike
+	// schtasks /Query localized text output.
+	psScript := fmt.Sprintf("(Get-ScheduledTask -TaskName '%s' -ErrorAction Stop).State.ToString()", WindowsTaskName)
+	if out, err := m.runner.Run(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", psScript); err == nil {
+		state := strings.TrimSpace(string(out))
+		if state != "" {
+			st.Installed = true
+			st.Detail = state
+			st.Running = strings.EqualFold(state, "Running") || state == "4"
+			return st, nil
+		}
+	}
+
 	out, err := m.runner.Run(ctx, "schtasks", "/Query", "/TN", WindowsTaskName, "/FO", "LIST")
 	if err != nil {
-		st.Installed = fileExists(scriptPath)
+		st.Installed = fileExists(xmlPath)
 		st.Detail = "not registered"
 		return st, nil
 	}

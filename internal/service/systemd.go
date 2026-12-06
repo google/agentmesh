@@ -87,9 +87,13 @@ func (m *Manager) installLinux(ctx context.Context, cfg Config) (Status, error) 
 		return Status{Manager: "systemd", Installed: true, UnitPath: unitPath},
 			fmt.Errorf("systemctl --user daemon-reload failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	if out, err := m.runner.Run(ctx, "systemctl", "--user", "enable", "--now", SystemdUnitName); err != nil {
+	if out, err := m.runner.Run(ctx, "systemctl", "--user", "enable", SystemdUnitName); err != nil {
 		return Status{Manager: "systemd", Installed: true, UnitPath: unitPath},
-			fmt.Errorf("systemctl --user enable --now failed: %w (%s)", err, strings.TrimSpace(string(out)))
+			fmt.Errorf("systemctl --user enable failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if out, err := m.runner.Run(ctx, "systemctl", "--user", "restart", SystemdUnitName); err != nil {
+		return Status{Manager: "systemd", Installed: true, UnitPath: unitPath},
+			fmt.Errorf("systemctl --user restart failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return Status{
 		Manager:   "systemd",
