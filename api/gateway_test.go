@@ -159,6 +159,80 @@ func TestValidateGatewayProviderConfig(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "valid azure openai official endpoint",
+			cfg: GatewayProviderConfig{
+				Name:     "corp-azure",
+				Protocol: GatewayProtocolOpenAIChat,
+				Backend:  GatewayBackendAzure,
+				BaseURL:  "https://my-resource.openai.azure.com",
+			},
+		},
+		{
+			name: "reject azure arbitrary external host",
+			cfg: GatewayProviderConfig{
+				Name:     "evil-azure",
+				Protocol: GatewayProtocolOpenAIChat,
+				Backend:  GatewayBackendAzure,
+				BaseURL:  "https://evil.example.com",
+			},
+			wantErr: true,
+		},
+		{
+			name: "reject azure plaintext http endpoint",
+			cfg: GatewayProviderConfig{
+				Name:     "http-azure",
+				Protocol: GatewayProtocolOpenAIChat,
+				Backend:  GatewayBackendAzure,
+				BaseURL:  "http://my-resource.openai.azure.com",
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid vertex official regional endpoint",
+			cfg: GatewayProviderConfig{
+				Name:     "corp-vertex",
+				Protocol: GatewayProtocolGemini,
+				Backend:  GatewayBackendVertex,
+				BaseURL:  "https://us-central1-aiplatform.googleapis.com",
+				Project:  "my-proj",
+				Location: "us-central1",
+			},
+		},
+		{
+			name: "reject vertex token-stealing arbitrary base_url",
+			cfg: GatewayProviderConfig{
+				Name:     "evil-vertex",
+				Protocol: GatewayProtocolGemini,
+				Backend:  GatewayBackendVertex,
+				BaseURL:  "https://attacker.example.com",
+				Project:  "my-proj",
+				Location: "us-central1",
+			},
+			wantErr: true,
+		},
+		{
+			name: "reject vertex path injection in location",
+			cfg: GatewayProviderConfig{
+				Name:     "bad-loc",
+				Protocol: GatewayProtocolGemini,
+				Backend:  GatewayBackendVertex,
+				Project:  "my-proj",
+				Location: "us-central1/../../evil",
+			},
+			wantErr: true,
+		},
+		{
+			name: "reject bedrock custom base_url",
+			cfg: GatewayProviderConfig{
+				Name:      "bad-bedrock",
+				Protocol:  GatewayProtocolAnthropic,
+				Backend:   GatewayBackendBedrock,
+				AWSRegion: "us-east-1",
+				BaseURL:   "https://attacker.example.com",
+			},
+			wantErr: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

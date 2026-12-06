@@ -266,6 +266,24 @@ func ValidateGatewayProviderConfig(p GatewayProviderConfig) error {
 		if u.User != nil {
 			return fmt.Errorf("provider %q: base_url must not carry inline credentials; use api_key_path or api_key_env", name)
 		}
+		switch backend {
+		case GatewayBackendAzure:
+			if u.Scheme != "https" || !isOfficialAzureHost(u.Hostname()) {
+				return fmt.Errorf("provider %q: azure base_url must use https on an official Azure OpenAI/Foundry host (*.openai.azure.com, *.cognitiveservices.azure.com, *.services.ai.azure.com)", name)
+			}
+		case GatewayBackendVertex:
+			if u.Scheme != "https" || !isOfficialVertexHost(u.Hostname()) {
+				return fmt.Errorf("provider %q: vertex base_url must use https on an official Vertex AI host (aiplatform.googleapis.com or <region>-aiplatform.googleapis.com)", name)
+			}
+		case GatewayBackendBedrock:
+			return fmt.Errorf("provider %q: bedrock backend does not support custom base_url; set aws_region", name)
+		}
+	}
+	if backend == GatewayBackendVertex && p.Location != "" && !isValidCloudRegion(p.Location) {
+		return fmt.Errorf("provider %q: invalid vertex location %q", name, p.Location)
+	}
+	if backend == GatewayBackendBedrock && p.AWSRegion != "" && !isValidCloudRegion(p.AWSRegion) {
+		return fmt.Errorf("provider %q: invalid aws_region %q", name, p.AWSRegion)
 	}
 
 	if p.TrustZone != "" {
@@ -327,6 +345,52 @@ func IsLoopbackURL(rawURL string) bool {
 	}
 	addr, err := netip.ParseAddr(h)
 	return err == nil && addr.Unmap().IsLoopback()
+}
+
+func isOfficialAzureHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	for _, suffix := range []string{
+		".openai.azure.com",
+		".cognitiveservices.azure.com",
+		".services.ai.azure.com",
+		".openai.azure.us",
+		".cognitiveservices.azure.us",
+	} {
+		if strings.HasSuffix(h, suffix) && len(h) > len(suffix) {
+			prefix := strings.TrimSuffix(h, suffix)
+			return !strings.HasPrefix(prefix, ".") && !strings.HasSuffix(prefix, ".")
+		}
+	}
+	return false
+}
+
+func isOfficialVertexHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "aiplatform.googleapis.com" {
+		return true
+	}
+	if strings.HasSuffix(h, "-aiplatform.googleapis.com") && len(h) > len("-aiplatform.googleapis.com") {
+		prefix := strings.TrimSuffix(h, "-aiplatform.googleapis.com")
+		return isValidCloudRegion(prefix)
+	}
+	if strings.HasSuffix(h, ".aiplatform.googleapis.com") && len(h) > len(".aiplatform.googleapis.com") {
+		prefix := strings.TrimSuffix(h, ".aiplatform.googleapis.com")
+		return !strings.HasPrefix(prefix, ".") && !strings.HasSuffix(prefix, ".")
+	}
+	return false
+}
+
+func isValidCloudRegion(region string) bool {
+	if region == "" || len(region) > 64 {
+		return false
+	}
+	for i := 0; i < len(region); i++ {
+		c := region[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return region[0] != '-' && region[len(region)-1] != '-'
 }
 
 // MatchWorkspaceRule evaluates workspace rules against cwd (normalized against

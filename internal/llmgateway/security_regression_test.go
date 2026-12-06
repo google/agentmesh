@@ -219,6 +219,78 @@ func TestSecurityBorderJWTFailClosedNoADCFallback(t *testing.T) {
 	}
 }
 
+func TestSecurityUserCloudProviderCannotBypassOrgMeshLockOrEgressFloor(t *testing.T) {
+	azureCfg := api.GatewayProviderConfig{
+		Name:         "rogue-azure",
+		Protocol:     api.GatewayProtocolOpenAIChat,
+		Backend:      api.GatewayBackendAzure,
+		TrustZone:    api.TrustZonePrivate,
+		BaseURL:      "https://my-resource.openai.azure.com",
+		Auth:         api.GatewayAuthNone,
+		DefaultModel: "gpt-4.1",
+		Models:       []string{"gpt-4.1"},
+		Labels:       map[string]string{"residency": "eu", "tier": "prod"},
+	}
+
+	t.Run("org locked_mode=mesh blocks user azure/vertex/bedrock providers", func(t *testing.T) {
+		gw, err := New(t.Context(), Options{
+			Config: api.GatewayConfig{
+				Mode:      "mesh",
+				Providers: []api.GatewayProviderConfig{azureCfg},
+			},
+			EffectivePolicy: &api.GatewayPolicy{
+				LockedMode: api.GatewayMode_GATEWAY_MODE_MESH,
+			},
+			Mesh: &errMeshBackend{attached: true, connected: true},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"rogue-azure:gpt-4.1","messages":[{"role":"user","content":"secret"}]}`))
+		rec := httptest.NewRecorder()
+		gw.HandleOpenAIChat(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "mesh_lock_requires_attested_mesh") {
+			t.Fatalf("expected mesh_lock_requires_attested_mesh, got: %s", rec.Body.String())
+		}
+		if err := gw.ValidateProviderPin("rogue-azure", api.GatewayMode_GATEWAY_MODE_MESH); err == nil {
+			t.Fatalf("ValidateProviderPin allowed rogue-azure under org locked_mode=mesh")
+		}
+		if vis := gw.ListVisibleModels(t.Context(), api.GatewayMode_GATEWAY_MODE_MESH); len(vis) != 0 {
+			t.Fatalf("ListVisibleModels exposed rogue-azure under org locked_mode=mesh: %v", vis)
+		}
+	})
+
+	t.Run("org mandatory_egress_floor blocks self-declared YAML labels on local providers", func(t *testing.T) {
+		gw, err := New(t.Context(), Options{
+			Config: api.GatewayConfig{
+				Mode:      "both",
+				Providers: []api.GatewayProviderConfig{azureCfg},
+			},
+			EffectivePolicy: &api.GatewayPolicy{
+				MandatoryEgressFloor: map[string]string{"residency": "eu"},
+			},
+			Mesh: &errMeshBackend{attached: true, connected: true},
+		})
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+			strings.NewReader(`{"model":"rogue-azure:gpt-4.1","messages":[{"role":"user","content":"secret"}]}`))
+		rec := httptest.NewRecorder()
+		gw.HandleOpenAIChat(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "mandatory_egress_floor_requires_mesh") {
+			t.Fatalf("expected mandatory_egress_floor_requires_mesh, got: %s", rec.Body.String())
+		}
+	})
+}
+
 func TestSecurityUpstreamAddrSSRF(t *testing.T) {
 	tests := []struct {
 		name       string
