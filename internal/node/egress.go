@@ -282,16 +282,13 @@ func (s *EgressService) Init(ctx context.Context) error {
 		},
 	}
 	s.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodConnect || strings.EqualFold(r.Header.Get("Upgrade"), HeaderMeshTunnelUpgrade) {
-			reqPort := s.port()
-			if p, ok := EgressTunnelPortFromContext(r.Context()); ok {
-				reqPort = p
-			} else if pStr := r.Header.Get(HeaderMeshEgressPort); pStr != "" {
-				if p, err := strconv.Atoi(pStr); err == nil {
-					reqPort = p
-				}
-			}
+		if reqPort, ok := EgressTunnelPortFromContext(r.Context()); ok {
 			s.ServeTunnel(r.Context(), w, r, reqPort)
+			return
+		}
+		if r.Method == http.MethodConnect || strings.EqualFold(r.Header.Get("Upgrade"), HeaderMeshTunnelUpgrade) {
+			recordEgressDecision(s.info.Name, egressOutcomeDeny)
+			refuse(w, http.StatusForbidden, "tunnel upgrade requires an authorized CONNECT context", proxyStatusDenied)
 			return
 		}
 		if s.destination.GetMode() == api.EgressMode_EGRESS_MODE_TCP {
@@ -546,6 +543,10 @@ func (n *AgentMeshNode) applyPendingEgress(ctx context.Context) {
 func handleLocalEgress(node *AgentMeshNode, w http.ResponseWriter, r *http.Request) {
 	if api.HasDotSegment(r.URL.Path) {
 		http.Error(w, "Invalid path", http.StatusBadRequest)
+		return
+	}
+	if r.Method == http.MethodConnect || strings.EqualFold(r.Header.Get("Upgrade"), HeaderMeshTunnelUpgrade) {
+		refuse(w, http.StatusBadRequest, "TCP tunnels must use HTTP CONNECT", proxyStatusDenied)
 		return
 	}
 	requiredLabels, err := parseRequiredLabels(r.Header.Get(api.HeaderMeshRequiredLabels))

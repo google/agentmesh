@@ -556,3 +556,45 @@ func TestStartIngressServer_PreservesEgressTunnelPortAcrossHeaderStrip(t *testin
 		}
 	})
 }
+
+func TestEgressTunnelSmugglingRefusal(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var upstreamHits atomic.Int32
+	tlsAddr, _ := startTestTLSServer(t, "pg.internal.example", &upstreamHits)
+	tcpSvc, err := newEgressService(&api.EgressDestination{
+		Name:      "pg.internal.example",
+		Mode:      api.EgressMode_EGRESS_MODE_TCP,
+		Ports:     []uint32{5432},
+		TargetUrl: "https://" + tlsAddr,
+	}, t.TempDir())
+	if err != nil {
+		t.Fatalf("newEgressService: %v", err)
+	}
+	if err := tcpSvc.Init(ctx); err != nil {
+		t.Fatalf("tcpSvc.Init: %v", err)
+	}
+
+	t.Run("EgressService handler refuses Upgrade without authorized tunnel context", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.Header.Set("Upgrade", HeaderMeshTunnelUpgrade)
+		req.Header.Set(HeaderMeshEgressPort, "5432")
+		tcpSvc.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rec.Code)
+		}
+	})
+
+	t.Run("handleLocalEgress refuses Upgrade: mesh-tcp-tunnel smuggling", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/egress/pg.internal.example/query", nil)
+		req.Header.Set("Upgrade", HeaderMeshTunnelUpgrade)
+		req.Header.Set(HeaderMeshEgressPort, "5432")
+		handleLocalEgress(&AgentMeshNode{}, rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", rec.Code)
+		}
+	})
+}
