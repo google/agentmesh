@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -76,14 +77,43 @@ type Bridge struct {
 	watchStarted    bool
 }
 
+// ValidateEndpointURL enforces safe MCP bridge transport defaults: scheme must
+// be http or https, inline URL credentials are rejected, and non-loopback
+// targets must use https://.
+func ValidateEndpointURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("MCP endpoint is required")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("invalid MCP endpoint URL %q: want http:// or https:// URL", raw)
+	}
+	if u.User != nil {
+		return errors.New("MCP endpoint URL must not contain inline credentials")
+	}
+	if u.Scheme != "https" && !api.IsLoopbackURL(trimmed) {
+		return fmt.Errorf("MCP endpoint %q requires https:// for non-loopback hosts", u.Host)
+	}
+	return nil
+}
+
 // New creates a Bridge from opts.
 func New(opts Options) (*Bridge, error) {
-	if strings.TrimSpace(opts.Endpoint) == "" {
-		return nil, errors.New("MCP endpoint is required")
+	if err := ValidateEndpointURL(opts.Endpoint); err != nil {
+		return nil, err
 	}
-	client := opts.Client
-	if client == nil {
+	var client *http.Client
+	if opts.Client == nil {
 		client = &http.Client{Timeout: defaultHTTPTimeout}
+	} else {
+		cloned := *opts.Client
+		client = &cloned
+	}
+	// Never follow HTTP redirects automatically so bearer credentials in
+	// X-Mesh-Authentication cannot be leaked to another origin.
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
 	stderr := opts.Stderr
 	if stderr == nil {
@@ -91,7 +121,7 @@ func New(opts Options) (*Bridge, error) {
 	}
 	return &Bridge{
 		client:        client,
-		endpoint:      opts.Endpoint,
+		endpoint:      strings.TrimSpace(opts.Endpoint),
 		bearerToken:   strings.TrimSpace(opts.BearerToken),
 		watchInterval: opts.WatchInterval,
 		stderr:        stderr,

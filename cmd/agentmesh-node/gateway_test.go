@@ -442,3 +442,43 @@ func TestManagedPolicyCLIGuards(t *testing.T) {
 		t.Fatalf("expected nil managed policy to allow reset: %v", err)
 	}
 }
+
+func TestBuildMCPBridgeTransportSecurity(t *testing.T) {
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, daemonTokenFile), []byte("local-secret-token\n"), 0600); err != nil {
+		t.Fatalf("write api-token: %v", err)
+	}
+	t.Setenv("AGENTMESH_API_TOKEN", "")
+	t.Setenv("AGENTMESH_SESSION_TOKEN", "amw_llm_local_wrap_tok")
+
+	// 1. Remote plaintext HTTP MUST fail closed.
+	if _, _, _, err := buildMCPBridgeTransport("http://remote.example.com/mcp", "", dataDir, ""); err == nil {
+		t.Fatalf("expected remote plaintext HTTP endpoint to fail")
+	}
+
+	// 2. Remote HTTPS MUST NOT auto-load local api-token or wrap token.
+	_, ep, tok, err := buildMCPBridgeTransport("https://remote.example.com/mcp", "", dataDir, "")
+	if err != nil {
+		t.Fatalf("remote HTTPS failed: %v", err)
+	}
+	if ep != "https://remote.example.com/mcp" || tok != "" {
+		t.Fatalf("remote HTTPS leaked local credential: ep=%q tok=%q", ep, tok)
+	}
+
+	// 3. Loopback target loads wrap token (or falls back to local api-token when unset).
+	_, _, tokLoop, err := buildMCPBridgeTransport("http://127.0.0.1:8080/mcp", "", dataDir, "")
+	if err != nil {
+		t.Fatalf("loopback HTTP failed: %v", err)
+	}
+	if tokLoop != "amw_llm_local_wrap_tok" {
+		t.Fatalf("loopback wrap token = %q, want amw_llm_local_wrap_tok", tokLoop)
+	}
+	t.Setenv("AGENTMESH_SESSION_TOKEN", "")
+	_, _, tokFile, err := buildMCPBridgeTransport("http://127.0.0.1:8080/mcp", "", dataDir, "")
+	if err != nil {
+		t.Fatalf("loopback HTTP with file token failed: %v", err)
+	}
+	if tokFile != "local-secret-token" {
+		t.Fatalf("loopback api-token = %q, want local-secret-token", tokFile)
+	}
+}
