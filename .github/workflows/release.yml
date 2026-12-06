@@ -265,3 +265,20 @@ jobs:
           else
             echo "Could not push packaging update branch (check FORMULA_PR_TOKEN or branch protection); skipping."
           fi
+
+  deploy-pages:
+    # Releases created by GITHUB_TOKEN never trigger on: release: published;
+    # invoke the reusable GitHub Pages workflow explicitly after GoReleaser
+    # publishes .deb/.rpm release assets so APT/RPM repos stay in sync.
+    if: github.event_name == 'push' && !contains(github.ref_name, '-')
+    needs:
+      - goreleaser
+      - build-macos-tray
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/deploy-github-pages.yml
+    secrets:
+      REPO_GPG_PRIVATE_KEY: ${{ secrets.REPO_GPG_PRIVATE_KEY }}
+      REPO_GPG_PASSPHRASE: ${{ secrets.REPO_GPG_PASSPHRASE }}

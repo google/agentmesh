@@ -2,6 +2,46 @@ name: Deployment to GitHub Pages
 
 on:
   workflow_dispatch:
+    inputs:
+      package_ref:
+        description: "Optional Git commit SHA, branch, or tag to build & publish APT/RPM packages from on demand (leave empty to publish from GitHub Releases)"
+        required: false
+        default: ""
+        type: string
+      package_version:
+        description: "Optional version override for on-demand package_ref builds (e.g. v0.4.0-rc.1; auto-derived from tag or commit hash when empty)"
+        required: false
+        default: ""
+        type: string
+      include_releases:
+        description: "Also include .deb/.rpm packages from recent stable GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      package_ref:
+        description: "Optional Git commit SHA, branch, or tag to build & publish APT/RPM packages from"
+        required: false
+        default: ""
+        type: string
+      package_version:
+        description: "Optional version override for on-demand package_ref builds"
+        required: false
+        default: ""
+        type: string
+      include_releases:
+        description: "Also include .deb/.rpm packages from recent stable GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+    secrets:
+      REPO_GPG_PRIVATE_KEY:
+        description: "ASCII-armored GPG private key for signing APT/RPM repositories"
+        required: false
+      REPO_GPG_PASSPHRASE:
+        description: "Optional passphrase for REPO_GPG_PRIVATE_KEY"
+        required: false
   release:
     types:
       - published
@@ -31,8 +71,12 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout site source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Always build the live Hugo site from main on release/dispatch/call so
+          # publishing packages from a tag or commit SHA never regresses docs.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || 'main' }}
           fetch-depth: 0         # Fetch all history for .GitInfo and .Lastmod
           submodules: recursive  # Fetch any git submodules if configured
           persist-credentials: false
@@ -60,15 +104,75 @@ jobs:
         run: hugo --baseURL https://google.github.io/agentmesh/ --minify
         working-directory: ./site
 
-      - name: Build signed APT and RPM repositories from published releases
+      - name: Checkout on-demand package ref
+        if: ${{ github.event_name != 'pull_request' && inputs.package_ref != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.package_ref }}
+          path: pkg-src
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go for on-demand package build
+        if: ${{ github.event_name != 'pull_request' && inputs.package_ref != '' }}
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install GoReleaser for on-demand package build
+        if: ${{ github.event_name != 'pull_request' && inputs.package_ref != '' }}
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          install-only: true
+
+      - name: Build on-demand .deb and .rpm packages from commit/ref
+        if: ${{ github.event_name != 'pull_request' && inputs.package_ref != '' }}
+        env:
+          INPUT_PACKAGE_VERSION: ${{ inputs.package_version }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(git -C pkg-src rev-parse --short=8 HEAD)"
+          if [ -n "${INPUT_PACKAGE_VERSION}" ]; then
+            TAG="v${INPUT_PACKAGE_VERSION#v}"
+          else
+            EXACT_TAG="$(git -C pkg-src describe --tags --exact-match 2>/dev/null || true)"
+            if [ -n "${EXACT_TAG}" ]; then
+              TAG="${EXACT_TAG}"
+            else
+              BASE_TAG="$(git -C pkg-src describe --tags --abbrev=0 2>/dev/null || echo v0.0.0)"
+              TAG="${BASE_TAG}-git.${SHORT_SHA}"
+            fi
+          fi
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: derived package version tag '${TAG}' is invalid" >&2
+            exit 1
+          fi
+          echo "Building on-demand Linux packages for ${SHORT_SHA} as ${TAG}..."
+          (
+            cd pkg-src
+            GORELEASER_CURRENT_TAG="${TAG}" goreleaser release --clean --skip=publish,announce,validate
+          )
+          mkdir -p "${RUNNER_TEMP}/ondemand-packages"
+          cp pkg-src/dist/*.deb pkg-src/dist/*.rpm "${RUNNER_TEMP}/ondemand-packages/"
+
+      - name: Build signed APT and RPM repositories
         if: ${{ github.event_name != 'pull_request' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_GPG_PRIVATE_KEY: ${{ secrets.REPO_GPG_PRIVATE_KEY }}
           REPO_GPG_PASSPHRASE: ${{ secrets.REPO_GPG_PASSPHRASE }}
+          PACKAGE_REF: ${{ inputs.package_ref }}
+          INCLUDE_RELEASES: ${{ inputs.include_releases == false && 'false' || 'true' }}
         run: |
           set -euo pipefail
           if [ -z "${REPO_GPG_PRIVATE_KEY}" ]; then
+            if [ -n "${PACKAGE_REF}" ]; then
+              echo "Error: REPO_GPG_PRIVATE_KEY secret is required for on-demand APT/RPM package publishing." >&2
+              exit 1
+            fi
             echo "REPO_GPG_PRIVATE_KEY secret not configured; skipping GitHub Pages APT/RPM repository publishing."
             exit 0
           fi
@@ -78,22 +182,38 @@ jobs:
 
           PKG_DIR="$(mktemp -d)"
           trap 'rm -rf "${PKG_DIR}"' EXIT
+          REQUIRE_FLAGS=()
 
-          # Include up to the latest 3 stable releases so users can install or pin recent versions.
-          mapfile -t TAGS < <(gh release list --repo "${REPO_OWNER}/${REPO_NAME}" --exclude-drafts --exclude-pre-releases --limit 3 --json tagName --jq '.[].tagName')
-          for tag in "${TAGS[@]}"; do
-            gh release download "${tag}" \
-              --repo "${REPO_OWNER}/${REPO_NAME}" \
-              --pattern '*.deb' \
-              --pattern '*.rpm' \
-              --dir "${PKG_DIR}" \
-              --skip-existing || true
-          done
+          if [ -n "${PACKAGE_REF}" ]; then
+            cp "${RUNNER_TEMP}/ondemand-packages"/*.deb "${RUNNER_TEMP}/ondemand-packages"/*.rpm "${PKG_DIR}/"
+            REQUIRE_FLAGS+=(--require-packages)
+          fi
+
+          if [ "${INCLUDE_RELEASES}" = "true" ]; then
+            # Include up to the latest 3 stable releases so users can install or pin recent versions.
+            mapfile -t TAGS < <(gh release list --repo "${REPO_OWNER}/${REPO_NAME}" --exclude-drafts --exclude-pre-releases --limit 3 --json tagName --jq '.[].tagName')
+            for tag in "${TAGS[@]}"; do
+              [ -z "${tag}" ] && continue
+              ASSET_COUNT="$(gh release view "${tag}" --repo "${REPO_OWNER}/${REPO_NAME}" --json assets --jq '[.assets[].name | select(endswith(".deb") or endswith(".rpm"))] | length')"
+              if [ "${ASSET_COUNT}" -gt 0 ]; then
+                # Fail closed if downloading expected release packages fails, so transient
+                # GitHub API errors never wipe the published APT/RPM repositories.
+                gh release download "${tag}" \
+                  --repo "${REPO_OWNER}/${REPO_NAME}" \
+                  --pattern '*.deb' \
+                  --pattern '*.rpm' \
+                  --dir "${PKG_DIR}" \
+                  --skip-existing
+                REQUIRE_FLAGS=(--require-packages)
+              fi
+            done
+          fi
 
           ./hack/build-linux-repos.sh \
             --packages-dir "${PKG_DIR}" \
             --out-dir ./site/public \
-            --base-url "https://${REPO_OWNER}.github.io/${REPO_NAME}"
+            --base-url "https://${REPO_OWNER}.github.io/${REPO_NAME}" \
+            "${REQUIRE_FLAGS[@]}"
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
@@ -102,7 +222,7 @@ jobs:
 
   deploy:
     needs: build
-    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'release') }}
+    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') }}
     permissions:
       contents: read
       pages: write
@@ -112,7 +232,8 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}
+      group: pages-deploy
+      cancel-in-progress: false
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
