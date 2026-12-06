@@ -90,6 +90,23 @@ func TestSpecialACPAgentHelper(t *testing.T) {
 						"id":      id,
 						"result":  map[string]any{"sessionId": "child_pinned_99"},
 					})
+					if scenario == "pipe_deadlock" {
+						// Stop reading stdin and flood stdout with >128 KiB of
+						// unsupported child callbacks (fs/read_text_file) that
+						// trigger error replies back to stdin while parent sends
+						// a >256 KiB prompt.
+						pad := strings.Repeat("x", 4096)
+						for i := 0; i < 64; i++ {
+							enc(map[string]any{
+								"jsonrpc": "2.0",
+								"id":      i + 1,
+								"method":  "fs/read_text_file",
+								"params":  map[string]any{"path": pad},
+							})
+						}
+						// Block forever without reading stdin until killed by Close().
+						select {}
+					}
 				case "session/prompt":
 					if scenario == "crash_on_prompt" {
 						_, _ = os.Stderr.WriteString("fatal panic in child agent\n")
@@ -364,5 +381,153 @@ func TestSupervisedSession_BindPIDFailureCleansUp(t *testing.T) {
 	base.mu.Unlock()
 	if !revoked {
 		t.Fatal("expected wrap session revoked when BindPID fails")
+	}
+}
+
+func TestSupervisedSession_LargePromptAndStdoutFloodDoNotDeadlockClose(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	autoDetect := false
+	sup, err := NewSupervisor(SupervisorOptions{
+		ServiceName: "deadlockbox",
+		OwnerEmail:  "alice@example.com",
+		Config: api.ACPConfig{
+			Enabled:          true,
+			AllowedRoots:     []string{dir},
+			AutoDetectAgents: &autoDetect,
+			Agents:           []api.ACPAgentConfig{specialAgentConfig(t, "pipe_deadlock")},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sup.Close() }()
+
+	created, err := sup.CreateSession(context.Background(), CreateSessionParams{AgentID: "claude", CWD: dir})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	live, err := sup.GetLiveSession(created.Session.SessionID)
+	if err != nil {
+		t.Fatalf("GetLiveSession: %v", err)
+	}
+
+	// Send a >256 KiB prompt concurrently while the child refuses to read stdin
+	// and floods stdout with fs/* callback requests.
+	hugePrompt, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      99,
+		"method":  "session/prompt",
+		"params": map[string]any{
+			"sessionId": created.Session.SessionID,
+			"prompt":    []map[string]any{{"type": "text", "text": strings.Repeat("A", 300*1024)}},
+		},
+	})
+	promptCtx, promptCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer promptCancel()
+	promptDone := make(chan error, 1)
+	go func() {
+		_, err := live.SendRPC(promptCtx, hugePrompt)
+		promptDone <- err
+	}()
+
+	// Give the prompt write and stdout flood a brief moment to engage both pipes.
+	time.Sleep(150 * time.Millisecond)
+
+	// Close() must NOT deadlock waiting for writeMu; it must terminate the child promptly.
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- sup.CloseSession(created.Session.SessionID)
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("CloseSession: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("CloseSession deadlocked under concurrent large stdin write and stdout callback flood")
+	}
+
+	select {
+	case <-promptDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SendRPC did not unblock after CloseSession")
+	}
+}
+
+func TestCallChild_PromptKeepsInflightWhenCallerCancelsAfterEnqueue(t *testing.T) {
+	sess := &SupervisedSession{
+		sessionID:    "acp_cancel_after_enqueue",
+		stdinCh:      make(chan stdinWriteReq, 1),
+		stdinStop:    make(chan struct{}),
+		doneCh:       make(chan struct{}),
+		inflight:     make(map[string]*inflightCall),
+		pendingPerms: make(map[string]*pendingPermission),
+		subscribers:  make(map[uint64]chan *Event),
+		status:       SessionStatusRunning,
+	}
+	_, _, liveCh, unsub, err := sess.Subscribe(0, 10)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer unsub()
+
+	callCtx, cancel := context.WithCancel(context.Background())
+	callDone := make(chan error, 1)
+	go func() {
+		_, err := sess.callChild(callCtx, []byte(`{"jsonrpc":"2.0","id":42,"method":"session/prompt","params":{}}`), true)
+		callDone <- err
+	}()
+
+	// Wait until the frame is enqueued on stdinCh, then cancel the caller's
+	// context BEFORE stdinWriterLoop acknowledges the write.
+	var req stdinWriteReq
+	select {
+	case req = <-sess.stdinCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for prompt frame to enqueue on stdinCh")
+	}
+	cancel()
+
+	select {
+	case err := <-callDone:
+		if err != context.Canceled {
+			t.Fatalf("callChild err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("callChild did not return after context cancellation")
+	}
+	req.err <- nil
+
+	var sent struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(req.line, &sent); err != nil || sent.ID == "" {
+		t.Fatalf("unexpected wire payload %q (err=%v)", string(req.line), err)
+	}
+
+	// Simulate the child completing the turn later: inflight must still be intact
+	// so EventKindPromptResult is emitted with the original caller id=42.
+	respPayload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      sent.ID,
+		"result":  map[string]any{"stopReason": "end_turn"},
+	})
+	rawWireID, _ := json.Marshal(sent.ID)
+	sess.handleChildResponse(json.RawMessage(rawWireID), respPayload)
+
+	select {
+	case ev := <-liveCh:
+		if ev.Kind != EventKindPromptResult {
+			t.Fatalf("event kind = %v, want EventKindPromptResult", ev.Kind)
+		}
+		if !strings.Contains(string(ev.JSONRPCPayload), `"id":42`) {
+			t.Fatalf("expected original id 42 in prompt result payload, got %s", string(ev.JSONRPCPayload))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for EventKindPromptResult after caller cancelled mid-write")
 	}
 }

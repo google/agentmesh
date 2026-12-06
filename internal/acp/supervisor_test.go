@@ -518,26 +518,41 @@ func TestSupervisorEndToEnd_DecoupledPromptPermissionPushReplay(t *testing.T) {
 		t.Fatalf("expected child PID bound to gateway operator guard, got %d", boundPID)
 	}
 
-	// Send session/prompt with a short-lived context that cancels immediately
-	// to simulate the phone locking / closing its tab mid-turn!
+	// Send session/prompt in the background and cancel the caller's context once
+	// the agent is blocked on permission (ntfy wake-up received) to simulate the
+	// phone locking / closing its tab mid-turn deterministically without racing
+	// wall-clock timers against SQLite WAL writes.
 	sess, err := sup.GetLiveSession(sessID)
 	if err != nil {
 		t.Fatalf("GetLiveSession: %v", err)
 	}
-	phoneCtx, phoneCancel := context.WithTimeout(ctx, 15*time.Millisecond)
+	phoneCtx, phoneCancel := context.WithCancel(ctx)
 	promptPayload := []byte(`{"jsonrpc":"2.0","id":42,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"Run tests in secret repo"}]}}`)
-	_, promptErr := sess.SendRPC(phoneCtx, promptPayload)
-	phoneCancel()
-	if promptErr == nil {
-		// It's fine if prompt didn't finish before permission; expected to block on permission.
-		t.Fatalf("expected SendRPC to return context deadline while agent waits on permission")
-	}
+	promptErrCh := make(chan error, 1)
+	go func() {
+		_, err := sess.SendRPC(phoneCtx, promptPayload)
+		promptErrCh <- err
+	}()
 
-	// Wait for the content-free wake-up push to arrive!
+	// Wait for the content-free wake-up push to arrive, proving the prompt is
+	// active and waiting on human permission.
 	select {
 	case <-ntfyCh:
 	case <-time.After(5 * time.Second):
+		phoneCancel()
 		t.Fatal("timed out waiting for ntfy wake-up notification")
+	}
+
+	// Disconnect the phone mid-turn and verify SendRPC unblocks with context.Canceled
+	// while the child keeps running and holds the permission prompt.
+	phoneCancel()
+	select {
+	case promptErr := <-promptErrCh:
+		if promptErr == nil {
+			t.Fatalf("expected SendRPC to return context cancellation while agent waits on permission")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled SendRPC to return")
 	}
 
 	ntfyMu.Lock()
