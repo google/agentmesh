@@ -99,3 +99,81 @@ jobs:
         persist-credentials: false
     - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
     - run: make helm-lint
+
+  windows-test:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: ${{ env.GO_VERSION }}
+        cache: false
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Build Windows node and tray binaries
+      shell: pwsh
+      env:
+        CGO_ENABLED: "0"
+      run: |
+        go build -o bin/agentmesh-node.exe ./cmd/agentmesh-node
+        go build -o bin/agentmesh-tray.exe ./cmd/agentmesh-tray
+    - name: Run Windows operator socket, tray, service, and CLI unit tests
+      shell: pwsh
+      run: |
+        go test -v ./internal/tray/... ./internal/service/...
+        go test -v -run 'TestWindowsOperatorSocket|TestIsDescendantInWindowsSnapshot|TestOperatorGuard|TestWrappedAgentBlockedOnAgentSocketBypass|TestGetDefaultDataDir' ./internal/node/...
+        go test -v ./cmd/agentmesh-node/...
+    - name: Smoke test Windows operator.sock CLI round-trip
+      shell: pwsh
+      run: |
+        $tmpDir = Join-Path $env:TEMP ("am-win-smoke-" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8))
+        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+        $dataDir = Join-Path $tmpDir "data"
+        $opSock = Join-Path $tmpDir "operator.sock"
+        $logOut = Join-Path $tmpDir "node.out.log"
+        $logErr = Join-Path $tmpDir "node.err.log"
+        $proc = Start-Process -FilePath ".\bin\agentmesh-node.exe" `
+          -ArgumentList @("run", "--gateway", "--data-dir", $dataDir, "--bind-addr", "127.0.0.1:0", "--operator-socket-path", $opSock) `
+          -RedirectStandardOutput $logOut -RedirectStandardError $logErr -PassThru -NoNewWindow
+        try {
+          $ready = $false
+          for ($i = 0; $i -lt 100; $i++) {
+            if ($proc.HasExited) {
+              Get-Content $logOut, $logErr -ErrorAction SilentlyContinue
+              throw "agentmesh-node.exe exited early with code $($proc.ExitCode)"
+            }
+            $out = & .\bin\agentmesh-node.exe mode --operator-socket-path $opSock --json 2>$null
+            $outExit = $LASTEXITCODE
+            $outText = ($out | Out-String)
+            if ($outExit -eq 0 -and $outText -match "GATEWAY_MODE_") {
+              $ready = $true
+              break
+            }
+            Start-Sleep -Milliseconds 150
+          }
+          if (-not $ready) {
+            Get-Content $logOut, $logErr -ErrorAction SilentlyContinue
+            throw "Timed out waiting for Windows operator.sock"
+          }
+          $bothOut = & .\bin\agentmesh-node.exe mode both --prefer mesh-first --operator-socket-path $opSock --json
+          $bothExit = $LASTEXITCODE
+          $bothText = ($bothOut | Out-String)
+          if ($bothExit -ne 0 -or $bothText -notmatch "GATEWAY_MODE_BOTH" -or $bothText -notmatch "ROUTE_PREFERENCE_MESH_FIRST") {
+            throw "mode both failed (exit $bothExit): $bothText"
+          }
+          $offOut = & .\bin\agentmesh-node.exe mode offline --operator-socket-path $opSock --json
+          $offExit = $LASTEXITCODE
+          $offText = ($offOut | Out-String)
+          if ($offExit -ne 0 -or $offText -notmatch "GATEWAY_MODE_OFFLINE") {
+            throw "mode offline failed (exit $offExit): $offText"
+          }
+          $usageOut = & .\bin\agentmesh-node.exe usage --operator-socket-path $opSock --json
+          if ($LASTEXITCODE -ne 0) {
+            throw "usage --json failed over Windows operator.sock: $($usageOut | Out-String)"
+          }
+        } finally {
+          if ($proc -and -not $proc.HasExited) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          }
+          Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }

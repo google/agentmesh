@@ -213,6 +213,18 @@ func TestEnsureClaudeStatusLinePreservesExistingSettings(t *testing.T) {
 	}
 }
 
+// TestCLIWrapEnvHelper acts as a portable wrapped child process when
+// GO_CLI_WRAP_ENV_CHECK=1 is set, verifying gateway env injection on all OSes.
+func TestCLIWrapEnvHelper(t *testing.T) {
+	if os.Getenv("GO_CLI_WRAP_ENV_CHECK") != "1" {
+		return
+	}
+	if os.Getenv("OPENAI_API_KEY") == "" || os.Getenv("AGENTMESH_GATEWAY_URL") == "" {
+		t.Fatalf("missing injected gateway env vars: OPENAI_API_KEY=%q AGENTMESH_GATEWAY_URL=%q",
+			os.Getenv("OPENAI_API_KEY"), os.Getenv("AGENTMESH_GATEWAY_URL"))
+	}
+}
+
 func TestCLIGatewayCommandsAgainstLiveRuntime(t *testing.T) {
 	t.Setenv("TEST_CLI_KEY", "cli-upstream-key")
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -332,15 +344,14 @@ func TestCLIGatewayCommandsAgainstLiveRuntime(t *testing.T) {
 		t.Fatalf("use auto: %v", err)
 	}
 
-	// 4. `wrap -- /bin/sh -c '...'` launches child with amw_llm_ token, hits gateway, prints exit receipt.
+	// 4. `wrap -- <child>` launches child with amw_llm_ token and injected gateway env vars.
 	var wrapErrBuf bytes.Buffer
 	wrapCmd := newWrapCmd()
 	wrapCmd.SetErr(&wrapErrBuf)
-	// Child verifies AGENTMESH_GATEWAY_URL and OPENAI_API_KEY are injected and makes a real inference call.
-	script := `test -n "$OPENAI_API_KEY" && test -n "$AGENTMESH_GATEWAY_URL"`
-	wrapCmd.SetArgs([]string{"-p", "--", "/bin/sh", "-c", script})
+	t.Setenv("GO_CLI_WRAP_ENV_CHECK", "1")
+	wrapCmd.SetArgs([]string{"-p", "--", os.Args[0], "-test.run=^TestCLIWrapEnvHelper$"})
 	if err := wrapCmd.Execute(); err != nil {
-		t.Fatalf("wrap sh: %v (stderr=%s)", err, wrapErrBuf.String())
+		t.Fatalf("wrap child: %v (stderr=%s)", err, wrapErrBuf.String())
 	}
 	if !strings.Contains(wrapErrBuf.String(), "[Agent Mesh: PUBLIC]") {
 		t.Fatalf("expected launch banner in stderr, got %q", wrapErrBuf.String())
