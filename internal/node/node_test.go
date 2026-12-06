@@ -20,6 +20,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 
@@ -860,5 +861,141 @@ func TestFindProvidersSkipsRevoked(t *testing.T) {
 	}
 	if len(providers) != 0 {
 		t.Errorf("revoked peer returned as provider: %v", providers)
+	}
+}
+
+func TestBiscuitRevocationRejectsAndEvictsHandshakes(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	serverHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = serverHost.Close() })
+	clientHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = clientHost.Close() })
+
+	mint := func(p peer.ID, role string) []byte {
+		b := biscuit.NewBuilder(priv)
+		for _, f := range []biscuit.Fact{
+			{Predicate: biscuit.Predicate{Name: api.FactNode, IDs: []biscuit.Term{biscuit.String(p.String())}}},
+			{Predicate: biscuit.Predicate{Name: api.FactRole, IDs: []biscuit.Term{biscuit.String(role)}}},
+			{Predicate: biscuit.Predicate{Name: api.FactExpiration, IDs: []biscuit.Term{biscuit.Date(time.Now().Add(time.Hour))}}},
+		} {
+			if err := b.AddAuthorityFact(f); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tok, err := b.Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := tok.Serialize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	serverNode := &AgentMeshNode{
+		Host:           serverHost,
+		BiscuitTimeout: time.Second,
+		trustedKeys:    []TrustedKey{{Key: pub}},
+	}
+	serverNode.SetIdentityCache(mint(serverHost.ID(), api.RoleNode))
+	serverHost.SetStreamHandler(api.AuthProtocolID, serverNode.HandleAuthHandshake)
+	if err := clientHost.Connect(ctx, peer.AddrInfo{ID: serverHost.ID(), Addrs: serverHost.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+
+	clientTok := mint(clientHost.ID(), api.RoleNode)
+	handshake := func(token []byte) (*api.AuthResponse, error) {
+		s, err := clientHost.NewStream(ctx, serverHost.ID(), api.AuthProtocolID)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = s.Close() }()
+		frame, _ := proto.Marshal(&api.AuthFrame{Biscuit: token})
+		if err := msgio.NewVarintWriter(s).WriteMsg(frame); err != nil {
+			return nil, err
+		}
+		msg, err := msgio.NewVarintReaderSize(s, 64*1024).ReadMsg()
+		if err != nil {
+			return nil, err
+		}
+		var resp api.AuthResponse
+		if err := proto.Unmarshal(msg, &resp); err != nil {
+			return nil, err
+		}
+		return &resp, nil
+	}
+
+	// 1. Valid Biscuit admits clientHost.
+	if resp, err := handshake(clientTok); err != nil || !resp.Success {
+		t.Fatalf("initial handshake failed: resp=%+v err=%v", resp, err)
+	}
+	if !serverNode.isAdmitted(clientHost.ID()) {
+		t.Fatal("clientHost not admitted after valid handshake")
+	}
+
+	// 2. Revoking the Biscuit immediately evicts clientHost from authPeers.
+	if _, err := serverNode.RevokeBiscuitToken(clientTok, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("RevokeBiscuitToken: %v", err)
+	}
+	if serverNode.isAdmitted(clientHost.ID()) {
+		t.Fatal("clientHost stayed admitted after its biscuit was revoked")
+	}
+
+	// 3. Reconnecting with the revoked Biscuit must be rejected by HandleAuthHandshake.
+	if err := clientHost.Connect(ctx, peer.AddrInfo{ID: serverHost.ID(), Addrs: serverHost.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := handshake(clientTok); err == nil {
+		t.Fatalf("revoked biscuit accepted on HandleAuthHandshake: %+v", resp)
+	}
+	if serverNode.isAdmitted(clientHost.ID()) {
+		t.Fatal("revoked biscuit re-admitted clientHost")
+	}
+
+	// 4. performRouterAuthHandshake must reject a revoked router Biscuit.
+	routerHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = routerHost.Close() })
+	routerTok := mint(routerHost.ID(), api.RoleRouter)
+	routerHost.SetStreamHandler(api.AuthProtocolID, func(s network.Stream) {
+		defer func() { _ = s.Close() }()
+		_, _ = msgio.NewVarintReaderSize(s, 64*1024).ReadMsg()
+		ack, _ := proto.Marshal(&api.AuthResponse{Success: true, Biscuit: routerTok})
+		_ = msgio.NewVarintWriter(s).WriteMsg(ack)
+	})
+
+	clientNode := &AgentMeshNode{
+		Host:           clientHost,
+		BiscuitTimeout: time.Second,
+		trustedKeys:    []TrustedKey{{Key: pub}},
+	}
+	if _, err := clientNode.RevokeBiscuitToken(routerTok, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("RevokeBiscuitToken(router): %v", err)
+	}
+	if err := clientHost.Connect(ctx, peer.AddrInfo{ID: routerHost.ID(), Addrs: routerHost.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := clientHost.NewStream(ctx, routerHost.ID(), api.AuthProtocolID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	ok, err := clientNode.performRouterAuthHandshake(s, clientTok, routerHost.ID())
+	if ok || !errors.Is(err, ErrFatalAuth) || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("performRouterAuthHandshake(revoked router) = (%v, %v), want (false, ErrFatalAuth revoked)", ok, err)
 	}
 }

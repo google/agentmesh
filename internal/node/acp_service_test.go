@@ -398,3 +398,63 @@ func TestGatewayMCP_RestrictRemoteMCPAndWorkspaceLock(t *testing.T) {
 		t.Errorf("unrestricted MCP session missing call_remote_tool (got %v)", fullTools)
 	}
 }
+
+func TestCheckCallerRevokedEnforcesBiscuitRevocation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	r := newFakeRouter(t, "/ip4/127.0.0.1/tcp/0")
+	prov := r.startNode(t, ctx, r.routerAddrs)
+
+	callerHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = callerHost.Close() })
+
+	b := biscuit.NewBuilder(r.cpPriv)
+	for _, f := range []biscuit.Fact{
+		{Predicate: biscuit.Predicate{Name: api.FactNode, IDs: []biscuit.Term{biscuit.String(callerHost.ID().String())}}},
+		{Predicate: biscuit.Predicate{Name: api.FactClientPeerID, IDs: []biscuit.Term{biscuit.String(callerHost.ID().String())}}},
+		{Predicate: biscuit.Predicate{Name: api.FactRole, IDs: []biscuit.Term{biscuit.String(api.RoleNode)}}},
+		{Predicate: biscuit.Predicate{Name: api.FactExpiration, IDs: []biscuit.Term{biscuit.Date(time.Now().Add(time.Hour))}}},
+		api.MarkerFact(api.FactTargetUnrestricted),
+		{Predicate: biscuit.Predicate{Name: api.FactGrantedServiceExact, IDs: []biscuit.Term{biscuit.String("acp"), biscuit.String("devbox")}}},
+	} {
+		if err := b.AddAuthorityFact(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tok, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawTok, err := tok.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqCtx := RequestContext{
+		PeerID:   callerHost.ID(),
+		Protocol: string(api.ACPProtocolID),
+		Target:   "acp://devbox",
+	}
+	verified, err := prov.verifyBiscuitTokenDetailed(rawTok, reqCtx)
+	if err != nil {
+		t.Fatalf("verifyBiscuitTokenDetailed failed: %v", err)
+	}
+	if len(verified.revocationIDs) == 0 {
+		t.Fatal("expected verified.revocationIDs to be populated")
+	}
+	if err := prov.checkCallerRevoked(callerHost.ID(), verified.actorNode, verified.revocationIDs); err != nil {
+		t.Fatalf("checkCallerRevoked before revocation = %v, want nil", err)
+	}
+
+	// Revoke ONLY the Biscuit token (do NOT ban callerHost in revokedPeers).
+	if _, err := prov.RevokeBiscuitToken(rawTok, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("RevokeBiscuitToken: %v", err)
+	}
+	if err := prov.checkCallerRevoked(callerHost.ID(), verified.actorNode, verified.revocationIDs); err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("checkCallerRevoked after biscuit revocation = %v, want revoked error", err)
+	}
+}

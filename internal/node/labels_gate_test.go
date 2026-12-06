@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -665,5 +666,35 @@ func TestFetchPeerBiscuitWaiterLeavesOnItsOwnContext(t *testing.T) {
 	close(release)
 	if err := <-followerErr; err != nil {
 		t.Errorf("follower: %v", err)
+	}
+}
+
+func TestVerifyProviderRejectsRevokedBiscuitAndPurgesCache(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	provider, cleanupProvider := startBareNode(t, ctx)
+	defer cleanupProvider()
+	caller, cleanupCaller := startBareNode(t, ctx)
+	defer cleanupCaller()
+	enrollUnderRoot(t, provider, caller)
+
+	provider.Host.SetStreamHandler(api.AuthProtocolID, provider.HandleAuthHandshake)
+	if err := caller.Host.Connect(ctx, peer.AddrInfo{ID: provider.Host.ID(), Addrs: provider.Host.Addrs()}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	// Positive control: provider passes and is cached in peerLabelGate.
+	if err := caller.VerifyProvider(ctx, provider.Host.ID(), nil, ""); err != nil {
+		t.Fatalf("initial VerifyProvider failed: %v", err)
+	}
+
+	// Revoke the provider's Biscuit on caller: cache must be purged and checkProvider must reject.
+	if _, err := caller.RevokeBiscuitToken(provider.GetIdentity(), time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("RevokeBiscuitToken: %v", err)
+	}
+	err := caller.VerifyProvider(ctx, provider.Host.ID(), nil, "")
+	if err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("VerifyProvider after revoking provider biscuit = %v, want revoked error", err)
 	}
 }

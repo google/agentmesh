@@ -331,6 +331,10 @@ func (n *AgentMeshNode) checkProvider(providerBiscuit []byte, peerID peer.ID, re
 	if err != nil {
 		return fmt.Errorf("provider %s biscuit verification failed: %w", peerID, err)
 	}
+	if n.IsBiscuitRevoked(b) {
+		logger.Warnw("Rejecting provider with revoked biscuit", "peer_id", peerID.String())
+		return fmt.Errorf("provider %s biscuit is revoked", peerID)
+	}
 	// Only nodes host services. A router's or an admin's biscuit is a valid
 	// mesh identity but not a provider, and must not be dialled as one.
 	if err := identity.RequireRole(b, key, api.RoleNode, n.BiscuitTimeout); err != nil {

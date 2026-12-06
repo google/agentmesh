@@ -539,6 +539,9 @@ func (n *AgentMeshNode) requireOwnIngressGrant(svcType, svcName, mode string) er
 	if err != nil {
 		return fmt.Errorf("own credential: %w", err)
 	}
+	if n.IsBiscuitRevoked(b) {
+		return errors.New("own credential is revoked")
+	}
 	n.MeshPolicyMu.RLock()
 	meshRules := n.MeshPolicyRules
 	n.MeshPolicyMu.RUnlock()

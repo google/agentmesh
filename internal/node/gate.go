@@ -147,7 +147,7 @@ func (n *AgentMeshNode) HandleACPStream(s network.Stream, reqCtx RequestContext)
 		return
 	}
 	handler.HandleStreamPassThrough(s, reqCtx, func() error {
-		return n.checkPeerRevoked(reqCtx.PeerID, reqCtx.ActorNode)
+		return n.checkCallerRevoked(reqCtx.PeerID, reqCtx.ActorNode, reqCtx.RevocationIDs)
 	})
 }
 
