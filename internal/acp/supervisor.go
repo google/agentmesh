@@ -75,14 +75,31 @@ var (
 
 // CallerIdentity carries the cryptographically verified mesh caller attributes
 // extracted from the peer's Biscuit by the libp2p transport layer.
+// PeerID is the libp2p transport peer ID; NodePeerID is populated strictly from
+// the Biscuit authority block's node(<peer>) fact (empty for delegated user
+// Biscuits riding a shared gateway/proxy peer).
 type CallerIdentity struct {
 	PeerID       string
+	NodePeerID   string
 	User         string
 	Email        string
 	Roles        []string
 	Claims       map[string][]string
 	ExpiresAt    time.Time
 	CheckRevoked func() error
+}
+
+func canonicalPairingPrincipal(caller CallerIdentity) string {
+	if email := strings.ToLower(strings.TrimSpace(caller.Email)); email != "" {
+		return api.FactEmail + ":" + email
+	}
+	if user := strings.TrimSpace(caller.User); user != "" {
+		return api.FactUser + ":" + user
+	}
+	if nodeID := strings.TrimSpace(caller.NodePeerID); nodeID != "" {
+		return api.FactNode + ":" + nodeID
+	}
+	return ""
 }
 
 type pairCodeEntry struct {
@@ -297,7 +314,7 @@ func (s *Supervisor) AuthorizeCaller(caller CallerIdentity, pairCode, targetSess
 	requirePairCode := s.cfg.RequirePairCode
 	s.mu.RUnlock()
 
-	isSelf := ownerPeerID != "" && caller.PeerID != "" && caller.PeerID == ownerPeerID
+	isSelf := ownerPeerID != "" && caller.NodePeerID != "" && caller.NodePeerID == ownerPeerID
 	claims := buildCallerClaimsMap(caller)
 
 	if len(allowedPrincipals) > 0 {
@@ -339,11 +356,12 @@ func (s *Supervisor) AuthorizeCaller(caller CallerIdentity, pairCode, targetSess
 	}
 
 	if requirePairCode && !isSelf {
-		if err := s.authorizePairGrant(caller.PeerID, pairCode, targetSessionID, requireUnscoped); err != nil {
+		principal := canonicalPairingPrincipal(caller)
+		if err := s.authorizePairGrant(caller.PeerID, principal, pairCode, targetSessionID, requireUnscoped); err != nil {
 			s.recordAuthFailure(caller.PeerID)
 			acpAuthDecisionsTotal.WithLabelValues("deny", "pair_code_invalid").Inc()
 			logger.Warnw("ACP caller denied: pairing check failed",
-				"service", s.serviceName, "peer_id", caller.PeerID, "session_id", targetSessionID, "error", err.Error())
+				"service", s.serviceName, "peer_id", caller.PeerID, "principal", principal, "session_id", targetSessionID, "error", err.Error())
 			return fmt.Errorf("%w: %v", ErrUnauthorized, err)
 		}
 	}
@@ -352,57 +370,47 @@ func (s *Supervisor) AuthorizeCaller(caller CallerIdentity, pairCode, targetSess
 	return nil
 }
 
-func (s *Supervisor) authorizePairGrant(peerID, pairCode, targetSessionID string, requireUnscoped bool) error {
+func (s *Supervisor) authorizePairGrant(peerID, principal, pairCode, targetSessionID string, requireUnscoped bool) error {
 	if peerID == "" {
 		return fmt.Errorf("verified peer_id is required when require_pair_code is enabled")
 	}
+	if principal == "" {
+		return fmt.Errorf("verified caller principal is required when require_pair_code is enabled")
+	}
 
-	// 1. Check whether peer already holds a persisted non-expired grant for this scope.
+	// 1. Check whether (peerID, principal) already holds a persisted non-expired grant for this scope.
 	if s.store != nil {
 		if requireUnscoped {
-			if s.store.IsPeerPaired(s.serviceName, peerID, "") {
+			if s.store.IsPeerPaired(s.serviceName, peerID, principal, "") {
 				return nil
 			}
 		} else if targetSessionID != "" {
-			if s.store.IsPeerPaired(s.serviceName, peerID, targetSessionID) {
+			if s.store.IsPeerPaired(s.serviceName, peerID, principal, targetSessionID) {
 				return nil
 			}
 		} else {
 			// Read-only service info / ping: any valid grant (service-wide or session-scoped) suffices.
-			if s.store.IsPeerPaired(s.serviceName, peerID, "") {
+			if s.store.IsPeerPaired(s.serviceName, peerID, principal, "") {
 				return nil
 			}
 			// If caller passes no pairCode, check if they have any active session-scoped grant.
-			if strings.TrimSpace(pairCode) == "" && s.hasAnyPairedGrant(peerID) {
+			if strings.TrimSpace(pairCode) == "" && s.store.HasAnyPairedGrant(s.serviceName, peerID, principal) {
 				return nil
 			}
 		}
 	}
 
-	// 2. Otherwise redeem a valid single-use pairing code and bind the peer grant.
+	// 2. Otherwise redeem a valid single-use pairing code and bind the grant to (peerID, principal).
 	scopedSession, err := s.ConsumePairCode(pairCode, targetSessionID, requireUnscoped)
 	if err != nil {
 		return err
 	}
 	if s.store != nil {
-		if err := s.store.RecordPairedPeer(s.serviceName, peerID, scopedSession, time.Now().UTC().Add(pairedPeerGrantTTL)); err != nil {
-			logger.Warnw("ACP failed to persist paired peer grant", "service", s.serviceName, "peer_id", peerID, "error", err.Error())
+		if err := s.store.RecordPairedPeer(s.serviceName, peerID, principal, scopedSession, time.Now().UTC().Add(pairedPeerGrantTTL)); err != nil {
+			logger.Warnw("ACP failed to persist paired peer grant", "service", s.serviceName, "peer_id", peerID, "principal", principal, "error", err.Error())
 		}
 	}
 	return nil
-}
-
-func (s *Supervisor) hasAnyPairedGrant(peerID string) bool {
-	if s.store == nil || peerID == "" {
-		return false
-	}
-	now := time.Now().UTC().UnixNano()
-	var count int
-	err := s.store.readDB.QueryRow(`
-		SELECT COUNT(1) FROM acp_paired_peers
-		WHERE service_name = ? AND peer_id = ? AND expire_time_ns > ?
-	`, s.serviceName, peerID, now).Scan(&count)
-	return err == nil && count > 0
 }
 
 func (s *Supervisor) isAuthRateLimited(peerID string) bool {
@@ -633,15 +641,17 @@ func (s *Supervisor) ListSessionsForCaller(caller CallerIdentity) []*SessionSumm
 	reqPair := s.cfg.RequirePairCode
 	ownerPeerID := s.ownerPeerID
 	s.mu.RUnlock()
-	if !reqPair || (ownerPeerID != "" && caller.PeerID == ownerPeerID) || s.store == nil {
+	isSelf := ownerPeerID != "" && caller.NodePeerID != "" && caller.NodePeerID == ownerPeerID
+	if !reqPair || isSelf || s.store == nil {
 		return all
 	}
-	if s.store.IsPeerPaired(s.serviceName, caller.PeerID, "") {
+	principal := canonicalPairingPrincipal(caller)
+	if s.store.IsPeerPaired(s.serviceName, caller.PeerID, principal, "") {
 		return all
 	}
 	filtered := make([]*SessionSummary, 0, len(all))
 	for _, sess := range all {
-		if s.store.IsPeerPaired(s.serviceName, caller.PeerID, sess.SessionID) {
+		if s.store.IsPeerPaired(s.serviceName, caller.PeerID, principal, sess.SessionID) {
 			filtered = append(filtered, sess)
 		}
 	}
@@ -961,8 +971,10 @@ func buildCallerClaimsMap(caller CallerIdentity) map[string][]string {
 	for k, vals := range caller.Claims {
 		claims[k] = slices.Clone(vals)
 	}
-	if caller.PeerID != "" && !slices.Contains(claims[api.FactNode], caller.PeerID) {
-		claims[api.FactNode] = append(claims[api.FactNode], caller.PeerID)
+	// Only populate FactNode when the caller's Biscuit authority block actually
+	// attested node(<peer>) — never from transport PeerID alone.
+	if caller.NodePeerID != "" && !slices.Contains(claims[api.FactNode], caller.NodePeerID) {
+		claims[api.FactNode] = append(claims[api.FactNode], caller.NodePeerID)
 	}
 	if caller.Email != "" && !slices.Contains(claims[api.FactEmail], caller.Email) {
 		claims[api.FactEmail] = append(claims[api.FactEmail], caller.Email)

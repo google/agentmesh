@@ -393,6 +393,7 @@ func extractVerifiedNodeCaller(r *http.Request) (acp.CallerIdentity, bool) {
 	}
 	return acp.CallerIdentity{
 		PeerID:       vc.PeerID,
+		NodePeerID:   vc.NodePeerID,
 		User:         vc.User,
 		Email:        vc.Email,
 		Roles:        slices.Clone(vc.Roles),

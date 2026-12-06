@@ -3009,12 +3009,13 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 				actorNode := verified.actorNode
 				revIDs := slices.Clone(verified.revocationIDs)
 				reqCtxWithCaller = WithVerifiedCaller(reqCtxWithCaller, VerifiedCaller{
-					PeerID:    remotePeer.String(),
-					User:      verified.user,
-					Email:     verified.email,
-					Roles:     slices.Clone(verified.roles),
-					Claims:    verified.claims,
-					ExpiresAt: verified.effectiveExp,
+					PeerID:     remotePeer.String(),
+					NodePeerID: verified.nodePeerID,
+					User:       verified.user,
+					Email:      verified.email,
+					Roles:      slices.Clone(verified.roles),
+					Claims:     verified.claims,
+					ExpiresAt:  verified.effectiveExp,
 					CheckRevoked: func() error {
 						return n.checkCallerRevoked(remotePeer, actorNode, revIDs)
 					},

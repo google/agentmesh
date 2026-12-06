@@ -182,9 +182,10 @@ CREATE TABLE IF NOT EXISTS acp_events (
 CREATE TABLE IF NOT EXISTS acp_paired_peers (
 	service_name TEXT NOT NULL,
 	peer_id TEXT NOT NULL,
+	principal TEXT NOT NULL DEFAULT '',
 	session_id TEXT NOT NULL DEFAULT '',
 	expire_time_ns INTEGER NOT NULL,
-	PRIMARY KEY (service_name, peer_id, session_id)
+	PRIMARY KEY (service_name, peer_id, principal, session_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_acp_sessions_update ON acp_sessions(update_time_ns DESC);
@@ -204,6 +205,61 @@ CREATE INDEX IF NOT EXISTS idx_acp_sessions_update ON acp_sessions(update_time_n
 	}
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_acp_sessions_service_update ON acp_sessions(service_name, update_time_ns DESC)`); err != nil {
 		return fmt.Errorf("creating acp service index: %w", err)
+	}
+	if err := migratePairedPeersPrincipal(db); err != nil {
+		return err
+	}
+	return nil
+}
+
+func tableHasColumn(db *sql.DB, table, targetCol string) (bool, error) {
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return false, fmt.Errorf("inspecting %s schema: %w", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return false, fmt.Errorf("scanning %s schema: %w", table, err)
+		}
+		if name == targetCol {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+// migratePairedPeersPrincipal upgrades pre-v0.4.0 acp_paired_peers tables that
+// lacked the principal primary-key column. Old unbound grants are discarded
+// fail-closed so principals sharing a proxy peer never inherit prior grants.
+func migratePairedPeersPrincipal(db *sql.DB) error {
+	hasPrincipal, err := tableHasColumn(db, "acp_paired_peers", "principal")
+	if err != nil {
+		return err
+	}
+	if hasPrincipal {
+		return nil
+	}
+	if _, err := db.Exec(`
+		DROP TABLE acp_paired_peers;
+		CREATE TABLE acp_paired_peers (
+			service_name TEXT NOT NULL,
+			peer_id TEXT NOT NULL,
+			principal TEXT NOT NULL DEFAULT '',
+			session_id TEXT NOT NULL DEFAULT '',
+			expire_time_ns INTEGER NOT NULL,
+			PRIMARY KEY (service_name, peer_id, principal, session_id)
+		);
+	`); err != nil {
+		return fmt.Errorf("migrating acp_paired_peers principal schema: %w", err)
 	}
 	return nil
 }
@@ -360,11 +416,11 @@ func (s *Store) GetSessionHandshakeForService(serviceName, sessionID string) (in
 	return initJSON, newJSON, err
 }
 
-// RecordPairedPeer records a peer-bound pairing grant redeemed from a single-use
-// pairing code. When sessionID is empty, the grant applies to the full service;
-// otherwise it authorizes only that specific session_id.
-func (s *Store) RecordPairedPeer(serviceName, peerID, sessionID string, expiresAt time.Time) error {
-	if s == nil || serviceName == "" || peerID == "" {
+// RecordPairedPeer records a peer- and principal-bound pairing grant redeemed
+// from a single-use pairing code. When sessionID is empty, the grant applies to
+// the full service; otherwise it authorizes only that specific session_id.
+func (s *Store) RecordPairedPeer(serviceName, peerID, principal, sessionID string, expiresAt time.Time) error {
+	if s == nil || serviceName == "" || peerID == "" || principal == "" {
 		return nil
 	}
 	s.writeMu.Lock()
@@ -375,22 +431,22 @@ func (s *Store) RecordPairedPeer(serviceName, peerID, sessionID string, expiresA
 	now := time.Now().UTC().UnixNano()
 	_, _ = s.writeDB.Exec(`DELETE FROM acp_paired_peers WHERE expire_time_ns <= ?`, now)
 	_, err := s.writeDB.Exec(`
-		INSERT INTO acp_paired_peers (service_name, peer_id, session_id, expire_time_ns)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT(service_name, peer_id, session_id) DO UPDATE SET
+		INSERT INTO acp_paired_peers (service_name, peer_id, principal, session_id, expire_time_ns)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(service_name, peer_id, principal, session_id) DO UPDATE SET
 			expire_time_ns = MAX(acp_paired_peers.expire_time_ns, excluded.expire_time_ns)
-	`, serviceName, peerID, sessionID, expiresAt.UTC().UnixNano())
+	`, serviceName, peerID, principal, sessionID, expiresAt.UTC().UnixNano())
 	if s.path != "" {
 		tightenSQLiteSidecarPerms(s.path)
 	}
 	return err
 }
 
-// IsPeerPaired reports whether peerID holds a non-expired pairing grant for
-// serviceName covering targetSessionID (empty targetSessionID requires a
-// service-wide grant, i.e., session_id = ”).
-func (s *Store) IsPeerPaired(serviceName, peerID, targetSessionID string) bool {
-	if s == nil || serviceName == "" || peerID == "" {
+// IsPeerPaired reports whether (peerID, principal) holds a non-expired pairing
+// grant for serviceName covering targetSessionID (empty targetSessionID requires
+// a service-wide grant, i.e., session_id = ”).
+func (s *Store) IsPeerPaired(serviceName, peerID, principal, targetSessionID string) bool {
+	if s == nil || serviceName == "" || peerID == "" || principal == "" {
 		return false
 	}
 	now := time.Now().UTC().UnixNano()
@@ -399,14 +455,29 @@ func (s *Store) IsPeerPaired(serviceName, peerID, targetSessionID string) bool {
 	if targetSessionID == "" {
 		err = s.readDB.QueryRow(`
 			SELECT COUNT(1) FROM acp_paired_peers
-			WHERE service_name = ? AND peer_id = ? AND session_id = '' AND expire_time_ns > ?
-		`, serviceName, peerID, now).Scan(&count)
+			WHERE service_name = ? AND peer_id = ? AND principal = ? AND session_id = '' AND expire_time_ns > ?
+		`, serviceName, peerID, principal, now).Scan(&count)
 	} else {
 		err = s.readDB.QueryRow(`
 			SELECT COUNT(1) FROM acp_paired_peers
-			WHERE service_name = ? AND peer_id = ? AND (session_id = '' OR session_id = ?) AND expire_time_ns > ?
-		`, serviceName, peerID, targetSessionID, now).Scan(&count)
+			WHERE service_name = ? AND peer_id = ? AND principal = ? AND (session_id = '' OR session_id = ?) AND expire_time_ns > ?
+		`, serviceName, peerID, principal, targetSessionID, now).Scan(&count)
 	}
+	return err == nil && count > 0
+}
+
+// HasAnyPairedGrant reports whether (peerID, principal) holds any non-expired
+// pairing grant (service-wide or session-scoped) for serviceName.
+func (s *Store) HasAnyPairedGrant(serviceName, peerID, principal string) bool {
+	if s == nil || serviceName == "" || peerID == "" || principal == "" {
+		return false
+	}
+	now := time.Now().UTC().UnixNano()
+	var count int
+	err := s.readDB.QueryRow(`
+		SELECT COUNT(1) FROM acp_paired_peers
+		WHERE service_name = ? AND peer_id = ? AND principal = ? AND expire_time_ns > ?
+	`, serviceName, peerID, principal, now).Scan(&count)
 	return err == nil && count > 0
 }
 

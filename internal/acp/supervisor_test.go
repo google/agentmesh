@@ -712,11 +712,56 @@ func TestSupervisorAuthorization_OwnerBindingAndPairCode(t *testing.T) {
 		t.Fatalf("NewSupervisor(headless): %v", err)
 	}
 	defer func() { _ = headlessSup.Close() }()
-	if err := headlessSup.AuthorizeCaller(CallerIdentity{PeerID: "12D3KooWOtherNode"}, "", "", false); !errors.Is(err, ErrUnauthorized) {
+	if err := headlessSup.AuthorizeCaller(CallerIdentity{PeerID: "12D3KooWOtherNode", NodePeerID: "12D3KooWOtherNode"}, "", "", false); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("node-only host must fail closed for foreign peer: got %v, want ErrUnauthorized", err)
 	}
-	if err := headlessSup.AuthorizeCaller(CallerIdentity{PeerID: "12D3KooWHeadlessBox"}, "", "", false); err != nil {
-		t.Fatalf("node-only host should admit self: %v", err)
+	if err := headlessSup.AuthorizeCaller(CallerIdentity{PeerID: "12D3KooWHeadlessBox", NodePeerID: "12D3KooWHeadlessBox"}, "", "", false); err != nil {
+		t.Fatalf("node-only host should admit self when NodePeerID matches: %v", err)
+	}
+	// A delegated user riding the host/proxy transport peer (NodePeerID == "") must NOT satisfy isSelf!
+	if err := headlessSup.AuthorizeCaller(CallerIdentity{PeerID: "12D3KooWHeadlessBox", Email: "mallory@example.com"}, "", "", false); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("delegated caller without NodePeerID must NOT satisfy isSelf: got %v, want ErrUnauthorized", err)
+	}
+
+	// Node-allowlist must match only attested NodePeerID, never transport PeerID, and
+	// pairing grants must be isolated per principal on a shared proxy peer.
+	sharedSup, err := NewSupervisor(SupervisorOptions{
+		ServiceName: "shared-box",
+		OwnerPeerID: "12D3KooWBox",
+		Config: api.ACPConfig{
+			AllowedPrincipals: []string{
+				"node:12D3KooWProxyPeer",
+				"email:alice@example.com",
+				"email:bob@example.com",
+			},
+			RequirePairCode: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSupervisor(shared): %v", err)
+	}
+	defer func() { _ = sharedSup.Close() }()
+
+	// Mallory riding the allowlisted proxy peer without NodePeerID must be denied.
+	if err := sharedSup.AuthorizeCaller(CallerIdentity{PeerID: "12D3KooWProxyPeer", Email: "mallory@example.com"}, "", "", false); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("delegated caller riding allowlisted node peer must be denied: got %v, want ErrUnauthorized", err)
+	}
+
+	// Alice pairs from the shared proxy peer; Bob on the exact same proxy peer must NOT inherit Alice's pairing grant.
+	sharedCode, _, err := sharedSup.MintPairCode("", time.Minute)
+	if err != nil {
+		t.Fatalf("MintPairCode(shared): %v", err)
+	}
+	aliceOnProxy := CallerIdentity{PeerID: "12D3KooWSharedGateway", Email: "alice@example.com"}
+	bobOnProxy := CallerIdentity{PeerID: "12D3KooWSharedGateway", Email: "bob@example.com"}
+	if err := sharedSup.AuthorizeCaller(aliceOnProxy, sharedCode, "", true); err != nil {
+		t.Fatalf("alice pairing on shared proxy failed: %v", err)
+	}
+	if err := sharedSup.AuthorizeCaller(aliceOnProxy, "", "", true); err != nil {
+		t.Fatalf("alice reconnect on shared proxy failed: %v", err)
+	}
+	if err := sharedSup.AuthorizeCaller(bobOnProxy, "", "", true); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("bob on shared proxy inherited alice's pairing grant: got %v, want ErrUnauthorized", err)
 	}
 }
 
