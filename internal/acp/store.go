@@ -147,6 +147,7 @@ func initACPSchema(db *sql.DB) error {
 	const ddl = `
 CREATE TABLE IF NOT EXISTS acp_sessions (
 	session_id TEXT PRIMARY KEY,
+	service_name TEXT NOT NULL DEFAULT '',
 	acp_session_id TEXT NOT NULL DEFAULT '',
 	agent_id TEXT NOT NULL,
 	cwd TEXT NOT NULL,
@@ -192,6 +193,7 @@ CREATE INDEX IF NOT EXISTS idx_acp_sessions_update ON acp_sessions(update_time_n
 		return fmt.Errorf("initializing acp schema: %w", err)
 	}
 	for _, col := range []string{
+		`ALTER TABLE acp_sessions ADD COLUMN service_name TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE acp_sessions ADD COLUMN initialize_result_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE acp_sessions ADD COLUMN session_new_result_json TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE acp_events ADD COLUMN permission_json TEXT NOT NULL DEFAULT ''`,
@@ -199,6 +201,9 @@ CREATE INDEX IF NOT EXISTS idx_acp_sessions_update ON acp_sessions(update_time_n
 		if _, err := db.Exec(col); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
 			return fmt.Errorf("migrating acp schema: %w", err)
 		}
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_acp_sessions_service_update ON acp_sessions(service_name, update_time_ns DESC)`); err != nil {
+		return fmt.Errorf("creating acp service index: %w", err)
 	}
 	return nil
 }
@@ -273,11 +278,12 @@ func (s *Store) UpsertSession(sess *SessionSummary) error {
 	}
 	_, err := s.writeDB.Exec(`
 		INSERT INTO acp_sessions (
-			session_id, acp_session_id, agent_id, cwd, title, status,
+			session_id, service_name, acp_session_id, agent_id, cwd, title, status,
 			gateway_mode, active_provider, active_model, last_seq,
 			exit_code, error_message, create_time_ns, update_time_ns
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(session_id) DO UPDATE SET
+			service_name = CASE WHEN excluded.service_name != '' THEN excluded.service_name ELSE acp_sessions.service_name END,
 			acp_session_id = excluded.acp_session_id,
 			title = excluded.title,
 			status = excluded.status,
@@ -290,6 +296,7 @@ func (s *Store) UpsertSession(sess *SessionSummary) error {
 			update_time_ns = excluded.update_time_ns
 	`,
 		sess.SessionID,
+		sess.ServiceName,
 		sess.ACPSessionID,
 		sess.AgentID,
 		sess.CWD,
@@ -336,6 +343,19 @@ func (s *Store) GetSessionHandshake(sessionID string) (initJSON, newJSON string,
 	err = s.readDB.QueryRow(
 		`SELECT initialize_result_json, session_new_result_json FROM acp_sessions WHERE session_id = ?`,
 		sessionID,
+	).Scan(&initJSON, &newJSON)
+	return initJSON, newJSON, err
+}
+
+// GetSessionHandshakeForService loads persisted initialize and session/new JSON
+// results strictly scoped to serviceName.
+func (s *Store) GetSessionHandshakeForService(serviceName, sessionID string) (initJSON, newJSON string, err error) {
+	if s == nil {
+		return "", "", sql.ErrNoRows
+	}
+	err = s.readDB.QueryRow(
+		`SELECT initialize_result_json, session_new_result_json FROM acp_sessions WHERE session_id = ? AND service_name = ?`,
+		sessionID, serviceName,
 	).Scan(&initJSON, &newJSON)
 	return initJSON, newJSON, err
 }
@@ -497,20 +517,49 @@ func (s *Store) EventsAfter(sessionID string, afterSeq uint64, limit int) ([]*Ev
 // EventsAfterPage returns up to limit events strictly after afterSeq in ascending
 // seq order, along with hasMore reporting whether additional events exist.
 func (s *Store) EventsAfterPage(sessionID string, afterSeq uint64, limit int) ([]*Event, bool, error) {
+	return s.eventsAfterPage(sessionID, "", afterSeq, limit)
+}
+
+// EventsAfterPageForService returns up to limit events strictly after afterSeq
+// only if sessionID belongs to serviceName.
+func (s *Store) EventsAfterPageForService(serviceName, sessionID string, afterSeq uint64, limit int) ([]*Event, bool, error) {
+	if serviceName == "" {
+		return nil, false, nil
+	}
+	return s.eventsAfterPage(sessionID, serviceName, afterSeq, limit)
+}
+
+func (s *Store) eventsAfterPage(sessionID, serviceName string, afterSeq uint64, limit int) ([]*Event, bool, error) {
 	if s == nil {
 		return nil, false, nil
 	}
 	if limit <= 0 {
 		limit = defaultReplayLimit
 	}
-	rows, err := s.readDB.Query(`
-		SELECT seq, kind, event_time_ns, jsonrpc_payload, permission_json,
-		       status, stderr_line, resolved_option_id, resolved_cancelled
-		FROM acp_events
-		WHERE session_id = ? AND seq > ?
-		ORDER BY seq ASC
-		LIMIT ?
-	`, sessionID, int64(afterSeq), limit+1)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if serviceName == "" {
+		rows, err = s.readDB.Query(`
+			SELECT seq, kind, event_time_ns, jsonrpc_payload, permission_json,
+			       status, stderr_line, resolved_option_id, resolved_cancelled
+			FROM acp_events
+			WHERE session_id = ? AND seq > ?
+			ORDER BY seq ASC
+			LIMIT ?
+		`, sessionID, int64(afterSeq), limit+1)
+	} else {
+		rows, err = s.readDB.Query(`
+			SELECT e.seq, e.kind, e.event_time_ns, e.jsonrpc_payload, e.permission_json,
+			       e.status, e.stderr_line, e.resolved_option_id, e.resolved_cancelled
+			FROM acp_events e
+			INNER JOIN acp_sessions s ON s.session_id = e.session_id
+			WHERE e.session_id = ? AND s.service_name = ? AND e.seq > ?
+			ORDER BY e.seq ASC
+			LIMIT ?
+		`, sessionID, serviceName, int64(afterSeq), limit+1)
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -568,20 +617,49 @@ func (s *Store) EventsAfterPage(sessionID string, afterSeq uint64, limit int) ([
 
 // ListSessions returns persisted session summaries ordered by most recently updated first.
 func (s *Store) ListSessions(limit int) ([]*SessionSummary, error) {
+	return s.listSessions("", limit)
+}
+
+// ListSessionsForService returns persisted session summaries strictly owned by
+// serviceName, ordered by most recently updated first.
+func (s *Store) ListSessionsForService(serviceName string, limit int) ([]*SessionSummary, error) {
+	if serviceName == "" {
+		return nil, nil
+	}
+	return s.listSessions(serviceName, limit)
+}
+
+func (s *Store) listSessions(serviceName string, limit int) ([]*SessionSummary, error) {
 	if s == nil {
 		return nil, nil
 	}
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.readDB.Query(`
-		SELECT session_id, acp_session_id, agent_id, cwd, title, status,
-		       gateway_mode, active_provider, active_model, last_seq,
-		       exit_code, error_message, create_time_ns, update_time_ns
-		FROM acp_sessions
-		ORDER BY update_time_ns DESC
-		LIMIT ?
-	`, limit)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if serviceName == "" {
+		rows, err = s.readDB.Query(`
+			SELECT session_id, service_name, acp_session_id, agent_id, cwd, title, status,
+			       gateway_mode, active_provider, active_model, last_seq,
+			       exit_code, error_message, create_time_ns, update_time_ns
+			FROM acp_sessions
+			ORDER BY update_time_ns DESC
+			LIMIT ?
+		`, limit)
+	} else {
+		rows, err = s.readDB.Query(`
+			SELECT session_id, service_name, acp_session_id, agent_id, cwd, title, status,
+			       gateway_mode, active_provider, active_model, last_seq,
+			       exit_code, error_message, create_time_ns, update_time_ns
+			FROM acp_sessions
+			WHERE service_name = ?
+			ORDER BY update_time_ns DESC
+			LIMIT ?
+		`, serviceName, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -604,12 +682,28 @@ func (s *Store) GetSession(sessionID string) (*SessionSummary, error) {
 		return nil, sql.ErrNoRows
 	}
 	row := s.readDB.QueryRow(`
-		SELECT session_id, acp_session_id, agent_id, cwd, title, status,
+		SELECT session_id, service_name, acp_session_id, agent_id, cwd, title, status,
 		       gateway_mode, active_provider, active_model, last_seq,
 		       exit_code, error_message, create_time_ns, update_time_ns
 		FROM acp_sessions
 		WHERE session_id = ?
 	`, sessionID)
+	return scanSessionSummary(row)
+}
+
+// GetSessionForService loads a single persisted session summary strictly scoped
+// to serviceName.
+func (s *Store) GetSessionForService(serviceName, sessionID string) (*SessionSummary, error) {
+	if s == nil {
+		return nil, sql.ErrNoRows
+	}
+	row := s.readDB.QueryRow(`
+		SELECT session_id, service_name, acp_session_id, agent_id, cwd, title, status,
+		       gateway_mode, active_provider, active_model, last_seq,
+		       exit_code, error_message, create_time_ns, update_time_ns
+		FROM acp_sessions
+		WHERE session_id = ? AND service_name = ?
+	`, sessionID, serviceName)
 	return scanSessionSummary(row)
 }
 
@@ -620,6 +714,7 @@ type rowScanner interface {
 func scanSessionSummary(r rowScanner) (*SessionSummary, error) {
 	var (
 		sessionID      string
+		serviceName    string
 		acpSessionID   string
 		agentID        string
 		cwd            string
@@ -635,7 +730,7 @@ func scanSessionSummary(r rowScanner) (*SessionSummary, error) {
 		updateNS       int64
 	)
 	if err := r.Scan(
-		&sessionID, &acpSessionID, &agentID, &cwd, &title, &status,
+		&sessionID, &serviceName, &acpSessionID, &agentID, &cwd, &title, &status,
 		&gatewayMode, &activeProvider, &activeModel, &lastSeq,
 		&exitCode, &errMsg, &createNS, &updateNS,
 	); err != nil {
@@ -643,6 +738,7 @@ func scanSessionSummary(r rowScanner) (*SessionSummary, error) {
 	}
 	return &SessionSummary{
 		SessionID:      sessionID,
+		ServiceName:    serviceName,
 		ACPSessionID:   acpSessionID,
 		AgentID:        agentID,
 		CWD:            cwd,

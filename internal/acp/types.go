@@ -100,6 +100,7 @@ func (p *PendingPermission) Clone() *PendingPermission {
 // SessionSummary describes a live or historical supervised ACP session.
 type SessionSummary struct {
 	SessionID          string               `json:"sessionId"`
+	ServiceName        string               `json:"serviceName,omitempty"`
 	ACPSessionID       string               `json:"acpSessionId,omitempty"`
 	AgentID            string               `json:"agentId"`
 	CWD                string               `json:"cwd"`
