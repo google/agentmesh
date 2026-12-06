@@ -232,6 +232,7 @@ type verifiedStreamAuth struct {
 	taskRules     []*api.TaskAuthorizationRule
 	effectiveExp  time.Time
 	actorNode     string
+	nodePeerID    string
 	revocationIDs []string
 }
 
@@ -418,7 +419,7 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 		}
 	}
 
-	var userStr, emailStr, roleStr, actorNodeStr string
+	var userStr, emailStr, roleStr, actorNodeStr, nodePeerIDStr string
 
 	if facts, _ := authorizer.Query(biscuit.Rule{
 		Head: biscuit.Predicate{Name: "get_user", IDs: []biscuit.Term{biscuit.Variable("u")}},
@@ -496,6 +497,19 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 		}
 	}
 
+	if facts, _ := authorizer.Query(biscuit.Rule{
+		Head: biscuit.Predicate{Name: "get_node", IDs: []biscuit.Term{biscuit.Variable("n")}},
+		Body: []biscuit.Predicate{{Name: api.FactNode, IDs: []biscuit.Term{biscuit.Variable("n")}}},
+	}); len(facts) > 0 && len(facts[0].IDs) > 0 {
+		if s, ok := facts[0].IDs[0].(biscuit.String); ok {
+			if pid, pErr := peer.Decode(string(s)); pErr == nil {
+				nodePeerIDStr = pid.String()
+			} else {
+				logger.Warnw("Ignoring uncanonicalizable node peer ID fact in Biscuit", "raw_node", string(s), "error", pErr.Error())
+			}
+		}
+	}
+
 	auditFields := append(req.auditFields(),
 		"decision", "allow",
 		"user", userStr,
@@ -537,6 +551,7 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 		taskRules:     taskRules,
 		effectiveExp:  effectiveExp,
 		actorNode:     actorNodeStr,
+		nodePeerID:    nodePeerIDStr,
 		revocationIDs: encodeBiscuitRevocationIDs(b),
 	}, nil
 }
@@ -611,6 +626,7 @@ func (n *AgentMeshNode) ownTargetFacts() ([]biscuit.Fact, error) {
 // attached to inbound /libp2p-http request contexts by StartIngressServer.
 type VerifiedCaller struct {
 	PeerID       string
+	NodePeerID   string
 	User         string
 	Email        string
 	Roles        []string

@@ -156,29 +156,32 @@ func TestStore_InMemoryIsolationAndPairedPeers(t *testing.T) {
 
 	future := time.Now().UTC().Add(time.Hour)
 	past := time.Now().UTC().Add(-time.Minute)
-	if err := stA.RecordPairedPeer("devbox", "peer-full", "", future); err != nil {
+	if err := stA.RecordPairedPeer("devbox", "peer-full", "email:alice@example.com", "", future); err != nil {
 		t.Fatal(err)
 	}
-	if err := stA.RecordPairedPeer("devbox", "peer-scoped", "acp_42", future); err != nil {
+	if err := stA.RecordPairedPeer("devbox", "peer-scoped", "email:alice@example.com", "acp_42", future); err != nil {
 		t.Fatal(err)
 	}
-	if err := stA.RecordPairedPeer("devbox", "peer-expired", "", past); err != nil {
+	if err := stA.RecordPairedPeer("devbox", "peer-expired", "email:alice@example.com", "", past); err != nil {
 		t.Fatal(err)
 	}
 
-	if !stA.IsPeerPaired("devbox", "peer-full", "") || !stA.IsPeerPaired("devbox", "peer-full", "acp_any") {
+	if !stA.IsPeerPaired("devbox", "peer-full", "email:alice@example.com", "") || !stA.IsPeerPaired("devbox", "peer-full", "email:alice@example.com", "acp_any") {
 		t.Fatal("service-wide paired peer should match both empty and specific session")
 	}
-	if stA.IsPeerPaired("devbox", "peer-scoped", "") {
+	if stA.IsPeerPaired("devbox", "peer-full", "email:bob@example.com", "") {
+		t.Fatal("different principal sharing peer-full must NOT inherit pairing grant")
+	}
+	if stA.IsPeerPaired("devbox", "peer-scoped", "email:alice@example.com", "") {
 		t.Fatal("session-scoped paired peer must NOT match unscoped service grant")
 	}
-	if !stA.IsPeerPaired("devbox", "peer-scoped", "acp_42") {
+	if !stA.IsPeerPaired("devbox", "peer-scoped", "email:alice@example.com", "acp_42") {
 		t.Fatal("session-scoped paired peer should match its target session")
 	}
-	if stA.IsPeerPaired("devbox", "peer-scoped", "acp_other") {
+	if stA.IsPeerPaired("devbox", "peer-scoped", "email:alice@example.com", "acp_other") {
 		t.Fatal("session-scoped paired peer must NOT match a different session")
 	}
-	if stA.IsPeerPaired("devbox", "peer-expired", "") {
+	if stA.IsPeerPaired("devbox", "peer-expired", "email:alice@example.com", "") {
 		t.Fatal("expired paired peer must not match")
 	}
 }
