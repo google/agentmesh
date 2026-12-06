@@ -44,24 +44,35 @@ func peerCredsFromConn(c net.Conn) (uid int, pid int, ok bool) {
 	return int(xucred.Uid), peerPID, true
 }
 
-// isDescendantOfAny walks kern.proc.pid parent PIDs on macOS to report whether
-// pid is equal to or descended from any tracked wrapped coding-agent PID.
-// Fails closed (returns true) when blocked PIDs exist and ancestry cannot be
-// verified.
-func isDescendantOfAny(pid int, blocked map[int]bool) bool {
-	if len(blocked) == 0 {
+// EnableChildSubreaper is a no-op on macOS, which has no PR_SET_CHILD_SUBREAPER
+// equivalent. See security-architecture.md §3.1 for same-UID macOS boundaries.
+func EnableChildSubreaper() error { return nil }
+
+// isDescendantOfAny walks kern.proc.pid parent PIDs and process groups on macOS
+// to report whether pid is equal to or descended from any tracked wrapped
+// coding-agent PID, belongs to a tracked wrapped process group, or is a strict
+// descendant of an active wrapper PID. Fails closed (returns true) when tracked
+// PIDs exist and ancestry cannot be verified.
+func isDescendantOfAny(pid int, blocked, wrapperPIDs map[int]bool) bool {
+	if len(blocked) == 0 && len(wrapperPIDs) == 0 {
 		return false
 	}
 	if pid <= 1 {
 		return true
 	}
 	cur := pid
-	for range 64 {
+	for hop := range 64 {
 		if blocked[cur] {
 			return true
 		}
-		ppid, ok := parentPIDDarwin(cur)
+		if hop > 0 && wrapperPIDs[cur] {
+			return true
+		}
+		ppid, pgid, ok := procAncestryDarwin(cur)
 		if !ok {
+			return true
+		}
+		if blocked[pgid] {
 			return true
 		}
 		if ppid <= 1 || ppid == cur {
@@ -72,10 +83,10 @@ func isDescendantOfAny(pid int, blocked map[int]bool) bool {
 	return true
 }
 
-func parentPIDDarwin(pid int) (int, bool) {
+func procAncestryDarwin(pid int) (ppid, pgid int, ok bool) {
 	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
 	if err != nil || kp == nil {
-		return 0, false
+		return 0, 0, false
 	}
-	return int(kp.Eproc.Ppid), true
+	return int(kp.Eproc.Ppid), int(kp.Eproc.Pgid), true
 }

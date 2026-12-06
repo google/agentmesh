@@ -338,6 +338,10 @@ func main() {
 				logger.Fatalf("Failed to open store: %v", err)
 			}
 
+			if err := node.EnableChildSubreaper(); err != nil {
+				logger.Warnw("Unable to enable Linux child subreaper", "error", err.Error())
+			}
+
 			nodeConfig, err := node.LoadNodeConfig(configFile)
 			if err != nil {
 				logger.Fatalf("Failed to load node config: %v", err)

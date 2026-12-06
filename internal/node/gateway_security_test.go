@@ -72,6 +72,26 @@ func TestOperatorGuardFailsClosedWithoutPeerCreds(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("socket request with pid=0 status = %d, want 403 (fail closed)", rec.Code)
 	}
+
+	// 4. While BeginWrapSpawn is in flight, both operator.sock AND agentmesh.sock
+	// MUST fail closed so a racing child cannot bypass wrap containment before BindWrapSessionPID.
+	endSpawn := rt.BeginWrapSpawn()
+	defer endSpawn()
+	reqSpawn := httptest.NewRequest(http.MethodGet, "http://localhost/gateway/status", nil)
+	ctxSpawn := context.WithValue(reqSpawn.Context(), localSocketContextKey{}, true)
+	ctxSpawn = context.WithValue(ctxSpawn, operatorPeerContextKey{}, operatorPeerCreds{uid: os.Getuid(), pid: os.Getpid(), ok: true})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, reqSpawn.WithContext(ctxSpawn))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("operator.sock during BeginWrapSpawn status = %d, want 403", rec.Code)
+	}
+	if !rt.isWrappedAgentRequest(reqSpawn.WithContext(ctxSpawn)) {
+		t.Fatalf("isWrappedAgentRequest returned false during BeginWrapSpawn, want true (fail closed)")
+	}
+	endSpawn()
+	if rt.isWrappedAgentRequest(reqSpawn.WithContext(ctxSpawn)) {
+		t.Fatalf("isWrappedAgentRequest stayed true after endSpawn")
+	}
 }
 
 func TestWrappedAgentBlockedOnAgentSocketBypass(t *testing.T) {
