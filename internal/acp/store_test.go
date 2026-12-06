@@ -182,3 +182,70 @@ func TestStore_InMemoryIsolationAndPairedPeers(t *testing.T) {
 		t.Fatal("expired paired peer must not match")
 	}
 }
+
+func TestStore_ServiceNameIsolation(t *testing.T) {
+	t.Parallel()
+	st, err := OpenStore(t.TempDir(), 100)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.UpsertSession(&SessionSummary{
+		SessionID:   "acp_svc_a",
+		ServiceName: "svc-a",
+		AgentID:     "claude",
+		CWD:         "/repo-a",
+		Status:      SessionStatusExited,
+	}); err != nil {
+		t.Fatalf("UpsertSession svc-a: %v", err)
+	}
+	if err := st.UpdateSessionHandshake("acp_svc_a", `{"a":1}`, `{"sessionId":"a"}`); err != nil {
+		t.Fatalf("UpdateSessionHandshake: %v", err)
+	}
+	if _, err := st.AppendEvent(&Event{
+		SessionID:      "acp_svc_a",
+		Kind:           EventKindSessionUpdate,
+		JSONRPCPayload: []byte(`{"jsonrpc":"2.0","method":"session/update","params":{"secret":"a"}}`),
+	}); err != nil {
+		t.Fatalf("AppendEvent svc-a: %v", err)
+	}
+
+	if err := st.UpsertSession(&SessionSummary{
+		SessionID:   "acp_svc_b",
+		ServiceName: "svc-b",
+		AgentID:     "claude",
+		CWD:         "/repo-b",
+		Status:      SessionStatusExited,
+	}); err != nil {
+		t.Fatalf("UpsertSession svc-b: %v", err)
+	}
+
+	// Service B must NOT see Service A's session, handshake, or events.
+	listB, err := st.ListSessionsForService("svc-b", 100)
+	if err != nil {
+		t.Fatalf("ListSessionsForService: %v", err)
+	}
+	if len(listB) != 1 || listB[0].SessionID != "acp_svc_b" {
+		t.Fatalf("ListSessionsForService(svc-b) = %+v, want only acp_svc_b", listB)
+	}
+	if _, err := st.GetSessionForService("svc-b", "acp_svc_a"); err == nil {
+		t.Fatal("GetSessionForService(svc-b, acp_svc_a) succeeded, want error")
+	}
+	if _, _, err := st.GetSessionHandshakeForService("svc-b", "acp_svc_a"); err == nil {
+		t.Fatal("GetSessionHandshakeForService(svc-b, acp_svc_a) succeeded, want error")
+	}
+	evs, _, err := st.EventsAfterPageForService("svc-b", "acp_svc_a", 0, 100)
+	if err != nil {
+		t.Fatalf("EventsAfterPageForService: %v", err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("EventsAfterPageForService(svc-b, acp_svc_a) returned %d events, want 0", len(evs))
+	}
+
+	// Service A still sees its own session and event.
+	evsA, _, err := st.EventsAfterPageForService("svc-a", "acp_svc_a", 0, 100)
+	if err != nil || len(evsA) != 1 {
+		t.Fatalf("EventsAfterPageForService(svc-a, acp_svc_a) = (%d, %v), want (1, nil)", len(evsA), err)
+	}
+}

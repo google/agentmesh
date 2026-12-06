@@ -120,8 +120,9 @@ type rpcEnvelope struct {
 // SupervisedSession manages one live coding-agent subprocess speaking ACP
 // JSON-RPC 2.0 over stdin/stdout pipes, decoupled from remote client connections.
 type SupervisedSession struct {
-	sessionID string
-	agent     ResolvedAgent
+	sessionID   string
+	serviceName string
+	agent       ResolvedAgent
 	cwd       string
 	store     *Store
 	notifier  *Notifier
@@ -174,6 +175,7 @@ type SupervisedSession struct {
 
 type spawnParams struct {
 	sessionID           string
+	serviceName         string
 	agent               ResolvedAgent
 	cwd                 string
 	title               string
@@ -290,6 +292,7 @@ func spawnSupervisedSession(ctx context.Context, p spawnParams) (*SupervisedSess
 
 	s := &SupervisedSession{
 		sessionID:      p.sessionID,
+		serviceName:    p.serviceName,
 		agent:          p.agent,
 		cwd:            p.cwd,
 		store:          p.store,
@@ -618,6 +621,7 @@ func (s *SupervisedSession) Summary() *SessionSummary {
 	}
 	return &SessionSummary{
 		SessionID:          s.sessionID,
+		ServiceName:        s.serviceName,
 		ACPSessionID:       s.acpSessionID,
 		AgentID:            s.agent.ID,
 		CWD:                s.cwd,

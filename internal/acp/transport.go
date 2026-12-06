@@ -637,7 +637,7 @@ func (s *Supervisor) handleGetSSE(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		var pErr error
-		replayed, hasMore, pErr = s.store.EventsAfterPage(sessionID, maxReplayed, defaultReplayLimit)
+		replayed, hasMore, pErr = s.store.EventsAfterPageForService(s.serviceName, sessionID, maxReplayed, defaultReplayLimit)
 		if pErr != nil || len(replayed) == 0 {
 			break
 		}

@@ -605,7 +605,7 @@ func (s *Supervisor) ListSessions() []*SessionSummary {
 	var out []*SessionSummary
 	seen := make(map[string]bool)
 	if s.store != nil {
-		if persisted, err := s.store.ListSessions(100); err == nil {
+		if persisted, err := s.store.ListSessionsForService(s.serviceName, 100); err == nil {
 			for _, p := range persisted {
 				if live, ok := liveByID[p.SessionID]; ok {
 					out = append(out, live)
@@ -717,6 +717,7 @@ func (s *Supervisor) CreateSession(ctx context.Context, req CreateSessionParams)
 	}()
 
 	sess, err := spawnSupervisedSession(ctx, spawnParams{
+		serviceName:         s.serviceName,
 		agent:               agent,
 		cwd:                 validatedCWD,
 		title:               strings.TrimSpace(req.Title),
@@ -798,7 +799,7 @@ func (s *Supervisor) GetSessionSummary(sessionID string) (*SessionSummary, error
 		return sess.Summary(), nil
 	}
 	if s.store != nil {
-		persisted, err := s.store.GetSession(sessionID)
+		persisted, err := s.store.GetSessionForService(s.serviceName, sessionID)
 		if err == nil {
 			return persisted, nil
 		}
@@ -816,7 +817,7 @@ func (s *Supervisor) GetSessionHandshake(sessionID string) (initJSON, newJSON st
 		return initJSON, newJSON, nil
 	}
 	if s.store != nil {
-		return s.store.GetSessionHandshake(sessionID)
+		return s.store.GetSessionHandshakeForService(s.serviceName, sessionID)
 	}
 	return "", "", fmt.Errorf("%w: %q", ErrSessionNotFound, sessionID)
 }
@@ -871,13 +872,13 @@ func (s *Supervisor) Subscribe(sessionID string, afterSeq uint64) (*SubscribeRes
 		}, nil
 	}
 	if s.store != nil {
-		persisted, err := s.store.GetSession(sessionID)
+		persisted, err := s.store.GetSessionForService(s.serviceName, sessionID)
 		if err == nil {
-			replayed, hasMore, err := s.store.EventsAfterPage(sessionID, afterSeq, defaultReplayLimit)
+			replayed, hasMore, err := s.store.EventsAfterPageForService(s.serviceName, sessionID, afterSeq, defaultReplayLimit)
 			if err != nil {
 				return nil, err
 			}
-			initJSON, newJSON, _ := s.store.GetSessionHandshake(sessionID)
+			initJSON, newJSON, _ := s.store.GetSessionHandshakeForService(s.serviceName, sessionID)
 			return &SubscribeResult{
 				Summary:              persisted,
 				InitializeResultJSON: initJSON,

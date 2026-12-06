@@ -275,6 +275,43 @@ func TestACPController_OperatorSocketCeilingHoldAndGatewayHook(t *testing.T) {
 	if ctrl.HasService("myrepo") {
 		t.Fatal("expected /acp/serve/myrepo/hold disconnect to unregister service")
 	}
+
+	// 5. Verify ad-hoc Serve inherits baseCfg.RequirePairCode = true even when request omits it.
+	rtPair, err := node.NewGatewayRuntime(t.Context(), node.GatewayRuntimeOptions{
+		HomeDir: t.TempDir(),
+		DataDir: t.TempDir(),
+		NodeConfig: &node.NodeConfigComplete{
+			Gateway: api.GatewayConfig{Mode: "mesh"},
+			ACP: api.ACPConfig{
+				RequirePairCode:  true,
+				AutoDetectAgents: &autoDetect,
+				Agents:           []api.ACPAgentConfig{cliFakeAgentConfig(t)},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayRuntime(pair): %v", err)
+	}
+	t.Cleanup(func() { _ = rtPair.Close(context.Background()) })
+	ctrlPair, err := newACPController(rtPair)
+	if err != nil {
+		t.Fatalf("newACPController(pair): %v", err)
+	}
+	t.Cleanup(func() { _ = ctrlPair.Close() })
+	if _, err := ctrlPair.Serve(t.Context(), &api.ACPServeRequest{
+		ServiceName:     "paired-repo",
+		Dir:             repoDir,
+		RequirePairCode: false,
+	}); err != nil {
+		t.Fatalf("ctrlPair.Serve: %v", err)
+	}
+	pairResp, err := ctrlPair.Pair(t.Context(), &api.ACPPairRequest{
+		ServiceName:     "paired-repo",
+		RequirePairCode: true,
+	})
+	if err != nil || pairResp.GetPairCode() == "" {
+		t.Fatalf("ad-hoc Serve did not inherit baseCfg.RequirePairCode=true: resp=%+v err=%v", pairResp, err)
+	}
 }
 
 func TestACPStdioAttachBridge_StandardHTTPAndSSEFlow(t *testing.T) {

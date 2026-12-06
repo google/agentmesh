@@ -230,7 +230,7 @@ func (c *acpController) Serve(ctx context.Context, req *api.ACPServeRequest) (*a
 		WebAppURL:           baseCfg.WebAppURL,
 		MaxSessions:         baseCfg.MaxSessions,
 		MaxEventsPerSession: baseCfg.MaxEventsPerSession,
-		RequirePairCode:     req.GetRequirePairCode(),
+		RequirePairCode:     baseCfg.RequirePairCode || req.GetRequirePairCode(),
 		AllowRemoteMCPTools: req.GetAllowRemoteMcpTools(),
 		Notifications: api.ACPNotificationsConfig{
 			NtfyURL:       strings.TrimSpace(req.GetNtfyUrl()),
