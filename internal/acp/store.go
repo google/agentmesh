@@ -18,6 +18,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -603,6 +604,9 @@ func (s *Store) EventsAfterPageForService(serviceName, sessionID string, afterSe
 func (s *Store) eventsAfterPage(sessionID, serviceName string, afterSeq uint64, limit int) ([]*Event, bool, error) {
 	if s == nil {
 		return nil, false, nil
+	}
+	if afterSeq > math.MaxInt64 {
+		return nil, false, fmt.Errorf("afterSeq %d exceeds maximum supported sequence number", afterSeq)
 	}
 	if limit <= 0 {
 		limit = defaultReplayLimit
