@@ -107,12 +107,17 @@ type LocalES256Signer struct {
 func NewLocalES256SignerWithStore(store storage.Store) (*LocalES256Signer, error) {
 	if store != nil {
 		ctx := context.Background()
-		if dbKeys, err := store.GetAllValidOIDCKeys(ctx); err == nil && len(dbKeys) > 0 {
+		dbKeys, err := store.GetAllValidOIDCKeys(ctx)
+		if err != nil && !errors.Is(err, storage.ErrNotFound) {
+			return nil, fmt.Errorf("load valid OIDC signing keys: %w", err)
+		}
+		if len(dbKeys) > 0 {
 			var current *es256KeyEntry
 			var retired []es256KeyEntry
 			for _, k := range dbKeys {
 				entry, decErr := decodeOIDCKeyPair(k)
 				if decErr != nil {
+					logger.Warnw("Skipping unreadable persisted OIDC signing key", "kid", k.Kid, "error", decErr)
 					continue
 				}
 				if k.Expiration.IsZero() && current == nil {
@@ -140,14 +145,26 @@ func NewLocalES256SignerWithStore(store storage.Store) (*LocalES256Signer, error
 	if store != nil {
 		ctx := context.Background()
 		privBytes, mErr := x509.MarshalECPrivateKey(entry.priv)
+		if mErr != nil {
+			return nil, fmt.Errorf("marshal initial OIDC signing key: %w", mErr)
+		}
 		pubBytes, pErr := entry.priv.PublicKey.Bytes()
-		if mErr == nil && pErr == nil {
-			_ = store.SaveInitialOIDCKey(ctx, entry.kid, privBytes, pubBytes)
-			if cur, gErr := store.GetCurrentOIDCKey(ctx); gErr == nil && cur != nil {
-				if loaded, dErr := decodeOIDCKeyPair(*cur); dErr == nil {
-					entry = loaded
-				}
+		if pErr != nil {
+			return nil, fmt.Errorf("encode initial OIDC public key: %w", pErr)
+		}
+		if err := store.SaveInitialOIDCKey(ctx, entry.kid, privBytes, pubBytes); err != nil {
+			return nil, fmt.Errorf("persist initial OIDC signing key: %w", err)
+		}
+		cur, gErr := store.GetCurrentOIDCKey(ctx)
+		if gErr != nil {
+			return nil, fmt.Errorf("reload persisted OIDC signing key: %w", gErr)
+		}
+		if cur != nil {
+			loaded, dErr := decodeOIDCKeyPair(*cur)
+			if dErr != nil {
+				return nil, fmt.Errorf("decode persisted OIDC signing key %q: %w", cur.Kid, dErr)
 			}
+			entry = loaded
 		}
 	}
 	return &LocalES256Signer{store: store, current: entry, loadedAt: time.Now()}, nil
@@ -263,8 +280,14 @@ func (s *LocalES256Signer) SignJWT(ctx context.Context, claims jwt.MapClaims) (s
 	s.mu.RUnlock()
 
 	if stale {
-		if cur, err := s.store.GetCurrentOIDCKey(ctx); err == nil && cur != nil {
-			if loaded, dErr := decodeOIDCKeyPair(*cur); dErr == nil {
+		cur, err := s.store.GetCurrentOIDCKey(ctx)
+		if err != nil {
+			logger.Warnw("Failed to refresh active OIDC signing key from store; using cached key", "kid", active.kid, "error", err)
+		} else if cur != nil {
+			loaded, dErr := decodeOIDCKeyPair(*cur)
+			if dErr != nil {
+				logger.Warnw("Failed to decode refreshed OIDC signing key; using cached key", "kid", cur.Kid, "error", dErr)
+			} else {
 				s.mu.Lock()
 				s.current = loaded
 				s.loadedAt = time.Now()
@@ -318,12 +341,18 @@ func (s *LocalES256Signer) Reload(ctx context.Context) error {
 // JWKS returns the active public key plus any retired keys still within their overlap grace window.
 func (s *LocalES256Signer) JWKS(ctx context.Context) (*JSONWebKeySet, error) {
 	if s.store != nil {
-		if dbKeys, err := s.store.GetAllValidOIDCKeys(ctx); err == nil && len(dbKeys) > 0 {
+		dbKeys, err := s.store.GetAllValidOIDCKeys(ctx)
+		if err != nil {
+			logger.Warnw("Failed to load OIDC JWKS from store; falling back to cached keys", "error", err)
+		} else if len(dbKeys) > 0 {
 			keys := make([]JSONWebKey, 0, len(dbKeys))
 			for _, k := range dbKeys {
-				if entry, dErr := decodeOIDCKeyPair(k); dErr == nil {
-					keys = append(keys, entry.jwk)
+				entry, dErr := decodeOIDCKeyPair(k)
+				if dErr != nil {
+					logger.Warnw("Skipping unreadable OIDC JWK from store", "kid", k.Kid, "error", dErr)
+					continue
 				}
+				keys = append(keys, entry.jwk)
 			}
 			if len(keys) > 0 {
 				return &JSONWebKeySet{Keys: keys}, nil
@@ -480,8 +509,14 @@ const revokedPruneMin = 64
 // RevokeBiscuitID records a root Biscuit revocation ID (base64url-encoded) as
 // revoked until expiry.
 func (s *Server) RevokeBiscuitID(revocationID string, expiry time.Time) {
+	if err := s.revokeBiscuitID(revocationID, expiry); err != nil {
+		logger.Errorw("Failed to persist revoked biscuit ID in store", "revocation_id", revocationID, "error", err)
+	}
+}
+
+func (s *Server) revokeBiscuitID(revocationID string, expiry time.Time) error {
 	if revocationID == "" {
-		return
+		return nil
 	}
 	if expiry.IsZero() {
 		expiry = time.Now().Add(s.config.BiscuitTTL)
@@ -501,8 +536,11 @@ func (s *Server) RevokeBiscuitID(revocationID string, expiry time.Time) {
 	s.revokedBiscuits[revocationID] = expiry
 	s.revokedBiscuitsMu.Unlock()
 	if s.store != nil {
-		_ = s.store.SaveRevokedBiscuit(context.Background(), revocationID, expiry)
+		if err := s.store.SaveRevokedBiscuit(context.Background(), revocationID, expiry); err != nil {
+			return fmt.Errorf("persist revoked biscuit %s: %w", revocationID, err)
+		}
 	}
+	return nil
 }
 
 func extractRootRevocationID(rawToken []byte) (string, error) {
@@ -524,7 +562,10 @@ func (s *Server) RevokeBiscuitToken(rawToken []byte, expiry time.Time) (string, 
 	if err != nil {
 		return "", err
 	}
-	s.RevokeBiscuitID(revID, expiry)
+	if err := s.revokeBiscuitID(revID, expiry); err != nil {
+		logger.Errorw("Failed to persist revoked biscuit token in store", "revocation_id", revID, "error", err)
+		return revID, err
+	}
 	return revID, nil
 }
 
@@ -555,10 +596,13 @@ func (s *Server) listRevokedBiscuitIDs(ctx context.Context, bannedPeers []string
 	set := make(map[string]bool)
 
 	if s.store != nil {
-		if dbRev, err := s.store.ListRevokedBiscuits(ctx, now); err == nil {
-			for id := range dbRev {
-				set[id] = true
-			}
+		dbRev, err := s.store.ListRevokedBiscuits(ctx, now)
+		if err != nil && !errors.Is(err, storage.ErrNotFound) {
+			logger.Errorw("Failed to list revoked biscuits from store", "error", err)
+			return nil, fmt.Errorf("list revoked biscuits: %w", err)
+		}
+		for id := range dbRev {
+			set[id] = true
 		}
 	}
 
@@ -620,9 +664,9 @@ func (s *Server) listRevokedBiscuitIDs(ctx context.Context, bannedPeers []string
 	return out, nil
 }
 
-func (s *Server) isBiscuitRevoked(ctx context.Context, revocationIDs [][]byte) bool {
+func (s *Server) isBiscuitRevoked(ctx context.Context, revocationIDs [][]byte) (bool, error) {
 	if len(revocationIDs) == 0 {
-		return false
+		return false, nil
 	}
 	now := time.Now()
 	s.revokedBiscuitsMu.RLock()
@@ -630,12 +674,12 @@ func (s *Server) isBiscuitRevoked(ctx context.Context, revocationIDs [][]byte) b
 		encoded := base64.RawURLEncoding.EncodeToString(rawID)
 		if exp, ok := s.revokedBiscuits[encoded]; ok && now.Before(exp) {
 			s.revokedBiscuitsMu.RUnlock()
-			return true
+			return true, nil
 		}
 		for _, bannedRevID := range s.bannedNodeRevIDs {
 			if bannedRevID != "" && bannedRevID == encoded {
 				s.revokedBiscuitsMu.RUnlock()
-				return true
+				return true, nil
 			}
 		}
 	}
@@ -644,12 +688,17 @@ func (s *Server) isBiscuitRevoked(ctx context.Context, revocationIDs [][]byte) b
 	if s.store != nil {
 		for _, rawID := range revocationIDs {
 			encoded := base64.RawURLEncoding.EncodeToString(rawID)
-			if revoked, err := s.store.IsBiscuitRevoked(ctx, encoded, now); err == nil && revoked {
-				return true
+			revoked, err := s.store.IsBiscuitRevoked(ctx, encoded, now)
+			if err != nil {
+				logger.Errorw("Failed to check biscuit revocation in store", "revocation_id", encoded, "error", err)
+				return false, fmt.Errorf("failed to check biscuit revocation: %w", err)
+			}
+			if revoked {
+				return true, nil
 			}
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (s *Server) configuredIssuers() []string {
@@ -680,7 +729,11 @@ func (s *Server) configuredIssuers() []string {
 }
 
 func (s *Server) checkBiscuitRevocationAndBans(ctx context.Context, claims *identity.VerifiedBiscuitClaims) (int, error) {
-	if s.isBiscuitRevoked(ctx, claims.RevocationIDs) {
+	revoked, err := s.isBiscuitRevoked(ctx, claims.RevocationIDs)
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	if revoked {
 		return http.StatusForbidden, errors.New("caller biscuit is revoked")
 	}
 	now := time.Now()
