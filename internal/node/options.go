@@ -161,6 +161,10 @@ type Options struct {
 	// plane assigns with egress destinations: one file per name, put there by
 	// the platform (a Secret volume, a vault agent). Zero uses DefaultSecretsDir.
 	SecretsDir string
+	// ManagedPolicy is the optional OS/MDM-managed policy loaded from disk.
+	// Its mandatory_egress_floor is enforced by the node's label gate across
+	// every mesh datapath.
+	ManagedPolicy *api.ManagedPolicy
 	// CatalogReportInterval specifies how often the node self-reports its
 	// locally registered services to the control plane (POST
 	// /nodes/catalog), so an admin can see mesh-wide service topology

@@ -107,3 +107,24 @@ func TestValidateLabels_AllKeysValidStaysSorted(t *testing.T) {
 		t.Errorf("ValidateLabels(sorted happy path): unexpected error: %v", err)
 	}
 }
+
+func TestMergeLabelRequirements(t *testing.T) {
+	got, err := MergeLabelRequirements(
+		map[string]string{"region": "eu"},
+		nil,
+		map[string]string{"region": "eu", "tier": "prod"},
+	)
+	if err != nil {
+		t.Fatalf("MergeLabelRequirements(compatible): %v", err)
+	}
+	if got["region"] != "eu" || got["tier"] != "prod" || len(got) != 2 {
+		t.Fatalf("MergeLabelRequirements = %v, want region=eu,tier=prod", got)
+	}
+
+	if _, err := MergeLabelRequirements(
+		map[string]string{"region": "us"},
+		map[string]string{"region": "eu"},
+	); err == nil {
+		t.Fatal("MergeLabelRequirements(conflicting) succeeded, want error")
+	}
+}

@@ -515,6 +515,7 @@ func main() {
 					BackendProbeTimeout:      backendProbeTimeoutFlag,
 					SecretsDir:               secretsDirFlag,
 					CACertPath:               caCertFlag,
+					ManagedPolicy:            managedPolicy,
 				}
 			}
 

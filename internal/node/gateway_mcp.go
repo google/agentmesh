@@ -147,7 +147,11 @@ func buildGatewayMCPServer(rt *GatewayRuntime, activeNode *AgentMeshNode, effMod
 	})
 
 	// Mount mesh tools ONLY when mesh is connected AND session mode permits private access.
+	// Propagate request-scoped required labels (parsed from X-Mesh-Required-Labels)
+	// into every remote mesh MCP tool handler so gateway callers cannot bypass
+	// caller-specified or wrapper-injected label constraints.
 	if activeNode != nil {
+		reqLabels := meta.RequiredLabels
 		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "list_local_services",
 			Description: "List services registered on the local node. Optionally filter by type.",
@@ -155,7 +159,9 @@ func buildGatewayMCPServer(rt *GatewayRuntime, activeNode *AgentMeshNode, effMod
 		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "discover_remote_services",
 			Description: "Discover remote services in the mesh by type (mcp, inference, a2a) and optional name.",
-		}, activeNode.handleDiscoverRemoteServices)
+		}, func(ctx context.Context, req *mcp.CallToolRequest, params DiscoverRemoteServicesParams) (*mcp.CallToolResult, any, error) {
+			return activeNode.handleDiscoverRemoteServicesWithLabels(ctx, req, params, reqLabels)
+		})
 		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "get_mesh_info",
 			Description: "Get information about the mesh network.",
@@ -163,15 +169,21 @@ func buildGatewayMCPServer(rt *GatewayRuntime, activeNode *AgentMeshNode, effMod
 		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "call_remote_tool",
 			Description: "Call an MCP tool on a remote agent.",
-		}, activeNode.handleCallRemoteTool)
+		}, func(ctx context.Context, req *mcp.CallToolRequest, params CallRemoteToolParams) (*mcp.CallToolResult, any, error) {
+			return activeNode.handleCallRemoteToolWithLabels(ctx, req, params, reqLabels)
+		})
 		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "find_remote_tools",
 			Description: "Discover MCP tools available on hosted services across the mesh.",
-		}, activeNode.handleFindRemoteTools)
+		}, func(ctx context.Context, req *mcp.CallToolRequest, params FindRemoteToolsParams) (*mcp.CallToolResult, any, error) {
+			return activeNode.handleFindRemoteToolsWithLabels(ctx, req, params, reqLabels)
+		})
 		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "describe_remote_tool",
 			Description: "Return the description and input/output schema for a specific remote MCP tool.",
-		}, activeNode.handleDescribeRemoteTool)
+		}, func(ctx context.Context, req *mcp.CallToolRequest, params DescribeRemoteToolParams) (*mcp.CallToolResult, any, error) {
+			return activeNode.handleDescribeRemoteToolWithLabels(ctx, req, params, reqLabels)
+		})
 	}
 
 	return srv

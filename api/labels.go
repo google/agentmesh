@@ -115,6 +115,35 @@ func FormatLabels(labels map[string]string) string {
 	return strings.Join(parts, ",")
 }
 
+// MergeLabelRequirements computes the conjunction of one or more label
+// requirement maps. Because a peer attests at most one value per label key,
+// two requirements that assign different values to the same key are
+// unsatisfiable and fail closed with an error.
+func MergeLabelRequirements(sets ...map[string]string) (map[string]string, error) {
+	var out map[string]string
+	for _, s := range sets {
+		if len(s) == 0 {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, len(s))
+		}
+		keys := make([]string, 0, len(s))
+		for k := range s {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := s[k]
+			if prev, exists := out[k]; exists && prev != v {
+				return nil, fmt.Errorf("conflicting label requirement for key %q: %q vs %q", k, prev, v)
+			}
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
 // ParseLabelFlags turns repeated "key=value" flag values into a label set
 // that passes ValidateLabels. nil for none.
 func ParseLabelFlags(raw []string) (map[string]string, error) {

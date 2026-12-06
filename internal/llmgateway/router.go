@@ -670,7 +670,14 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 		}
 	}
 
-	reqLabels := mergeRequiredLabels(meta.RequiredLabels, localFloor, effPolicy.GetMandatoryEgressFloor())
+	reqLabels, labelErr := api.MergeLabelRequirements(meta.RequiredLabels, localFloor, effPolicy.GetMandatoryEgressFloor())
+	if labelErr != nil {
+		return nil, effMode, &CanonicalError{
+			StatusCode: http.StatusForbidden,
+			Code:       "egress_floor_conflict",
+			Message:    labelErr.Error(),
+		}
+	}
 
 	// Helper to build a validated configured provider target.
 	buildDirect := func(cp *configuredProvider, reqModel string) (resolvedTarget, error) {
@@ -1245,22 +1252,6 @@ func mergeUniqueStrings(a, b []string) []string {
 		if s != "" && !seen[s] {
 			seen[s] = true
 			out = append(out, s)
-		}
-	}
-	return out
-}
-
-func mergeRequiredLabels(sets ...map[string]string) map[string]string {
-	var out map[string]string
-	for _, s := range sets {
-		if len(s) == 0 {
-			continue
-		}
-		if out == nil {
-			out = make(map[string]string, len(s))
-		}
-		for k, v := range s {
-			out[k] = v
 		}
 	}
 	return out

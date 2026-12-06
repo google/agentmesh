@@ -84,7 +84,8 @@ type openAIFacade struct {
 	// held to it by the label gate, on attested facts; a local service has no
 	// biscuit and no gate, so ranking is the only place its floor can be
 	// applied at all.
-	egressFloor func() map[string]string
+	egressFloor          func() map[string]string
+	effectiveEgressFloor func() (map[string]string, error)
 	// Label gate seam (may be nil = enforcement unavailable, fail closed
 	// when a requirement exists): verifies the provider's
 	// control-plane-attested labels before any request data is sent
@@ -125,8 +126,8 @@ func newOpenAIFacade(node *AgentMeshNode, egress http.Handler) *openAIFacade {
 		isRevoked: func(peerID string) bool {
 			return node.revokedPeers != nil && node.revokedPeers.Contains(peerID)
 		},
-		localLabels: node.labels,
-		egressFloor: node.egressFloor,
+		localLabels:          node.labels,
+		effectiveEgressFloor: node.effectiveEgressFloor,
 		verifyPeerLabels: func(ctx context.Context, peerID, service string, required map[string]string) error {
 			pid, err := peer.Decode(peerID)
 			if err != nil {

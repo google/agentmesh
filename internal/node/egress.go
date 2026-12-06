@@ -572,7 +572,8 @@ func handleLocalEgress(node *AgentMeshNode, w http.ResponseWriter, r *http.Reque
 		refuse(w, http.StatusForbidden, "Required labels not attested by provider", proxyStatusDenied)
 		return
 	}
-	if outsideLabels(node.egressFloor(), node.labels(), true) {
+	floor, floorErr := node.effectiveEgressFloor()
+	if floorErr != nil || outsideLabels(floor, node.labels(), true) {
 		recordEgressDecision(host, egressOutcomeDeny)
 		refuse(w, http.StatusForbidden, "Forbidden: provider does not attest the egress floor", proxyStatusDenied)
 		return
