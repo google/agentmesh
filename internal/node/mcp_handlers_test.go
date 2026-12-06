@@ -20,6 +20,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1348,4 +1349,122 @@ func TestHandleFindRemoteTools_Intent(t *testing.T) {
 			}
 		})
 	}
+}
+
+type fakeToolLister struct {
+	fn    func(ctx context.Context, cursor string) (*mcp.ListToolsResult, error)
+	calls int
+}
+
+func (f *fakeToolLister) ListTools(ctx context.Context, params *mcp.ListToolsParams) (*mcp.ListToolsResult, error) {
+	f.calls++
+	cursor := ""
+	if params != nil {
+		cursor = params.Cursor
+	}
+	return f.fn(ctx, cursor)
+}
+
+func TestListToolsBounded(t *testing.T) {
+	t.Run("multi-page happy path", func(t *testing.T) {
+		lister := &fakeToolLister{
+			fn: func(_ context.Context, cursor string) (*mcp.ListToolsResult, error) {
+				switch cursor {
+				case "":
+					return &mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "a"}}, NextCursor: "p2"}, nil
+				case "p2":
+					return &mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "b"}}, NextCursor: "p3"}, nil
+				case "p3":
+					return &mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "c"}}}, nil
+				default:
+					return nil, fmt.Errorf("unexpected cursor %q", cursor)
+				}
+			},
+		}
+		var names []string
+		if err := listToolsBounded(context.Background(), lister, func(tool *mcp.Tool) bool {
+			names = append(names, tool.Name)
+			return false
+		}); err != nil {
+			t.Fatalf("listToolsBounded: %v", err)
+		}
+		if strings.Join(names, ",") != "a,b,c" {
+			t.Fatalf("got %v, want [a b c]", names)
+		}
+	})
+
+	t.Run("detects cursor cycle", func(t *testing.T) {
+		lister := &fakeToolLister{
+			fn: func(_ context.Context, cursor string) (*mcp.ListToolsResult, error) {
+				if cursor == "" {
+					return &mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "a"}}, NextCursor: "loop"}, nil
+				}
+				return &mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "b"}}, NextCursor: "loop"}, nil
+			},
+		}
+		err := listToolsBounded(context.Background(), lister, func(*mcp.Tool) bool { return false })
+		if err == nil || !strings.Contains(err.Error(), "cycle") {
+			t.Fatalf("err = %v, want cursor cycle error", err)
+		}
+		if lister.calls != 2 {
+			t.Fatalf("calls = %d, want 2", lister.calls)
+		}
+	})
+
+	t.Run("enforces maxCatalogPages", func(t *testing.T) {
+		n := 0
+		lister := &fakeToolLister{
+			fn: func(_ context.Context, _ string) (*mcp.ListToolsResult, error) {
+				n++
+				return &mcp.ListToolsResult{
+					Tools:      []*mcp.Tool{{Name: fmt.Sprintf("t%d", n)}},
+					NextCursor: fmt.Sprintf("c%d", n),
+				}, nil
+			},
+		}
+		err := listToolsBounded(context.Background(), lister, func(*mcp.Tool) bool { return false })
+		if err == nil || !strings.Contains(err.Error(), "pages") {
+			t.Fatalf("err = %v, want max pages error", err)
+		}
+		if lister.calls != maxCatalogPages {
+			t.Fatalf("calls = %d, want %d", lister.calls, maxCatalogPages)
+		}
+	})
+
+	t.Run("enforces maxCatalogTools", func(t *testing.T) {
+		page := make([]*mcp.Tool, 500)
+		for i := range page {
+			page[i] = &mcp.Tool{Name: fmt.Sprintf("t%d", i)}
+		}
+		n := 0
+		lister := &fakeToolLister{
+			fn: func(_ context.Context, _ string) (*mcp.ListToolsResult, error) {
+				n++
+				return &mcp.ListToolsResult{Tools: page, NextCursor: fmt.Sprintf("c%d", n)}, nil
+			},
+		}
+		err := listToolsBounded(context.Background(), lister, func(*mcp.Tool) bool { return false })
+		if err == nil || !strings.Contains(err.Error(), "tools") {
+			t.Fatalf("err = %v, want max tools error", err)
+		}
+	})
+
+	t.Run("stops early when callback returns true", func(t *testing.T) {
+		lister := &fakeToolLister{
+			fn: func(_ context.Context, cursor string) (*mcp.ListToolsResult, error) {
+				return &mcp.ListToolsResult{
+					Tools:      []*mcp.Tool{{Name: "target"}, {Name: "other"}},
+					NextCursor: "never-fetched",
+				}, nil
+			},
+		}
+		if err := listToolsBounded(context.Background(), lister, func(tool *mcp.Tool) bool {
+			return tool.Name == "target"
+		}); err != nil {
+			t.Fatalf("listToolsBounded: %v", err)
+		}
+		if lister.calls != 1 {
+			t.Fatalf("calls = %d, want 1", lister.calls)
+		}
+	})
 }

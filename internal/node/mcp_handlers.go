@@ -31,6 +31,64 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+const (
+	// maxCatalogPages caps MCP tools/list pagination so a malicious or broken
+	// remote peer cannot trap discovery in an infinite cursor loop.
+	maxCatalogPages = 256
+	// maxCatalogTools caps total tools accumulated from one MCP backend.
+	maxCatalogTools = 4096
+	// defaultPeerDiscoveryTimeout bounds single-peer remote discovery/describe calls
+	// when the caller did not supply a deadline.
+	defaultPeerDiscoveryTimeout = 15 * time.Second
+)
+
+type mcpToolLister interface {
+	ListTools(ctx context.Context, params *mcp.ListToolsParams) (*mcp.ListToolsResult, error)
+}
+
+func listToolsBounded(ctx context.Context, lister mcpToolLister, onTool func(*mcp.Tool) (stop bool)) error {
+	var cursor string
+	seenCursors := make(map[string]struct{})
+	totalTools := 0
+	for page := 0; page < maxCatalogPages; page++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var params *mcp.ListToolsParams
+		if cursor != "" {
+			params = &mcp.ListToolsParams{Cursor: cursor}
+		}
+		res, err := lister.ListTools(ctx, params)
+		if err != nil {
+			return err
+		}
+		if res == nil {
+			return nil
+		}
+		for _, tool := range res.Tools {
+			if tool == nil {
+				continue
+			}
+			totalTools++
+			if totalTools > maxCatalogTools {
+				return fmt.Errorf("MCP tool listing exceeded maximum of %d tools", maxCatalogTools)
+			}
+			if onTool(tool) {
+				return nil
+			}
+		}
+		if res.NextCursor == "" {
+			return nil
+		}
+		if _, dup := seenCursors[res.NextCursor]; dup {
+			return fmt.Errorf("MCP tool listing cursor cycle detected (%q)", truncateForLog(res.NextCursor))
+		}
+		seenCursors[res.NextCursor] = struct{}{}
+		cursor = res.NextCursor
+	}
+	return fmt.Errorf("MCP tool listing exceeded maximum of %d pages", maxCatalogPages)
+}
+
 // ListLocalServicesParams defines the parameters for the list_local_services tool.
 type ListLocalServicesParams struct {
 	Type string `json:"type,omitempty" jsonschema:"Optional service type filter (mcp, inference, a2a). Empty means all types."`
@@ -332,7 +390,13 @@ func (n *AgentMeshNode) handleFindRemoteToolsWithLabels(ctx context.Context, req
 		if pid == n.Host.ID() {
 			return nil, nil, fmt.Errorf("peer_id %q is this node; cross-mesh discovery cannot target self", params.PeerID)
 		}
-		peerRows, err := n.fetchRemoteToolCatalogueWithLabels(ctx, pid, serviceFilter, requiredLabels)
+		peerCtx := ctx
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			peerCtx, cancel = context.WithTimeout(ctx, defaultPeerDiscoveryTimeout)
+			defer cancel()
+		}
+		peerRows, err := n.fetchRemoteToolCatalogueWithLabels(peerCtx, pid, serviceFilter, requiredLabels)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -560,30 +624,27 @@ func (n *AgentMeshNode) fetchToolsForRemoteServiceWithLabels(
 	defer cleanup()
 
 	var rows []remoteToolRow
-	for t, err := range session.Tools(ctx, nil) {
-		if err != nil {
-			logger.Debugf("Failed to list tools for service %s on peer %s: %v", targetService, targetPeer, err)
-			if serviceNameFilter == "" || connectService == serviceNameFilter {
-				return []remoteToolRow{{
-					PeerID:   targetPeer.String(),
-					ToolName: targetService,
-					Error:    fmt.Sprintf("failed to list tools: %v", err),
-				}}
-			}
-			return nil
-		}
-		if t == nil {
-			continue
-		}
+	if err := listToolsBounded(ctx, session, func(t *mcp.Tool) bool {
 		t.Name = connectService + "/" + t.Name
 		if serviceNameFilter != "" && !strings.HasPrefix(t.Name, serviceNameFilter+"/") {
-			continue
+			return false
 		}
 		rows = append(rows, remoteToolRow{
 			PeerID:      targetPeer.String(),
 			ToolName:    t.Name,
 			Description: t.Description,
 		})
+		return false
+	}); err != nil {
+		logger.Debugf("Failed to list tools for service %s on peer %s: %v", targetService, targetPeer, err)
+		if serviceNameFilter == "" || connectService == serviceNameFilter {
+			return []remoteToolRow{{
+				PeerID:   targetPeer.String(),
+				ToolName: targetService,
+				Error:    fmt.Sprintf("failed to list tools: %v", err),
+			}}
+		}
+		return nil
 	}
 	return rows
 }
@@ -676,22 +737,24 @@ func (n *AgentMeshNode) fetchRemoteToolDescriptionWithLabels(ctx context.Context
 	}
 	defer cleanup()
 
-	for tool, err := range session.Tools(ctx, nil) {
-		if err != nil {
-			return nil, err
-		}
-		if tool == nil {
-			continue
-		}
+	var found *remoteToolDescription
+	if err := listToolsBounded(ctx, session, func(tool *mcp.Tool) bool {
 		if tool.Name == actualToolName {
-			return &remoteToolDescription{
+			found = &remoteToolDescription{
 				PeerID:       pid.String(),
 				ToolName:     toolName,
 				Description:  tool.Description,
 				InputSchema:  tool.InputSchema,
 				OutputSchema: tool.OutputSchema,
-			}, nil
+			}
+			return true
 		}
+		return false
+	}); err != nil {
+		return nil, err
+	}
+	if found != nil {
+		return found, nil
 	}
 
 	return nil, fmt.Errorf("tool not found on peer")
@@ -715,7 +778,14 @@ func (n *AgentMeshNode) handleDescribeRemoteToolWithLabels(ctx context.Context, 
 		return nil, nil, fmt.Errorf("invalid peer_id: %w", err)
 	}
 
-	payload, err := n.fetchRemoteToolDescriptionWithLabels(ctx, pid, params.ToolName, requiredLabels)
+	peerCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		peerCtx, cancel = context.WithTimeout(ctx, defaultPeerDiscoveryTimeout)
+		defer cancel()
+	}
+
+	payload, err := n.fetchRemoteToolDescriptionWithLabels(peerCtx, pid, params.ToolName, requiredLabels)
 	if err != nil {
 		return nil, nil, err
 	}
