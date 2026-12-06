@@ -46,6 +46,7 @@ const MAX_AGENT_CARD_BYTES = 1 << 20;
 /** Largest response body httpRequestOverStream reads whole. */
 const MAX_RESPONSE_BODY_BYTES = 8 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 60_000;
+const STREAM_CLOSE_TIMEOUT_MS = 2_000;
 /**
  * Informational (1xx) heads a mesh fetch reads before the final response.
  * A server sends a 100 Continue, a 103 Early Hints, a few 102 Processing;
@@ -231,18 +232,35 @@ async function serveAgentCard(conn: Connection, biscuit: Uint8Array, request: Re
   const base = meshURL(conn.remotePeer.toString(), service);
   const headers = new Headers(request.headers);
   headers.delete("accept-encoding");
+  // An agent card is a finite JSON document, not a streaming response, so
+  // bound both headers and body even when the caller passed no signal.
+  const cardSignal = options.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   let response: Response;
   try {
-    response = await sendOverStream(conn, biscuit, new Request(`${base}/${AGENT_CARD_PATH}`, { headers, signal: request.signal }), options);
+    response = await sendOverStream(conn, biscuit, new Request(`${base}/${AGENT_CARD_PATH}`, { headers, signal: request.signal }), { signal: cardSignal });
   } catch (err) {
+    if (options.signal?.aborted || request.signal.aborted) {
+      throw err;
+    }
     return badGateway(`agent card fetch failed: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (response.status !== 200) {
     return response;
   }
+  let raw: Uint8Array;
+  try {
+    raw = await readLimited(response.body, MAX_AGENT_CARD_BYTES);
+    cardSignal.throwIfAborted();
+    request.signal.throwIfAborted();
+  } catch (err) {
+    if (options.signal?.aborted || request.signal.aborted) {
+      throw options.signal?.aborted ? (options.signal.reason ?? err) : (request.signal.reason ?? err);
+    }
+    return badGateway(`agent card read failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
   let card: unknown;
   try {
-    card = JSON.parse(new TextDecoder().decode(await readLimited(response.body, MAX_AGENT_CARD_BYTES)));
+    card = JSON.parse(new TextDecoder().decode(raw));
   } catch {
     return badGateway("agent card is not valid JSON");
   }
@@ -263,12 +281,15 @@ async function readLimited(body: ReadableStream<Uint8Array> | null, limit: numbe
   let n = 0;
   if (body !== null) {
     const reader = body.getReader();
-    for (let next = await reader.read(); !next.done && n < limit; next = await reader.read()) {
-      const chunk = next.value.subarray(0, limit - n);
-      chunks.push(chunk);
-      n += chunk.length;
+    try {
+      for (let next = await reader.read(); !next.done && n < limit; next = await reader.read()) {
+        const chunk = next.value.subarray(0, limit - n);
+        chunks.push(chunk);
+        n += chunk.length;
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
     }
-    await reader.cancel();
   }
   const out = new Uint8Array(n);
   let at = 0;
@@ -309,16 +330,23 @@ async function sendOverStream(conn: Connection, biscuit: Uint8Array, request: Re
   const forward = (s: AbortSignal | undefined) => s?.addEventListener("abort", () => ctl.abort(s.reason), { once: true });
   forward(options.signal);
   forward(request.signal);
+  let headerTimer: ReturnType<typeof setTimeout> | undefined;
   if (options.signal === undefined) {
-    const timer = setTimeout(() => {
+    headerTimer = setTimeout(() => {
       if (!headersIn) {
         ctl.abort(new DOMException(`no response headers from ${peerId} within ${REQUEST_TIMEOUT_MS}ms`, "TimeoutError"));
       }
     }, REQUEST_TIMEOUT_MS);
-    (timer as { unref?: () => void }).unref?.();
+    (headerTimer as { unref?: () => void }).unref?.();
   }
   const signal = ctl.signal;
-  const stream = await conn.newStream(HTTP_PROTOCOL, { signal, runOnLimitedConnection: true });
+  let stream;
+  try {
+    stream = await conn.newStream(HTTP_PROTOCOL, { signal, runOnLimitedConnection: true });
+  } catch (err) {
+    clearTimeout(headerTimer);
+    throw err;
+  }
   const asError = (reason: unknown) => (reason instanceof Error ? reason : new Error(String(reason)));
   const abortStream = () => stream.abort(asError(signal.reason));
   signal.addEventListener("abort", abortStream, { once: true });
@@ -350,6 +378,7 @@ async function sendOverStream(conn: Connection, biscuit: Uint8Array, request: Re
       head = await readResponseHead(reader);
     }
     headersIn = true;
+    clearTimeout(headerTimer);
     signal.throwIfAborted();
     const framing = responseBodyFraming(request.method, head);
     const done = (err?: Error) => {
@@ -357,7 +386,7 @@ async function sendOverStream(conn: Connection, biscuit: Uint8Array, request: Re
       if (err !== undefined) {
         stream.abort(err);
       } else {
-        void stream.close().catch(() => {});
+        void stream.close({ signal: AbortSignal.timeout(STREAM_CLOSE_TIMEOUT_MS) }).catch(() => stream.abort(new Error("http stream close failed")));
       }
     };
     let responseBody: ReadableStream<Uint8Array> | null = null;
@@ -368,6 +397,8 @@ async function sendOverStream(conn: Connection, biscuit: Uint8Array, request: Re
     }
     return new Response(responseBody, { status: head.status, statusText: head.statusText, headers: head.headers });
   } catch (err) {
+    clearTimeout(headerTimer);
+    signal.removeEventListener("abort", abortStream);
     stream.abort(asError(err));
     throw signal.aborted ? (signal.reason ?? err) : err;
   }

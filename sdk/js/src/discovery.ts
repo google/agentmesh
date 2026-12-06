@@ -36,6 +36,7 @@ import {
 export const DIRECTORY_PROTOCOL = "/mesh/directory/1.0.0";
 
 const REQUEST_TIMEOUT_MS = 10_000;
+const STREAM_CLOSE_TIMEOUT_MS = 2_000;
 const MAX_DIRECTORY_MESSAGE_BYTES = 64 * 1024;
 export const DEFAULT_LIMIT = 20;
 
@@ -93,7 +94,7 @@ async function ask(conn: Connection, req: DirectoryRequest, signal: AbortSignal)
     }
     return resp;
   } finally {
-    await stream.close().catch(() => stream.abort(new Error("directory stream not closed")));
+    await stream.close({ signal: AbortSignal.timeout(STREAM_CLOSE_TIMEOUT_MS) }).catch(() => stream.abort(new Error("directory stream not closed")));
   }
 }
 

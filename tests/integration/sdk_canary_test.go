@@ -38,6 +38,7 @@ type canaryVerdict struct {
 	AgentPeer string `json:"agent_peer"`
 	CallS     int    `json:"call_s"`
 	Error     string `json:"error"`
+	Detail    string `json:"detail"`
 }
 
 // TestSDKCanaryScript runs the testnet's SDK canary script, taken from
@@ -69,6 +70,54 @@ func TestSDKCanaryScript(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(dir, "reachable")); err == nil {
 				t.Fatalf("%s: the readiness file is present after a failed call", tc.name)
+			}
+		}
+	})
+
+	t.Run("a hung command is timed out and reported", func(t *testing.T) {
+		const discovered = "a2a://agentmesh-canary-echo is served by 12D3KooWfake\n"
+		for _, tc := range []struct {
+			name        string
+			discoverCmd string
+			callCmd     string
+			wantErr     string
+			wantDetail  string
+			wantPeer    string
+		}{
+			{
+				name:        "discover-hangs",
+				discoverCmd: "#!/bin/sh\necho 'on the mesh as 12D3KooWcaller' >&2\nexec sleep 30\n",
+				callCmd:     "#!/bin/sh\nexit 1\n",
+				wantErr:     "TimeoutError: discover timed out after 1s",
+				wantDetail:  "on the mesh as 12D3KooWcaller",
+			},
+			{
+				name:        "call-hangs",
+				discoverCmd: "#!/bin/sh\nprintf '%s' '" + discovered + "' >&2\nexit 0\n",
+				callCmd:     "#!/bin/sh\nexec sleep 30\n",
+				wantErr:     "TimeoutError: call timed out after 1s",
+				wantPeer:    "12D3KooWfake",
+			},
+		} {
+			dir := t.TempDir()
+			discover := filepath.Join(dir, "discover.sh")
+			if err := os.WriteFile(discover, []byte(tc.discoverCmd), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			call := filepath.Join(dir, "call.sh")
+			if err := os.WriteFile(call, []byte(tc.callCmd), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			verdicts := runCanaryScript(t, script, dir, tc.name, discover, call, []string{"CALL_TIMEOUT=1"})
+			v := <-verdicts
+			if v.OK || v.Error != tc.wantErr || v.AgentPeer != tc.wantPeer {
+				t.Fatalf("%s reported as %+v, want error %q and agent peer %q", tc.name, v, tc.wantErr, tc.wantPeer)
+			}
+			if tc.wantDetail != "" && !strings.Contains(v.Detail, tc.wantDetail) {
+				t.Fatalf("%s detail = %q, want substring %q", tc.name, v.Detail, tc.wantDetail)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "reachable")); err == nil {
+				t.Fatalf("%s: the readiness file is present after a timed-out call", tc.name)
 			}
 		}
 	})

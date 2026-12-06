@@ -52,6 +52,7 @@ export {
   revocationsChallenge,
 } from "./challenges.ts";
 export {
+  CONNECT_TIMEOUT_MS,
   DEFAULT_ROUTERS,
   JOIN_TIMEOUT_MS,
   MeshSession,

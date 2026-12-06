@@ -181,6 +181,7 @@ data:
     # example programs.
     set -u
     INTERVAL=${INTERVAL:-300}
+    CALL_TIMEOUT=${CALL_TIMEOUT:-90}
     REACHABLE=${AGENTMESH_CANARY_DIR:-/var/run/agentmesh}/reachable
     SERVICE=a2a://agentmesh-canary-echo
 
@@ -205,12 +206,29 @@ data:
         | grep -E '^[[:space:]]+[^[:space:]]' | grep -vE '^[[:space:]]+(at |\[errors\]|\]|\}|code:|\[cause\])' | sed 's/^[[:space:]]*//; s/,$//' | head -8
     }
 
+    # Format a timed-out command so reason() names the stage and detail() keeps
+    # any partial output written before the timeout.
+    format_timeout() {
+      stage=$1; partial=$2
+      if [ -n "$partial" ]; then
+        printf 'TimeoutError: %s timed out after %ss\n%s\n' "$stage" "$CALL_TIMEOUT" "$(printf '%s\n' "$partial" | sed 's/^/  /')"
+      else
+        printf 'TimeoutError: %s timed out after %ss\n' "$stage" "$CALL_TIMEOUT"
+      fi
+    }
+
     while :; do
       start=$(date +%s)
-      out=$($DISCOVER "$SERVICE" /.well-known/agent-card.json 2>&1); rc=$?
+      # A program that hangs is a failure to report, not a pod to wedge silently.
+      out=$(timeout -k 5 "$CALL_TIMEOUT" $DISCOVER "$SERVICE" /.well-known/agent-card.json 2>&1); rc=$?
       AGENT_PEER=$(printf '%s' "$out" | grep -o 'is served by [^ ]*' | tail -1 | cut -d' ' -f4)
-      if [ $rc -eq 0 ] && [ -n "$AGENT_PEER" ]; then
-        out=$($CALL "$AGENT_PEER" "$SERVICE" "hello from ${CANARY}" 2>&1); rc=$?
+      if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+        out=$(format_timeout discover "$out")
+      elif [ $rc -eq 0 ] && [ -n "$AGENT_PEER" ]; then
+        out=$(timeout -k 5 "$CALL_TIMEOUT" $CALL "$AGENT_PEER" "$SERVICE" "hello from ${CANARY}" 2>&1); rc=$?
+        if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+          out=$(format_timeout call "$out")
+        fi
       fi
       if [ $rc -eq 0 ] && [ -n "$AGENT_PEER" ] && printf '%s' "$out" | grep -q "said: hello from ${CANARY}"; then
         touch "$REACHABLE"

@@ -36,6 +36,8 @@ export const GOAWAY_PROTOCOL = "/mesh/goaway/1.0.0";
 export const MAX_AUTH_FRAME_BYTES = 64 * 1024;
 /** How long either side waits for the other's frame. */
 export const AUTH_HANDSHAKE_TIMEOUT_MS = 10_000;
+/** Bounds a graceful stream close before falling back to abort. */
+const STREAM_CLOSE_TIMEOUT_MS = 2_000;
 
 /** The go-away message on /mesh/goaway/1.0.0 is capped at 1 KiB, with a 5s read timeout. */
 export const MAX_GOAWAY_MESSAGE_BYTES = 1024;
@@ -78,7 +80,7 @@ export async function authenticateWithPeer(conn: Connection, frame: Uint8Array, 
     // Discovery names whoever answered; only this says the peer is enrolled.
     return await verifyPeerBiscuit(resp.biscuit, conn.remotePeer.toString(), trustedKeys);
   } finally {
-    await stream.close().catch(() => stream.abort(new Error("auth stream close failed")));
+    await stream.close({ signal: AbortSignal.timeout(STREAM_CLOSE_TIMEOUT_MS) }).catch(() => stream.abort(new Error("auth stream close failed")));
   }
 }
 
@@ -142,7 +144,7 @@ export function goAwayStreamHandler(options: GoAwayServerOptions): StreamHandler
       stream.abort(err instanceof Error ? err : new Error(String(err)));
       return;
     }
-    await stream.close().catch(() => stream.abort(new Error("goaway stream close failed")));
+    await stream.close({ signal: AbortSignal.timeout(STREAM_CLOSE_TIMEOUT_MS) }).catch(() => stream.abort(new Error("goaway stream close failed")));
     const retryAfterMs = clampGoAwayRetryAfterMs(msg);
     await options.onGoAway(peerId, msg, retryAfterMs);
   };
