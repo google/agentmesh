@@ -16,6 +16,7 @@ package api
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -184,6 +185,9 @@ func ValidateEgressName(name string) error {
 	}
 	if strings.ContainsAny(name, "*:/") {
 		return fmt.Errorf("egress name %q must be one hostname: no wildcard, port or path", name)
+	}
+	if _, err := netip.ParseAddr(strings.Trim(name, "[]")); err == nil {
+		return fmt.Errorf("egress name %q must be a hostname, not an IP address", name)
 	}
 	if err := ValidateServiceFormat(EgressServicePrefix + name); err != nil {
 		return err

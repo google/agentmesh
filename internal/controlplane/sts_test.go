@@ -1764,3 +1764,57 @@ func TestSTSTokenAndOAuthRejectCrossNodeStandingAndRouterBiscuits(t *testing.T) 
 		t.Fatalf("self-authenticated /oauth/token with own Member Biscuit got %d, want 200", status)
 	}
 }
+
+func TestSTSTokenValidatesAndNormalizesDestination(t *testing.T) {
+	issuer, mintOIDC := startCustomMockOIDC(t)
+	srv, store, baseURL := setupTestServer(t, issuer)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	ctx := context.Background()
+	roles := []*api.PolicyRole{
+		{Name: api.RoleNode, AllowedServices: []string{"egress://*.allowed.com", "egress://bigquery.googleapis.com"}, AllowedTargets: []string{"*"}},
+	}
+	bindings := []*api.PolicyBinding{
+		{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}},
+	}
+	if err := store.SavePolicyDocument(ctx, roles, bindings, nil); err != nil {
+		t.Fatalf("SavePolicyDocument: %v", err)
+	}
+
+	nodePriv, nodeID, nodeBiscuit, _ := enrollTestNodeForSTS(t, baseURL, mintOIDC)
+
+	// Invalid / forged destinations must fail closed with 400 Bad Request even
+	// when they match a wildcard suffix rule like egress://*.allowed.com.
+	for _, bad := range []string{
+		"victim.com/.allowed.com",
+		"victim.com#.allowed.com",
+		"victim.com?.allowed.com",
+		"api.allowed.com:443",
+		"api.allowed.com/",
+		"egress://",
+		".",
+		"127.0.0.1",
+	} {
+		t.Run("reject_"+bad, func(t *testing.T) {
+			status, aud := postSTSToken(t, baseURL, nodePriv, nodeID, nodeBiscuit, bad, "")
+			if status != http.StatusBadRequest {
+				t.Fatalf("POST /sts/token destination=%q got %d (aud %q), want 400", bad, status, aud)
+			}
+		})
+	}
+
+	// Valid non-canonical host spellings must normalize to the exact canonical host
+	// for both policy/TAR evaluation and audience resolution.
+	for _, good := range []string{
+		"egress://bigquery.googleapis.com",
+		"BIGQUERY.GOOGLEAPIS.COM",
+		"bigquery.googleapis.com.",
+	} {
+		t.Run("accept_"+good, func(t *testing.T) {
+			status, aud := postSTSToken(t, baseURL, nodePriv, nodeID, nodeBiscuit, good, "")
+			if status != http.StatusOK || aud != "https://bigquery.googleapis.com" {
+				t.Fatalf("POST /sts/token destination=%q got status=%d aud=%q, want 200 / https://bigquery.googleapis.com", good, status, aud)
+			}
+		})
+	}
+}
