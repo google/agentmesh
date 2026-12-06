@@ -493,3 +493,14 @@ func TestBuildMCPBridgeTransportSecurity(t *testing.T) {
 		t.Fatalf("loopback api-token = %q, want local-secret-token", tokFile)
 	}
 }
+
+func TestValidateLocalDashboardURL(t *testing.T) {
+	if _, err := validateLocalDashboardURL("http://127.0.0.1:8080/ui?op_token=abc"); err != nil {
+		t.Fatalf("expected valid loopback URL: %v", err)
+	}
+	for _, bad := range []string{"", "file:///etc/passwd", "https://attacker.example/ui", "http://127.0.0.1:8080/ui,evil"} {
+		if _, err := validateLocalDashboardURL(bad); err == nil {
+			t.Errorf("validateLocalDashboardURL(%q) succeeded, want error", bad)
+		}
+	}
+}

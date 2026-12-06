@@ -22,6 +22,8 @@ import (
 	"image/png"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -150,7 +152,11 @@ func TestBuildSnapshotModesModelsAndOrgLock(t *testing.T) {
 }
 
 func TestClientOverUnixSockets(t *testing.T) {
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp("", "amtray-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	opSock := filepath.Join(dir, "op.sock")
 	agentSock := filepath.Join(dir, "agent.sock")
 
@@ -272,5 +278,78 @@ func TestClientOverUnixSockets(t *testing.T) {
 	models, err := client.ListModels(ctx)
 	if err != nil || len(models) != 1 || models[0].ID != "mesh:qwen3" {
 		t.Fatalf("ListModels failed: models=%+v err=%v", models, err)
+	}
+}
+
+func TestValidateLoopbackBrowserURLAndDynamicTCPFallback(t *testing.T) {
+	for _, valid := range []string{
+		"http://127.0.0.1:8080/ui?op_token=abc123",
+		"https://localhost:9443/ui",
+		"http://[::1]:8080/ui",
+	} {
+		if _, err := ValidateLoopbackBrowserURL(valid); err != nil {
+			t.Errorf("ValidateLoopbackBrowserURL(%q) unexpected error: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"https://evil.example.com/ui",
+		"http://user:pass@127.0.0.1:8080/ui",
+		"http://127.0.0.1:8080/ui,calc.exe",
+		"http://127.0.0.1:8080/ui\n--evil",
+	} {
+		if _, err := ValidateLoopbackBrowserURL(invalid); err == nil {
+			t.Errorf("ValidateLoopbackBrowserURL(%q) succeeded, want error", invalid)
+		}
+	}
+
+	// Verify Client.Status updates TCP fallback URL from GatewayStatusResponse.UiUrl
+	// so ListModels works against custom non-8080 bind addresses when agent.sock is absent.
+	tcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"ollama:llama3","owned_by":"ollama"}]}`))
+	}))
+	defer tcpSrv.Close()
+
+	dir, err := os.MkdirTemp("", "amtray-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	opSock := filepath.Join(dir, "op.sock")
+	opLn, err := net.Listen("unix", opSock)
+	if err != nil {
+		t.Fatalf("listen op.sock: %v", err)
+	}
+	t.Cleanup(func() { _ = opLn.Close() })
+
+	opMux := http.NewServeMux()
+	opMux.HandleFunc("GET /gateway/status", func(w http.ResponseWriter, _ *http.Request) {
+		b, _ := protojson.MarshalOptions{UseProtoNames: true}.Marshal(&api.GatewayStatusResponse{
+			Mode:  api.GatewayMode_GATEWAY_MODE_PUBLIC,
+			UiUrl: tcpSrv.URL + "/ui",
+		})
+		_, _ = w.Write(b)
+	})
+	opSrv := &http.Server{Handler: opMux}
+	go func() { _ = opSrv.Serve(opLn) }()
+	t.Cleanup(func() { _ = opSrv.Close() })
+
+	// Construct client with missing agent.sock and wrong default TCP URL.
+	client := NewClient(opSock, filepath.Join(dir, "missing.sock"), "", "http://127.0.0.1:1")
+	if _, err := client.Status(context.Background()); err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	models, err := client.ListModels(context.Background())
+	if err != nil {
+		t.Fatalf("ListModels after dynamic UiUrl discovery failed: %v", err)
+	}
+	if len(models) != 1 || models[0].ID != "ollama:llama3" {
+		t.Fatalf("ListModels = %+v, want [ollama:llama3]", models)
 	}
 }

@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/agentmesh/api"
@@ -54,6 +55,7 @@ type Client struct {
 	operatorSocket string
 	agentSocket    string
 	apiTokenPath   string
+	mu             sync.RWMutex
 	tcpBaseURL     string
 	opHTTP         *http.Client
 	agentHTTP      *http.Client
@@ -72,8 +74,60 @@ func NewClient(operatorSocket, agentSocket, apiTokenPath, tcpBaseURL string) *Cl
 		tcpBaseURL:     strings.TrimRight(tcpBaseURL, "/"),
 		opHTTP:         unixHTTPClient(operatorSocket, defaultRequestTimeout),
 		agentHTTP:      unixHTTPClient(agentSocket, defaultRequestTimeout),
-		tcpHTTP:        &http.Client{Timeout: defaultRequestTimeout},
+		tcpHTTP: &http.Client{
+			Timeout: defaultRequestTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
+}
+
+// ValidateLoopbackBrowserURL ensures a dashboard URL handed to the OS browser
+// launcher is an http(s) loopback URL without inline credentials, whitespace,
+// quotes, commas, or control characters.
+func ValidateLoopbackBrowserURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("empty dashboard URL")
+	}
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b <= 0x20 || b == 0x7f || b == '"' || b == '\'' || b == ',' {
+			return "", fmt.Errorf("dashboard URL contains invalid character")
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", fmt.Errorf("dashboard URL must be an http:// or https:// URL")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("dashboard URL must not carry inline credentials")
+	}
+	if !api.IsLoopbackURL(trimmed) {
+		return "", fmt.Errorf("dashboard URL host %q must be loopback", u.Hostname())
+	}
+	return trimmed, nil
+}
+
+func (c *Client) updateTCPBaseFromStatus(st *api.GatewayStatusResponse) {
+	if st == nil || st.GetUiUrl() == "" {
+		return
+	}
+	u, err := url.Parse(st.GetUiUrl())
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || !api.IsLoopbackURL(st.GetUiUrl()) {
+		return
+	}
+	base := u.Scheme + "://" + u.Host
+	c.mu.Lock()
+	c.tcpBaseURL = base
+	c.mu.Unlock()
+}
+
+func (c *Client) getTCPBaseURL() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.tcpBaseURL
 }
 
 // DefaultClient resolves the standard local paths under dataDir.
@@ -104,6 +158,7 @@ func (c *Client) Status(ctx context.Context) (*api.GatewayStatusResponse, error)
 	if err := c.operatorProtoJSON(ctx, http.MethodGet, "/gateway/status", nil, &st); err != nil {
 		return nil, err
 	}
+	c.updateTCPBaseFromStatus(&st)
 	return &st, nil
 }
 
@@ -192,7 +247,7 @@ func (c *Client) ListModels(ctx context.Context) ([]ModelEntry, error) {
 		}
 	}
 	if httpClient == nil {
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, c.tcpBaseURL+"/v1/models", nil)
+		req, err = http.NewRequestWithContext(ctx, http.MethodGet, c.getTCPBaseURL()+"/v1/models", nil)
 		httpClient = c.tcpHTTP
 		if err == nil && c.apiTokenPath != "" {
 			if raw, rErr := os.ReadFile(c.apiTokenPath); rErr == nil {
