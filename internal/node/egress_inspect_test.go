@@ -1551,3 +1551,103 @@ func TestEvaluateModelArmorResponseMultiFilterVerdict(t *testing.T) {
 		})
 	}
 }
+
+func TestParseContentEncoding(t *testing.T) {
+	cases := []struct {
+		name   string
+		values []string
+		want   parsedContentEncoding
+	}{
+		{name: "absent", values: nil, want: contentEncodingNone},
+		{name: "identity", values: []string{"identity"}, want: contentEncodingNone},
+		{name: "identity_case_insensitive", values: []string{" IDENTITY "}, want: contentEncodingNone},
+		{name: "single_gzip", values: []string{"gzip"}, want: contentEncodingGzip},
+		{name: "single_xgzip", values: []string{"x-gzip"}, want: contentEncodingGzip},
+		{name: "duplicate_header_identity_then_gzip", values: []string{"identity", "gzip"}, want: contentEncodingUnsupported},
+		{name: "duplicate_header_identity_then_br", values: []string{"identity", "br"}, want: contentEncodingUnsupported},
+		{name: "comma_identity_gzip", values: []string{"identity, gzip"}, want: contentEncodingUnsupported},
+		{name: "stacked_gzip_gzip", values: []string{"gzip, gzip"}, want: contentEncodingUnsupported},
+		{name: "duplicate_gzip_headers", values: []string{"gzip", "gzip"}, want: contentEncodingUnsupported},
+		{name: "brotli", values: []string{"br"}, want: contentEncodingUnsupported},
+		{name: "blank_header", values: []string{""}, want: contentEncodingUnsupported},
+		{name: "trailing_comma", values: []string{"gzip,"}, want: contentEncodingUnsupported},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := make(http.Header)
+			for _, v := range tc.values {
+				h.Add("Content-Encoding", v)
+			}
+			got, _ := parseContentEncoding(h)
+			if got != tc.want {
+				t.Fatalf("parseContentEncoding(%v) = %v, want %v", tc.values, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEgressInspectRefusesMultiHeaderContentEncodingSmuggling(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Upstream returns duplicate Content-Encoding headers (identity + gzip)
+		// to test fail-closed response inspection.
+		var gzBuf bytes.Buffer
+		gzw := gzip.NewWriter(&gzBuf)
+		_, _ = gzw.Write([]byte(`{"choices":[{"message":{"content":"secret"}}]}`))
+		_ = gzw.Close()
+		w.Header().Add("Content-Encoding", "identity")
+		w.Header().Add("Content-Encoding", "gzip")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(gzBuf.Bytes())
+	}))
+	defer upstream.Close()
+
+	armor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"sanitizationResult":{"filterMatchState":"NO_MATCH_FOUND"}}`))
+	}))
+	defer armor.Close()
+
+	svc, err := newEgressService(&api.EgressDestination{
+		Name:      "api.example.com",
+		TargetUrl: upstream.URL,
+		Inspection: &api.Inspection{
+			Inspectors: []*api.Inspector{{
+				Kind: &api.Inspector_ModelArmor{
+					ModelArmor: &api.ModelArmor{
+						Template: "projects/p/locations/l/templates/t",
+						Response: api.ResponseInspection_RESPONSE_INSPECTION_BUFFERED,
+					},
+				},
+			}},
+		},
+	}, t.TempDir())
+	if err != nil {
+		t.Fatalf("newEgressService: %v", err)
+	}
+	svc.modelArmorBaseURL = armor.URL
+	svc.SetExchanger(exchangerFunc(func(_ context.Context, _ string, _ []*api.TaskAuthorizationRule) (string, time.Time, error) {
+		return "brokered-cloud-token", time.Now().Add(5 * time.Minute), nil
+	}))
+	if err := svc.Init(context.Background()); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	// 1. Request smuggling via Content-Encoding: identity + Content-Encoding: gzip must return 415.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("payload"))
+	req.Header.Add("Content-Encoding", "identity")
+	req.Header.Add("Content-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("duplicate request Content-Encoding status = %d, want 415", rec.Code)
+	}
+
+	// 2. Response smuggling via upstream Content-Encoding: identity + gzip must return 502.
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	rec2 := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusBadGateway {
+		t.Fatalf("duplicate upstream response Content-Encoding status = %d, want 502", rec2.Code)
+	}
+}
