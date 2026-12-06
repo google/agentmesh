@@ -47,12 +47,13 @@ class Agentmesh < Formula
     <<~EOS
       To keep the Agent Mesh node running at login:
         brew services start agentmesh
-      (In v0.4.0+ / --HEAD, you can also run: agentmesh-node init --service)
+      You can also install the user service directly with:
+        agentmesh-node init --service
 
-      Launch the desktop menu bar / system tray switcher (v0.4.0+ / --HEAD):
+      Launch the desktop menu bar / system tray switcher:
         agentmesh-tray
 
-      Portable Agent Plugins v1.0.0 package (when included in this version):
+      Portable Agent Plugins v1.0.0 package:
         #{opt_pkgshare}/plugin
     EOS
   end
