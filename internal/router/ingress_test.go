@@ -35,6 +35,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
+	"github.com/google/agentmesh/internal/p2plimits"
 	"github.com/google/agentmesh/internal/ratelimit"
 	gostream "github.com/libp2p/go-libp2p-gostream"
 	kb "github.com/libp2p/go-libp2p-kbucket"
@@ -1052,5 +1053,54 @@ func TestGatewaySafeIngressRateLimiting(t *testing.T) {
 	// Caller B sharing the exact same Gateway RemoteAddr must NOT be starved.
 	if code := send(tokB); code != http.StatusOK {
 		t.Fatalf("Caller B behind same Gateway IP = %d, want 200", code)
+	}
+}
+
+type fakeResettableConn struct {
+	net.Conn
+	resetCalled bool
+	closeCalled bool
+	readErr     error
+}
+
+func (f *fakeResettableConn) Read(p []byte) (int, error) {
+	if f.readErr != nil {
+		return 0, f.readErr
+	}
+	return 0, nil
+}
+
+func (f *fakeResettableConn) Reset() error {
+	f.resetCalled = true
+	return nil
+}
+
+func (f *fakeResettableConn) Close() error {
+	f.closeCalled = true
+	return nil
+}
+
+func TestResetOnCloseConn(t *testing.T) {
+	// Closing before EOF must call Reset() instead of Close().
+	aborted := &fakeResettableConn{}
+	wrapped := p2plimits.WrapResetOnClose(aborted)
+	if err := wrapped.Close(); err != nil {
+		t.Fatalf("Close(aborted): %v", err)
+	}
+	if !aborted.resetCalled || aborted.closeCalled {
+		t.Fatalf("aborted close: reset=%v close=%v, want reset=true close=false", aborted.resetCalled, aborted.closeCalled)
+	}
+
+	// Closing after EOF calls clean Close().
+	clean := &fakeResettableConn{readErr: io.EOF}
+	wrappedClean := p2plimits.WrapResetOnClose(clean)
+	if _, err := wrappedClean.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("Read = %v, want io.EOF", err)
+	}
+	if err := wrappedClean.Close(); err != nil {
+		t.Fatalf("Close(clean): %v", err)
+	}
+	if clean.resetCalled || !clean.closeCalled {
+		t.Fatalf("clean close: reset=%v close=%v, want reset=false close=true", clean.resetCalled, clean.closeCalled)
 	}
 }
