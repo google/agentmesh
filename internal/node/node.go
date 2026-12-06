@@ -2918,9 +2918,10 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 				if svc, ok := n.services.GetTyped(serviceType, serviceName); ok {
 					reqCtx.Egress = egressFactsFor(svc)
 				}
-				if strings.EqualFold(r.Header.Get("Upgrade"), HeaderMeshTunnelUpgrade) {
+				if r.Method == http.MethodConnect || strings.EqualFold(r.Header.Get("Upgrade"), HeaderMeshTunnelUpgrade) {
 					p, pErr := strconv.Atoi(strings.TrimSpace(r.Header.Get(HeaderMeshEgressPort)))
 					if pErr != nil || p <= 0 || p > 65535 {
+						recordEgressDecision(serviceName, egressOutcomeDeny)
 						refuse(w, http.StatusBadRequest, "Invalid X-Mesh-Egress-Port header", proxyStatusDenied)
 						return
 					}

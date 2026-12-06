@@ -57,10 +57,10 @@ func WithEgressTunnelPort(ctx context.Context, port int) context.Context {
 }
 
 // EgressTunnelPortFromContext returns the verified TCP tunnel port carried on
-// ctx, if any.
+// ctx, if any, bounded to valid TCP port numbers (1-65535).
 func EgressTunnelPortFromContext(ctx context.Context) (int, bool) {
 	p, ok := ctx.Value(egressTunnelPortKey{}).(int)
-	return p, ok
+	return p, ok && p >= 1 && p <= 65535
 }
 
 func (s *EgressService) isAllowedTCPPort(port int) bool {
