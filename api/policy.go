@@ -166,6 +166,7 @@ type GatewayModelPricing struct {
 // usage never leaves the workstation.
 type GatewayOTLPConfig struct {
 	Endpoint    string            `yaml:"endpoint,omitempty"`
+	CACertPath  string            `yaml:"ca_cert_path,omitempty"`
 	HeadersPath string            `yaml:"headers_path,omitempty"`
 	Headers     map[string]string `yaml:"headers,omitempty"`
 }
