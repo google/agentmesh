@@ -111,12 +111,12 @@ func ParseRoutePreference(raw string) (RoutePreference, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "unspecified":
 		return RoutePreference_ROUTE_PREFERENCE_UNSPECIFIED, nil
-	case "mesh-first", "private-first", "enterprise-first":
+	case "mesh", "private", "enterprise", "mesh-first", "private-first", "enterprise-first":
 		return RoutePreference_ROUTE_PREFERENCE_MESH_FIRST, nil
-	case "public-first", "local-first":
+	case "public", "local", "public-first", "local-first":
 		return RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST, nil
 	default:
-		return RoutePreference_ROUTE_PREFERENCE_UNSPECIFIED, fmt.Errorf("invalid route preference %q (want mesh-first or public-first)", raw)
+		return RoutePreference_ROUTE_PREFERENCE_UNSPECIFIED, fmt.Errorf("invalid route preference %q (want mesh, public, mesh-first, or public-first)", raw)
 	}
 }
 
