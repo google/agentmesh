@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/storage"
 	"google.golang.org/protobuf/proto"
@@ -608,5 +609,37 @@ func TestOperatorSigningKeysReload(t *testing.T) {
 	}
 	if !current.Equal(pub(v2)) {
 		t.Fatalf("signing key after dropping v1 = %s, want %s (v2)", keyFingerprint(current), keyFingerprint(pub(v2)))
+	}
+
+	// Rotating the ES256 key must invalidate LocalES256Signer immediately so
+	// newly signed border JWTs use the new kid without waiting for oidcKeyCacheTTL.
+	ec2 := newP256(t)
+	ec2Pub, err := ec2.PublicKey.Bytes()
+	if err != nil {
+		t.Fatalf("ec2 public key bytes: %v", err)
+	}
+	wantKid := es256Kid(ec2Pub)
+	if err := os.WriteFile(path, append(pemPKCS8(t, v2), pemPKCS8(t, ec2)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Concurrent ReloadOperatorSigningKeys calls must serialize cleanly under -race.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.ReloadOperatorSigningKeys()
+	}()
+	srv.ReloadOperatorSigningKeys()
+	<-done
+
+	signed, err := srv.oidcSigner.SignJWT(ctx, jwt.MapClaims{"sub": "alice", "exp": time.Now().Add(time.Minute).Unix()})
+	if err != nil {
+		t.Fatalf("SignJWT after ES256 hot-reload: %v", err)
+	}
+	parsed, _, err := jwt.NewParser().ParseUnverified(signed, jwt.MapClaims{})
+	if err != nil {
+		t.Fatalf("ParseUnverified: %v", err)
+	}
+	if gotKid, _ := parsed.Header["kid"].(string); gotKid != wantKid {
+		t.Fatalf("JWT kid immediately after ES256 hot-reload = %q, want %q", gotKid, wantKid)
 	}
 }

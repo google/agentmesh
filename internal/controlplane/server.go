@@ -151,6 +151,7 @@ type Server struct {
 	// against the file watcher.
 	operatorKeys          *operatorSigningKeys
 	operatorKeysMu        sync.Mutex
+	operatorKeysReloadMu  sync.Mutex
 	providers             map[string]*oidc.Provider
 	workloadIssuers       map[string]bool
 	workloadEmailSuffixes map[string][]string
