@@ -727,6 +727,61 @@ func TestGatewayProxyHardenedAllowListAndHeaderScrubbing(t *testing.T) {
 	}
 }
 
+func TestGatewayBothModeEgressFailsClosedWhenMeshDisconnected(t *testing.T) {
+	// Attached mesh node with zero connected routers in BOTH mode MUST fail
+	// closed with 503 rather than falling back to local public allow_hosts.
+	rt, opClient, _, _ := startTestGatewayServer(t, GatewayRuntimeOptions{
+		InitialNode: &AgentMeshNode{},
+		NodeConfig: &NodeConfigComplete{
+			Gateway: api.GatewayConfig{
+				Mode: "both",
+				EgressProxy: api.GatewayEgressProxyConfig{
+					Enabled:    true,
+					AllowHosts: []string{"allowed.example.com:443", "allowed.example.com:80"},
+				},
+			},
+		},
+	})
+	var sess api.CreateWrapSessionResponse
+	code, _ := doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/sessions", &api.CreateWrapSessionRequest{
+		Client:      "claude",
+		Mode:        api.GatewayMode_GATEWAY_MODE_BOTH,
+		EnableProxy: true,
+	}, &sess)
+	if code != http.StatusOK {
+		t.Fatalf("CreateWrapSession status = %d", code)
+	}
+	proxyBasic := base64.StdEncoding.EncodeToString([]byte("agentmesh:" + sess.GetProxyToken()))
+
+	sendRaw := func(rawReq string) string {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", rt.BoundHTTPAddr, 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.WriteString(conn, rawReq); err != nil {
+			t.Fatalf("write proxy request: %v", err)
+		}
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil {
+			t.Fatalf("read proxy response: %v", err)
+		}
+		return strings.TrimSpace(line)
+	}
+
+	gotConnect := sendRaw(fmt.Sprintf("CONNECT allowed.example.com:443 HTTP/1.1\r\nHost: allowed.example.com:443\r\nProxy-Authorization: Basic %s\r\n\r\n", proxyBasic))
+	if !strings.Contains(gotConnect, "503") {
+		t.Fatalf("CONNECT in BOTH mode while mesh disconnected got %q, want 503 (fail closed)", gotConnect)
+	}
+
+	gotForward := sendRaw(fmt.Sprintf("GET http://allowed.example.com/test HTTP/1.1\r\nHost: allowed.example.com\r\nProxy-Authorization: Basic %s\r\n\r\n", proxyBasic))
+	if !strings.Contains(gotForward, "503") {
+		t.Fatalf("forward HTTP in BOTH mode while mesh disconnected got %q, want 503 (fail closed)", gotForward)
+	}
+}
+
 func TestLoadManagedPolicyRejectsNonRootAndSymlink(t *testing.T) {
 	// Missing managed-policy.yaml inside a world-writable / non-root directory
 	// (e.g. Kubernetes ConfigMap volume mounted at /etc/agentmesh with mode 0777)
