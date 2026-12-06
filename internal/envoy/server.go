@@ -128,11 +128,25 @@ func NewGatewayServer(eval Evaluator) *GatewayServer {
 // RegisterRoutes mounts the HTTP ext_authz, gRPC ext_authz (v3/v2), and gRPC
 // ext_proc endpoints onto mux.
 func (s *GatewayServer) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("/ext_authz", s.HandleExtAuthzHTTP)
-	mux.HandleFunc("/ext_authz/", s.HandleExtAuthzHTTP)
-	mux.HandleFunc(ExtAuthzV3MethodPath, s.ServeGRPC)
-	mux.HandleFunc(ExtAuthzV2MethodPath, s.ServeGRPC)
-	mux.HandleFunc(ExtProcMethodPath, s.ServeGRPC)
+	s.RegisterRoutesWrapped(mux, nil)
+}
+
+// RegisterRoutesWrapped mounts all Envoy gateway routes onto mux, optionally
+// wrapping each handler with wrap middleware (for example, to block wrapped
+// local coding agents on an agent Unix socket).
+func (s *GatewayServer) RegisterRoutesWrapped(mux *http.ServeMux, wrap func(http.Handler) http.Handler) {
+	mount := func(pattern string, fn http.HandlerFunc) {
+		var h http.Handler = fn
+		if wrap != nil {
+			h = wrap(h)
+		}
+		mux.Handle(pattern, h)
+	}
+	mount("/ext_authz", s.HandleExtAuthzHTTP)
+	mount("/ext_authz/", s.HandleExtAuthzHTTP)
+	mount(ExtAuthzV3MethodPath, s.ServeGRPC)
+	mount(ExtAuthzV2MethodPath, s.ServeGRPC)
+	mount(ExtProcMethodPath, s.ServeGRPC)
 }
 
 type trustedTransportKey struct{}

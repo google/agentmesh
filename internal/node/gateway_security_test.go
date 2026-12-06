@@ -17,6 +17,8 @@ package node
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -32,6 +34,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/envoy"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -188,6 +191,98 @@ func TestWrappedAgentBlockedOnAgentSocketBypass(t *testing.T) {
 	}
 	if len(scoped.GetSessions()) != 0 || scoped.GetUiUrl() != "" {
 		t.Fatalf("session-status leaked sessions or ui_url: %+v", &scoped)
+	}
+}
+
+func TestWrappedAgentBlockedOnSocketOnlyEmptyTokenAndEnvoyRoutes(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("peer PID inspection only supported on linux/darwin")
+	}
+	dir, err := os.MkdirTemp("", "amgw-empty-tok-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	rt, err := NewGatewayRuntime(t.Context(), GatewayRuntimeOptions{DataDir: dir, HomeDir: dir})
+	if err != nil {
+		t.Fatalf("NewGatewayRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+
+	agentSock := filepath.Join(dir, DefaultSocketName)
+	opSock := filepath.Join(dir, DefaultOperatorSocketName)
+	// Unix-socket-only server with empty static token (e.g. --bind-addr="" or mTLS).
+	agentSrv, opSrv, err := StartGatewaySidecarServer(rt, "", agentSock, opSock, "", "", "", "")
+	if err != nil {
+		t.Fatalf("StartGatewaySidecarServer socket-only: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = agentSrv.Shutdown(ctx)
+		if opSrv != nil {
+			_ = opSrv.Shutdown(ctx)
+		}
+	})
+
+	opClient := unixHTTPClient(opSock)
+	agentClient := unixHTTPClient(agentSock)
+
+	var sess api.CreateWrapSessionResponse
+	code, _ := doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/sessions", &api.CreateWrapSessionRequest{
+		Client: "claude",
+	}, &sess)
+	if code != http.StatusOK {
+		t.Fatalf("CreateWrapSession status = %d", code)
+	}
+	code, _ = doProtoJSON(t, opClient, http.MethodPost, "http://localhost/gateway/sessions/"+sess.GetSessionId()+"/pid",
+		&api.BindWrapSessionPIDRequest{Pid: int32(os.Getpid())}, nil)
+	if code != http.StatusNoContent {
+		t.Fatalf("BindWrapSessionPID status = %d, want 204", code)
+	}
+
+	agentClient.CloseIdleConnections()
+
+	// Empty staticToken MUST NOT admit wrapped agent on agent.sock without wrap token.
+	for _, p := range []string{"/v1/models", "/mcp"} {
+		resp, err := agentClient.Get("http://localhost" + p)
+		if err != nil {
+			t.Fatalf("GET %s on agent.sock: %v", p, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("wrapped PID unauthenticated GET %s (empty staticToken) status = %d, want 401", p, resp.StatusCode)
+		}
+	}
+
+	// Envoy ext_authz / ext_proc routes MUST reject wrapped agents on agent.sock with 403.
+	for _, p := range []string{"/ext_authz", "/ext_authz/check", envoy.ExtAuthzV3MethodPath, envoy.ExtAuthzV2MethodPath, envoy.ExtProcMethodPath} {
+		resp, err := agentClient.Post("http://localhost"+p, "application/octet-stream", nil)
+		if err != nil {
+			t.Fatalf("POST %s on agent.sock: %v", p, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("wrapped PID POST %s on agent.sock status = %d, want 403", p, resp.StatusCode)
+		}
+	}
+
+	// Verify withGatewayAuth with empty staticToken requires verified mTLS on TCP (never open!).
+	h := withGatewayAuth(rt, "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	recPlain := httptest.NewRecorder()
+	h.ServeHTTP(recPlain, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/v1/models", nil))
+	if recPlain.Code != http.StatusUnauthorized {
+		t.Fatalf("plain TCP with empty staticToken status = %d, want 401", recPlain.Code)
+	}
+	reqMTLS := httptest.NewRequest(http.MethodGet, "https://127.0.0.1:8080/v1/models", nil)
+	reqMTLS.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{&x509.Certificate{}}}}
+	recMTLS := httptest.NewRecorder()
+	h.ServeHTTP(recMTLS, reqMTLS)
+	if recMTLS.Code != http.StatusOK {
+		t.Fatalf("verified mTLS TCP with empty staticToken status = %d, want 200", recMTLS.Code)
 	}
 }
 
