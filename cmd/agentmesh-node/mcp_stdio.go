@@ -24,8 +24,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/mcpbridge"
 	"github.com/google/agentmesh/internal/node"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/spf13/cobra"
 )
 
@@ -59,7 +61,10 @@ func newMCPStdioCmd() *cobra.Command {
 				}
 			}
 
-			client, endpoint, token := buildMCPBridgeTransport(endpointFlag, agentSock, dataDir)
+			client, endpoint, token, err := buildMCPBridgeTransport(endpointFlag, agentSock, dataDir, caCertFlag)
+			if err != nil {
+				return err
+			}
 			bridge, err := mcpbridge.New(mcpbridge.Options{
 				Client:        client,
 				Endpoint:      endpoint,
@@ -105,22 +110,25 @@ func localEndpointAlive(agentSock, tcpHealthURL string) bool {
 	return false
 }
 
-func buildMCPBridgeTransport(explicitEndpoint, agentSock, dataDir string) (*http.Client, string, string) {
-	// Always honor an active wrap session's capability token so trust-zone
-	// boundaries stay strictly isolated even over agentmesh.sock.
+func buildMCPBridgeTransport(explicitEndpoint, agentSock, dataDir, caCertPath string) (*http.Client, string, string, error) {
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	// Always honor an active wrap session's capability token on local targets so
+	// trust-zone boundaries stay strictly isolated even over agentmesh.sock.
 	wrapToken := mcpbridge.ResolveWrapSessionToken(os.Environ())
 
 	if explicitEndpoint == "" && agentSock != "" {
 		if _, err := os.Stat(agentSock); err == nil {
 			client := &http.Client{
-				Timeout: 60 * time.Second,
+				Timeout:       60 * time.Second,
+				CheckRedirect: noRedirect,
 				Transport: &http.Transport{
 					DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 						return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", agentSock)
 					},
 				},
 			}
-			return client, "http://localhost/mcp", wrapToken
+			return client, "http://localhost/mcp", wrapToken, nil
 		}
 	}
 
@@ -132,15 +140,49 @@ func buildMCPBridgeTransport(explicitEndpoint, agentSock, dataDir string) (*http
 			endpoint = "http://127.0.0.1:8080/mcp"
 		}
 	}
+	if err := mcpbridge.ValidateEndpointURL(endpoint); err != nil {
+		return nil, "", "", err
+	}
 
-	token := wrapToken
+	var transport *http.Transport
+	if strings.TrimSpace(caCertPath) != "" {
+		if err := tlsconfig.ValidateCACertURL(caCertPath, endpoint); err != nil {
+			return nil, "", "", fmt.Errorf("invalid --ca-cert for MCP endpoint: %w", err)
+		}
+		tlsCfg, err := tlsconfig.ClientTLSConfig(caCertPath)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("loading --ca-cert: %w", err)
+		}
+		if defaultTrans, ok := http.DefaultTransport.(*http.Transport); ok {
+			transport = defaultTrans.Clone()
+		} else {
+			transport = &http.Transport{}
+		}
+		transport.TLSClientConfig = tlsCfg
+	}
+
+	// Only auto-attach local wrap session tokens or <data-dir>/api-token when
+	// talking to a loopback daemon; remote HTTPS endpoints require an explicit
+	// AGENTMESH_API_TOKEN so local credentials never leak off-host.
+	isLoopback := api.IsLoopbackURL(endpoint)
+	token := ""
+	if isLoopback {
+		token = wrapToken
+	}
 	if token == "" {
 		token = strings.TrimSpace(os.Getenv("AGENTMESH_API_TOKEN"))
 	}
-	if token == "" && dataDir != "" {
+	if token == "" && isLoopback && dataDir != "" {
 		if raw, err := os.ReadFile(filepath.Join(dataDir, daemonTokenFile)); err == nil { // #nosec G304 -- dataDir/api-token
 			token = strings.TrimSpace(string(raw))
 		}
 	}
-	return &http.Client{Timeout: 60 * time.Second}, endpoint, token
+	client := &http.Client{
+		Timeout:       60 * time.Second,
+		CheckRedirect: noRedirect,
+	}
+	if transport != nil {
+		client.Transport = transport
+	}
+	return client, endpoint, token, nil
 }

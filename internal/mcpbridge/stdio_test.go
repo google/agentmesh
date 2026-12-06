@@ -240,3 +240,53 @@ func TestBridgeEmitsToolsListChangedOnModeSwitch(t *testing.T) {
 		t.Fatalf("Bridge.Run() returned unexpected error: %v", err)
 	}
 }
+
+func TestValidateEndpointURLAndNoRedirectTokenLeak(t *testing.T) {
+	if err := ValidateEndpointURL("http://127.0.0.1:8080/mcp"); err != nil {
+		t.Errorf("loopback http should be allowed: %v", err)
+	}
+	if err := ValidateEndpointURL("https://mcp.example.com/mcp"); err != nil {
+		t.Errorf("remote https should be allowed: %v", err)
+	}
+	if err := ValidateEndpointURL("http://mcp.example.com/mcp"); err == nil {
+		t.Errorf("remote plaintext http must be rejected")
+	}
+	if err := ValidateEndpointURL("https://user:pass@mcp.example.com/mcp"); err == nil {
+		t.Errorf("inline URL credentials must be rejected")
+	}
+	if err := ValidateEndpointURL("file:///etc/passwd"); err == nil {
+		t.Errorf("non-http(s) scheme must be rejected")
+	}
+
+	// Verify 307 redirect does NOT follow or leak X-Mesh-Authentication to target.
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	bridge, err := New(Options{
+		Client:      redirector.Client(),
+		Endpoint:    redirector.URL,
+		BearerToken: "amw_llm_secret_must_not_leak",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var out bytes.Buffer
+	if err := bridge.Run(context.Background(), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`+"\n"), &out); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("redirect target was contacted (%d hits), leaking bearer token", targetHits.Load())
+	}
+	if !strings.Contains(out.String(), "307") {
+		t.Fatalf("expected 307 error in JSON-RPC reply, got: %s", out.String())
+	}
+}
