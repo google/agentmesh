@@ -264,10 +264,15 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 		uiCookies:   map[[32]byte]time.Time{},
 	}
 
+	var allowedModes []string
+	if opts.ManagedPolicy != nil {
+		allowedModes = opts.ManagedPolicy.AllowedModes
+	}
 	gw, err := llmgateway.New(ctx, llmgateway.Options{
 		Config:           gwCfg,
 		LocalEgressFloor: opts.NodeConfig.EgressRequireLabels,
 		EffectivePolicy:  effPolicy,
+		AllowedModes:     allowedModes,
 		HomeDir:          opts.HomeDir,
 		Mesh:             rt,
 		Sink:             sink,
@@ -344,6 +349,11 @@ func (rt *GatewayRuntime) SetManagedPolicy(mp *api.ManagedPolicy) {
 	rt.managedPolicy = mp
 	rt.policyMu.Unlock()
 	if rt.gateway != nil {
+		var allowedModes []string
+		if mp != nil {
+			allowedModes = mp.AllowedModes
+		}
+		rt.gateway.UpdateAllowedModes(allowedModes)
 		rt.gateway.UpdateEffectivePolicy(rt.EffectivePolicy())
 	}
 }
@@ -473,6 +483,16 @@ func (rt *GatewayRuntime) HotAttach(reqCtx context.Context, req *api.GatewayMesh
 	if rt.IsAttached() {
 		if eff := rt.EffectivePolicy(); eff.GetForbidMeshDetach() {
 			return fmt.Errorf("%w: cannot replace attached mesh when forbid_mesh_detach is set", ErrMeshAttachForbidden)
+		}
+	}
+	if mp := rt.getManagedPolicy(); mp != nil && strings.TrimSpace(mp.ControlPlaneURL) != "" {
+		targetCP := strings.TrimSpace(req.GetControlPlaneUrl())
+		if targetCP == "" && rt.store != nil {
+			targetCP, _ = rt.store.LoadControlPlaneURL()
+		}
+		if !api.ControlPlaneURLMatches(targetCP, mp.ControlPlaneURL) {
+			return fmt.Errorf("%w: control plane %q does not match OS managed policy control_plane_url %q",
+				ErrMeshAttachForbidden, targetCP, mp.ControlPlaneURL)
 		}
 	}
 
@@ -884,22 +904,37 @@ func runLocalHandlerRoundTrip(req *http.Request, handler http.Handler, peerID st
 
 // --- Ephemeral Capability-Scoped Wrap Sessions ---
 
-func (rt *GatewayRuntime) workspaceModeForCWD(cwd string, mp *api.ManagedPolicy) (wsMode api.GatewayMode, managed bool) {
+func (rt *GatewayRuntime) workspaceRuleForCWD(cwd string, mp *api.ManagedPolicy) (rule api.WorkspaceRule, wsMode api.GatewayMode, managed bool) {
 	if mp != nil {
 		if r, ok := api.MatchWorkspaceRule(cwd, rt.homeDir, mp.Workspaces); ok {
 			if m, err := api.ParseGatewayMode(r.Mode); err == nil {
-				return m, true
+				return r, m, true
 			}
 		}
 	}
 	if rt.nodeConfig != nil {
 		if r, ok := api.MatchWorkspaceRule(cwd, rt.homeDir, rt.nodeConfig.Workspaces); ok {
 			if m, err := api.ParseGatewayMode(r.Mode); err == nil {
-				return m, false
+				return r, m, false
 			}
 		}
 	}
-	return api.GatewayMode_GATEWAY_MODE_UNSPECIFIED, false
+	return api.WorkspaceRule{}, api.GatewayMode_GATEWAY_MODE_UNSPECIFIED, false
+}
+
+func (rt *GatewayRuntime) verifyWorkspaceMeshBinding(cwd string, rule api.WorkspaceRule, effMode api.GatewayMode) error {
+	expectedMesh := strings.TrimSpace(rule.Mesh)
+	if expectedMesh == "" || effMode == api.GatewayMode_GATEWAY_MODE_OFFLINE {
+		return nil
+	}
+	if !rt.IsAttached() {
+		return fmt.Errorf("workspace %q requires mesh %q, but no mesh is attached", cwd, expectedMesh)
+	}
+	actualCP := rt.ControlPlaneURL()
+	if !api.MeshHostMatches(actualCP, expectedMesh) {
+		return fmt.Errorf("workspace %q requires mesh %q (currently attached to %q)", cwd, expectedMesh, actualCP)
+	}
+	return nil
 }
 
 // SetACPController installs an optional decoupled ACP operator controller
@@ -1065,7 +1100,7 @@ func (rt *GatewayRuntime) CreateWrapSessionWithWrapperPID(req *api.CreateWrapSes
 
 	// Resolve workspace rules: root-owned managed OS rules take precedence over
 	// user config rules and cannot be loosened with --force.
-	wsMode, managedWorkspace := rt.workspaceModeForCWD(req.GetCwd(), mp)
+	wsRule, wsMode, managedWorkspace := rt.workspaceRuleForCWD(req.GetCwd(), mp)
 
 	effMode := rt.gateway.Mode()
 	if wsMode != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
@@ -1096,6 +1131,9 @@ func (rt *GatewayRuntime) CreateWrapSessionWithWrapperPID(req *api.CreateWrapSes
 	if mp != nil && !api.ModeAllowedByManagedModes(effMode, mp.AllowedModes) {
 		return nil, fmt.Errorf("mode %q is forbidden by OS managed policy allowed_modes",
 			api.GatewayModeString(effMode))
+	}
+	if err := rt.verifyWorkspaceMeshBinding(req.GetCwd(), wsRule, effMode); err != nil {
+		return nil, err
 	}
 
 	pinnedProv := strings.TrimSpace(req.GetPinnedProvider())
@@ -1411,7 +1449,7 @@ func (rt *GatewayRuntime) UpdateSessionRoute(req *api.SetGatewayRouteRequest) er
 		// Re-evaluate OS managed and user workspace trust-zone rules against ws.cwd
 		// so a mid-session route switch (e.g. /mode public) can never escape a
 		// mesh- or offline-locked repository.
-		if wsMode, managedWS := rt.workspaceModeForCWD(ws.cwd, mp); wsMode != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
+		if wsRule, wsMode, managedWS := rt.workspaceRuleForCWD(ws.cwd, mp); wsMode != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
 			if managedWS && !api.ModeAllowedByLock(req.GetMode(), wsMode) {
 				rt.sessMu.Unlock()
 				for _, id := range evicted {
@@ -1428,6 +1466,13 @@ func (rt *GatewayRuntime) UpdateSessionRoute(req *api.SetGatewayRouteRequest) er
 				}
 				return fmt.Errorf("workspace %q is locked to %s and cannot be loosened to %s",
 					ws.cwd, api.GatewayModeString(wsMode), api.GatewayModeString(req.GetMode()))
+			}
+			if err := rt.verifyWorkspaceMeshBinding(ws.cwd, wsRule, req.GetMode()); err != nil {
+				rt.sessMu.Unlock()
+				for _, id := range evicted {
+					rt.gateway.EvictSession(id)
+				}
+				return err
 			}
 		}
 		newMode = req.GetMode()
@@ -1507,7 +1552,9 @@ func (rt *GatewayRuntime) Status(ctx context.Context) *api.GatewayStatusResponse
 	rt.sessMu.RUnlock()
 
 	live := rt.ledger.Live()
-	orgLocked := effPolicy != nil && effPolicy.GetLockedMode() != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED
+	mp := rt.getManagedPolicy()
+	orgLocked := (effPolicy != nil && effPolicy.GetLockedMode() != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED) ||
+		(mp != nil && len(mp.AllowedModes) > 0)
 
 	return &api.GatewayStatusResponse{
 		Mode:              mode,

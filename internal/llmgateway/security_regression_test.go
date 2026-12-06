@@ -291,6 +291,39 @@ func TestSecurityUserCloudProviderCannotBypassOrgMeshLockOrEgressFloor(t *testin
 	})
 }
 
+func TestSecurityExactAllowedModesEnforcedInGateway(t *testing.T) {
+	// Non-monotonic allowed_modes=[public, offline] MUST forbid mesh and both
+	// even though EffectiveGatewayPolicy cannot represent that as a single LockedMode.
+	gw, err := New(t.Context(), Options{
+		Config:       api.GatewayConfig{Mode: "both"},
+		AllowedModes: []string{"public", "offline"},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if gw.Mode() != api.GatewayMode_GATEWAY_MODE_OFFLINE {
+		t.Fatalf("boot mode clamped to %v, want OFFLINE", gw.Mode())
+	}
+	if err := gw.SetRoute(&api.SetGatewayRouteRequest{Mode: api.GatewayMode_GATEWAY_MODE_MESH}); err == nil {
+		t.Fatalf("SetRoute(MESH) succeeded under allowed_modes=[public, offline]")
+	}
+	if err := gw.SetRoute(&api.SetGatewayRouteRequest{Mode: api.GatewayMode_GATEWAY_MODE_BOTH}); err == nil {
+		t.Fatalf("SetRoute(BOTH) succeeded under allowed_modes=[public, offline]")
+	}
+	if err := gw.SetRoute(&api.SetGatewayRouteRequest{Mode: api.GatewayMode_GATEWAY_MODE_PUBLIC}); err != nil {
+		t.Fatalf("SetRoute(PUBLIC) failed under allowed_modes=[public, offline]: %v", err)
+	}
+	// Request with disallowed session mode MESH must fail closed with 403.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4.1","messages":[{"role":"user","content":"hi"}]}`))
+	req = req.WithContext(WithRequestMeta(req.Context(), RequestMeta{SessionMode: api.GatewayMode_GATEWAY_MODE_MESH}))
+	rec := httptest.NewRecorder()
+	gw.HandleOpenAIChat(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("disallowed session mode status = %d, want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
 func TestSecurityUpstreamAddrSSRF(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -572,4 +605,24 @@ func TestCorrelationCacheByteCapAndConcurrency(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestClampModeToPolicyPreservesLockedMode(t *testing.T) {
+	// 1. Dynamic locked_mode=MESH with no allowed_modes clamps BOTH -> MESH (not OFFLINE).
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{Mode: "both"},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	gw.UpdateEffectivePolicy(&api.GatewayPolicy{LockedMode: api.GatewayMode_GATEWAY_MODE_MESH})
+	if got := gw.Mode(); got != api.GatewayMode_GATEWAY_MODE_MESH {
+		t.Fatalf("mode after locked_mode=MESH = %v, want GATEWAY_MODE_MESH", got)
+	}
+
+	// 2. Contradictory allowed_modes=["public"] + locked_mode=MESH fails closed to OFFLINE.
+	gw.UpdateAllowedModes([]string{"public"})
+	if got := gw.Mode(); got != api.GatewayMode_GATEWAY_MODE_OFFLINE {
+		t.Fatalf("mode under contradictory policy = %v, want GATEWAY_MODE_OFFLINE", got)
+	}
 }

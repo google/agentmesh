@@ -310,6 +310,45 @@ func TestEffectiveGatewayPolicyStrictestWins(t *testing.T) {
 	if ModeAllowedByManagedModes(GatewayMode_GATEWAY_MODE_PUBLIC, []string{"mesh", "offline"}) {
 		t.Errorf("expected PUBLIC rejected by [mesh, offline]")
 	}
+	if got := StrictestAllowedMode([]string{"public", "offline"}, GatewayMode_GATEWAY_MODE_UNSPECIFIED); got != GatewayMode_GATEWAY_MODE_OFFLINE {
+		t.Errorf("StrictestAllowedMode([public,offline]) = %v, want OFFLINE", got)
+	}
+	if got := StrictestAllowedMode([]string{"public"}, GatewayMode_GATEWAY_MODE_UNSPECIFIED); got != GatewayMode_GATEWAY_MODE_PUBLIC {
+		t.Errorf("StrictestAllowedMode([public]) = %v, want PUBLIC", got)
+	}
+}
+
+func TestControlPlaneURLAndMeshHostMatches(t *testing.T) {
+	if !ControlPlaneURLMatches("https://MESH.EXAMPLE.COM:443/", "https://mesh.example.com") {
+		t.Errorf("expected canonical HTTPS default-port URLs to match")
+	}
+	if ControlPlaneURLMatches("https://rogue.example.com", "https://mesh.example.com") {
+		t.Errorf("expected mismatched hosts to fail")
+	}
+	if ControlPlaneURLMatches("", "https://mesh.example.com") {
+		t.Errorf("expected empty actual URL to fail")
+	}
+	if !MeshHostMatches("https://mesh.example.com:443", "mesh.example.com") {
+		t.Errorf("expected hostname match")
+	}
+	if MeshHostMatches("https://rogue.example.com", "mesh.example.com") {
+		t.Errorf("expected hostname mismatch to fail")
+	}
+	if !MeshHostMatches("https://mesh.example.com:8443", "mesh.example.com:8443") {
+		t.Errorf("expected host:port match")
+	}
+	if MeshHostMatches("https://mesh.example.com:9443", "mesh.example.com:8443") {
+		t.Errorf("expected host:port mismatch to fail")
+	}
+	if !MeshHostMatches("https://mesh.example.com", "mesh.example.com:443") {
+		t.Errorf("expected default port 443 in expectedMesh to match implicit HTTPS port")
+	}
+	if !ControlPlaneURLMatches("https://[2001:db8::1]:443/", "https://[2001:db8::1]") {
+		t.Errorf("expected IPv6 default-port URLs to match")
+	}
+	if norm, ok := normalizeComparableURL("https://[2001:db8::1]:443/cp/"); !ok || norm != "https://[2001:db8::1]/cp" {
+		t.Errorf("normalizeComparableURL IPv6 = (%q, %v), want (\"https://[2001:db8::1]/cp\", true)", norm, ok)
+	}
 }
 
 func TestIsLoopbackURL(t *testing.T) {
