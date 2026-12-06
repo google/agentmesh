@@ -15,9 +15,15 @@
 import assert from "node:assert/strict";
 import net from "node:net";
 import { test } from "node:test";
+import { noise } from "@chainsafe/libp2p-noise";
+import { yamux } from "@chainsafe/libp2p-yamux";
+import { RELAY_V2_STOP_CODEC } from "@libp2p/circuit-relay-v2";
+import { tls } from "@libp2p/tls";
 import { multiaddr } from "@multiformats/multiaddr";
+import { createLibp2p } from "libp2p";
 import { createMeshHost } from "./host.ts";
 import { Identity } from "./identity.ts";
+import { connectionEncrypters, transports } from "./platform/transports.ts";
 
 const ECHO = "/test/echo/1.0.0";
 
@@ -56,7 +62,12 @@ test("a /dns4 WebSocket address is dialed by its name", async () => {
 // router listens on /ws alone, on the port that also serves its HTTP API.
 for (const listen of ["/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/tcp/0/ws"]) {
   test(`a mesh host dials ${listen} and opens a TLS+yamux stream`, async () => {
-    const server = await createMeshHost(Identity.generate(), { listenAddrs: [listen] });
+    const server = await createLibp2p({
+      addresses: { listen: [listen] },
+      transports: transports(),
+      connectionEncrypters: connectionEncrypters(),
+      streamMuxers: [yamux()],
+    });
     const client = await createMeshHost(Identity.generate());
     try {
       await server.handle(ECHO, (stream) => {
@@ -90,3 +101,45 @@ for (const listen of ["/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/tcp/0/ws"]) {
     }
   });
 }
+
+// On Node a member secures every connection with TLS, as the Go peers and
+// the Python SDK do; a peer that offers Noise alone is not reached.
+test("a mesh host on Node does not connect to a peer that offers only Noise", async () => {
+  const server = await createLibp2p({
+    addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+    transports: transports(),
+    connectionEncrypters: [noise()],
+    streamMuxers: [yamux()],
+  });
+  const client = await createMeshHost(Identity.generate());
+  try {
+    await assert.rejects(client.dial(server.getMultiaddrs(), { signal: AbortSignal.timeout(5_000) }));
+    assert.equal(client.getConnections(server.peerId).length, 0, "a connection to the Noise-only peer is open");
+  } finally {
+    await client.stop();
+    await server.stop();
+  }
+});
+
+// A peer the member dialed cannot push a relayed connection in: js-libp2p
+// would answer the STOP and reserve a slot on that peer.
+test("a mesh host refuses a relay STOP from a peer it dialed", async () => {
+  const peer = await createLibp2p({
+    addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+    transports: transports(),
+    connectionEncrypters: [tls()],
+    streamMuxers: [yamux()],
+  });
+  const member = await createMeshHost(Identity.generate());
+  try {
+    const opened = new Promise((resolve) => peer.addEventListener("connection:open", resolve, { once: true }));
+    await member.dial(peer.getMultiaddrs(), { signal: AbortSignal.timeout(5_000) });
+    await opened;
+    const [back] = peer.getConnections(member.peerId);
+    assert.ok(back !== undefined, "the peer has no connection from the member");
+    await assert.rejects(back.newStream(RELAY_V2_STOP_CODEC, { signal: AbortSignal.timeout(5_000) }));
+  } finally {
+    await member.stop();
+    await peer.stop();
+  }
+});

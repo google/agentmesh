@@ -306,13 +306,8 @@ node removes the line breaks between the JSON tokens of a message before it
 writes the message there.
 
 The node applies these checks to each message of a session.
-The TypeScript and Python SDKs do not serve MCP. Their authorizer
-(`authorizeCaller`, `authorize_caller`) decides one request: under a rule with
-`allowed_tools` it allows a request that names no tool only when the
-application sets `allowMCPStreamInit` (`allow_mcp_stream_init`), and it infers
-nothing from the protocol. An application that serves MCP on that authorizer
-must authorize each message: a session request with the flag, a `tools/call`
-with its `params.name`, and every other request with neither.
+The TypeScript and Python SDKs are clients of the mesh: they call services
+and serve none.
 
 #### One authorizer assembly for every PEP
 
@@ -547,7 +542,7 @@ A2A, and cloud egress calls through `agentmesh-node`.
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Origin as Origin agentmesh-node / SDK agent
+    participant Origin as Origin agentmesh-node
     participant Egress as Egress agentmesh-node (egress://bigquery.googleapis.com)
     participant CP as Agent Mesh Control Plane (OIDC issuer)
     participant STS as Provider STS (sts.googleapis.com / sts.amazonaws.com)

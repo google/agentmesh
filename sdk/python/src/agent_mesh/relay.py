@@ -12,23 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Circuit relay v2 as a client of a router: reserve a slot, dial a peer
-through the router, accept a peer the router relays to us. Messages are
-varint-length-prefixed protobufs (go-libp2p's pbio framing). The module
-speaks the protocol directly rather than through py-libp2p's relay client:
-a router grants a reservation only after the auth handshake on the same
-connection, and the session owns when to reserve, renew and, after a
-dropped connection, authenticate and reserve again."""
+"""Circuit relay v2 as a client of a router: dial a peer through the router.
+Messages are varint-length-prefixed protobufs (go-libp2p's pbio framing).
+The module speaks the protocol directly rather than through py-libp2p's
+relay client: a router opens a circuit only for a source that passed the
+auth handshake on the same connection, and the session owns when to
+authenticate."""
 
 from __future__ import annotations
 
-import logging
-import time
-from typing import Callable
-
 import multiaddr
 import trio
-from libp2p.abc import IHost, INetConn, INetStream
+from libp2p.abc import IHost, INetConn
 from libp2p.connection_types import ConnectionType
 from libp2p.custom_types import TProtocol
 from libp2p.network.connection.raw_connection import RawConnection
@@ -40,10 +35,7 @@ from .auth import read_bounded_varint_prefixed_bytes
 from .host import DIAL_TIMEOUT, HANGUP_GRACE, open_stream
 from .identity import canonical_peer_id
 
-logger = logging.getLogger("agent_mesh")
-
 HOP_PROTOCOL = TProtocol("/libp2p/circuit/relay/0.2.0/hop")
-STOP_PROTOCOL = TProtocol("/libp2p/circuit/relay/0.2.0/stop")
 
 RELAY_MESSAGE_TIMEOUT = 10.0
 MAX_RELAY_MESSAGE_BYTES = 64 * 1024
@@ -59,27 +51,6 @@ def split_circuit_address(addr: multiaddr.Multiaddr) -> tuple[multiaddr.Multiadd
     if not target:
         raise ValueError(f"{addr} names no target peer after /p2p-circuit")
     return multiaddr.Multiaddr(relay_text), ID.from_base58(canonical_peer_id(target))
-
-
-async def reserve_relay(host: IHost, relay_peer_id: ID) -> circuit.Reservation:
-    """Asks a connected relay for a reservation and returns it. A router grants
-    one only to a peer that passed the auth handshake, so success is also proof
-    of admission."""
-    stream = await open_stream(host, relay_peer_id, HOP_PROTOCOL, RELAY_MESSAGE_TIMEOUT)
-    try:
-        with trio.fail_after(RELAY_MESSAGE_TIMEOUT):
-            req = circuit.HopMessage(type=circuit.HopMessage.RESERVE)
-            await stream.write(encode_varint_prefixed(req.SerializeToString()))
-            resp = circuit.HopMessage.FromString(await read_bounded_varint_prefixed_bytes(stream, MAX_RELAY_MESSAGE_BYTES))
-    finally:
-        await stream.close()
-    if resp.type != circuit.HopMessage.STATUS:
-        raise RuntimeError(f"relay {relay_peer_id} answered a RESERVE with message type {resp.type}")
-    if resp.status != circuit.OK:
-        raise RuntimeError(f"relay {relay_peer_id} refused the reservation: {circuit.Status.Name(resp.status)}")
-    if resp.reservation.expire <= int(time.time()):
-        raise RuntimeError(f"relay {relay_peer_id} granted a reservation that is already expired")
-    return resp.reservation
 
 
 async def dial_through_relay(host: IHost, relay_peer_id: ID, target: ID) -> INetConn:
@@ -119,43 +90,3 @@ async def dial_through_relay(host: IHost, relay_peer_id: ID, target: ID) -> INet
         if isinstance(err, trio.TooSlowError):
             raise ConnectionError(f"no secure connection to {target} through relay {relay_peer_id} within {DIAL_TIMEOUT:g}s") from None
         raise
-
-
-def stop_stream_handler(host: IHost) -> Callable[[INetStream], object]:
-    """Accepts connections a relay forwards to us: answers the STOP request and
-    upgrades the stream into an inbound connection the host then serves."""
-
-    async def handle(stream: INetStream) -> None:
-        relay_peer_id = stream.muxed_conn.peer_id
-        try:
-            with trio.fail_after(RELAY_MESSAGE_TIMEOUT):
-                msg = circuit.StopMessage.FromString(await read_bounded_varint_prefixed_bytes(stream, MAX_RELAY_MESSAGE_BYTES))
-                if msg.type != circuit.StopMessage.CONNECT:
-                    await stream.write(
-                        encode_varint_prefixed(circuit.StopMessage(type=circuit.StopMessage.STATUS, status=circuit.UNEXPECTED_MESSAGE).SerializeToString())
-                    )
-                    await stream.close()
-                    return
-                source = ID(msg.peer.id)
-                await stream.write(encode_varint_prefixed(circuit.StopMessage(type=circuit.StopMessage.STATUS, status=circuit.OK).SerializeToString()))
-        except (trio.TooSlowError, ValueError) as err:
-            logger.warning("relayed connection via %s not accepted: %s", relay_peer_id, err)
-            await stream.close()
-            return
-        circuit_addr = multiaddr.Multiaddr(f"/p2p/{relay_peer_id}/p2p-circuit/p2p/{source}")
-        raw = RawConnection(stream=stream, initiator=False, connection_type=ConnectionType.RELAYED, addresses=[circuit_addr])
-        try:
-            # py-libp2p >=0.8.3 closes any inbound stream when its handler
-            # returns unless _keep_open is set (the same hook its own
-            # circuit_v2 STOP handler uses). Hand ownership of the stream to
-            # the upgraded connection only once upgrade succeeds.
-            await host.upgrade_inbound_connection(raw, circuit_addr)
-            setattr(stream, "_keep_open", True)
-        except Exception as err:  # noqa: BLE001 - the relay's peer failed the upgrade; nothing of ours is affected
-            logger.warning("relayed connection from %s via %s failed to upgrade: %s", source, relay_peer_id, err)
-            try:
-                await stream.close()
-            except Exception:  # noqa: BLE001 - already closed by upgrade failure
-                pass
-
-    return handle

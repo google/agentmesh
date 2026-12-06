@@ -126,9 +126,11 @@ must contain:
 - **0 Datalog checks**
 - **Exactly 1 fact:** `tar_block("<base64url-encoded api.TaskAuthorizationRule>")`
 
-All three verifiers (Go, TypeScript, and Python) enforce this structure before
-building the Datalog authorizer, decode the `TaskAuthorizationRule` chain in a
-single pass, and evaluate the rules directly in host code.
+The Go verifier enforces this structure before building the Datalog
+authorizer, decodes the `TaskAuthorizationRule` chain in a single pass, and
+evaluates the rules directly in host code. The TypeScript and Python SDKs
+enforce the same structure on every credential a peer presents and evaluate no
+rules: they serve no requests.
 
 ### Positive allow-lists and intersection semantics
 

@@ -55,11 +55,6 @@ export async function serviceKey(type: ServiceType, name?: string): Promise<Uint
   return directoryKey(["mesh:service", type, ...(name !== undefined && name !== "" ? [name] : [])].join(":"));
 }
 
-/** The directory key a member announces where it is reached under (api.PeerKey). */
-export async function peerKey(peerId: string): Promise<Uint8Array> {
-  return directoryKey(`mesh:peer:${peerId}`);
-}
-
 /** Splits "mcp://calculator" into its type and name; "" is the node's own catalog. */
 export function parseServiceTarget(target: string): { type: ServiceType | ""; name: string } {
   if (target === "") {
@@ -103,13 +98,12 @@ async function ask(conn: Connection, req: DirectoryRequest, signal: AbortSignal)
 }
 
 /**
- * Sends req to the held routers in turn until one answers. A router that
+ * Sends a lookup to the held routers in turn until one answers. A router that
  * is restarting costs the request a timeout, not an answer. A lookup one
  * router answers with nothing is put to the next as well: a router cut
  * off from the routers closest to the key answers from what it can reach.
  */
 export async function request(routers: DirectoryRouter[], req: DirectoryRequest, signal?: AbortSignal): Promise<DirectoryResponse> {
-  const lookup = req.request.case === "findProviders" || req.request.case === "findPeer";
   const failures: string[] = [];
   let asked = 0;
   let empty: DirectoryResponse | undefined;
@@ -124,7 +118,7 @@ export async function request(routers: DirectoryRouter[], req: DirectoryRequest,
     try {
       const resp = await ask(conn, req, bounded);
       signal?.throwIfAborted();
-      if (lookup && resp.providers.length === 0 && resp.peer === undefined) {
+      if (resp.providers.length === 0 && resp.peer === undefined) {
         empty = resp;
         continue;
       }
@@ -142,23 +136,6 @@ export async function request(routers: DirectoryRouter[], req: DirectoryRequest,
     throw new DirectoryError("no held router to ask");
   }
   throw new DirectoryError(`no held router answered: ${failures.join("; ")}`);
-}
-
-/**
- * Announces this member as a provider of key, reached at addrs, to a held
- * router; the router keeps the record and places it on the routers closest
- * to the key.
- */
-export async function provide(routers: DirectoryRouter[], key: Uint8Array, addrs: string[], signal?: AbortSignal): Promise<void> {
-  await request(routers, create(DirectoryRequestSchema, { request: { case: "provide", value: { key, addrs } } }), signal);
-}
-
-/**
- * Removes this member's record under key from the held router and from the
- * routers it was placed on.
- */
-export async function withdraw(routers: DirectoryRouter[], key: Uint8Array, signal?: AbortSignal): Promise<void> {
-  await request(routers, create(DirectoryRequestSchema, { request: { case: "withdraw", value: { key } } }), signal);
 }
 
 /** Who provides key, up to limit, with their addresses; empty when nobody does. */

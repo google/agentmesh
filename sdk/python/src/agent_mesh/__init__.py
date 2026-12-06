@@ -23,19 +23,16 @@ from .auth import (
     MCP_PROTOCOL,
     ROUTER_SHUN_DURATION,
     AuthRejectedError,
-    auth_stream_handler,
     authenticate_with_peer,
     clamp_go_away_retry_after,
     go_away_reason_name,
     go_away_stream_handler,
 )
-from .authorizer import BASELINE_DATALOG, AuthorizationError, AuthorizeRequest, ProviderAuthorizerOptions, authorize_caller
 from .biscuit import ROLE_ROUTER, BiscuitVerificationError, VerifiedBiscuit, attenuate_biscuit, require_role, seal_biscuit, verify_peer_biscuit
 from .challenges import (
     egress_challenge,
     enroll_challenge,
     enroll_status_challenge,
-    nodes_catalog_challenge,
     policies_challenge,
     refresh_challenge,
     register_challenge,
@@ -54,20 +51,14 @@ from .controlplane import (
     verify_keys_response,
 )
 from .credential import MeshCredential, decode_auth_response, encode_auth_frame
-from .discovery import DIRECTORY_PROTOCOL, DiscoveredProvider, DirectoryError, find_providers, parse_service_target, peer_key, service_key
+from .discovery import DIRECTORY_PROTOCOL, DiscoveredProvider, DirectoryError, find_providers, parse_service_target, service_key
 from .httpx_transport import MESH_PATH_PREFIX, MeshTransport, split_mesh_url
 from .identity import Identity, canonical_peer_id, libp2p_public_key, peer_id_from_public_key, verify_ed25519
 from .libp2p_http import (
     AGENT_CARD_PATH,
-    DEFAULT_A2A_NAME,
     HTTP_PROTOCOL,
-    A2AEndpoint,
-    HTTPHandler,
-    HTTPRequest,
     HTTPResponse,
-    ProviderOptions,
     StreamedResponse,
-    http_ingress_handler,
     http_request_over_stream,
     mesh_http_target,
     mesh_url,
@@ -76,7 +67,7 @@ from .libp2p_http import (
 )
 from .mcp_client import LabelsNotSatisfiedError, ToolCallResult, ToolInfo, open_mcp_session, require_egress_labels, require_labels
 from .mesh import AgentMesh, ControlPlaneSync, CredentialRetiredError, JwtSource
-from .relay import dial_through_relay, reserve_relay
+from .relay import dial_through_relay
 from .session import (
     DEFAULT_ROUTERS,
     ROUTER_REDIAL_BACKOFFS,
@@ -89,15 +80,10 @@ from .session import (
 )
 from .sync import GOSSIP_EVENTS_TOPIC, BanSet, verify_mesh_event
 from .tar import (
-    TaskRequestContext,
     decode_tar_block_payload,
     effective_tar_expiration,
     encode_tar_block_fact,
     encode_tar_block_payload,
-    evaluate_task_rules,
-    match_http_path,
-    match_service_pattern,
-    match_task_rule,
     parse_tar_block_source,
     validate_http_grant_path,
     validate_service_pattern,
@@ -108,22 +94,17 @@ from .tar import (
 __version__ = "0.1.0"
 
 __all__ = [
-    "A2AEndpoint",
     "AGENT_CARD_PATH",
     "AUTH_PROTOCOL",
     "AdmittedRouter",
     "AgentMesh",
     "AuthRejectedError",
-    "AuthorizationError",
-    "AuthorizeRequest",
-    "BASELINE_DATALOG",
     "BanSet",
     "BiscuitVerificationError",
     "ControlPlaneClient",
     "ControlPlaneError",
     "ControlPlaneSync",
     "CredentialRetiredError",
-    "DEFAULT_A2A_NAME",
     "DEFAULT_ROUTERS",
     "DIRECTORY_PROTOCOL",
     "DirectoryError",
@@ -135,8 +116,6 @@ __all__ = [
     "GOAWAY_STREAM_TIMEOUT",
     "GOSSIP_EVENTS_TOPIC",
     "HTTP_PROTOCOL",
-    "HTTPHandler",
-    "HTTPRequest",
     "HTTPResponse",
     "Identity",
     "InsecureControlPlaneURLError",
@@ -150,8 +129,6 @@ __all__ = [
     "MeshSession",
     "MeshTransport",
     "Peer",
-    "ProviderAuthorizerOptions",
-    "ProviderOptions",
     "ROLE_NODE",
     "ROLE_ROUTER",
     "ROUTER_REDIAL_BACKOFFS",
@@ -159,14 +136,11 @@ __all__ = [
     "RefreshResult",
     "RouterCandidate",
     "StreamedResponse",
-    "TaskRequestContext",
     "ToolCallResult",
     "ToolInfo",
     "VerifiedBiscuit",
     "attenuate_biscuit",
-    "auth_stream_handler",
     "authenticate_with_peer",
-    "authorize_caller",
     "candidates_from_router_infos",
     "canonical_peer_id",
     "clamp_go_away_retry_after",
@@ -180,19 +154,13 @@ __all__ = [
     "encode_tar_block_payload",
     "enroll_challenge",
     "enroll_status_challenge",
-    "evaluate_task_rules",
     "find_providers",
     "go_away_reason_name",
     "go_away_stream_handler",
-    "http_ingress_handler",
     "http_request_over_stream",
     "libp2p_public_key",
-    "match_http_path",
-    "match_service_pattern",
-    "match_task_rule",
     "mesh_http_target",
     "mesh_url",
-    "nodes_catalog_challenge",
     "open_http_request",
     "open_mcp_session",
     "parse_service_target",
@@ -204,11 +172,9 @@ __all__ = [
     "require_egress_labels",
     "require_labels",
     "require_role",
-    "reserve_relay",
     "revocations_challenge",
     "seal_biscuit",
     "select_routers",
-    "peer_key",
     "service_key",
     "rewrite_agent_card",
     "split_mesh_url",

@@ -101,8 +101,9 @@ one that drops or that sends it away. A router that holds a member answers
 a lookup for it from what it sees of the member; any other router answers
 from the record the member announced under its own peer ID, so a lookup
 for the member learns where it is reached through any router. An SDK
-member listens on nothing of its own and is reached through a router it
-holds. A call to a peer reached through a
+member listens on nothing of its own, holds no relay reservation and
+announces no record: it calls other members and none calls it. A call to a
+peer reached through a
 third router goes through that router: the caller runs the credential
 handshake there first, since a router relays only between peers it has
 verified. The directory, the gossip and the relay are closed to anyone who

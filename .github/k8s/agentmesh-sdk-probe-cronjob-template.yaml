@@ -1,15 +1,12 @@
-# The cold path through the SDKs, on a schedule. Four fresh identities enroll
-# with the control plane, two per SDK: an agent written with the official A2A
-# SDK, which joins through a router and accepts A2A requests for a2a://agent,
-# and a caller, which reaches an MCP service a agentmesh-node serves (the everything
-# canary) by name and the other language's agent by peer ID, first with the
-# mesh SDK's own client for the agent card, then with the A2A SDK's client for
-# a message. An agent publishes nothing; the caller learns its peer ID from the
-# line the agent prints, through a volume the pod shares. The programs are the
-# examples the READMEs embed, unchanged; the shell around them only retries
-# discovery, which a member that joined seconds ago can miss, waits for the
-# agent, and prints one verdict line. The agents are native sidecars, stopped
-# when both callers exit, so the Job completes. The control plane's
+# The cold path through the SDKs, on a schedule. A fresh identity per SDK
+# enrolls with the control plane and, with the examples the READMEs embed,
+# unchanged, reaches two services an agentmesh-node serves by name: the
+# everything canary's MCP server, and a2a://agentmesh-canary-echo, the echo
+# canary's A2A agent, first with the mesh SDK's own client for the agent
+# card, then with the A2A SDK's client for a message to the provider the
+# first call named.
+# The shell around them only retries discovery, which a member that joined
+# seconds ago can miss, and prints one verdict line. The control plane's
 # --node-retention sweep reclaims the rows.
 apiVersion: batch/v1
 kind: CronJob
@@ -34,71 +31,9 @@ spec:
             app: agentmesh-sdk-probe-${ENV_NAME}
         spec:
           # Bound to the agentmesh-canary role by deploy.yaml's policy seed, which
-          # is what lets the callers reach the canaries and the agents.
+          # is what lets the callers reach the canaries.
           serviceAccountName: agentmesh-node-sa
           restartPolicy: Never
-          # The agent sidecars run under a shell that pipes to tee; the shell
-          # gets the SIGTERM, the agent the SIGKILL that follows.
-          terminationGracePeriodSeconds: 10
-          # The agents' stdout goes both to the container log and to the
-          # shared volume, where the callers read the peer ID from it.
-          initContainers:
-          - name: js-agent
-            restartPolicy: Always
-            image: ghcr.io/google/agentmesh-sdk-js:${IMAGE_TAG}
-            command: ["/bin/sh", "-c", "node build/examples/a2a-agent.js 2>&1 | tee /var/run/agentmesh/js-agent.log"]
-            env:
-            - name: AGENTMESH_CONTROL_PLANE_URL
-              value: "http://agentmesh-control-plane-${ENV_NAME}.${NAMESPACE}.svc.cluster.local:8080"
-            - name: AGENTMESH_INSECURE_CONTROL_PLANE
-              value: "true"
-            - name: AGENTMESH_JWT_PATH
-              value: /var/run/secrets/tokens/agentmesh-token
-            - name: AGENTMESH_STATE_DIR
-              value: /var/run/agentmesh/js-agent
-            securityContext:
-              allowPrivilegeEscalation: false
-              capabilities:
-                drop: ["ALL"]
-            resources:
-              requests:
-                cpu: 50m
-                memory: 128Mi
-            volumeMounts:
-            - name: agentmesh-token
-              mountPath: /var/run/secrets/tokens
-              readOnly: true
-            - name: agentmesh-state
-              mountPath: /var/run/agentmesh
-          - name: python-agent
-            restartPolicy: Always
-            image: ghcr.io/google/agentmesh-sdk-python:${IMAGE_TAG}
-            command: ["/bin/sh", "-c", "python examples/a2a_agent.py 2>&1 | tee /var/run/agentmesh/python-agent.log"]
-            env:
-            - name: AGENTMESH_CONTROL_PLANE_URL
-              value: "http://agentmesh-control-plane-${ENV_NAME}.${NAMESPACE}.svc.cluster.local:8080"
-            - name: AGENTMESH_INSECURE_CONTROL_PLANE
-              value: "true"
-            - name: AGENTMESH_JWT_PATH
-              value: /var/run/secrets/tokens/agentmesh-token
-            - name: AGENTMESH_STATE_DIR
-              value: /var/run/agentmesh/python-agent
-            - name: PYTHONUNBUFFERED
-              value: "1"
-            securityContext:
-              allowPrivilegeEscalation: false
-              capabilities:
-                drop: ["ALL"]
-            resources:
-              requests:
-                cpu: 50m
-                memory: 128Mi
-            volumeMounts:
-            - name: agentmesh-token
-              mountPath: /var/run/secrets/tokens
-              readOnly: true
-            - name: agentmesh-state
-              mountPath: /var/run/agentmesh
           containers:
           - name: js
             image: ghcr.io/google/agentmesh-sdk-js:${IMAGE_TAG}
@@ -117,9 +52,6 @@ spec:
               value: "node build/examples/call.js"
             - name: A2A_CALL
               value: "node build/examples/a2a-call.js"
-            - name: AGENT_LOG
-              # Where the other SDK's agent prints its peer ID.
-              value: /var/run/agentmesh/python-agent.log
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -157,8 +89,6 @@ spec:
               value: "python examples/call.py"
             - name: A2A_CALL
               value: "python examples/a2a_call.py"
-            - name: AGENT_LOG
-              value: /var/run/agentmesh/js-agent.log
             securityContext:
               allowPrivilegeEscalation: false
               capabilities:
@@ -199,11 +129,9 @@ metadata:
 data:
   probe.sh: |
     #!/bin/sh
-    # Runs the SDK's call examples against a agentmesh-node's MCP service and the
-    # other SDK's agent, and prints one JSON verdict line. PROBE names the
-    # run, CALL and A2A_CALL are the examples' command lines, AGENT_LOG is
-    # where the other SDK's agent prints "accepting a2a://agent as <peer>".
-    # Discovery is
+    # Runs the SDK's call examples against an agentmesh-node's MCP service
+    # and A2A agent, and prints one JSON verdict line. PROBE names the run,
+    # CALL and A2A_CALL are the examples' command lines. Discovery is
     # retried: a member that joined seconds ago has a thin routing table, and
     # a provider record can name a pod a rollout just replaced. The first
     # call enrolls with the projected token; the later ones resume from
@@ -236,33 +164,22 @@ data:
       done
     }
 
-    # wait_for_agent <log>: sets AGENT_PEER from the agent's accepting line.
-    wait_for_agent() {
-      wait_start=$(date +%s)
-      while :; do
-        AGENT_PEER=$(grep -o 'accepting a2a://agent as [^ ]*' "$1" 2>/dev/null | tail -1 | cut -d' ' -f4)
-        [ -n "$AGENT_PEER" ] && return 0
-        [ $(( $(date +%s) - wait_start )) -ge 120 ] && fail agent "no agent announced itself in $1 within 120s"
-        sleep 2
-      done
-    }
-
     # 1. Enroll, join and call an MCP service a agentmesh-node serves.
     call "$CALL" node-mcp 'Echo: agentmesh-sdk-probe' mcp://everything echo '{"message": "agentmesh-sdk-probe"}'
     NODE_PEER=$PROVIDER
     NODE_S=$(( $(date +%s) - START ))
 
-    # 2. The other SDK's agent, by peer ID, over /libp2p-http through the
-    #    router: its agent card, with the mesh SDK's own client.
-    wait_for_agent "$AGENT_LOG"
+    # 2. The echo agent, by name, over /libp2p-http through the router: its
+    #    agent card, with the mesh SDK's own client.
     A2A_START=$(date +%s)
-    call "$CALL" sdk-card 'Echo agent' "$AGENT_PEER" a2a://agent /.well-known/agent-card.json
+    call "$CALL" a2a-card 'Echo agent' a2a://agentmesh-canary-echo /.well-known/agent-card.json
+    AGENT_PEER=$PROVIDER
     CARD_S=$(( $(date +%s) - A2A_START ))
 
-    # 3. A message to the same agent with the A2A SDK's client: the answer
-    #    names the caller the agent's server saw as the verified peer.
+    # 3. A message to the provider the card came from, with the A2A SDK's
+    #    client: the answer names the caller the agent's node verified.
     MESSAGE_START=$(date +%s)
-    call "$A2A_CALL" sdk-message "said: hello from ${PROBE}" "$AGENT_PEER" "hello from ${PROBE}"
+    call "$A2A_CALL" a2a-message "said: hello from ${PROBE}" "$AGENT_PEER" a2a://agentmesh-canary-echo "hello from ${PROBE}"
     MESSAGE_S=$(( $(date +%s) - MESSAGE_START ))
 
     printf '{"probe":"%s","ok":true,"node_s":%d,"node_provider":"%s","card_s":%d,"message_s":%d,"agent_peer":"%s","elapsed_s":%d}\n' \

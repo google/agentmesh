@@ -15,7 +15,12 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { create, toBinary } from "@bufbuild/protobuf";
+import { yamux } from "@chainsafe/libp2p-yamux";
+import { privateKeyFromProtobuf } from "@libp2p/crypto/keys";
+import { tcp } from "@libp2p/tcp";
+import { tls } from "@libp2p/tls";
 import { lpStream } from "@libp2p/utils";
+import { createLibp2p } from "libp2p";
 import { ACP_PROTOCOL, MAX_AUTH_FRAME_BYTES } from "./auth.ts";
 import { normalizeACPServiceTarget, openACPStream } from "./acp.ts";
 import { loadBiscuit } from "./biscuit.ts";
@@ -65,8 +70,14 @@ describe("ACP /mesh/acp/1.0.0 raw pass-through stream", () => {
     const provId = await Identity.generate();
     const callId = await Identity.generate();
 
-    const provHost = await createMeshHost(provId, { listenAddrs: ["/ip4/127.0.0.1/tcp/0"] });
-    const callHost = await createMeshHost(callId, { listenAddrs: ["/ip4/127.0.0.1/tcp/0"] });
+    const provHost = await createLibp2p({
+      privateKey: privateKeyFromProtobuf(provId.toLibp2pPrivateKey()),
+      addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+      transports: [tcp()],
+      connectionEncrypters: [tls()],
+      streamMuxers: [yamux()],
+    });
+    const callHost = await createMeshHost(callId);
     try {
       const provBiscuit = makeSignedBiscuit(wasm, cpKey, provId.peerId, [
         `granted_publish_exact("acp", "devbox");`,

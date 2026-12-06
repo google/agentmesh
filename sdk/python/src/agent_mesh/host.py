@@ -14,15 +14,14 @@
 
 """The libp2p host a member joins the mesh with, configured the way agentmesh-node's
 is (internal/node/node.go): TLS for the security protocol, which every peer
-offers first, Noise accepted beside it, and yamux the muxer. py-libp2p is
-trio-based, so everything here is trio async."""
+offers first, and yamux the muxer. py-libp2p is trio-based, so everything
+here is trio async."""
 
 from __future__ import annotations
 
 import os
 import ssl
 from datetime import datetime, timedelta, timezone
-from typing import Sequence
 
 import multiaddr
 import trio
@@ -31,14 +30,13 @@ from cryptography.x509.oid import NameOID
 from libp2p import new_host
 from libp2p.abc import IHost, INetStream
 from libp2p.crypto.ed25519 import create_new_key_pair
-from libp2p.crypto.x25519 import create_new_key_pair as create_new_x25519_key_pair
 from libp2p.custom_types import TProtocol
+from libp2p.host.ping import ID as PING_PROTOCOL
+from libp2p.identity.identify_push.identify_push import ID_PUSH as IDENTIFY_PUSH_PROTOCOL
 from libp2p.network.config import ConnectionConfig
 from libp2p.network.swarm import Swarm
 from libp2p.peer.id import ID
 from libp2p.peer.peerinfo import PeerInfo, info_from_p2p_addr
-from libp2p.security.noise.transport import PROTOCOL_ID as NOISE_PROTOCOL_ID
-from libp2p.security.noise.transport import Transport as NoiseTransport
 from libp2p.security.tls.transport import PROTOCOL_ID as TLS_PROTOCOL_ID
 from libp2p.security.tls.transport import IdentityConfig, TLSTransport
 from libp2p.stream_muxer.yamux.yamux import PROTOCOL_ID as YAMUX_PROTOCOL_ID
@@ -65,33 +63,27 @@ def _certificate_template() -> x509.CertificateBuilder:
     )
 
 
-def create_mesh_host(identity: Identity, listen_addrs: Sequence[str] = ()) -> tuple[IHost, list[multiaddr.Multiaddr]]:
-    """Builds the host for `identity`. Run it with `async with host.run(addrs)`.
-    listen_addrs are for direct connections, e.g. "/ip4/0.0.0.0/tcp/0" or
-    "/ip4/0.0.0.0/tcp/0/ws"; an agent is normally reached through a router's
-    relay instead. The host dials TCP and WebSocket: the testnets' routers
-    listen on TCP, agentmesh-one's single port is a WebSocket listener."""
+def create_mesh_host(identity: Identity) -> IHost:
+    """Builds the host for `identity`. Run it with `async with host.run([])`:
+    a member listens nowhere. The host dials TCP and WebSocket: the testnets'
+    routers listen on TCP, agentmesh-one's single port is a WebSocket listener."""
     key_pair = create_new_key_pair(identity.seed)
     # No ALPN muxer list: py-libp2p's TLS transport advertises early muxer
     # negotiation but cannot complete it (Python's ssl has no ALPN select
     # callback), and go-libp2p then refuses the mux upgrade. Without it the
     # muxer is negotiated with multistream-select as before.
     tls = TLSTransport(key_pair, identity_config=IdentityConfig(cert_template=_certificate_template()))
-    # TLS first, as every Go peer and the JS SDK offer it; Noise accepted, so
-    # a member in a browser, which speaks Noise alone, is reached end to end
-    # through a relay. Both bind the connection to the peer ID.
-    noise = NoiseTransport(key_pair, noise_privkey=create_new_x25519_key_pair().private_key)
     host = new_host(
         key_pair=key_pair,
-        sec_opt={TLS_PROTOCOL_ID: tls, NOISE_PROTOCOL_ID: noise},
+        sec_opt={TLS_PROTOCOL_ID: tls},
         muxer_opt={TProtocol(YAMUX_PROTOCOL_ID): Yamux},
         enable_websocket=True,
         # py-libp2p dials wss with certificate verification off unless given
         # a context (libp2p/py-libp2p#1550); the system roots, as go-libp2p
         # and js-libp2p use.
         tls_client_config=ssl.create_default_context(),
-        # A member connects to its routers and to the peers it calls or that
-        # call it. py-libp2p's AutoConnector would otherwise dial every peer
+        # A member connects to its routers and to the peers it calls.
+        # py-libp2p's AutoConnector would otherwise dial every peer
         # in the peerstore every 30s while under 100 connections, including
         # addresses this host has no transport for and relay addresses it
         # dials as if direct.
@@ -99,7 +91,10 @@ def create_mesh_host(identity: Identity, listen_addrs: Sequence[str] = ()) -> tu
     )
     if str(host.get_id()) != identity.peer_id:
         raise RuntimeError(f"libp2p derived peer {host.get_id()} for identity {identity.peer_id}")
-    return host, [multiaddr.Multiaddr(a) for a in listen_addrs]
+    # py-libp2p serves these by default; a member answers only identify before the handshake.
+    host.remove_stream_handler(PING_PROTOCOL)
+    host.remove_stream_handler(IDENTIFY_PUSH_PROTOCOL)
+    return host
 
 
 # agentmesh-node's swarm dial timeout. py-libp2p has none of its own: a SYN to an

@@ -469,8 +469,8 @@ export class AgentMesh {
 
   /**
    * Joins the mesh: connects to the routers in the credential, passes the
-   * auth handshake with them, reserves a relay slot and keeps the credential
-   * fresh for as long as the session is open.
+   * auth handshake with them and keeps the credential fresh for as long as
+   * the session is open.
    */
   join(options?: JoinOptions): Promise<MeshSession> {
     return joinMesh(this, options);

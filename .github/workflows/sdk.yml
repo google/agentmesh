@@ -101,13 +101,11 @@ jobs:
           docker build -f Dockerfile.agentmesh-sdk-js -t agentmesh-sdk-js:ci .
           docker build -f Dockerfile.agentmesh-sdk-python -t agentmesh-sdk-python:ci .
           # Without a token every example stops at enrollment with this
-          # message: the default command (the agent), the caller, and the
-          # two written with the official A2A SDK.
+          # message: the default command (the caller) and the caller written
+          # with the official A2A SDK.
           docker run --rm agentmesh-sdk-js:ci 2>&1 | grep -q 'exactly one of'
           docker run --rm agentmesh-sdk-python:ci 2>&1 | grep -q 'exactly one of'
-          docker run --rm agentmesh-sdk-js:ci build/examples/call.js 2>&1 | grep -q 'exactly one of'
-          docker run --rm agentmesh-sdk-python:ci examples/call.py 2>&1 | grep -q 'exactly one of'
-          docker run --rm agentmesh-sdk-js:ci build/examples/a2a-agent.js 2>&1 | grep -q 'exactly one of'
-          docker run --rm agentmesh-sdk-python:ci examples/a2a_agent.py 2>&1 | grep -q 'exactly one of'
-          docker run --rm agentmesh-sdk-js:ci build/examples/a2a-call.js peer 2>&1 | grep -q 'exactly one of'
-          docker run --rm agentmesh-sdk-python:ci examples/a2a_call.py peer 2>&1 | grep -q 'exactly one of'
+          docker run --rm agentmesh-sdk-js:ci build/examples/a2a-call.js peer a2a://agent 2>&1 | grep -q 'exactly one of'
+          docker run --rm agentmesh-sdk-python:ci examples/a2a_call.py peer a2a://agent 2>&1 | grep -q 'exactly one of'
+          # The testnet's echo agent (agentmesh-node-a2a-echo-template.yaml) loads these from a script outside /app.
+          docker run --rm -e NODE_PATH=/app/node_modules agentmesh-sdk-js:ci -e 'require("@a2a-js/sdk"); require("@a2a-js/sdk/server")'

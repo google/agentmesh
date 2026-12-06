@@ -26,11 +26,18 @@ import multiaddr
 import pytest
 import trio
 import trio.testing
+from libp2p import new_host
+from libp2p.crypto.ed25519 import create_new_key_pair
+from libp2p.crypto.x25519 import create_new_key_pair as create_new_x25519_key_pair
 from libp2p.custom_types import TProtocol
+from libp2p.network.exceptions import SwarmDialAllFailedError
 from libp2p.peer.id import ID
 from libp2p.peer.peerinfo import PeerInfo, info_from_p2p_addr
 from libp2p.peer.peerstore import PeerStore
-from libp2p.stream_muxer.yamux.yamux import FLAG_SYN, YAMUX_HEADER_FORMAT
+from libp2p.security.noise.transport import PROTOCOL_ID as NOISE_PROTOCOL_ID
+from libp2p.security.noise.transport import Transport as NoiseTransport
+from libp2p.stream_muxer.yamux.yamux import FLAG_SYN, YAMUX_HEADER_FORMAT, Yamux
+from libp2p.stream_muxer.yamux.yamux import PROTOCOL_ID as YAMUX_PROTOCOL_ID
 from libp2p.transport.websocket.transport import WebsocketTransport
 from multiaddr.resolvers import DNSResolver
 
@@ -125,7 +132,7 @@ def test_a_websocket_address_is_dialed_by_its_name():
     async def main():
         listeners = await trio.open_tcp_listeners(0, host="127.0.0.1")
         port = listeners[0].socket.getsockname()[1]
-        client, _ = create_mesh_host(Identity.generate())
+        client = create_mesh_host(Identity.generate())
         async with trio.open_nursery() as nursery:
             nursery.start_soon(trio.serve_listeners, record, listeners)
             async with client.run(listen_addrs=[]):
@@ -150,10 +157,10 @@ def test_a_websocket_listener_is_reached_with_tls_and_yamux():
             await stream.close()
 
     async def main():
-        server, server_listen = create_mesh_host(Identity.generate(), ["/ip4/127.0.0.1/tcp/0/ws"])
-        client, _ = create_mesh_host(Identity.generate())
+        server = create_mesh_host(Identity.generate())
+        client = create_mesh_host(Identity.generate())
         server.set_stream_handler(ECHO, echo)
-        async with server.run(listen_addrs=server_listen), client.run(listen_addrs=[]):
+        async with server.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0/ws")]), client.run(listen_addrs=[]):
             addr = server.get_addrs()[0]
             assert "/ws/p2p/" in str(addr), f"listening on {addr}"
             with trio.fail_after(10):
@@ -164,6 +171,27 @@ def test_a_websocket_listener_is_reached_with_tls_and_yamux():
                     assert await stream.read(4) == b"ping"
                 finally:
                     await stream.close()
+
+    trio.run(main)
+
+
+def test_a_mesh_host_does_not_connect_to_a_peer_that_offers_only_noise():
+    """A member secures every connection with TLS, as the Go peers and the JS
+    SDK on Node do; py-libp2p's default would offer Noise first."""
+
+    async def main():
+        key_pair = create_new_key_pair()
+        server = new_host(
+            key_pair=key_pair,
+            sec_opt={NOISE_PROTOCOL_ID: NoiseTransport(key_pair, noise_privkey=create_new_x25519_key_pair().private_key)},
+            muxer_opt={TProtocol(YAMUX_PROTOCOL_ID): Yamux},
+        )
+        client = create_mesh_host(Identity.generate())
+        async with server.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")]), client.run(listen_addrs=[]):
+            # The swarm logs "failed to negotiate the secure protocol" per attempt.
+            with trio.fail_after(10), pytest.raises(SwarmDialAllFailedError):
+                await client.connect(info_from_p2p_addr(server.get_addrs()[0]))
+            assert server.get_id() not in client.get_connected_peers(), "a connection to the Noise-only peer is open"
 
     trio.run(main)
 
@@ -200,13 +228,13 @@ def test_a_peer_that_came_back_on_another_address_is_dialed_there():
     address for a minute after the old one failed."""
 
     async def main():
-        server, server_listen = create_mesh_host(Identity.generate(), ["/ip4/127.0.0.1/tcp/0"])
-        client, _ = create_mesh_host(Identity.generate())
+        server = create_mesh_host(Identity.generate())
+        client = create_mesh_host(Identity.generate())
         # Where the peer was: a port nobody listens on now.
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             stale = multiaddr.Multiaddr(f"/ip4/127.0.0.1/tcp/{s.getsockname()[1]}")
-        async with server.run(listen_addrs=server_listen), client.run(listen_addrs=[]):
+        async with server.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")]), client.run(listen_addrs=[]):
             peer = server.get_id()
             # The peerstore holds the old address, and the swarm a failed dial to it.
             with trio.fail_after(10), pytest.raises(Exception, match="no addresses established"):
@@ -224,7 +252,7 @@ ECHO = TProtocol("/test/echo/1.0.0")
 
 def test_a_connection_outlives_the_yamux_stream_backlog():
     """A member keeps one connection to its router for days and opens a
-    short stream on it every few minutes (DHT provide, reservation renewal).
+    short stream on it every few minutes (a directory lookup, a re-handshake).
     py-libp2p 0.7 never returned a closed stream's slot to the connection's
     256-slot backlog, so the 257th open_stream parked forever; 0.8 returns
     it, and this holds it to that."""
@@ -236,10 +264,10 @@ def test_a_connection_outlives_the_yamux_stream_backlog():
             await stream.close()
 
     async def main():
-        server, server_listen = create_mesh_host(Identity.generate(), ["/ip4/127.0.0.1/tcp/0"])
-        client, _ = create_mesh_host(Identity.generate())
+        server = create_mesh_host(Identity.generate())
+        client = create_mesh_host(Identity.generate())
         server.set_stream_handler(ECHO, echo)
-        async with server.run(listen_addrs=server_listen), client.run(listen_addrs=[]):
+        async with server.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")]), client.run(listen_addrs=[]):
             await client.connect(info_from_p2p_addr(multiaddr.Multiaddr(f"{server.get_addrs()[0]}")))
             for i in range(300):
                 # Alternate the two ways a caller lets go of a stream.
@@ -263,10 +291,10 @@ def test_a_stream_open_cut_by_its_deadline_ends_the_connection():
     dial starts afresh."""
 
     async def main():
-        server, server_listen = create_mesh_host(Identity.generate(), ["/ip4/127.0.0.1/tcp/0"])
-        client, _ = create_mesh_host(Identity.generate())
+        server = create_mesh_host(Identity.generate())
+        client = create_mesh_host(Identity.generate())
         server.set_stream_handler(ECHO, lambda stream: stream.close())
-        async with server.run(listen_addrs=server_listen), client.run(listen_addrs=[]):
+        async with server.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")]), client.run(listen_addrs=[]):
             info = info_from_p2p_addr(multiaddr.Multiaddr(f"{server.get_addrs()[0]}"))
             await client.connect(info)
             mux = client.get_network().connections[server.get_id()][0].muxed_conn
@@ -334,7 +362,7 @@ def test_wss_is_dialed_with_certificate_verification():
     """py-libp2p dials wss with verification off unless given a TLS client
     context (libp2p/py-libp2p#1550); the host gives it the system roots, so
     an edge's certificate is checked as go-libp2p and js-libp2p check it."""
-    host, _ = create_mesh_host(Identity.generate())
+    host = create_mesh_host(Identity.generate())
     transports = host.get_network().transport_manager.get_transports()  # type: ignore[attr-defined]
     ws = next(t for t in transports if isinstance(t, WebsocketTransport))
     context = ws._config.tls_client_config  # noqa: SLF001 - py-libp2p offers no getter
@@ -347,7 +375,7 @@ def test_the_host_runs_without_a_background_dialer():
     """py-libp2p's AutoConnector dials every peer in the peerstore every 30s
     while under 100 connections, which for a member is always. It does not
     run here; the Swarm's own limits do."""
-    host, _ = create_mesh_host(Identity.generate())
+    host = create_mesh_host(Identity.generate())
     swarm = host.get_network()
     assert swarm.connection_config.low_watermark == 0
     assert swarm.connection_config.min_connections == 0
@@ -362,9 +390,9 @@ def test_a_connection_ends_with_no_slot_held():
     the slots 0.8 counts must return to zero when the connections do."""
 
     async def main():
-        server, server_listen = create_mesh_host(Identity.generate(), ["/ip4/127.0.0.1/tcp/0"])
-        client, _ = create_mesh_host(Identity.generate())
-        async with server.run(listen_addrs=server_listen), client.run(listen_addrs=[]):
+        server = create_mesh_host(Identity.generate())
+        client = create_mesh_host(Identity.generate())
+        async with server.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")]), client.run(listen_addrs=[]):
             info = info_from_p2p_addr(multiaddr.Multiaddr(f"{server.get_addrs()[0]}"))
             for _ in range(5):
                 with trio.fail_after(10):

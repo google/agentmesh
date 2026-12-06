@@ -936,8 +936,8 @@ renewPairingOnExpiry();
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   if (machine.state.kind === "online") {
-    // A frozen page's relay check is overdue; run the SDK's own recovery now.
-    session?.keepRelay().catch(() => {});
+    // A frozen page's router check is overdue; run the SDK's own recovery now.
+    session?.keepRouters().catch(() => {});
     report();
   }
   if (machine.state.kind === "reconnecting") dispatch({ type: "retry" });

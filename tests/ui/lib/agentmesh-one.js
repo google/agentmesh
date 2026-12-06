@@ -14,10 +14,11 @@
 
 // The pieces the browser tests stand up around Chromium: agentmesh-one from
 // bin/, agentmesh-webapp from bin/ on an origin of its own, a TLS-terminating edge in front of it that routes by name the way
-// `agentmesh-one --tunnel` puts one there, a static server for the page, and the
-// Node example programs from sdk/js as the other members, agentmesh-router
-// from bin/ as a second router that a page reaches over WebTransport, and the
-// WebMCP local relay that gives a page's tools to an agent.
+// `agentmesh-one --tunnel` puts one there, a static server for the page,
+// agentmesh-node from bin/ serving an A2A agent that a page calls,
+// agentmesh-router from bin/ as a second router that a page reaches over
+// WebTransport, and the WebMCP local relay that gives a page's tools to an
+// agent.
 
 const { spawn, spawnSync } = require('node:child_process');
 const dgram = require('node:dgram');
@@ -48,7 +49,10 @@ function missing({ app = false } = {}) {
     const built = ['index.js', 'agentmesh-relay.mjs'].every((name) => fs.existsSync(path.join(REPO_ROOT, 'internal', 'webapp', 'public', 'sdk', name)));
     return built ? '' : 'the app bundle is not built (make app)';
   }
-  if (!fs.existsSync(path.join(PAGE_DIR, 'index.html')) || !fs.existsSync(path.join(SDK_JS, 'build', 'examples', 'a2a-call.js'))) {
+  if (!fs.existsSync(path.join(REPO_ROOT, 'bin', 'agentmesh-node'))) {
+    return 'bin/agentmesh-node is not built (make build)';
+  }
+  if (!fs.existsSync(path.join(PAGE_DIR, 'index.html'))) {
     return 'the sdk/js browser example is not built (tests/ui/run.sh builds it)';
   }
   return '';
@@ -285,45 +289,110 @@ async function serveStatic(dir) {
   return { url: `http://127.0.0.1:${server.address().port}`, stop: () => server.close() };
 }
 
-/** Runs one of sdk/js's built examples to completion and returns its output. */
-function runExample(name, env, args = []) {
-  return new Promise((resolve, reject) => {
-    const proc = spawn('node', [path.join(SDK_JS, 'build', 'examples', `${name}.js`), ...args], { cwd: REPO_ROOT, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    proc.stdout.on('data', (d) => (out += d));
-    proc.stderr.on('data', (d) => (out += d));
-    const timer = setTimeout(() => proc.kill(), 30_000);
-    proc.on('close', (code) => {
-      clearTimeout(timer);
-      code === 0 ? resolve(out) : reject(new Error(`${name} exited with ${code}:\n${out}`));
-    });
+/**
+ * Runs bin/agentmesh-node joined to the mesh at publicUrl with joinToken, serving as a2a://agent a stock A2A agent
+ * that answers a message with who said it, the caller the node verified and put in X-Peer-Id, and what they said.
+ * Resolves once the node's record lists a circuit address through a router: the address a page reaches it on.
+ */
+async function startNodeAgent({ publicUrl, joinToken, caFile }) {
+  const sdkRequire = require('node:module').createRequire(path.join(SDK_JS, 'package.json'));
+  const { A2A_PROTOCOL_VERSION, AGENT_CARD_PATH, Role } = sdkRequire('@a2a-js/sdk');
+  const { AgentEvent, DefaultRequestHandler, InMemoryTaskStore, JsonRpcTransportHandler, ServerCallContext } = sdkRequire('@a2a-js/sdk/server');
+  const card = {
+    name: 'Echo agent',
+    description: 'Answers every message with what it said and who sent it.',
+    version: '1.0.0',
+    supportedInterfaces: [{ url: 'http://127.0.0.1/', protocolBinding: 'JSONRPC', tenant: '', protocolVersion: A2A_PROTOCOL_VERSION }],
+    provider: undefined,
+    documentationUrl: '',
+    capabilities: { streaming: false, pushNotifications: false, extendedAgentCard: false, extensions: [] },
+    securitySchemes: {},
+    securityRequirements: [],
+    defaultInputModes: ['text/plain'],
+    defaultOutputModes: ['text/plain'],
+    skills: [{ id: 'echo', name: 'Echo', description: 'Repeats the message.', tags: ['echo'], examples: [], inputModes: [], outputModes: [], securityRequirements: [] }],
+    signatures: [],
+    iconUrl: '',
+  };
+  const echo = {
+    async execute(context, eventBus) {
+      const said = context.userMessage.parts.map((p) => (p.content?.$case === 'text' ? p.content.value : '')).join('');
+      const text = `${context.context.user?.userName} said: ${said}`;
+      const reply = { messageId: crypto.randomUUID(), contextId: context.contextId, taskId: '', role: Role.ROLE_AGENT, parts: [{ content: { $case: 'text', value: text }, filename: '', mediaType: 'text/plain', metadata: undefined }], metadata: undefined, extensions: [], referenceTaskIds: [] };
+      eventBus.publish(AgentEvent.message(reply));
+      eventBus.finished();
+    },
+    async cancelTask() {},
+  };
+  const jsonRpc = new JsonRpcTransportHandler(new DefaultRequestHandler(card, new InMemoryTaskStore(), echo));
+  const agent = http.createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === `/${AGENT_CARD_PATH}`) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(card));
+      return;
+    }
+    if (req.method !== 'POST') {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    let body = '';
+    for await (const chunk of req) {
+      body += chunk;
+    }
+    const user = { isAuthenticated: true, userName: String(req.headers['x-peer-id'] ?? '') };
+    const answer = await jsonRpc.handle(body, new ServerCallContext({ user, requestedVersion: req.headers['a2a-version'] }));
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(answer));
   });
-}
+  await new Promise((resolve) => agent.listen(0, '127.0.0.1', resolve));
 
-/** Starts one of sdk/js's built example agents and waits for the line that names its peer. */
-function startExampleAgent(name, env, ready = /accepting a2a:\/\/agent as (\S+)/) {
-  return new Promise((resolve, reject) => {
-    const proc = spawn('node', [path.join(SDK_JS, 'build', 'examples', `${name}.js`)], { cwd: REPO_ROOT, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    const timer = setTimeout(() => {
-      proc.kill();
-      reject(new Error(`${name} did not come up:\n${out}`));
-    }, 30_000);
-    const onData = (d) => {
-      out += d;
-      const m = ready.exec(out);
-      if (m) {
-        clearTimeout(timer);
-        resolve({ peerId: m[1], stop: () => proc.kill(), get output() { return out; } });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmesh-node-ui-'));
+  const apiToken = crypto.randomUUID();
+  fs.writeFileSync(path.join(dir, 'join-token'), joinToken + '\n', { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, 'api-token'), apiToken + '\n', { mode: 0o600 });
+  fs.writeFileSync(path.join(dir, 'agentmesh-node.yaml'), `version: "v1alpha1"\nservices:\n  - type: "a2a"\n    name: "agent"\n    description: "echo agent"\n    target_url: "http://127.0.0.1:${agent.address().port}"\n`);
+  const apiAddr = `127.0.0.1:${await freePort()}`;
+  const args = [
+    ...(caFile ? ['--ca-cert', caFile] : []),
+    'run',
+    '--control-plane', publicUrl,
+    '--bootstrap-token-path', path.join(dir, 'join-token'),
+    '--allow-loopback',
+    '--api-token-path', path.join(dir, 'api-token'),
+    '--config', path.join(dir, 'agentmesh-node.yaml'),
+    '--data-dir', path.join(dir, 'state'),
+    '--bind-addr', apiAddr,
+    '--listen', `/ip4/127.0.0.1/tcp/${await freePort()}`,
+  ];
+  const proc = spawn(path.join(REPO_ROOT, 'bin', 'agentmesh-node'), args, { env: { ...process.env, HOME: dir, XDG_CONFIG_HOME: path.join(dir, '.config') }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '';
+  proc.stdout.on('data', (d) => (output += d));
+  proc.stderr.on('data', (d) => (output += d));
+  const stop = () => {
+    proc.kill();
+    agent.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+  let last = 'no PeerID line yet';
+  for (let i = 0; i < 300 && proc.exitCode === null; i++) {
+    const peerId = /^PeerID: (\S+)$/m.exec(output)?.[1];
+    if (peerId) {
+      try {
+        const res = await fetch(`http://${apiAddr}/debug/peer-addrs?peer_id=${peerId}`, { headers: { 'X-Mesh-Authentication': `Bearer ${apiToken}` } });
+        const body = (await res.text()).trim();
+        last = `${res.status} ${body}`;
+        if (res.ok && JSON.parse(body).addresses.some((addr) => addr.includes('/p2p-circuit'))) {
+          return { peerId, stop, get output() { return output; } };
+        }
+      } catch (err) {
+        last = err.message;
       }
-    };
-    proc.stdout.on('data', onData);
-    proc.stderr.on('data', onData);
-    proc.on('close', () => {
-      clearTimeout(timer);
-      reject(new Error(`${name} exited:\n${out}`));
-    });
-  });
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  stop();
+  throw new Error(`agentmesh-node did not list a circuit address (last peer-addrs: ${last}):\n${output}`);
 }
 
 /**
@@ -349,16 +418,4 @@ async function startAgentRelay(origin, { agentName = 'UI Test Agent', configHome
   return { client, stop: () => client.close(), get output() { return log; } };
 }
 
-/** The environment the Node examples take to join agentmesh-one at publicUrl. */
-function exampleEnv({ publicUrl, joinToken, caFile }, stateName) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `sam-${stateName}-`));
-  fs.writeFileSync(path.join(dir, 'join-token'), joinToken + '\n', { mode: 0o600 });
-  return {
-    AGENTMESH_CONTROL_PLANE_URL: publicUrl,
-    AGENTMESH_BOOTSTRAP_TOKEN_PATH: path.join(dir, 'join-token'),
-    AGENTMESH_STATE_DIR: path.join(dir, 'state'),
-    ...(caFile ? { NODE_EXTRA_CA_CERTS: caFile } : {}),
-  };
-}
-
-module.exports = { PAGE_DIR, missing, freePort, assertRelayPortFree, startSamOne, startWebapp, startWebTransportRouter, selfSignedCert, startTLSEdge, serveStatic, runExample, startExampleAgent, startAgentRelay, exampleEnv };
+module.exports = { PAGE_DIR, missing, freePort, assertRelayPortFree, startSamOne, startWebapp, startWebTransportRouter, selfSignedCert, startTLSEdge, serveStatic, startNodeAgent, startAgentRelay };

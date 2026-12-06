@@ -77,3 +77,43 @@ def test_tokens_minted_here_verify_and_report_their_facts():
     assert verified.expiration == datetime(2034, 6, 1, tzinfo=timezone.utc)
     assert verified.labels == {"team": 'plat"form'}
     assert verified.roles == ["mesh:role:node"]
+
+
+# Go-generated tokens (hack/gen-sdk-datalog): each appended block is built
+# below attenuate_biscuit, which refuses to write most of them.
+_TAR = json.loads((Path(__file__).resolve().parents[2] / "testdata" / "tar_conformance.json").read_text())
+_TAR_VECTORS = {v["name"]: v for v in _TAR["vectors"]}
+
+
+def _verify_tar_vector(name: str):
+    return verify_peer_biscuit(
+        base64.b64decode(_TAR_VECTORS[name]["biscuit_b64"]),
+        _TAR["caller_peer_id"],
+        [base64.b64decode(_TAR["public_key_b64"])],
+        datetime.fromisoformat(_TAR["evaluation_time"]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "error"),
+    [
+        ("block_with_rule_rejected", "block 1: non-authority block does not match single tar_block"),
+        ("block_with_check_rejected", "block 1: non-authority block does not match single tar_block"),
+        ("block_with_two_facts_rejected", "block 1: non-authority block does not match single tar_block"),
+        ("block_with_wrong_predicate_rejected", "block 1: non-authority block does not match single tar_block"),
+        ("block_with_bytes_term_rejected", "block 1: non-authority block does not match single tar_block"),
+        ("block_with_unknown_proto_field_rejected", "block 1: TaskAuthorizationRule in tar_block contains unknown protobuf wire fields"),
+        ("empty_allowed_services_in_rule_rejected", "block 1: TaskAuthorizationRule.rules\\[0\\]: TaskRule.allowed_services must not be empty"),
+        ("nine_blocks_rejected", "biscuit carries 9 appended blocks; maximum is 8"),
+        ("expired_tar_block_rejected", "effective expiration 2020-01-01T00:00:00"),
+    ],
+)
+def test_a_peer_biscuit_whose_appended_blocks_are_not_a_valid_tar_chain_is_refused(name, error):
+    with pytest.raises(BiscuitVerificationError, match=error):
+        _verify_tar_vector(name)
+
+
+def test_a_peer_biscuit_with_a_tar_chain_lapses_at_its_earliest_tar_block():
+    verified = _verify_tar_vector("two_hop_intersection_mcp_allowed")
+    assert [r.name for r in verified.task_rules] == ["orchestrator-hop", "subagent-hop"]
+    assert verified.expiration == datetime(2034, 3, 1, tzinfo=timezone.utc)
