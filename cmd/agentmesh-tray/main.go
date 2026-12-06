@@ -439,14 +439,24 @@ func resolveDataDir(explicit string) string {
 }
 
 func openBrowserURL(target string) error {
+	cleanURL, err := tray.ValidateLoopbackBrowserURL(target)
+	if err != nil {
+		return err
+	}
+	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("open", target).Start() // #nosec G204 -- localhost dashboard URL
+		cmd = exec.Command("open", cleanURL) // #nosec G204 -- validated loopback dashboard URL
 	case "linux":
-		return exec.Command("xdg-open", target).Start() // #nosec G204 -- localhost dashboard URL
+		cmd = exec.Command("xdg-open", cleanURL) // #nosec G204 -- validated loopback dashboard URL
 	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", target).Start() // #nosec G204 -- localhost dashboard URL
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", cleanURL) // #nosec G204 -- validated loopback dashboard URL
 	default:
 		return nil
 	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }

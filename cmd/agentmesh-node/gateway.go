@@ -730,15 +730,51 @@ func newUICmd() *cobra.Command {
 	return cmd
 }
 
+func validateLocalDashboardURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("empty dashboard URL")
+	}
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b <= 0x20 || b == 0x7f || b == '"' || b == '\'' || b == ',' {
+			return "", errors.New("dashboard URL contains invalid character")
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", errors.New("dashboard URL must be an http:// or https:// URL")
+	}
+	if u.User != nil {
+		return "", errors.New("dashboard URL must not contain inline credentials")
+	}
+	if !api.IsLoopbackURL(trimmed) {
+		return "", fmt.Errorf("dashboard URL host %q must be loopback", u.Hostname())
+	}
+	return trimmed, nil
+}
+
 func openBrowserURL(target string) error {
+	cleanURL, err := validateLocalDashboardURL(target)
+	if err != nil {
+		return err
+	}
+	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("open", target).Start() // #nosec G204 -- localhost UI URL
+		cmd = exec.Command("open", cleanURL) // #nosec G204 -- validated loopback UI URL
 	case "linux":
-		return exec.Command("xdg-open", target).Start() // #nosec G204 -- localhost UI URL
+		cmd = exec.Command("xdg-open", cleanURL) // #nosec G204 -- validated loopback UI URL
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", cleanURL) // #nosec G204 -- validated loopback UI URL
 	default:
 		return nil
 	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // newDetachCmd detaches the live mesh session without stopping the local gateway.
