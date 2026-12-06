@@ -23,13 +23,14 @@
 #   REPO_GPG_PASSPHRASE   Passphrase for REPO_GPG_PRIVATE_KEY, if encrypted
 #
 # Usage:
-#   ./hack/build-linux-repos.sh --packages-dir DIR --out-dir site/public [--base-url https://google.github.io/agentmesh]
+#   ./hack/build-linux-repos.sh --packages-dir DIR --out-dir site/public [--base-url https://google.github.io/agentmesh] [--require-packages]
 
 set -euo pipefail
 
 PACKAGES_DIR=""
 OUT_DIR=""
 BASE_URL="https://google.github.io/agentmesh"
+REQUIRE_PACKAGES=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -45,6 +46,10 @@ while [ $# -gt 0 ]; do
             BASE_URL="${2%/}"
             shift 2
             ;;
+        --require-packages)
+            REQUIRE_PACKAGES=1
+            shift
+            ;;
         *)
             echo "Unknown option: $1" >&2
             exit 2
@@ -53,7 +58,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "${PACKAGES_DIR}" ] || [ -z "${OUT_DIR}" ]; then
-    echo "Usage: $0 --packages-dir DIR --out-dir DIR [--base-url URL]" >&2
+    echo "Usage: $0 --packages-dir DIR --out-dir DIR [--base-url URL] [--require-packages]" >&2
     exit 2
 fi
 
@@ -73,14 +78,20 @@ RPM_FILES=("${PACKAGES_DIR}"/*.rpm)
 shopt -u nullglob
 
 if [ ${#DEB_FILES[@]} -eq 0 ] && [ ${#RPM_FILES[@]} -eq 0 ]; then
+    if [ "${REQUIRE_PACKAGES}" -eq 1 ]; then
+        echo "Error: no .deb or .rpm packages found in ${PACKAGES_DIR} (--require-packages set); refusing to publish empty repositories." >&2
+        exit 1
+    fi
     echo "No .deb or .rpm packages found in ${PACKAGES_DIR}; nothing to publish."
     exit 0
 fi
 
-# Isolated temporary GNUPGHOME; cleaned up automatically on exit.
+# Isolated temporary directories; cleaned up automatically on exit.
 GNUPG_TMP=""
-trap 'if [ -n "${GNUPG_TMP}" ]; then rm -rf "${GNUPG_TMP}"; fi' EXIT
+WORK_TMP=""
+trap 'if [ -n "${GNUPG_TMP}" ]; then rm -rf "${GNUPG_TMP}"; fi; if [ -n "${WORK_TMP}" ]; then rm -rf "${WORK_TMP}"; fi' EXIT
 GNUPG_TMP="$(mktemp -d)"
+WORK_TMP="$(mktemp -d)"
 chmod 700 "${GNUPG_TMP}"
 export GNUPGHOME="${GNUPG_TMP}"
 
@@ -126,6 +137,9 @@ if [ ${#DEB_FILES[@]} -gt 0 ]; then
         gzip -9c "${APT_ROOT}/${pkg_file}" > "${APT_ROOT}/${pkg_file}.gz"
     done
 
+    # Write Release outside dists/stable before moving it into place so
+    # apt-ftparchive never hashes Release into itself (which breaks apt-get update).
+    RELEASE_TMP="${WORK_TMP}/Release"
     (
         cd "${APT_ROOT}"
         apt-ftparchive \
@@ -136,8 +150,15 @@ if [ ${#DEB_FILES[@]} -gt 0 ]; then
             -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
             -o APT::FTPArchive::Release::Components="main" \
             -o APT::FTPArchive::Release::Description="Agent Mesh signed APT repository" \
-            release dists/stable > dists/stable/Release
+            release dists/stable > "${RELEASE_TMP}"
     )
+    if awk '$3 ~ /(^|\/)(In)?Release(\.gpg)?$/ { exit 1 }' "${RELEASE_TMP}"; then
+        :
+    else
+        echo "Error: generated APT Release file unexpectedly contains a self-hash entry" >&2
+        exit 1
+    fi
+    mv "${RELEASE_TMP}" "${APT_ROOT}/dists/stable/Release"
 
     gpg "${gpg_sign_args[@]}" --clearsign -o "${APT_ROOT}/dists/stable/InRelease" "${APT_ROOT}/dists/stable/Release"
     gpg "${gpg_sign_args[@]}" --detach-sign --armor -o "${APT_ROOT}/dists/stable/Release.gpg" "${APT_ROOT}/dists/stable/Release"
