@@ -259,6 +259,11 @@ func (s *Server) installOperatorSigningKeys(ctx context.Context, keys *operatorS
 	if err := reconcileES256Keyring(ctx, s.store, keys.es256, s.config.KeyGracePeriod); err != nil {
 		return false, err
 	}
+	if local, ok := s.oidcSigner.(*LocalES256Signer); ok {
+		if err := local.Reload(ctx); err != nil {
+			return false, fmt.Errorf("reload ES256 signer after key install: %w", err)
+		}
+	}
 	if err := reconcileEd25519Keyring(ctx, s.store, keys.ed25519, s.config.KeyGracePeriod); err != nil {
 		return false, err
 	}
@@ -297,7 +302,10 @@ func (s *Server) watchOperatorSigningKeys() {
 // ReloadOperatorSigningKeys is one pass of the key file watcher, for callers
 // that cannot wait for its timer (tests, an operator signal).
 func (s *Server) ReloadOperatorSigningKeys() {
-	if s.operatorKeys == nil {
+	s.operatorKeysMu.Lock()
+	enabled := s.operatorKeys != nil
+	s.operatorKeysMu.Unlock()
+	if !enabled {
 		return
 	}
 	s.reloadOperatorSigningKeys()
@@ -305,6 +313,9 @@ func (s *Server) ReloadOperatorSigningKeys() {
 
 // reloadOperatorSigningKeys is one pass of watchOperatorSigningKeys.
 func (s *Server) reloadOperatorSigningKeys() {
+	s.operatorKeysReloadMu.Lock()
+	defer s.operatorKeysReloadMu.Unlock()
+
 	keys, err := loadOperatorSigningKeys(s.config.SigningKeyPath)
 	if err != nil {
 		operatorSigningKeysReloadErrors.Inc()

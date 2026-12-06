@@ -279,6 +279,42 @@ func (s *LocalES256Signer) SignJWT(ctx context.Context, claims jwt.MapClaims) (s
 	return tok.SignedString(active.priv)
 }
 
+// Reload refreshes the signer's cached active and retired ES256 keys from the
+// store immediately (called after operator signing-key hot-reload so border
+// JWTs switch to the new active kid without waiting for oidcKeyCacheTTL).
+func (s *LocalES256Signer) Reload(ctx context.Context) error {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	dbKeys, err := s.store.GetAllValidOIDCKeys(ctx)
+	if err != nil {
+		return fmt.Errorf("load valid OIDC keys: %w", err)
+	}
+	var current *es256KeyEntry
+	var retired []es256KeyEntry
+	for _, k := range dbKeys {
+		entry, decErr := decodeOIDCKeyPair(k)
+		if decErr != nil {
+			return fmt.Errorf("decode OIDC key %q: %w", k.Kid, decErr)
+		}
+		if k.Expiration.IsZero() && current == nil {
+			e := entry
+			current = &e
+		} else {
+			retired = append(retired, entry)
+		}
+	}
+	if current == nil {
+		return errors.New("no active OIDC signing key in store")
+	}
+	s.mu.Lock()
+	s.current = *current
+	s.retired = retired
+	s.loadedAt = time.Now()
+	s.mu.Unlock()
+	return nil
+}
+
 // JWKS returns the active public key plus any retired keys still within their overlap grace window.
 func (s *LocalES256Signer) JWKS(ctx context.Context) (*JSONWebKeySet, error) {
 	if s.store != nil {
