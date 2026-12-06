@@ -94,6 +94,7 @@ The tabs appear once the browser has enrolled.
 | Tab | What it shows |
 | --- | --- |
 | **Dashboard** | **Node is Running** or **Node is Stopped**, the mesh's address, **Connections**, the **Node ID**, and **Start** and **Stop**. **Unenroll / Clear Identity** is at the bottom. |
+| **Agents** | Connect to and supervise remote ACP coding agents (`acp://<service>` or `<peer-id>/<service>`), start or resume sessions, approve held permission prompts, and replay buffered output after screen locks or reloads. |
 | **Config** | **Device**: the labels this browser enrolled with, whether the browser keeps the storage, and until when the current credential is valid. On a computer, **Local agent** connects an agent on that computer. The version is at the bottom. |
 
 **Connections** counts what the browser is connected to now: **Routers**,
@@ -198,6 +199,28 @@ The operator sets up four things:
   that is `web.allowedOrigins`.
 - The mesh policy binds `mesh:role:node` to the people who may join, or to
   `mesh:system:authenticated` for everyone the provider signs in.
+
+## Supervise remote coding agents (ACP)
+
+Once enrolled, the **Agents** tab lets a phone or desktop browser connect
+directly to a remote `agentmesh-node` ACP supervisor (`acp://<service>`) over
+Noise-encrypted libp2p streams with no inbound firewall ports:
+
+- **QR deep links:** `agentmesh-node acp serve --dir . --require-pair-code` and
+  `agentmesh-node pair` print a QR code and fragment link of the form
+  `<page address>#server=<mesh>&acp=<peer-id>/<service>[&session=<id>][&pair_code=<code>]`.
+  The fragment never travels to an HTTP server, the page strips it from the
+  address bar immediately, and any single-use `pair_code` stays strictly in
+  memory until redeemed (never saved in `localStorage` or `sessionStorage`).
+- **Discovery and resume:** Tap **Discover** (or enter `acp://devbox`) to find
+  ACP hosts on the mesh. If the phone locks or the browser reloads while an
+  agent is holding a `session/request_permission` prompt, the page resumes its
+  Node ID from IndexedDB and replays the session and approval card from the
+  devbox's SQLite WAL (`acp.db`).
+
+See the [Remote coding agents (ACP) guide](../../guides/acp/#mobile-integration-ios-and-android)
+for end-to-end devbox setup, iOS/Android PWA installation, `ntfy` wake-ups, and
+desktop editor integrations.
 
 ## Use the node from an agent on your computer
 

@@ -567,3 +567,132 @@ export const NODE_SHORT_TITLE = {
   reconnecting: "Reconnecting",
   forgetting: "Unenrolling",
 };
+
+const ACP_SERVICE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const ACP_PEER_RE = /^[A-Za-z0-9]{8,128}$/;
+
+/**
+ * Parses a remote ACP target: "<peer-id>/<service>", "acp://<service>", or "<service>".
+ * Rejects path traversal, query strings, whitespace and unknown schemes.
+ * @param {string} text
+ * @returns {{ peerId: string, service: string } | { error: string }}
+ */
+export function parseACPTarget(text) {
+  const trimmed = text.trim();
+  if (trimmed === "") return { error: "Enter a remote host as <peer-id>/<service> or acp://<service>." };
+  if (/\s|[?#\\]/.test(trimmed)) return { error: "The ACP host must not contain spaces, queries or fragments." };
+  if (/^acp:\/\//i.test(trimmed)) {
+    const service = trimmed.slice("acp://".length).replace(/^\/+|\/+$/g, "");
+    if (!ACP_SERVICE_RE.test(service) || service === "." || service === "..") {
+      return { error: `Invalid ACP service name "${service}".` };
+    }
+    return { peerId: "", service };
+  }
+  if (trimmed.includes("://")) {
+    return { error: "Use <peer-id>/<service> or acp://<service>." };
+  }
+  const slash = trimmed.indexOf("/");
+  if (slash < 0) {
+    if (!ACP_SERVICE_RE.test(trimmed) || trimmed === "." || trimmed === "..") {
+      return { error: `Invalid ACP service name "${trimmed}".` };
+    }
+    return { peerId: "", service: trimmed };
+  }
+  const peerId = trimmed.slice(0, slash);
+  const service = trimmed.slice(slash + 1);
+  if (!ACP_PEER_RE.test(peerId)) return { error: "The peer ID must contain letters and digits only." };
+  if (!ACP_SERVICE_RE.test(service) || service === "." || service === "..") {
+    return { error: `Invalid ACP service name "${service}".` };
+  }
+  return { peerId, service };
+}
+
+/**
+ * Reads an ACP deep link from the URL fragment:
+ * #server=<cp>&acp=<peer>/<service>[&session=<id>][&pair_code=<code>]
+ * All pairing fields stay in the fragment so they never reach an HTTP server.
+ * @param {string} hash
+ * @returns {{ peerId: string, service: string, sessionId: string, pairCode: string } | { error: string } | undefined}
+ */
+export function takeFragmentACP(hash) {
+  const params = new URLSearchParams(hash.replace(/^#/, ""));
+  const raw = params.get("acp")?.trim();
+  if (!raw) return undefined;
+  const target = parseACPTarget(raw);
+  if ("error" in target) return target;
+  return {
+    peerId: target.peerId,
+    service: target.service,
+    sessionId: params.get("session")?.trim() ?? "",
+    pairCode: params.get("pair_code")?.trim() ?? "",
+  };
+}
+
+/**
+ * Incremental Server-Sent Events parser for chunked Fetch streams.
+ * Normalizes CRLF, ignores comment lines (e.g. ": keepalive"), and leaves incomplete frames in rest.
+ * @param {string} buffer
+ * @returns {{ events: { id: number, data: string }[], rest: string }}
+ */
+export function parseSSEBuffer(buffer) {
+  let normalized = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  /** @type {{ id: number, data: string }[]} */
+  const events = [];
+  let sep;
+  while ((sep = normalized.indexOf("\n\n")) !== -1) {
+    const block = normalized.slice(0, sep);
+    normalized = normalized.slice(sep + 2);
+    let id = 0;
+    /** @type {string[]} */
+    const dataLines = [];
+    for (const line of block.split("\n")) {
+      if (line === "" || line.startsWith(":")) continue;
+      if (line.startsWith("id:")) {
+        const parsed = Number.parseInt(line.slice(3).trim(), 10);
+        if (Number.isFinite(parsed) && parsed > 0) id = parsed;
+      } else if (line.startsWith("data:")) {
+        const value = line.slice(5);
+        dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
+      }
+    }
+    if (dataLines.length > 0) {
+      events.push({ id, data: dataLines.join("\n") });
+    }
+  }
+  return { events, rest: normalized };
+}
+
+/**
+ * Formats an ACP tool_call / tool_call_update / permission toolCall payload as plain text for textContent rendering.
+ * @param {Record<string, any> | undefined} update
+ * @returns {string}
+ */
+export function summarizeACPTool(update) {
+  if (!update || typeof update !== "object") return "";
+  /** @type {string[]} */
+  const pieces = [];
+  if (update.rawInput && typeof update.rawInput === "object" && Object.keys(update.rawInput).length > 0) {
+    pieces.push(JSON.stringify(update.rawInput, null, 2));
+  } else if (typeof update.rawInput === "string" && update.rawInput.trim() !== "") {
+    pieces.push(update.rawInput.trim());
+  }
+  if (Array.isArray(update.content)) {
+    for (const item of update.content) {
+      if (!item || typeof item !== "object") continue;
+      if (item.type === "diff") {
+        const oldText = typeof item.oldText === "string" ? item.oldText.slice(0, 200) : "";
+        const newText = typeof item.newText === "string" ? item.newText.slice(0, 200) : "";
+        pieces.push(`diff ${item.path || ""}\n- ${oldText}\n+ ${newText}`);
+      } else if (typeof item.content?.text === "string" && item.content.text !== "") {
+        pieces.push(item.content.text);
+      } else if (typeof item.text === "string" && item.text !== "") {
+        pieces.push(item.text);
+      }
+    }
+  }
+  if (update.rawOutput !== undefined && update.rawOutput !== null && update.rawOutput !== "") {
+    const out = typeof update.rawOutput === "string" ? update.rawOutput : JSON.stringify(update.rawOutput, null, 2);
+    if (out && !pieces.includes(out)) pieces.push(out);
+  }
+  return pieces.join("\n").slice(0, 1200);
+}
