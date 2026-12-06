@@ -19,7 +19,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,13 +38,7 @@ import (
 
 func reserveFreeLoopbackAddr(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve free port: %v", err)
-	}
-	addr := l.Addr().String()
-	_ = l.Close()
-	return addr
+	return fmt.Sprintf("127.0.0.1:%d", getFreePort(t))
 }
 
 func waitForGatewayHTTP(t *testing.T, addr string, timeout time.Duration) {
