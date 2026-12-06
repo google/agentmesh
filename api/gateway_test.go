@@ -300,3 +300,32 @@ func TestMatchWorkspaceRuleRootGlobAndExactTieBreak(t *testing.T) {
 		t.Fatalf("exact match tie-break got (%+v, %v), want public", r, ok)
 	}
 }
+
+func TestParseRoutePreferenceAliases(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    RoutePreference
+		wantErr bool
+	}{
+		{in: "", want: RoutePreference_ROUTE_PREFERENCE_UNSPECIFIED},
+		{in: "mesh", want: RoutePreference_ROUTE_PREFERENCE_MESH_FIRST},
+		{in: "private", want: RoutePreference_ROUTE_PREFERENCE_MESH_FIRST},
+		{in: "enterprise", want: RoutePreference_ROUTE_PREFERENCE_MESH_FIRST},
+		{in: "mesh-first", want: RoutePreference_ROUTE_PREFERENCE_MESH_FIRST},
+		{in: "private-first", want: RoutePreference_ROUTE_PREFERENCE_MESH_FIRST},
+		{in: "public", want: RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST},
+		{in: "local", want: RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST},
+		{in: "public-first", want: RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST},
+		{in: "local-first", want: RoutePreference_ROUTE_PREFERENCE_PUBLIC_FIRST},
+		{in: "bogus", wantErr: true},
+	}
+	for _, tc := range cases {
+		got, err := ParseRoutePreference(tc.in)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("ParseRoutePreference(%q) err=%v, wantErr=%v", tc.in, err, tc.wantErr)
+		}
+		if !tc.wantErr && got != tc.want {
+			t.Errorf("ParseRoutePreference(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}

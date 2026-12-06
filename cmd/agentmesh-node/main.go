@@ -353,7 +353,7 @@ func main() {
 				}
 				nodeConfig.Gateway.Mode = api.GatewayModeString(parsedMode)
 			}
-			wantLocalGateway := gatewayFlag || gatewayModeFlag != "" || nodeConfig.Gateway.Mode != "" || len(nodeConfig.Gateway.Providers) > 0
+			wantLocalGateway := gatewayFlag || gatewayModeFlag != "" || nodeConfig.Gateway.Enabled || nodeConfig.Gateway.Mode != "" || len(nodeConfig.Gateway.Providers) > 0
 			defer func() {
 				if err := store.Close(); err != nil {
 					logger.Errorf("closing store: %v", err)
