@@ -44,6 +44,7 @@ const (
 	subscriberBufferSize     = 256
 	maxSubscribersPerSession = 32
 	maxPendingPermissions    = 32
+	stdinWriteQueueSize      = 64
 	defaultCloseGraceTime    = 2 * time.Second
 )
 
@@ -117,22 +118,29 @@ type rpcEnvelope struct {
 	Error   json.RawMessage `json:"error,omitempty"`
 }
 
+type stdinWriteReq struct {
+	line []byte
+	err  chan error
+}
+
 // SupervisedSession manages one live coding-agent subprocess speaking ACP
 // JSON-RPC 2.0 over stdin/stdout pipes, decoupled from remote client connections.
 type SupervisedSession struct {
 	sessionID   string
 	serviceName string
 	agent       ResolvedAgent
-	cwd       string
-	store     *Store
-	notifier  *Notifier
-	gateway   GatewayHook
-	onChange  func()       // optional metrics/state refresh callback
-	onExit    func(string) // optional callback when process exits
+	cwd         string
+	store       *Store
+	notifier    *Notifier
+	gateway     GatewayHook
+	onChange    func()       // optional metrics/state refresh callback
+	onExit      func(string) // optional callback when process exits
 
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	writeMu sync.Mutex
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
+	stdinCh       chan stdinWriteReq
+	stdinStop     chan struct{}
+	stdinStopOnce sync.Once
 
 	notifyCtx    context.Context
 	notifyCancel context.CancelFunc
@@ -302,6 +310,8 @@ func spawnSupervisedSession(ctx context.Context, p spawnParams) (*SupervisedSess
 		onExit:         p.onExit,
 		cmd:            cmd,
 		stdin:          stdin,
+		stdinCh:        make(chan stdinWriteReq, stdinWriteQueueSize),
+		stdinStop:      make(chan struct{}),
 		notifyCtx:      notifyCtx,
 		notifyCancel:   notifyCancel,
 		title:          p.title,
@@ -320,11 +330,16 @@ func spawnSupervisedSession(ctx context.Context, p spawnParams) (*SupervisedSess
 
 	if err := s.persistMetadata(); err != nil {
 		notifyCancel()
+		_ = stdin.Close()
 		signalChildGroup(cmd, true)
 		_ = cmd.Wait()
 		cleanupWrap()
 		return nil, fmt.Errorf("persisting initial ACP session: %w", err)
 	}
+
+	// Dedicated stdin writer goroutine owns s.stdin exclusively so a blocked
+	// pipe write can never stall readStdoutLoop or Close().
+	go s.stdinWriterLoop()
 
 	// Start stdout/stderr readers and reaper goroutine.
 	var ioWG sync.WaitGroup
@@ -819,7 +834,7 @@ func (s *SupervisedSession) SendRPC(ctx context.Context, rawPayload []byte) ([]b
 
 	// Notification (no id): write directly and return immediately.
 	if !hasID {
-		if err := s.writeLine(normalized); err != nil {
+		if err := s.writeLine(ctx, normalized); err != nil {
 			return nil, err
 		}
 		return nil, nil
@@ -853,7 +868,9 @@ func (s *SupervisedSession) CancelTurn() error {
 			"sessionId": acpSessID,
 		},
 	})
-	return s.writeLine(msg)
+	wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.writeLine(wctx, msg)
 }
 
 // ResolvePermission completes a held agent->client session/request_permission
@@ -892,7 +909,9 @@ func (s *SupervisedSession) ResolvePermission(permissionID, optionID string, can
 	if err != nil {
 		return err
 	}
-	if err := s.writeLine(respBytes); err != nil {
+	wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.writeLine(wctx, respBytes); err != nil {
 		return fmt.Errorf("writing permission response to agent: %w", err)
 	}
 
@@ -987,9 +1006,10 @@ func (s *SupervisedSession) Close() error {
 		return nil
 	}
 
-	s.writeMu.Lock()
-	_ = s.stdin.Close()
-	s.writeMu.Unlock()
+	// Signal the stdin writer goroutine to close stdin without blocking Close()
+	// if a large write is currently stalled on a full pipe; terminating the
+	// child process group breaks any blocked write via EPIPE.
+	s.stopStdin()
 
 	if s.cmd != nil && s.cmd.Process != nil {
 		signalChildGroup(s.cmd, false)
@@ -1037,10 +1057,18 @@ func (s *SupervisedSession) callChild(ctx context.Context, raw []byte, isPrompt 
 		return nil, err
 	}
 
-	if err := s.writeLine(wireBytes); err != nil {
-		s.mu.Lock()
-		delete(s.inflight, wireID)
-		s.mu.Unlock()
+	if enqueued, err := s.writeLineTracked(ctx, wireBytes); err != nil {
+		// If a session/prompt frame was already enqueued for the child and the
+		// caller's context expired before write completion acked, leave the
+		// inflight entry intact so handleChildResponse still records
+		// EventKindPromptResult and returns the session to IDLE once the child
+		// finishes its turn.
+		keepInflight := isPrompt && enqueued && ctx.Err() != nil && errors.Is(err, ctx.Err())
+		if !keepInflight {
+			s.mu.Lock()
+			delete(s.inflight, wireID)
+			s.mu.Unlock()
+		}
 		return nil, err
 	}
 
@@ -1065,14 +1093,83 @@ func (s *SupervisedSession) callChild(ctx context.Context, raw []byte, isPrompt 
 	}
 }
 
-func (s *SupervisedSession) writeLine(payload []byte) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
+func (s *SupervisedSession) stopStdin() {
+	s.stdinStopOnce.Do(func() {
+		close(s.stdinStop)
+	})
+}
+
+func (s *SupervisedSession) stdinWriterLoop() {
+	defer func() { _ = s.stdin.Close() }()
+	for {
+		select {
+		case <-s.stdinStop:
+			return
+		case req := <-s.stdinCh:
+			_, err := s.stdin.Write(req.line)
+			if req.err != nil {
+				req.err <- err
+			}
+			if err != nil {
+				logger.Debugw("ACP stdin write failed", "session_id", s.sessionID, "error", err.Error())
+			}
+		}
+	}
+}
+
+func (s *SupervisedSession) writeLine(ctx context.Context, payload []byte) error {
+	_, err := s.writeLineTracked(ctx, payload)
+	return err
+}
+
+// writeLineTracked enqueues payload for stdinWriterLoop and waits for the write
+// result. enqueued reports whether the frame was handed to stdinWriterLoop
+// before returning, so callers (e.g. decoupled session/prompt RPCs) can tell
+// whether the child may still execute and reply to the frame after ctx expires.
+func (s *SupervisedSession) writeLineTracked(ctx context.Context, payload []byte) (enqueued bool, err error) {
 	line := make([]byte, len(payload)+1)
 	copy(line, payload)
 	line[len(payload)] = '\n'
-	_, err := s.stdin.Write(line)
-	return err
+	errCh := make(chan error, 1)
+	req := stdinWriteReq{line: line, err: errCh}
+	select {
+	case <-s.stdinStop:
+		return false, fmt.Errorf("ACP session %q stdin closed", s.sessionID)
+	case <-s.doneCh:
+		return false, fmt.Errorf("ACP session %q exited", s.sessionID)
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case s.stdinCh <- req:
+	}
+	select {
+	case err := <-errCh:
+		return true, err
+	case <-s.stdinStop:
+		return true, fmt.Errorf("ACP session %q stdin closed", s.sessionID)
+	case <-s.doneCh:
+		return true, fmt.Errorf("ACP session %q exited", s.sessionID)
+	case <-ctx.Done():
+		return true, ctx.Err()
+	}
+}
+
+// enqueueLineNonBlocking queues a fire-and-forget JSON-RPC error response from
+// readStdoutLoop without ever blocking stdout draining.
+func (s *SupervisedSession) enqueueLineNonBlocking(payload []byte) {
+	line := make([]byte, len(payload)+1)
+	copy(line, payload)
+	line[len(payload)] = '\n'
+	select {
+	case <-s.stdinStop:
+		return
+	case <-s.doneCh:
+		return
+	case s.stdinCh <- stdinWriteReq{line: line}:
+	default:
+		acpEventsDroppedTotal.WithLabelValues("stdin_queue_full").Inc()
+		logger.Warnw("ACP stdin write queue full; dropping child callback reply to keep stdout draining",
+			"session_id", s.sessionID)
+	}
 }
 
 func (s *SupervisedSession) readStdoutLoop(r io.Reader) {
@@ -1132,6 +1229,8 @@ func (s *SupervisedSession) handleChildResponse(rawID json.RawMessage, fullPaylo
 	}
 	s.mu.Unlock()
 	if !ok {
+		logger.Warnw("ACP child response had no matching inflight request",
+			"session_id", s.sessionID, "wire_id", wireID)
 		return
 	}
 
@@ -1193,7 +1292,7 @@ func (s *SupervisedSession) handleChildRequest(env rpcEnvelope) {
 			"message": fmt.Sprintf("method %q is not supported by agentmesh ACP supervisor (execute locally inside workspace)", env.Method),
 		},
 	})
-	_ = s.writeLine(errResp)
+	s.enqueueLineNonBlocking(errResp)
 }
 
 func (s *SupervisedSession) handlePermissionRequest(env rpcEnvelope) {
@@ -1211,7 +1310,7 @@ func (s *SupervisedSession) handlePermissionRequest(env rpcEnvelope) {
 				"message": "too many concurrent pending permission requests",
 			},
 		})
-		_ = s.writeLine(errResp)
+		s.enqueueLineNonBlocking(errResp)
 		return
 	}
 
@@ -1314,6 +1413,7 @@ func (s *SupervisedSession) readStderrLoop(r io.Reader) {
 }
 
 func (s *SupervisedSession) reapProcess() {
+	s.stopStdin()
 	waitErr := s.cmd.Wait()
 	if s.notifyCancel != nil {
 		s.notifyCancel()
