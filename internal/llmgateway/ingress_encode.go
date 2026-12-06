@@ -1071,6 +1071,11 @@ func anthropicStopReason(r StopReason) string {
 		return "max_tokens"
 	case StopToolUse:
 		return "tool_use"
+	case StopContentFilter:
+		// "refusal" is the Anthropic Messages value for a policy stop, so an
+		// Anthropic-protocol client sees a filtered upstream answer as one
+		// instead of as a completed turn.
+		return "refusal"
 	default:
 		return "end_turn"
 	}
