@@ -16,6 +16,7 @@ package node
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"net/http"
 	"testing"
@@ -112,5 +113,75 @@ func TestLibp2pHTTPTransportKeepsStreamUntilCancel(t *testing.T) {
 	case <-ended:
 		t.Fatal("remote handler ended although the caller kept the request open")
 	case <-time.After(500 * time.Millisecond):
+	}
+}
+
+// TestLibp2pHTTPTransportResetsBlockedLargeStreamWriter verifies that closing a
+// response body or cancelling a request while the remote handler is actively
+// writing past the 256 KiB yamux receive window sends flagRST and unblocks the
+// remote writer immediately instead of leaking the server goroutine.
+func TestLibp2pHTTPTransportResetsBlockedLargeStreamWriter(t *testing.T) {
+	newHost := func() host.Host {
+		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+		return h
+	}
+	server, client := newHost(), newHost()
+
+	listener, err := gostream.Listen(server, libp2phttp.DefaultP2PProtocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handlerDone := make(chan struct{})
+	chunk := bytes.Repeat([]byte("a"), 32*1024)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/big", func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		// Write far more than the 256 KiB yamux window without checking r.Context().
+		for i := 0; i < 64; i++ {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(listener) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	if err := client.Connect(context.Background(), peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "libp2p://"+server.ID().String()+"/big", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := newLibp2pHTTPTransport(client).RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	if _, err := resp.Body.Read(buf); err != nil {
+		t.Fatalf("initial read: %v", err)
+	}
+
+	// Cancel and close the body without draining the remaining >512 KiB stream.
+	cancel()
+	_ = resp.Body.Close()
+
+	select {
+	case <-handlerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("remote handler blocked in Write 5s after caller aborted large stream")
 	}
 }

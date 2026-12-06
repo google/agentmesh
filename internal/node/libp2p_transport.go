@@ -20,6 +20,7 @@ import (
 	"net"
 	"net/http"
 
+	"github.com/google/agentmesh/internal/p2plimits"
 	gostream "github.com/libp2p/go-libp2p-gostream"
 	libp2phttp "github.com/libp2p/go-libp2p-http"
 	"github.com/libp2p/go-libp2p/core/host"
@@ -50,7 +51,11 @@ func newLibp2pHTTPTransport(h host.Host) http.RoundTripper {
 			if err != nil {
 				return nil, fmt.Errorf("invalid target peer %q: %w", hostPart, err)
 			}
-			return gostream.Dial(ctx, h, pid, libp2phttp.DefaultP2PProtocol)
+			conn, err := gostream.Dial(ctx, h, pid, libp2phttp.DefaultP2PProtocol)
+			if err != nil {
+				return nil, err
+			}
+			return p2plimits.WrapResetOnClose(conn), nil
 		},
 		DisableKeepAlives: true,
 	}}

@@ -37,6 +37,7 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/httpsig"
 	"github.com/google/agentmesh/internal/identity"
+	"github.com/google/agentmesh/internal/p2plimits"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	gostream "github.com/libp2p/go-libp2p-gostream"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -187,7 +188,11 @@ func (r *Router) IngressHandler() http.Handler {
 			// open, outlives dialCtx.
 			dialCtx, cancel := context.WithTimeout(ctx, ingressDialTimeout)
 			defer cancel()
-			return gostream.Dial(network.WithAllowLimitedConn(dialCtx, "ingress"), r.gated, pid, api.IngressProtocolID)
+			conn, err := gostream.Dial(network.WithAllowLimitedConn(dialCtx, "ingress"), r.gated, pid, api.IngressProtocolID)
+			if err != nil {
+				return nil, err
+			}
+			return p2plimits.WrapResetOnClose(conn), nil
 		},
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       60 * time.Second,

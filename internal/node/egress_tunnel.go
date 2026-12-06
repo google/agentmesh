@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/p2plimits"
 	"github.com/google/agentmesh/internal/tlsinspect"
 	gostream "github.com/libp2p/go-libp2p-gostream"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -477,6 +478,7 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 		refuse(w, http.StatusBadGateway, fmt.Sprintf("failed to dial egress peer: %v", err), proxyStatusConfigurationError)
 		return
 	}
+	meshConn = p2plimits.WrapResetOnClose(meshConn)
 	defer func() { _ = meshConn.Close() }()
 
 	reqLine := fmt.Sprintf("GET /egress/%s HTTP/1.1\r\nHost: %s:%d\r\nConnection: Upgrade\r\nUpgrade: %s\r\n%s: %d\r\n%s: %s\r\n\r\n",
