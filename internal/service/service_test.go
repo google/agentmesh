@@ -159,6 +159,7 @@ func TestRenderWindowsTaskXML(t *testing.T) {
 	for _, want := range []string{
 		`<Command>C:\Program Files\AgentMesh\agentmesh-node.exe</Command>`,
 		`<RunLevel>LeastPrivilege</RunLevel>`,
+		`<MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>`,
 		`<LogonTrigger>`,
 		`Alice &amp; Bob`,
 		`%TEMP%`,
@@ -258,6 +259,20 @@ func TestLinuxLifecycle(t *testing.T) {
 	if !st.Installed || !st.Running || st.Manager != "systemd" {
 		t.Fatalf("unexpected install status: %+v", st)
 	}
+	sawEnable, sawRestart := false, false
+	for _, c := range runner.calls {
+		if c.name == "systemctl" && len(c.args) >= 2 {
+			if c.args[1] == "enable" {
+				sawEnable = true
+			}
+			if c.args[1] == "restart" {
+				sawRestart = true
+			}
+		}
+	}
+	if !sawEnable || !sawRestart {
+		t.Fatalf("expected installLinux to run enable and restart, calls=%+v", runner.calls)
+	}
 
 	st, err = mgr.Status(context.Background(), cfg)
 	if err != nil || !st.Installed || !st.Running {
@@ -290,6 +305,12 @@ func TestWindowsLifecycle(t *testing.T) {
 	running := true
 	runner := &fakeRunner{
 		fn: func(name string, args []string) ([]byte, error) {
+			if name == "powershell" {
+				if running {
+					return []byte("Running\r\n"), nil
+				}
+				return []byte("Ready\r\n"), nil
+			}
 			if name == "schtasks" && len(args) > 0 && args[0] == "/Query" {
 				if running {
 					return []byte("TaskName: \\AgentMeshNode\nStatus: Running\n"), nil
