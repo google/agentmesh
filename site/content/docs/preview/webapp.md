@@ -119,9 +119,11 @@ credential that lapsed while the app was closed is renewed when the app
 opens.
 
 The mesh also rotates its signing key every 24 hours and keeps the old key
-for one more hour. A credential issued under a key that retired cannot be
-renewed. So a browser that stayed closed for more than about 25 hours shows
-**The mesh no longer accepts this device** and **Rejoin the mesh**. Paste a
+for one more hour. The app renews its credential right after a rotation, but
+only while it is open. A credential issued under a key that retired cannot be
+renewed. So a browser that stayed closed through a rotation and the hour
+after it shows **The mesh no longer accepts this device** and **Rejoin the
+mesh**. That takes at most about 25 hours closed, and as little as one hour. Paste a
 new token or code from `agentmesh-one token create`, tap **Join with token**, then
 **Join**, or tap **Sign in** again. The browser keeps its Node ID. A banned
 device cannot rejoin with its key. **Unenroll / Clear Identity** on that screen resets it, and so does
