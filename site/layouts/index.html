@@ -5,20 +5,6 @@
   {{ partial "head.html" . }}
   <meta name="page-type" content="software">
   <meta name="site-kind" content="software">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&family=Google+Sans+Code:wght@400;500&display=swap">
-  <script>
-    // Apply the same colour mode the docs use (td-color-theme) before first paint.
-    (function () {
-      var mode = 'auto';
-      try { mode = localStorage.getItem('td-color-theme') || 'auto'; } catch (e) {}
-      if (mode === 'auto') {
-        mode = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-      }
-      document.documentElement.setAttribute('data-bs-theme', mode === 'dark' ? 'dark' : 'light');
-    })();
-  </script>
 </head>
 
 <body class="agentmesh-landing-page">
@@ -59,7 +45,8 @@
         <a href="#deployment">Deployment</a>
         <a href="#security">Security</a>
         <a href="#demos">Demos</a>
-        <a href="{{ "docs/" | relURL }}" class="gm-nav-docs">Docs</a>
+        <a href="{{ "portal/" | relURL }}">Portal</a>
+        <a href="{{ "docs/" | relURL }}">Docs</a>
       </nav>
       <div class="gm-bar-actions">
         <button type="button" class="gm-icon-btn" data-gm-theme aria-label="Switch to dark theme">
@@ -69,7 +56,7 @@
         <a href="{{ .Site.Params.github_repo }}" class="gm-icon-btn" target="_blank" rel="noopener" aria-label="Agent Mesh on GitHub">
           <svg aria-hidden="true"><use href="#i-github"/></svg>
         </a>
-        <a href="{{ "docs/getting-started/your-own-mesh/" | relURL }}" class="gm-btn gm-btn-filled gm-bar-cta">Start your own mesh</a>
+        <a href="{{ "portal/" | relURL }}" class="gm-btn gm-btn-filled gm-bar-cta">Create your mesh</a>
         <button type="button" class="gm-icon-btn gm-menu-btn" data-gm-menu aria-controls="gm-nav" aria-expanded="false" aria-label="Open menu">
           <svg class="gm-menu-open" aria-hidden="true"><use href="#i-menu"/></svg>
           <svg class="gm-menu-close" aria-hidden="true"><use href="#i-close"/></svg>
@@ -96,7 +83,7 @@
             <li><span class="gm-dot gm-c-green"></span><code>egress://</code> APIs</li>
           </ul>
           <div class="gm-actions">
-            <a href="{{ "docs/getting-started/your-own-mesh/" | relURL }}" class="gm-btn gm-btn-filled">Start your own mesh</a>
+            <a href="{{ "portal/" | relURL }}" class="gm-btn gm-btn-filled">Create your mesh</a>
             <a href="{{ "docs/" | relURL }}" class="gm-btn gm-btn-outlined">Read the docs</a>
           </div>
         </div>
@@ -411,10 +398,13 @@ resource mcp://orders-db/tools/list_orders</code></pre>
       <div class="gm-wrap">
         <div class="gm-close-band">
           <div>
-            <h2 id="h-close">Your own mesh on one laptop</h2>
-            <p><code>agentmesh-one</code> runs the control plane, router and web console in a single process.</p>
+            <h2 id="h-close">Your own mesh in minutes</h2>
+            <p>Configure <code>agentmesh-one</code> for Codespaces, Cloud Run, Docker, SkyPilot, or Kubernetes in the static portal—zero backend, zero login.</p>
           </div>
-          <a href="{{ "docs/getting-started/your-own-mesh/" | relURL }}" class="gm-btn gm-btn-filled">Start your own mesh</a>
+          <div class="gm-actions" style="margin-top: 0;">
+            <a href="{{ "portal/" | relURL }}" class="gm-btn gm-btn-filled">Open Control Plane Portal</a>
+            <a href="{{ "docs/getting-started/your-own-mesh/" | relURL }}" class="gm-btn gm-btn-outlined">Walkthrough guide</a>
+          </div>
         </div>
         <div class="gm-grid-4">
           <a href="{{ "docs/getting-started/" | relURL }}" class="gm-doc">
@@ -449,6 +439,7 @@ resource mcp://orders-db/tools/list_orders</code></pre>
         <span>Agent Mesh</span>
       </a>
       <nav aria-label="Footer">
+        <a href="{{ "portal/" | relURL }}">Portal</a>
         <a href="{{ "docs/" | relURL }}">Documentation</a>
         <a href="{{ "docs/getting-started/quickstart/" | relURL }}">Quickstart</a>
         <a href="{{ "docs/privacy/" | relURL }}">Privacy</a>

@@ -65,6 +65,13 @@ contentDir = "content"
     url = "/docs/preview/"
     weight = 6
 
+  [[menu.main]]
+    identifier = "portal"
+    name = "Portal"
+    title = "Static Control Plane Portal"
+    url = "/portal/"
+    weight = 7
+
 [params]
   github_repo = "https://github.com/google/agentmesh"
   github_subdir = "site"

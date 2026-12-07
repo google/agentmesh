@@ -1,0 +1,777 @@
+<!doctype html>
+<html lang="{{ .Site.Language.Lang }}" class="no-js" data-type="software">
+
+<head>
+  {{ partial "head.html" . }}
+  <meta name="page-type" content="software">
+  <meta name="site-kind" content="software">
+</head>
+
+<body class="agentmesh-landing-page agentmesh-portal-page">
+  <a class="gm-skip" href="#main">Skip to content</a>
+
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10zM2 13h2a1 1 0 0 0 0-2H2a1 1 0 0 0 0 2zm18 0h2a1 1 0 0 0 0-2h-2a1 1 0 0 0 0 2zM11 2v2a1 1 0 0 0 2 0V2a1 1 0 0 0-2 0zm0 18v2a1 1 0 0 0 2 0v-2a1 1 0 0 0-2 0zM5.99 4.58a1 1 0 0 0-1.41 1.41l1.06 1.06a1 1 0 0 0 1.41-1.41L5.99 4.58zm12.37 12.37a1 1 0 0 0-1.41 1.41l1.06 1.06a1 1 0 0 0 1.41-1.41l-1.06-1.06zm1.06-10.96a1 1 0 0 0-1.41-1.41l-1.06 1.06a1 1 0 0 0 1.41 1.41l1.06-1.06zM7.05 18.36a1 1 0 0 0-1.41-1.41l-1.06 1.06a1 1 0 0 0 1.41 1.41l1.06-1.06z"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.39 5.39 0 0 1-4.4 2.26 5.4 5.4 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-1.97c-3.2.7-3.87-1.37-3.87-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.04-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.09 0 4.42-2.69 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></symbol>
+    <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.99 5.99 0 0 0 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><path d="M12.65 10A6 6 0 0 0 7 6a6 6 0 1 0 5.65 8H17v4h4v-4h2v-4H12.65zM7 14a2 2 0 1 1 0-4 2 2 0 0 1 0 4z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm-2 16l-4-4 1.41-1.41L10 14.17l6.59-6.59L18 9l-8 8z"/></symbol>
+    <symbol id="i-tune" viewBox="0 0 24 24"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z"/></symbol>
+  </svg>
+
+  <!-- Top app bar (aligned with main landing page) -->
+  <header class="gm-bar" data-gm-bar>
+    <div class="gm-wrap gm-bar-inner">
+      <a href="{{ "" | relURL }}" class="gm-brand" aria-label="Agent Mesh home">
+        <img src="{{ "favicon.png" | relURL }}" alt="" width="32" height="32">
+        <span>Agent Mesh</span>
+      </a>
+      <nav class="gm-nav" id="gm-nav" aria-label="Portal navigation">
+        <a href="#configure" class="is-current">Portal</a>
+        <a href="#my-meshes">My Control Planes</a>
+        <a href="{{ "docs/" | relURL }}">Docs</a>
+        <a href="{{ "docs/getting-started/your-own-mesh/" | relURL }}">Guide</a>
+        <a href="{{ "docs/reference/agentmesh-one/" | relURL }}">CLI Reference</a>
+      </nav>
+      <div class="gm-bar-actions">
+        <button type="button" class="gm-icon-btn" data-gm-theme aria-label="Switch theme">
+          <svg class="gm-theme-dark" aria-hidden="true"><use href="#i-moon"/></svg>
+          <svg class="gm-theme-light" aria-hidden="true"><use href="#i-sun"/></svg>
+        </button>
+        <a href="{{ .Site.Params.github_repo }}" class="gm-icon-btn" target="_blank" rel="noopener" aria-label="Agent Mesh on GitHub">
+          <svg aria-hidden="true"><use href="#i-github"/></svg>
+        </a>
+        <a href="{{ "docs/" | relURL }}" class="gm-btn gm-btn-outlined gm-bar-cta">Read the docs</a>
+        <button type="button" class="gm-icon-btn gm-menu-btn" data-gm-menu aria-controls="gm-nav" aria-expanded="false" aria-label="Open menu">
+          <svg class="gm-menu-open" aria-hidden="true"><use href="#i-menu"/></svg>
+          <svg class="gm-menu-close" aria-hidden="true"><use href="#i-close"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- Hero & Quick Preset Bar -->
+    <section class="portal-hero" id="configure" aria-labelledby="portal-title">
+      <div class="gm-wrap portal-hero-inner">
+        <div class="portal-hero-copy gm-enter">
+          <p class="gm-chip"><span class="gm-chip-dot"></span>Zero-server · Runs locally in your browser</p>
+          <h1 id="portal-title">Control Plane <span class="gm-hl">Portal</span></h1>
+          <p class="gm-lede">
+            Configure your own Agent Mesh control plane with dropdown menus, launch on free or cloud
+            infrastructure, and probe live <code>/info</code> status directly from your browser—no login, no backend, no secrets stored.
+          </p>
+        </div>
+
+        <div class="portal-preset-bar gm-enter gm-enter-late">
+          <div class="portal-field portal-preset-select">
+            <label for="quickPreset">Quick Recipe Preset</label>
+            <select id="quickPreset" aria-label="Quick recipe preset">
+              <option value="">— Pick a ready-made recipe —</option>
+              <option value="codespaces-free">Try Free in GitHub Codespaces (No Card)</option>
+              <option value="codespaces-cloudflare">GitHub Codespaces + Auto Public URL (Cloudflare Tunnel)</option>
+              <option value="laptop-tunnel">Laptop Quick Mesh (Cloudflare Tunnel)</option>
+              <option value="cloudrun-free">Google Cloud Run (Always-On Standalone)</option>
+              <option value="docker-compose">Docker Compose (Self-Hosted Container)</option>
+              <option value="skypilot-free">SkyPilot Multi-Cloud VM (Free-Tier Friendly)</option>
+              <option value="kubernetes-ha">Kubernetes HA Mesh (Helm Chart)</option>
+            </select>
+          </div>
+          <div class="portal-preset-actions">
+            <button type="button" id="copyRecipeLinkBtn" class="gm-btn gm-btn-filled portal-btn-sm">
+              <svg width="16" height="16" aria-hidden="true"><use href="#i-link"/></svg>
+              <span>Copy Shareable Link</span>
+            </button>
+            <button type="button" id="resetConfigBtn" class="gm-btn gm-btn-outlined portal-btn-sm">Reset</button>
+          </div>
+        </div>
+        <p id="presetDescription" class="portal-preset-desc" aria-live="polite"></p>
+      </div>
+    </section>
+
+    <!-- Main 2-Column Configurator + Live Output -->
+    <section class="portal-workspace-section" aria-label="Control plane configurator">
+      <div class="gm-wrap portal-workspace">
+        <!-- Left: Dropdown Controls -->
+        <div class="portal-controls">
+          <!-- 1. Platform & Release -->
+          <div class="gm-card portal-card">
+            <div class="portal-card-head">
+              <span class="gm-card-icon gm-c-blue-bg"><svg aria-hidden="true"><use href="#i-cloud"/></svg></span>
+              <div>
+                <span class="portal-step-tag">01 · Platform</span>
+                <h2>Where to run</h2>
+              </div>
+            </div>
+
+            <div class="portal-form-grid">
+              <div class="portal-field">
+                <label for="cfg-platform">Deployment Platform</label>
+                <select id="cfg-platform" data-cfg="platform">
+                  <option value="codespaces">GitHub Codespaces (Free 120 core-hrs/mo)</option>
+                  <option value="cloudrun">Google Cloud Run (Single Container)</option>
+                  <option value="local">Local Binary (agentmesh-one)</option>
+                  <option value="docker">Docker / Docker Compose</option>
+                  <option value="skypilot">SkyPilot (GCP / AWS / Azure / OCI)</option>
+                  <option value="kubernetes">Kubernetes (Helm HA Chart)</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-channel">Release Channel</label>
+                <select id="cfg-channel" data-cfg="channel">
+                  <option value="stable">Stable Release (recommended)</option>
+                  <option value="latest">Latest (main branch)</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- Platform: Codespaces -->
+            <div class="portal-platform-fields" data-show-platform="codespaces">
+              <div class="portal-form-grid">
+                <div class="portal-field">
+                  <label for="cfg-codespacesConfig">Dev Container Image</label>
+                  <select id="cfg-codespacesConfig" data-cfg="codespacesConfig">
+                    <option value="testnet">Testnet (pre-built binaries, fast boot)</option>
+                    <option value="testnet-latest">Testnet Latest (main branch images)</option>
+                    <option value="develop">Develop (Go + Node + Python toolchain)</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-codespacesTunnel">Public Exposure</label>
+                  <select id="cfg-codespacesTunnel" data-cfg="codespacesTunnel">
+                    <option value="codespaces">Codespaces Port 8080 (stable URL, flip to Public)</option>
+                    <option value="cloudflare">Cloudflare Quick Tunnel (auto public, zero clicks)</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-enrollQr-cs">Startup Mobile QR Code</label>
+                  <select id="cfg-enrollQr-cs" data-cfg="enrollQr">
+                    <option value="default">Default (single-use in terminal)</option>
+                    <option value="single">Force On (1 device)</option>
+                    <option value="room">Workshop / Room (up to 25 devices)</option>
+                    <option value="off">Disabled (--enroll-qr=false)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <!-- Platform: Cloud Run -->
+            <div class="portal-platform-fields" data-show-platform="cloudrun">
+              <div class="portal-form-grid">
+                <div class="portal-field">
+                  <label for="cfg-gcpProject">GCP Project ID</label>
+                  <input id="cfg-gcpProject" type="text" data-cfg="gcpProject" placeholder="my-gcp-project" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-cloudRunService">Service Name</label>
+                  <input id="cfg-cloudRunService" type="text" data-cfg="cloudRunService" placeholder="agentmesh-one" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-cloudRunRegion">Region</label>
+                  <select id="cfg-cloudRunRegion" data-cfg="cloudRunRegion">
+                    <option value="us-central1">us-central1 (Iowa — Tier 1 free grant)</option>
+                    <option value="us-west1">us-west1 (Oregon — Tier 1 free grant)</option>
+                    <option value="us-east1">us-east1 (South Carolina — Tier 1)</option>
+                    <option value="europe-west1">europe-west1 (Belgium — Tier 1)</option>
+                    <option value="europe-west4">europe-west4 (Netherlands)</option>
+                    <option value="asia-northeast1">asia-northeast1 (Tokyo)</option>
+                    <option value="asia-southeast1">asia-southeast1 (Singapore)</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-cloudRunSizing">CPU &amp; Memory</label>
+                  <select id="cfg-cloudRunSizing" data-cfg="cloudRunSizing">
+                    <option value="free-tier">0.25 vCPU / 512Mi (Free-tier friendly)</option>
+                    <option value="standard">1 vCPU / 512Mi (Standard)</option>
+                    <option value="busy">2 vCPU / 1Gi (High-throughput relay)</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-cloudRunTimeout">WebSocket Request Timeout</label>
+                  <select id="cfg-cloudRunTimeout" data-cfg="cloudRunTimeout">
+                    <option value="3600">3600s / 1 hour (recommended)</option>
+                    <option value="1800">1800s / 30 min</option>
+                    <option value="900">900s / 15 min</option>
+                    <option value="600">600s / 10 min (fast rollout convergence)</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-cloudRunPersistence">State &amp; Signing Keys</label>
+                  <select id="cfg-cloudRunPersistence" data-cfg="cloudRunPersistence">
+                    <option value="ephemeral">In-Memory SQLite + Deterministic PeerID</option>
+                    <option value="postgres">External PostgreSQL (AGENTMESH_DB_DSN)</option>
+                    <option value="secret-manager">Operator Signing Keys in Secret Manager</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <!-- Platform: Local Binary -->
+            <div class="portal-platform-fields" data-show-platform="local">
+              <div class="portal-form-grid">
+                <div class="portal-field">
+                  <label for="cfg-exposure-local">Public Exposure</label>
+                  <select id="cfg-exposure-local" data-cfg="exposure">
+                    <option value="cloudflare-quick">Cloudflare Quick Tunnel (free *.trycloudflare.com)</option>
+                    <option value="cloudflare-named">Cloudflare Named Tunnel (custom domain)</option>
+                    <option value="external-url">Reverse Proxy (--external-url)</option>
+                    <option value="native-tls">Direct HTTPS (--tls-cert + --tls-key)</option>
+                    <option value="loopback">Local Machine Only (127.0.0.1)</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-port-local">Listen Port</label>
+                  <select id="cfg-port-local" data-cfg="port">
+                    <option value="8080">8080 (default)</option>
+                    <option value="0">0 (pick random free port)</option>
+                    <option value="8443">8443</option>
+                    <option value="9090">9090</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-dataDir">Data Directory</label>
+                  <input id="cfg-dataDir" type="text" data-cfg="dataDir" placeholder="~/agentmesh-one" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-enrollQr-local">Startup Mobile QR Code</label>
+                  <select id="cfg-enrollQr-local" data-cfg="enrollQr">
+                    <option value="default">Default (single-use in terminal)</option>
+                    <option value="single">Force On (1 device)</option>
+                    <option value="room">Workshop / Room (up to 25 devices)</option>
+                    <option value="off">Disabled (--enroll-qr=false)</option>
+                  </select>
+                </div>
+                <div class="portal-field portal-field-wide" data-show-external-url="true">
+                  <label for="cfg-externalUrl-local">External Public URL</label>
+                  <input id="cfg-externalUrl-local" type="url" data-cfg="externalUrl" placeholder="https://mesh.example.com" spellcheck="false" autocomplete="off">
+                </div>
+              </div>
+            </div>
+
+            <!-- Platform: Docker -->
+            <div class="portal-platform-fields" data-show-platform="docker">
+              <div class="portal-form-grid">
+                <div class="portal-field">
+                  <label for="cfg-dockerFormat">Output Format</label>
+                  <select id="cfg-dockerFormat" data-cfg="dockerFormat">
+                    <option value="docker-run">docker run (single command)</option>
+                    <option value="docker-compose">Docker Compose (compose.yaml)</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-dockerVolume">State Volume</label>
+                  <select id="cfg-dockerVolume" data-cfg="dockerVolume">
+                    <option value="named">Named Volume (agentmesh-data:/data)</option>
+                    <option value="bind">Local Bind Mount (./agentmesh-data:/data)</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-exposure-docker">Public Exposure</label>
+                  <select id="cfg-exposure-docker" data-cfg="exposure">
+                    <option value="cloudflare-quick">Cloudflare Quick Tunnel (free *.trycloudflare.com)</option>
+                    <option value="cloudflare-named">Cloudflare Named Tunnel (custom domain)</option>
+                    <option value="external-url">Reverse Proxy (--external-url)</option>
+                    <option value="native-tls">Direct HTTPS (--tls-cert + --tls-key)</option>
+                    <option value="loopback">Localhost Only (127.0.0.1)</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-port-docker">Host Port</label>
+                  <select id="cfg-port-docker" data-cfg="port">
+                    <option value="8080">8080</option>
+                    <option value="8443">8443</option>
+                    <option value="9090">9090</option>
+                  </select>
+                </div>
+                <div class="portal-field portal-field-wide" data-show-external-url="true">
+                  <label for="cfg-externalUrl-docker">External Public URL</label>
+                  <input id="cfg-externalUrl-docker" type="url" data-cfg="externalUrl" placeholder="https://mesh.example.com" spellcheck="false" autocomplete="off">
+                </div>
+              </div>
+            </div>
+
+            <!-- Platform: SkyPilot -->
+            <div class="portal-platform-fields" data-show-platform="skypilot">
+              <div class="portal-form-grid">
+                <div class="portal-field">
+                  <label for="cfg-skyCluster">Cluster Name</label>
+                  <input id="cfg-skyCluster" type="text" data-cfg="skyCluster" placeholder="agentmesh-hub" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-skyInfra">Cloud Provider</label>
+                  <select id="cfg-skyInfra" data-cfg="skyInfra">
+                    <option value="any">Auto-Select Cheapest (any cloud)</option>
+                    <option value="gcp">Google Cloud (GCP)</option>
+                    <option value="aws">Amazon Web Services (AWS)</option>
+                    <option value="azure">Microsoft Azure</option>
+                    <option value="oci">Oracle Cloud (OCI)</option>
+                    <option value="kubernetes">Kubernetes</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-skySizing">VM Sizing</label>
+                  <select id="cfg-skySizing" data-cfg="skySizing">
+                    <option value="free-tier">Free-Tier Friendly (0.25+ vCPU, 1+ GiB RAM)</option>
+                    <option value="standard">Standard (2+ vCPU, 4+ GiB RAM)</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-exposure-sky">Public Exposure</label>
+                  <select id="cfg-exposure-sky" data-cfg="exposure">
+                    <option value="cloudflare-quick">Cloudflare Quick Tunnel (auto HTTPS)</option>
+                    <option value="cloudflare-named">Cloudflare Named Tunnel (custom domain)</option>
+                  </select>
+                </div>
+                <div class="portal-field portal-field-wide" data-show-external-url="true">
+                  <label for="cfg-externalUrl-sky">External Public URL</label>
+                  <input id="cfg-externalUrl-sky" type="url" data-cfg="externalUrl" placeholder="https://mesh.example.com" spellcheck="false" autocomplete="off">
+                </div>
+              </div>
+            </div>
+
+            <!-- Platform: Kubernetes -->
+            <div class="portal-platform-fields" data-show-platform="kubernetes">
+              <div class="portal-form-grid">
+                <div class="portal-field">
+                  <label for="cfg-k8sRelease">Helm Release</label>
+                  <input id="cfg-k8sRelease" type="text" data-cfg="k8sRelease" placeholder="agentmesh" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-k8sNamespace">Namespace</label>
+                  <input id="cfg-k8sNamespace" type="text" data-cfg="k8sNamespace" placeholder="agentmesh" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-k8sOidcMode">Cluster OIDC Issuer</label>
+                  <select id="cfg-k8sOidcMode" data-cfg="k8sOidcMode">
+                    <option value="k8s-cluster">In-Cluster OIDC (auto-detect via kubectl)</option>
+                    <option value="gke-public">GKE Public Cluster Issuer</option>
+                    <option value="google">Google (accounts.google.com)</option>
+                    <option value="custom">Custom OIDC Issuer URL</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-k8sDatabase">PostgreSQL Database</label>
+                  <select id="cfg-k8sDatabase" data-cfg="k8sDatabase">
+                    <option value="internal-postgres">In-Cluster PostgreSQL StatefulSet</option>
+                    <option value="external-postgres">External Managed PostgreSQL</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-k8sCpReplicas">Control Plane Replicas</label>
+                  <select id="cfg-k8sCpReplicas" data-cfg="k8sCpReplicas">
+                    <option value="1">1 (dev)</option>
+                    <option value="2">2 (HA default)</option>
+                    <option value="3">3 (high availability)</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-k8sRouterReplicas">Router Replicas</label>
+                  <select id="cfg-k8sRouterReplicas" data-cfg="k8sRouterReplicas">
+                    <option value="1">1</option>
+                    <option value="2">2</option>
+                    <option value="3">3</option>
+                  </select>
+                </div>
+                <div class="portal-field">
+                  <label for="cfg-k8sGateway">External Gateway API</label>
+                  <select id="cfg-k8sGateway" data-cfg="k8sGateway">
+                    <option value="cluster-only">Cluster-Internal Only (ClusterIP)</option>
+                    <option value="gateway-gke">GKE Global External Gateway</option>
+                    <option value="gateway-kind">kind (cloud-provider-kind)</option>
+                    <option value="gateway-custom">Custom GatewayClass</option>
+                  </select>
+                </div>
+                <div class="portal-field" data-show-k8s-gateway="true">
+                  <label for="cfg-k8sGatewayHost">Gateway Hostname</label>
+                  <input id="cfg-k8sGatewayHost" type="text" data-cfg="k8sGatewayHost" placeholder="mesh.example.com" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="portal-field" data-show-k8s-gateway-custom="true">
+                  <label for="cfg-k8sGatewayClass">GatewayClass Name</label>
+                  <input id="cfg-k8sGatewayClass" type="text" data-cfg="k8sGatewayClass" placeholder="envoy-gateway" spellcheck="false" autocomplete="off">
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 2. Identity & Access -->
+          <div class="gm-card portal-card">
+            <div class="portal-card-head">
+              <span class="gm-card-icon gm-c-yellow-bg"><svg aria-hidden="true"><use href="#i-key"/></svg></span>
+              <div>
+                <span class="portal-step-tag">02 · Identity &amp; Access</span>
+                <h2>Enrollment and OIDC</h2>
+              </div>
+            </div>
+
+            <div class="portal-form-grid">
+              <div class="portal-field">
+                <label for="cfg-enrollmentMode">Node Enrollment Mode</label>
+                <select id="cfg-enrollmentMode" data-cfg="enrollmentMode">
+                  <option value="bootstrap">Standing Join Token (auto-generated)</option>
+                  <option value="minted-only">Minted Tokens / OIDC Only (--no-join-token)</option>
+                  <option value="manual-approval">Manual Admin Approval in /console</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-oidcProvider">OIDC Login Provider</label>
+                <select id="cfg-oidcProvider" data-cfg="oidcProvider">
+                  <option value="none">None (bootstrap tokens only)</option>
+                  <option value="google">Google (accounts.google.com)</option>
+                  <option value="keycloak">Keycloak</option>
+                  <option value="custom">Custom OIDC Provider</option>
+                </select>
+              </div>
+
+              <div class="portal-field portal-field-wide" data-show-oidc="true">
+                <label for="cfg-oidcIssuer">OIDC Issuer URL</label>
+                <input id="cfg-oidcIssuer" type="url" data-cfg="oidcIssuer" placeholder="https://accounts.google.com" spellcheck="false" autocomplete="off">
+              </div>
+
+              <div class="portal-field" data-show-oidc="true">
+                <label for="cfg-allowedAudiences">Allowed Audiences</label>
+                <input id="cfg-allowedAudiences" type="text" data-cfg="allowedAudiences" placeholder="agentmesh-audience" spellcheck="false" autocomplete="off">
+              </div>
+
+              <div class="portal-field" data-show-oidc="true">
+                <label for="cfg-oidcClientId">OIDC Client ID (optional)</label>
+                <input id="cfg-oidcClientId" type="text" data-cfg="oidcClientId" placeholder="Defaults to first audience" spellcheck="false" autocomplete="off">
+              </div>
+
+              <div class="portal-field portal-field-wide">
+                <label for="cfg-workloadIssuer">Workload OIDC Issuer (optional — K8s SA / GitHub Actions)</label>
+                <input id="cfg-workloadIssuer" type="text" data-cfg="workloadIssuer" placeholder="e.g. https://token.actions.githubusercontent.com" spellcheck="false" autocomplete="off">
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. Initial Mesh Policy -->
+          <div class="gm-card portal-card">
+            <div class="portal-card-head">
+              <span class="gm-card-icon gm-c-green-bg"><svg aria-hidden="true"><use href="#i-shield"/></svg></span>
+              <div>
+                <span class="portal-step-tag">03 · Policy</span>
+                <h2>Initial mesh policy</h2>
+              </div>
+            </div>
+
+            <div class="portal-form-grid">
+              <div class="portal-field portal-field-wide">
+                <label for="cfg-policyPreset">Policy Template (protojson <code>PolicyConfig</code>)</label>
+                <select id="cfg-policyPreset" data-cfg="policyPreset">
+                  <option value="dev-default">Development Default (Open — built-in)</option>
+                  <option value="strict-deny">Zero-Trust Minimal (Deny-All Services)</option>
+                  <option value="mcp-tools">MCP Tools Mesh (mcp:// only)</option>
+                  <option value="inference-mesh">Private Inference Mesh (inference:// only)</option>
+                  <option value="multi-agent">Agent Swarm (mcp:// + a2a:// + inference://)</option>
+                  <option value="egress-gateway">Sandboxed Agents + Egress Broker</option>
+                </select>
+              </div>
+            </div>
+            <p id="policySummary" class="portal-field-hint"></p>
+          </div>
+
+          <!-- 4. Advanced Storage, Limits & Tunables -->
+          <details class="gm-card portal-card portal-details" id="advancedSection">
+            <summary class="portal-details-summary">
+              <div class="portal-card-head">
+                <span class="gm-card-icon gm-c-grey-bg"><svg aria-hidden="true"><use href="#i-tune"/></svg></span>
+                <div>
+                  <span class="portal-step-tag">04 · Tunables</span>
+                  <h2>Storage, TTLs and relay limits</h2>
+                </div>
+              </div>
+              <span class="portal-chevron" aria-hidden="true">▾</span>
+            </summary>
+
+            <div class="portal-form-grid portal-details-body">
+              <div class="portal-field">
+                <label for="cfg-dbDriver">Database Driver</label>
+                <select id="cfg-dbDriver" data-cfg="dbDriver">
+                  <option value="sqlite">SQLite (embedded in --data-dir)</option>
+                  <option value="postgres">PostgreSQL (AGENTMESH_DB_DSN)</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-biscuitTtl">Biscuit Credential TTL</label>
+                <select id="cfg-biscuitTtl" data-cfg="biscuitTtl">
+                  <option value="">Component Default (1h)</option>
+                  <option value="15m">15m (strict short-lived)</option>
+                  <option value="30m">30m</option>
+                  <option value="1h">1h</option>
+                  <option value="4h">4h</option>
+                  <option value="12h">12h</option>
+                  <option value="24h">24h</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-keyRotation">Signing Key Rotation</label>
+                <select id="cfg-keyRotation" data-cfg="keyRotation">
+                  <option value="">Component Default (24h)</option>
+                  <option value="6h">6h</option>
+                  <option value="12h">12h</option>
+                  <option value="24h">24h</option>
+                  <option value="168h">168h (7 days)</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-workloadSessionTtl">Workload Session TTL</label>
+                <select id="cfg-workloadSessionTtl" data-cfg="workloadSessionTtl">
+                  <option value="">Component Default</option>
+                  <option value="1h">1h</option>
+                  <option value="12h">12h</option>
+                  <option value="48h">48h</option>
+                  <option value="168h">168h (7 days)</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-nodeRetention">Stale Node Retention</label>
+                <select id="cfg-nodeRetention" data-cfg="nodeRetention">
+                  <option value="">Component Default</option>
+                  <option value="1h">1h (ephemeral fleets)</option>
+                  <option value="24h">24h</option>
+                  <option value="168h">168h (7 days)</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-relayDuration">Relay Connection Duration</label>
+                <select id="cfg-relayDuration" data-cfg="relayDuration">
+                  <option value="">Component Default (1h)</option>
+                  <option value="30m">30m</option>
+                  <option value="1h">1h</option>
+                  <option value="6h">6h</option>
+                  <option value="24h">24h (long-lived streams)</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-relayData">Relay Data Cap (per conn)</label>
+                <select id="cfg-relayData" data-cfg="relayData">
+                  <option value="">Unlimited (default)</option>
+                  <option value="128MiB">128MiB</option>
+                  <option value="512MiB">512MiB</option>
+                  <option value="1GiB">1GiB</option>
+                  <option value="5GiB">5GiB</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-routerHighWatermark">Router High Watermark</label>
+                <select id="cfg-routerHighWatermark" data-cfg="routerHighWatermark">
+                  <option value="">Component Default</option>
+                  <option value="100">100 connections</option>
+                  <option value="250">250 connections</option>
+                  <option value="500">500 connections</option>
+                  <option value="1000">1000 connections</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-routerAuthDeadline">Handshake Auth Deadline</label>
+                <select id="cfg-routerAuthDeadline" data-cfg="routerAuthDeadline">
+                  <option value="">Component Default (1m)</option>
+                  <option value="15s">15s (strict)</option>
+                  <option value="30s">30s</option>
+                  <option value="1m">1m</option>
+                  <option value="2m">2m</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-routerAllowLoopback">Advertise Loopback Addrs</label>
+                <select id="cfg-routerAllowLoopback" data-cfg="routerAllowLoopback">
+                  <option value="auto">Auto (off on cloud/tunnels, on locally)</option>
+                  <option value="false">Disabled (--router-allow-loopback=false)</option>
+                  <option value="true">Enabled (local testing only)</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-dhtReplication">DHT Replication Factor</label>
+                <select id="cfg-dhtReplication" data-cfg="dhtReplication">
+                  <option value="">Component Default (3)</option>
+                  <option value="1">1</option>
+                  <option value="3">3</option>
+                  <option value="5">5</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-logLevel">Log Level</label>
+                <select id="cfg-logLevel" data-cfg="logLevel">
+                  <option value="info">info (default)</option>
+                  <option value="debug">debug</option>
+                  <option value="warn">warn</option>
+                  <option value="error">error</option>
+                </select>
+              </div>
+
+              <div class="portal-field">
+                <label for="cfg-logFormat">Log Format</label>
+                <select id="cfg-logFormat" data-cfg="logFormat">
+                  <option value="text">text (default)</option>
+                  <option value="json">json (structured)</option>
+                </select>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <!-- Right: Live Generated Output -->
+        <aside class="portal-output-col" aria-label="Generated configuration output">
+          <!-- 1-Click Primary Launch Action (Codespaces / Cloud Shell) -->
+          <div id="primaryActionBox" class="portal-launch-box" hidden>
+            <div>
+              <span class="portal-launch-eyebrow">1-Click Launch</span>
+              <p id="primaryActionTitle" class="portal-launch-title"></p>
+            </div>
+            <a id="primaryActionLink" href="#" target="_blank" rel="noopener" class="gm-btn gm-btn-filled portal-btn-sm">Open ↗</a>
+          </div>
+
+          <!-- Warnings -->
+          <div id="warningsBox" class="portal-warnings" hidden role="status" aria-live="polite">
+            <div class="portal-warnings-title">Heads-up before deploying</div>
+            <ul id="warningsList"></ul>
+          </div>
+
+          <!-- Output Tabs + Code Window -->
+          <div class="gm-code portal-code-card">
+            <div class="portal-code-head">
+              <div class="gm-tabs portal-out-tabs" role="tablist">
+                <button type="button" class="gm-tab portal-out-tab" data-out-tab="deploy" role="tab" aria-selected="true">Deploy</button>
+                <button type="button" class="gm-tab portal-out-tab" data-out-tab="enroll" role="tab" aria-selected="false">Enroll Nodes</button>
+                <button type="button" class="gm-tab portal-out-tab" data-out-tab="policy" role="tab" aria-selected="false">policy.json</button>
+              </div>
+              <div class="portal-code-actions">
+                <button type="button" id="downloadOutputBtn" class="gm-code-copy">
+                  <svg aria-hidden="true"><use href="#i-download"/></svg>
+                  <span>Download</span>
+                </button>
+                <button type="button" id="copyOutputBtn" class="gm-code-copy">
+                  <svg aria-hidden="true"><use href="#i-copy"/></svg>
+                  <span>Copy</span>
+                </button>
+              </div>
+            </div>
+            <div class="portal-terminal-meta">
+              <span id="outputFilename" class="gm-mono">start-codespaces.sh</span>
+              <div id="localTokenControls" class="portal-token-controls" hidden>
+                <button type="button" id="genLocalTokensBtn" class="portal-mini-btn">Generate Local Tokens</button>
+                <button type="button" id="clearLocalTokensBtn" class="portal-mini-btn" hidden>Clear Tokens</button>
+              </div>
+            </div>
+            <pre class="portal-code-pre"><code id="outputCode"></code></pre>
+          </div>
+
+          <!-- Magnet-style Shareable Recipe URL -->
+          <div class="gm-card portal-card portal-share-card">
+            <div class="portal-share-head">
+              <span class="portal-share-label">Shareable recipe link</span>
+              <span class="portal-zero-secret-pill">Zero secrets included</span>
+            </div>
+            <div class="portal-share-row">
+              <input id="recipeUrlInput" type="text" readonly aria-label="Shareable recipe link">
+              <button type="button" id="copyRecipeInputBtn" class="gm-btn gm-btn-outlined portal-btn-sm">Copy</button>
+            </div>
+            <p class="portal-field-hint">Like a P2P magnet link, all dropdown choices live in the URL <code>#fragment</code>. Generated tokens stay in browser memory and never enter this link.</p>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Local Browser-Only Control Plane Directory -->
+    <section class="gm-section gm-section-tint portal-directory" id="my-meshes" aria-labelledby="h-my-meshes">
+      <div class="gm-wrap">
+        <div class="gm-head">
+          <p class="gm-eyebrow">Local browser storage · Direct CORS probe</p>
+          <h2 id="h-my-meshes">My Control Planes</h2>
+          <p>Bookmark your running control planes locally in this browser. The portal reads live status directly from each control plane's CORS-enabled <code>GET /info</code> protobuf endpoint—no account or server required.</p>
+        </div>
+
+        <div class="gm-card portal-card portal-add-mesh-card">
+          <form id="addMeshForm" class="portal-add-mesh-form">
+            <div class="portal-field">
+              <label for="meshNameInput">Mesh Name</label>
+              <input id="meshNameInput" type="text" placeholder="e.g. my-codespace-mesh" required spellcheck="false" autocomplete="off">
+            </div>
+            <div class="portal-field">
+              <label for="meshUrlInput">Control Plane URL (https://...)</label>
+              <input id="meshUrlInput" type="url" placeholder="https://octocat-agentmesh-8080.app.github.dev" required spellcheck="false" autocomplete="off">
+            </div>
+            <div class="portal-field">
+              <label for="meshProviderInput">Host</label>
+              <select id="meshProviderInput">
+                <option value="codespaces">Codespaces</option>
+                <option value="cloudrun">Cloud Run</option>
+                <option value="cloudflare-tunnel">Cloudflare Tunnel</option>
+                <option value="docker">Docker</option>
+                <option value="skypilot">SkyPilot</option>
+                <option value="kubernetes">Kubernetes</option>
+                <option value="local">Local</option>
+                <option value="testnet">Testnet</option>
+              </select>
+            </div>
+            <div>
+              <button type="submit" class="gm-btn gm-btn-filled portal-btn-sm">Add Control Plane</button>
+            </div>
+          </form>
+
+          <div class="portal-directory-toolbar">
+            <div class="portal-testnet-chips">
+              <span class="portal-chips-label">Try live /info probe:</span>
+              <button type="button" class="portal-chip-btn" data-add-testnet="0">+ hub.sam-mesh.dev</button>
+              <button type="button" class="portal-chip-btn" data-add-testnet="1">+ bananas.sam-mesh.dev</button>
+            </div>
+            <div class="portal-io-actions">
+              <button type="button" id="probeAllMeshesBtn" class="portal-mini-btn">Refresh All</button>
+              <button type="button" id="exportMeshesBtn" class="portal-mini-btn">Export JSON</button>
+              <label class="portal-mini-btn portal-import-label">
+                Import JSON
+                <input id="importMeshesInput" type="file" accept="application/json,.json" hidden>
+              </label>
+            </div>
+          </div>
+          <p id="meshFormError" class="portal-form-error" hidden role="alert"></p>
+        </div>
+
+        <div id="meshList" class="portal-mesh-grid" aria-live="polite"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="gm-footer">
+    <div class="gm-wrap gm-footer-inner">
+      <a href="{{ "" | relURL }}" class="gm-brand">
+        <img src="{{ "favicon.png" | relURL }}" alt="" width="28" height="28">
+        <span>Agent Mesh</span>
+      </a>
+      <nav aria-label="Footer">
+        <a href="{{ "" | relURL }}">Home</a>
+        <a href="{{ "docs/" | relURL }}">Documentation</a>
+        <a href="{{ "docs/getting-started/quickstart/" | relURL }}">Quickstart</a>
+        <a href="{{ "docs/privacy/" | relURL }}">Privacy</a>
+        <a href="{{ .Site.Params.github_repo }}" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+      <p class="gm-footer-note">Apache 2.0 licensed</p>
+    </div>
+  </footer>
+
+  <script src="{{ "js/portal-core.js" | relURL }}"></script>
+  <script src="{{ "js/portal-ui.js" | relURL }}"></script>
+  {{ partial "scripts.html" . }}
+</body>
+
+</html>

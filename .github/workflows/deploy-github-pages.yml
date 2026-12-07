@@ -52,6 +52,10 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: ./site
 
+      - name: Run static portal unit tests
+        run: npm test
+        working-directory: ./site
+
       - name: Build Hugo Site
         run: hugo --baseURL https://google.github.io/agentmesh/ --minify
         working-directory: ./site

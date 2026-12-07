@@ -1,13 +1,17 @@
-// Agent Mesh Logo Theme Color Overrides
-$primary: #0a7080;         // Deep teal (base of Agent Mesh text)
-$primary-light: #00f0ff;   // Cyberpunk glowing cyan (bananas' visors & wiring)
-$yellow: #f6c344;          // Banana yellow
-$dark: #07131e;            // Deep navy/charcoal (shield background and text)
-$light: #f8fafc;           // Off-white slate for body/sidebar backgrounds
+// Agent Mesh Theme Overrides — aligned with the Google Sans / Material 3 landing page
+$primary: #1a73e8;
+$primary-light: #8ab4f8;
+$yellow: #f9ab00;
+$dark: #131314;
+$light: #f8f9fa;
+
+// Typography
+$font-family-sans-serif: "Google Sans", "Product Sans", Roboto, Arial, sans-serif;
+$font-family-monospace: "Google Sans Code", "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
 // Docsy theme mappings
 $td-brand: $primary;
 $td-sidebar-bg-color: $light;
 $td-footer-bg-color: $dark;
 $link-color: $primary;
-$link-hover-color: lighten($primary, 15%);
+$link-hover-color: #1765cc;

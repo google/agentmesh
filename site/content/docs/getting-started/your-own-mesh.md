@@ -15,6 +15,10 @@ code as a Kubernetes deployment, so what you learn here applies there too.
 You need the `agentmesh-one` and `agentmesh-node` binaries. The
 [install script](../quickstart/#1-install) provides both.
 
+> **Prefer dropdown menus over writing flags by hand?** Use the client-side
+> [Control Plane Portal](../../../portal/) to pick your platform, identity provider,
+> and initial policy, then copy or launch the generated setup.
+
 ## 1. Start the control plane and obtain its URL
 
 Every Agent Mesh needs a running control plane and router. `agentmesh-one` packages the
