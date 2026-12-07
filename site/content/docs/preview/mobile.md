@@ -8,444 +8,152 @@ aliases:
 ---
 
 {{% alert title="Preview" color="warning" %}}
-Agent Mesh Connect currently supports Android only. There is no iOS app.
-The app is tested in CI on an Android emulator. Its screens, the on-device
-tools it exposes and the FFI surface may change.
+Agent Mesh Connect supports Android only. There is no iOS app. Its screens
+may change.
 {{% /alert %}}
 
 {{% alert title="Looking for iOS or remote coding-agent supervision?" color="info" %}}
-To supervise remote coding agents (ACP) from **iOS Safari** or **Android Chrome**
-by scanning a QR code from `agentmesh-node pair`, use the
-[Agent Mesh Connect web app](../webapp/) (**Agents** tab) as described in the
+On iOS, use the [Agent Mesh Connect web app](../webapp/) in Safari. To supervise
+remote coding agents (ACP), use the **Agents** tab, in the app or in the web app,
+as described in the
 [Remote coding agents (ACP) mobile guide](../../guides/acp/#mobile-integration-ios-and-android).
 {{% /alert %}}
 
-Agent Mesh Connect is a Flutter app that runs `agentmesh-node` on an Android phone. The Go node is
-compiled into a shared library and driven over Dart FFI. The app is the UI
-around it, plus a small MCP server that exposes the phone's sensors to the
-mesh. A phone enrolled this way is a node like any other. It has a key, a
-credential and a peer ID, and it appears in discovery with its
-`phone-sensors` service.
+Agent Mesh Connect for Android runs the
+[Agent Mesh Connect web app](../webapp/) inside an Android app. The app
+carries the page and the JavaScript SDK, so it needs no web server. A phone
+enrolled this way is a member like any other. It has a key, a credential and
+a peer ID, which the app calls the **Node ID**. The phone calls services on
+the mesh and offers none.
 
-## Android tester tutorial
+## Join the mesh from a phone
 
-You need an Android 10 or newer phone and an internet connection. You can
-join a public testnet through browser login, or join your own `agentmesh-one`
-mesh by scanning its QR code. Choose one enrollment path, then follow the
-same connection checks.
+You need an Android 10 or newer phone and a mesh with an `https` address.
 
-Keep **Location** off throughout this tutorial, and leave external MCP
-bridging unconfigured. Other participants may be able to call services you
-expose. The public testnets have no uptime commitment. A new `agentmesh-one`
-mesh uses an open development policy that lets enrolled nodes call each
-other's services. Share enrollment codes only with people you intend to
-admit.
+1. Start a mesh with an `https` address. With `agentmesh-one`, a Cloudflare
+   quick tunnel needs no account:
 
-### 1. Install the test build
+   ```bash
+   agentmesh-one --data-dir ~/agentmesh-one --tunnel cloudflare --tunnel-install
+   ```
 
-1. Open the Google Play testing invitation supplied by the test coordinator.
-  Use the invited Google account, join the test, and install or update
-  **Agent Mesh Connect**. If you were given an APK instead, download it from the
-  supplied build link and open it on the phone. Android may ask you to
-  allow installation from that source.
-2. Check that you have the build requested in the invitation. Record its
-  version and build number, along with your phone model and Android
-  version. The coordinator can identify the build number from the APK
-  link if Android's app information only shows the version name.
-3. Open **Agent Mesh Connect**. A new installation shows **Welcome to Agent Mesh**.
-  If you already see the dashboard, the app has a saved enrollment. Keep
-  it for an upgrade test, or use step 7 to change meshes.
+   Expect: the banner shows the mesh's address on its **API URL** line, and a
+   QR code with a `mesh://enroll?server=…&token=…` code under it.
 
-Use the same installation source for updates. If Android rejects an APK
-update because its signature differs from the installed app, report it to
-the coordinator. Uninstalling or clearing app storage deletes the saved
-identity and settings.
+2. Install Agent Mesh Connect on the phone. To build it, see
+   [Build the app](#build-the-app).
 
-{{< figure src="../../../images/agentmesh-connect-welcome.png" alt="Agent Mesh Connect welcome screen with Scan enrollment code and Enter details manually buttons" caption="The welcome screen offers both paths: Enter details manually for a public testnet, or Scan enrollment code for your own mesh." width="320" >}}
+3. Scan the QR code with the phone's camera.
 
-### 2. Choose your mesh
+   Expect: Android offers to open the code in Agent Mesh Connect.
 
-| Option | What you need | Enrollment path |
-| --- | --- | --- |
-| Public testnet | A Google or GitHub account and a browser. You do not need to run a server. | [Option A: Public testnet](#option-a-public-testnet) |
-| Your own mesh | A computer running `agentmesh-one`, or a QR code from a trusted operator who runs it. No Google or GitHub login is needed for enrollment. | [Option B: Your own mesh with a QR code](#option-b-your-own-mesh-with-a-qr-code) |
+4. Open it.
 
-For the public-testnet option, choose one of these URLs:
+   Expect: a dialog that names the mesh's address. Check that the address is
+   the **API URL** from the banner, then tap **Join**.
 
-| Testnet | Control plane URL | When to use it |
-| --- | --- | --- |
-| Bananas | `https://bananas.sam-mesh.dev` | Recommended for testing current development code. Its servers follow `main`. |
-| Hub | `https://hub.sam-mesh.dev` | Compare against servers running the latest release. |
+   Expect: the dashboard shows **Node is Running**, the **Node ID** and, under
+   **Connections**, at least one router.
 
-See [Testnets](../../contributing/testnets/) for their access policy and
-availability details. For your own mesh, use the HTTPS URL printed by
-`agentmesh-one`, as described in option B.
-
-Record the control plane URL you use. It is not an app download link.
-The dashboard currently shows **Mesh: public-mesh** for either enrollment
-path, so that label does not identify the server you joined.
-
-### 3. Enroll
-
-1. On **Services**, check that **Battery Status** and **Location** are off.
-2. For a fresh test, leave **Config** unchanged. Labels and the **Rules**,
-  **Policies**, and **Checks** fields should be empty. If this is an
-  upgrade test with existing settings, record those settings before
-  changing anything.
-
-Then follow option A or option B.
-
-#### Option A: Public testnet
-
-1. Return to **Dashboard** and tap **Enter details manually**.
-2. Enter your chosen testnet URL in **Control plane URL**, including `https://`.
-3. Leave **Enrollment token** empty. Public-testnet browser login does not
-  require a token or QR code.
-4. Tap **Login & Enroll (Browser)**. Complete the Google or GitHub sign-in
-  offered by `auth.sam-mesh.dev` in the browser on this phone.
-5. When the browser shows **Authorization successful!**, return to Agent Mesh
-  Connect using the app switcher. Keep the app open while enrollment
-  finishes. The browser message only confirms the login callback.
-
-{{< figure src="../../../images/agentmesh-connect-public-login.png" alt="Cropped manual enrollment form with the Bananas control plane URL, an empty Enrollment token field, and Login and Enroll Browser button" caption="Public-testnet enrollment (cropped view). Enter your chosen testnet URL, leave Enrollment token empty, and use Login & Enroll (Browser)." width="420" >}}
-
-If you need to sign in on another device, choose **Device Login (TV / Other
-Device)** instead. Open the displayed verification URL on that device,
-enter the code shown by the app, and complete sign-in. Keep Agent Mesh Connect
-open while it waits for approval. Treat the verification URL and code as
-private login information.
-
-Once the dashboard appears, continue to step 4.
-
-#### Option B: Your own mesh with a QR code
-
-The [Your own mesh guide](../../getting-started/your-own-mesh/#reaching-it-from-other-machines)
-covers running `agentmesh-one` and reaching it from a phone. For this enrollment
-test, you only need the server and its QR code. You can skip that guide's
-model-serving steps.
-
-Use this command to start the mesh and print its enrollment QR code:
+The startup QR code admits one device. For another phone, or when a code has
+expired or been used, mint a new one while the mesh runs. Use the **API URL**
+from the banner:
 
 ```bash
-agentmesh-one --data-dir ~/agentmesh-one --tunnel cloudflare --enroll-qr
+agentmesh-one token qr --data-dir ~/agentmesh-one --server <API URL> --autonomous-recovery
 ```
 
-1. On your computer, install `agentmesh-one` using the
-   [installation instructions](../../getting-started/quickstart/#1-install).
-   If a trusted operator already has a mesh running, ask them for an
-   enrollment code and its expected hostname, then continue at item 4.
-2. Run the command above in a terminal on the computer.
-3. If prompted, approve the download of `cloudflared`. Wait for the HTTPS
-   API URL and enrollment QR code in the terminal. The tunnel provides a
-   temporary `trycloudflare.com` address without requiring a Cloudflare
-   account. Keep `agentmesh-one` running and the computer awake during the test.
+[Keep the phone in the mesh](#keep-the-phone-in-the-mesh) explains
+`--autonomous-recovery`.
 
-4. On the phone, return to **Dashboard** and tap **Scan enrollment code**.
-   Allow camera access when asked and scan the code from the computer's
-   screen.
-5. In **Join this mesh?**, check that **Control plane** matches the HTTPS
-   hostname in the terminal or the one supplied by your operator. Tap
-   **Join** only if it matches.
-6. Keep the app open until the dashboard appears, then continue to step 4
-   of the tutorial. This enrollment path does not open Google or GitHub
-   login.
+A code reaches the app in two more ways:
 
-The following output was captured from a temporary `agentmesh-one` instance.
-Its QR token successfully enrolled a test node and was consumed. The server
-and tunnel were then stopped and their state deleted. Token values and the
-temporary directory path are redacted below. Use the URL and QR code from
-your own terminal, not this example.
+- Share a `mesh://enroll` code, or a web app link with `#server=…&token=…`,
+  from another app to **Agent Mesh Connect**.
+- Paste it into **Enrollment link, code or token**, then tap **Join with
+  token**.
 
-```text
-Agent Mesh standalone mesh is ready!
+The code carries a single-use token. Keep it and the QR code out of
+screenshots and chats.
 
-API URL:      https://used-encryption-assumptions-miller.trycloudflare.com
-Tunnel:       https://used-encryption-assumptions-miller.trycloudflare.com -> http://127.0.0.1:46289
-Web Console:  https://used-encryption-assumptions-miller.trycloudflare.com/console
-Router Peer:  12D3KooWACEWomFbWyd7e2NWhyVakzZ81Kq97j7iiix1HuJzbTw1
-Admin Token:  [redacted]
-Join Token:   [redacted]
+### A mesh on your local network
 
-To enroll a node:
-  agentmesh-node join https://used-encryption-assumptions-miller.trycloudflare.com --bootstrap-token-path <temporary-data-dir>/join-token
-══════════════════════════════════════════════════════════════════
+Android 17 blocks addresses on the local network for an app until the user
+allows it. If the mesh's address is on your local network, the app asks for
+the **Nearby devices** permission the first time Android blocks a request.
+Tap **Allow**.
 
-Scan with the Agent Mesh app to enroll a device into used-encryption-assumptions-miller.trycloudflare.com
-(single use, valid for 1h0m0s):
+Expect: the app reloads the page, and the dialog to join comes back.
 
-█████████████████████████████████████████████████████████
-█████████████████████████████████████████████████████████
-████ ▄▄▄▄▄ ███▀█ █ ▄▄▄▄▀█▄▀  ▄▄▄ ▄▀▀ ▀▀▄▀ ▀▀ █ ▄▄▄▄▄ ████
-████ █   █ █ ▄████▀█▀█▄█▄▀█▀▄▀█▀▄▄ ▀▄ ▀▀▀▀█ ▄█ █   █ ████
-████ █▄▄▄█ █ ▀ █▄▄  ▄▄▀▄ ▄ ▄▄▄ ▀▄ ▄  █▀  ▄▀███ █▄▄▄█ ████
-████▄▄▄▄▄▄▄█ █▄▀▄█▄█▄█ ▀ █ █▄█ ▀ ▀▄█ █▄▀▄▀ █ █▄▄▄▄▄▄▄████
-████ ▀ ▄▄ ▄▀█ ▀▄▄▄▀▀▄  ▄▄▀ ▄▄▄▄▀█▀▀ ▀██ ▄ ▄▀▄█  ▄▄▄██████
-████▄▄▄ ▀▀▄▀▄  █▀▄▀█▄▀█▄▀▀█ █▀ ▀▄ ▀  ▄ ▀▄▀ ▀▄ ██▀▄█  ████
-█████▀▀▄█▀▄▀▄ █▀█▀▄█▄▀█▄█▀▄▀▄▀██▀▀ ▄█ ▄  ▄█▄▄ ▀▄▀▄▄▄█████
-████ ▀██▄█▄▄▄  ▄▄ ██▄█ ▄█▀█ ▄█▄▄██▀▀▄█▄ ▄█ █ ██▀▀ ▄ ▄████
-████ █ ▄ █▄▀   ▀█▄▄▄█▄▀▄▄▀█▄▄▄▄▄█▄ ▀█ ██ ▀█▄▄  ▄▀▀▄▀▄████
-████▀ ▀▀ ▀▄▄▄ █ ▀▀ ▄▄▀▀▄█▄▄▄█▄▄▄▀  ▀██▄▄▄▀ ▀▀ ▀█▀███ ████
-████  ▄  ▄▄█▄▀▀ ▀   ▀▄█▀▄ ██▄▄█▄▀▀  █▄▄ ▄▀█▄▄▄ ▀▀▄▄▄▄████
-█████▀██ ▄▄▄  █▄█ ▀█▀█▀▀▀▀ ▄▄▄ ▀▀▄▀▄ ▄ ▀█▀ ▄ ▄▄▄ ██  ████
-████▀███ █▄█ ▀▄▀██ ▄ ▄ ▀▄▄ █▄█ ██▄▀ ███ ▄█▄  █▄█ ▄▄▄▄████
-████▄▀ █▄▄▄▄ ▄▀▀█▄▄ █▄█▄▄█    ▄▄ ▀▀█ █ █▄▀▄█▄▄▄  ▄▄█ ████
-█████▄██ ▄▄▀█▀  ▄  █▄▀▄▀▀ ▀▄  █▄█   ███ ▄▀▄▄██ ▄▄ ▄ ▄████
-████▀█▀██ ▄ █▄▄ ▀ █▀█▄█▀ █▄▄ ▀▀▀█ █▄▄█▄█▄▄▄▄▀▀▄█▀▄█  ████
-████▀ ▀ ▄▀▄  ▄ ▀  ▄ ▀▄█▄▄█▄▄▀ █▀ ▀█▄ ▄▄▄  █▄▄   ▄▄ ▄▄████
-███████ ▄█▄█▀██▄▀▀█▀▄▀██▄ ▄▄  ▀█ █ ▄ ▄▄█▄▀ ▄▀▄▄▄█▀█▄ ████
-████▄▄█ █ ▄▄▄▄  ▄ ▄▀▄▄▀▀▄▀▄█▀██▄▀▀  ███ ▄██ ▀█  ▄█ ▀▄████
-█████ ▀▀█▄▄▄▄▀ █▄█ ▀▀▄█▄▄█ █▀▄▀▀  ██▀▀▄ █  ▄  ▄▄▄▄▄ ▄████
-████▄▄▄███▄█  ▄▀ ▀▄ █▀█ ▄  ▄▄▄ ██  ▄█▄█   █  ▄▄▄ ▄ ▄█████
-████ ▄▄▄▄▄ █▀▄▄█▀ ▄▀  ▄ █▀ █▄█ ▀ ▀▀ ▀▀▄▀▄▀▄█ █▄█ ▄█  ████
-████ █   █ █ ▄█▀███ ▄█▀▄█▀ ▄   ▄▀▀▀█▀█▄ ▄▀█▀  ▄▄ ▄▄▄ ████
-████ █▄▄▄█ █▄▀██ █▄▄▄█ ▄█ ▀▄▄▀ ▄█▄ ██ ▄ █▀▄██▀▀█▀▀██▀████
-████▄▄▄▄▄▄▄█▄▄▄█▄█▄███▄█▄███▄██▄█▄▄█████▄██▄████▄█▄▄▄████
-█████████████████████████████████████████████████████████
-▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+If you tapped **Don't allow**, allow **Nearby devices** for Agent Mesh
+Connect in the phone's settings, then open the app again. A mesh on a public
+address never needs this permission.
 
-mesh://enroll?server=https%3A%2F%2Fused-encryption-assumptions-miller.trycloudflare.com&token=[redacted]
-Token ID: 2542ac5fa60e (revoke early with: agentmesh-one token revoke 2542ac5fa60e)
-```
+## Keep the phone in the mesh
 
-{{< figure src="../../../images/agentmesh-connect-join.png" alt="Join this mesh confirmation dialog showing a control plane hostname and Cancel and Join buttons" caption="After scanning, check the control plane hostname before tapping Join. This screenshot shows an example tunnel address and the app's shortened token hint; your values will differ." width="320" >}}
+The node runs only while the app is open. When the phone sleeps, Android
+pauses the app, and the phone leaves the mesh within minutes. It rejoins when
+you open the app again, with the same Node ID.
 
-The phone must be able to reach the HTTPS address. A computer's
-`http://127.0.0.1` address refers to the phone itself when used on the phone,
-and remote plaintext HTTP URLs are not accepted. An existing HTTPS reverse
-proxy can be used instead of the temporary tunnel, as described in
-[Your own mesh](../../getting-started/your-own-mesh/#reaching-it-from-other-machines).
+The mesh rotates its signing key every 24 hours and keeps the old key for one
+more hour. A member that is online renews its credential right after a
+rotation. A phone that is closed through a rotation and the hour after it
+cannot renew, and the app then shows **The mesh no longer accepts this
+device**. That can happen after only one hour closed.
 
-The startup QR code admits one device by default. For another device, or
-when a code has expired or been used, keep the server running and generate
-a fresh code in another terminal. Replace the example hostname with the
-HTTPS API hostname from the server's banner:
+To let phones come back on their own, mint their codes with
+`--autonomous-recovery`, as in [Join the mesh from a phone](#join-the-mesh-from-a-phone).
+A phone enrolled with such a code renews on its own key after any time
+closed. The risk is that a lost phone keeps renewing until an operator bans
+it in the console.
 
-```bash
-agentmesh-one token qr --data-dir ~/agentmesh-one \
-  --server https://YOUR-HOSTNAME.trycloudflare.com
-```
+Without `--autonomous-recovery`, rejoin with a new code: scan it, or paste it
+and tap **Join with token**, then **Join**. The phone keeps its Node ID.
 
-If scanning is unavailable, paste the complete `mesh://enroll?...` link
-from the operator into **Enrollment token** under **Enter details
-manually**. Check the populated **Control plane URL**, then tap **Join
-with token**. The link contains a credential. Keep it and the QR code out
-of screenshots and public reports. A temporary tunnel URL can change when
-the server restarts, so use its current banner and record any restart
-during testing.
+## What the app adds to the web app
 
-#### Check enrollment
+The screens, **Unenroll / Clear Identity**, and where the identity lives are
+the same as in the [web app](../webapp/#what-the-screens-show). The app
+differs in these ways:
 
-For either path, enrollment passes when the app switches to the dashboard
-with **Start** and **Stop** controls. The node may still show **Node is
-Stopped** until you start it. If the screen does not change after a minute,
-or shows an error, record the status text before retrying.
-
-### 4. Start and check the connection
-
-1. Tap **Start** on **Dashboard**. If Android asks to allow notifications,
-  allow them so you can see the background-service notification. Location
-  permission is not needed. Camera access is only needed for QR scanning.
-2. Allow up to a minute for the connection to settle.
-3. Check that the dashboard says **Node is Running**, **Node ID** contains
-  an identifier, and **Connected Peers** is greater than zero.
-4. Record the **Node ID**, **Connected Peers**, and **Routers** values.
-  Peer counts can change. **Routers** is how many routers the node holds,
-  two on a mesh with two or more.
-
-**Node is Running** alone does not prove a mesh connection. Report a peer
-count that remains zero, even if the app shows no error.
-
-{{< figure src="../../../images/agentmesh-connect-running.png" alt="Agent Mesh Connect dashboard showing Node is Running, one connected peer, one router, and a Node ID" caption="A connected node shows Node is Running, a Node ID, and at least one Connected Peer. Your Node ID and peer counts will differ from this example." width="320" >}}
-
-### 5. Check restart and reconnection
-
-1. Tap **Stop**. Confirm **Node is Stopped**, then tap **Start** again.
-  Check that peers reconnect and **Node ID** is unchanged.
-2. With the node running, lock the phone for one minute. Unlock it and
-  return to Agent Mesh Connect. Check the running state and peer count. Record
-  any stop, crash, or failure to reconnect.
-3. If mobile data is available, switch from Wi-Fi to mobile data while the
-  node is running, then switch back. Allow up to a minute after each
-  change and record whether peers reconnect without a manual restart.
-  Note whether a VPN or Private DNS is enabled, without changing those
-  settings for the initial test. For your own mesh, keep the server and
-  tunnel running. If its HTTPS address is only reachable on your local
-  network, skip the mobile-data check and note that limitation.
-4. Tap **Stop**, close and reopen the app, then tap **Start**. Confirm it
-  kept its enrollment and **Node ID** without asking you to sign in again.
-
-If a check fails, capture the result before trying **Stop** and **Start**
-as a recovery step. Report whether that recovery worked. These checks
-should not require unenrollment or a device identity reset.
-
-### 6. Optionally test battery sharing
-
-This step shares your battery level and charging state with permitted mesh
-participants. Skip it if you only want to test enrollment and connectivity.
-
-1. While the node is running, open **Services** and enable **Battery Status**.
-  Keep **Location** off.
-2. Give the test coordinator your **Node ID** and control plane URL. Ask them to
-  call `get_battery_status` on your `phone-sensors` service from another
-  node on the same mesh, as described below in
-  [Calling the phone from elsewhere](#calling-the-phone-from-elsewhere).
-3. Compare the returned battery level and charging state with the phone.
-4. Turn **Battery Status** off and ask for a new call. It should no longer
-  return battery data. Record any permission denial or routing error
-  separately from an incorrect sensor result.
-
-The connection checks in steps 3-5 can pass without this remote tool test.
-A successful remote call also verifies that another node can reach the
-phone's service.
-
-### 7. Finish or switch meshes
-
-1. Turn off any service sharing you enabled and tap **Stop** when finished.
-  You can keep the enrollment for the next test build.
-2. To test another mesh, record your current **Node ID**, then tap
-  **Unenroll / Clear Identity**. In the confirmation dialog, choose
-  **Unenroll**. This removes the enrollment credentials and keeps the
-  device's peer ID.
-3. Repeat steps 2-5 using the other mesh's browser-login or QR path. Record
-  the results for each mesh separately. For a QR enrollment, obtain a
-  fresh code rather than reusing one that has already admitted a device.
-
-**Reset device identity** also deletes the device key and local settings.
-Use it only when the coordinator explicitly asks for a fresh-identity test.
-
-### Troubleshooting and reports
-
-| Symptom | What to check or report |
+| Topic | Agent Mesh Connect for Android |
 | --- | --- |
-| The testnet URL shows `404` in a browser | The root page is not a health check. Enter the URL in the app. Check the [testnet health workflow](https://github.com/google/agentmesh/actions/workflows/testnet-health.yaml) for service incidents. |
-| Login finishes but the app stays on enrollment | Return to the app on the same phone. Report the full status text and whether the browser showed the success message. |
-| No enrollment QR appears | Check that `agentmesh-one` printed an HTTPS API URL and is running in an interactive terminal. You can generate a code with `agentmesh-one token qr` using that HTTPS URL. |
-| A QR code or enrollment link is rejected | Confirm it is an Agent Mesh enrollment code from your operator and points to the expected HTTPS hostname. Request a fresh code if it expired or has already been used. |
-| Your own mesh is unreachable | Check that the computer is awake and `agentmesh-one` and its tunnel are still running. Compare the recorded URL with the current banner. |
-| `no good addresses` or `[::1]:53` | Report the app build and testnet. These were symptoms of the Android DNS bootstrap bug; confirm you installed the requested fixed build. |
-| Enrollment is denied | Record the denial text and any configured labels. Do not paste a login token into the enrollment-token field. |
-| Peers remain at zero or disappear after a network change | Report the network type, VPN/Private DNS state, and whether a manual stop/start recovers. |
-| A tool call is denied | Record the tool name, mesh, and error. Access policy and the phone's sharing settings can both deny a call. |
+| Page | Part of the app. A new page needs a new app version. |
+| Enrollment | A scanned or shared `mesh://enroll` code opens the dialog to join. |
+| Sign in | Not available. The provider's page opens in the browser, which cannot return to the app. Join with a code or token. |
+| Local agent | Not offered, as on any device whose only pointer is a touch screen. |
+| Recent apps | On Android 13 and newer, the app's preview in the recent apps screen stays blank, so a pasted token does not show there. |
+| Identity | Kept in the app's storage. Clearing the app's storage or uninstalling the app deletes it. |
 
-Send the following report to the test coordinator or the issue linked in
-your test invitation. For a failure, include a screenshot of the app's
-status and the approximate time with time zone.
+## Build the app
 
-```text
-App version and build number:
-Installation source or build link:
-Phone model and Android version:
-Mesh (Bananas, Hub, or your own agentmesh-one):
-Control plane URL:
-agentmesh-one version and tunnel/proxy type (if applicable):
-Date, time, and time zone:
-Wi-Fi or mobile data; VPN/Private DNS enabled:
-Fresh enrollment or upgrade with saved identity:
-Enrollment path (browser, device login, QR, or enrollment link):
-Enrollment result:
-Start result; Connected Peers; DHT Size:
-Node ID (after starting):
-Stop/start, screen lock, network switch, and reopen results:
-Battery test result (or skipped):
-Failed step, expected result, and exact error:
-Recovery tried and result:
-```
+You need JDK 17 or newer, `ANDROID_HOME` set to an Android SDK, and Node.js
+22 for the SDK bundle.
 
-Remove API tokens, enrollment links or QR codes, verification codes, browser
-callback URLs, account details, and location data from screenshots and
-reports. You do not need to share the **Local API Token** for these tests.
+1. Run the unit tests:
 
-## Configuration
+   ```bash
+   make android-test
+   ```
 
-The Config tab holds what `agentmesh-node.yaml` holds on a desktop: labels
-(comma-separated `key=value`) and the attenuation rules, policies and checks
-(one Datalog statement per line, with the same syntax and the same errors as
-the file). Labels are attested at enrollment, so changing them requires
-pressing **Re-enroll to apply**. Browser-enrolled nodes can use the saved
-login session to re-enroll while keeping their peer ID. To change labels,
-token-enrolled nodes must clear the device identity in the **Unenroll** view
-by choosing the **Reset device identity** option, then join again, because a
-join that keeps the peer ID gets back the labels on record.
-The tab also shows the API token that protects the node's local API on the
-phone.
+   Expect: `BUILD SUCCESSFUL`.
 
-On Android 16 the app also registers two AppFunctions, `getMeshStatus` and
-`callRemoteMeshTool`, so an on-device assistant can use the mesh without the
-app in the foreground.
+2. Build the app:
 
-## Calling the phone from elsewhere
+   ```bash
+   make android-apk
+   ```
 
-From any enrolled node, the phone is a peer with an MCP service. Set
-`AGENTMESH_API_TOKEN` to the calling node's API token as in
-the [quick start](../../getting-started/quickstart/#4-call-a-tool-on-the-mesh),
-then run:
+   Expect: `bin/agentmesh-connect-debug.apk`.
 
-```bash
-mcp-client -url "http://127.0.0.1:8080/mesh/<phone-peer-id>/mcp/phone-sensors" -list
-mcp-client -url "http://127.0.0.1:8080/mesh/<phone-peer-id>/mcp/phone-sensors" -tool get_battery_status
-```
+3. Install it on a phone with USB or wireless debugging on:
 
-```json
-{"battery_level": 64, "charging": true}
-```
+   ```bash
+   adb install bin/agentmesh-connect-debug.apk
+   ```
 
-An agent finds the phone in the usual way. `find_remote_tools` lists
-`mcp://phone-sensors/get_location`, `describe_remote_tool` shows that it
-takes no arguments, and `call_remote_tool` returns
-`{"latitude": ..., "longitude": ...}`. The policy on the control plane
-decides who may call it. The phone's own attenuation rules can narrow that
-further.
+   Expect: `Success`.
 
-## How it is built
-
-```text
-Flutter app (mobile/agentmesh-node-app)
-  lib/main.dart            the UI; talks to the node's local API over 127.0.0.1
-  lib/agentmesh_ffi.dart   Dart FFI wrapper
-        │ C calls
-Go FFI library (mobile/agentmesh-node-ffi)
-  StartNode, StopNode, EnrollNode, EnrollNodeBootstrap, ReEnrollNode,
-  UnenrollNode, IsEnrolled, GetNodeID, GetMeshInfo, CallRemoteTool, ...
-        │
-agentmesh-node (internal/node), unchanged
-```
-
-The FFI package is a thin export layer over the same node code that the CLI
-uses, including `CompleteNodeConfig` for labels and attenuation, so both
-agree on validation. Lifecycle operations go over FFI. Everything else the
-UI does (listing peers, toggling services) goes over HTTP to the node's
-loopback API with a token generated at each launch.
-
-Make targets:
-
-| Target | Output |
-| --- | --- |
-| `make mobile-ffi-host` | `bin/libagentmesh.so` for the build host, for desktop tests of the FFI. |
-| `make mobile-ffi-android` | `bin/android/libagentmesh.so` (arm64-v8a). |
-| `make mobile-ffi-android-x86_64` | `bin/android-x86_64/libagentmesh.so`, for x86_64 emulators. Emulators on Apple Silicon run arm64 images and use the previous target. |
-| `make mobile-app-apk` | The FFI library copied into `jniLibs/` and a release APK. `mobile-app-apk-emulator` and `mobile-app-bundle` are the emulator and Play Store variants. |
-
-For an edit-run loop on a device:
-
-```bash
-make mobile-ffi-android
-mkdir -p mobile/agentmesh-node-app/android/app/src/main/jniLibs/arm64-v8a
-cp bin/android/libagentmesh.so mobile/agentmesh-node-app/android/app/src/main/jniLibs/arm64-v8a/
-cd mobile/agentmesh-node-app && flutter run
-```
-
-Release builds read signing material from `ANDROID_KEYSTORE_PATH`,
-`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`,
-and Firebase configuration from `GOOGLE_SERVICES_JSON` or its base64 form.
-`mobile/agentmesh-node-app/README.md` covers the toolchain setup.
-
-## Testing
-
-`mobile/mobile_e2e.sh` runs the end-to-end check that CI uses. It starts a
-mock identity provider, a control plane, a router and a host node with a
-test tool. It then boots an Android emulator with the app, enrolls it,
-registers a tool inside the emulator, and checks that each side discovers
-the other's tool through the mesh.
-
-The app's privacy policy, for the store listing, is at
-[/docs/privacy/](../../privacy/).
+A debug build installs as `dev.agentmesh.connect.debug`, beside a release
+build. It lets `chrome://inspect` on a computer open the page's developer
+tools.

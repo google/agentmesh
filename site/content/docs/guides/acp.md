@@ -274,12 +274,12 @@ acp:
     min_interval: "15s"
 ```
 
-### Choosing between the Mobile PWA and the Android app
+### Choosing between the web app and the Android app
 
 | Client | Platforms | Best for |
 | --- | --- | --- |
 | **Agent Mesh Connect (Web / PWA)** ([docs](../../preview/webapp/)) | iOS Safari, Android Chrome, desktop browsers | Remote coding-agent supervision (**Agents** tab), QR deep-link pairing, held permission approvals, zero app-store install. |
-| **Agent Mesh Connect (Android)** ([docs](../../preview/mobile/)) | Android 10+ | Running a native Go `agentmesh-node` in the background to expose `phone-sensors` MCP tools and Android 16 AppFunctions. |
+| **Agent Mesh Connect (Android)** ([docs](../../preview/mobile/)) | Android 10+ | The same web app, **Agents** tab included, installed as an app: it needs no web server, and a scanned or shared `mesh://enroll` code opens it. A pairing QR code opens the web app in the browser instead. |
 | **`sdk/js/examples/browser-acp/`** | Any modern browser | Minimal standalone reference app for embedding ACP into your own web UI with `@agentmesh-p2p/sdk`. |
 
 ---
