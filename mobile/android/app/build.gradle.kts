@@ -19,6 +19,8 @@ plugins {
 // The web app's page and its SDK bundle, which `make app` builds.
 val webappPublic = rootProject.file("../../internal/webapp/public")
 val appVersionName = providers.gradleProperty("versionName").getOrElse("dev")
+// Google Play's upload key. The environment keeps the key file and its passwords out of git and argv.
+val uploadKey = providers.environmentVariable("ANDROID_KEYSTORE_PATH").orNull
 
 val generatedWebapp = layout.buildDirectory.dir("generated/webapp")
 
@@ -53,9 +55,22 @@ android {
         versionName = appVersionName
     }
 
+    if (uploadKey != null) {
+        signingConfigs.create("upload") {
+            storeFile = file(uploadKey)
+            storePassword = providers.environmentVariable("ANDROID_KEYSTORE_PASSWORD").get()
+            keyAlias = providers.environmentVariable("ANDROID_KEY_ALIAS").get()
+            keyPassword = providers.environmentVariable("ANDROID_KEY_PASSWORD").get()
+        }
+    }
+
     // A debug build installs beside a release build, so testing it never touches the release's identity.
     buildTypes.getByName("debug") {
         applicationIdSuffix = ".debug"
+    }
+    // Without the upload key a release is signed with the debug key: it installs, and Google Play refuses it.
+    buildTypes.getByName("release") {
+        signingConfig = signingConfigs.findByName("upload") ?: signingConfigs.getByName("debug")
     }
 
     sourceSets.getByName("main") {

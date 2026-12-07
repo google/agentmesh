@@ -25,7 +25,7 @@ import (
 )
 
 // allowInsecureControlPlane is process-wide because the control-plane URL
-// reaches the node from several places (flag, store, mobile FFI) and every
+// reaches the node from several places (flag, store) and every
 // request to it must be held to the same transport policy.
 var allowInsecureControlPlane atomic.Bool
 

@@ -215,7 +215,7 @@ func (n *AgentMeshNode) enrollHTTP(ctx context.Context, controlPlaneURL, jwt str
 
 // ReEnrollWithRefreshToken re-enrolls over HTTP with a JWT from the stored
 // refresh token, keeping the PeerID. Must not touch n.Host: startup recovery
-// runs it before the host exists, and the mobile app on a never-started node.
+// runs it before the host exists.
 func (n *AgentMeshNode) ReEnrollWithRefreshToken(ctx context.Context) error {
 	controlPlaneURL, err := n.Store.LoadControlPlaneURL()
 	if err != nil || controlPlaneURL == "" {

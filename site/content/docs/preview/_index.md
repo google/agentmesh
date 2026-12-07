@@ -15,8 +15,8 @@ you find.
 - [Agent architecture](agent-architecture/): the design behind the
   sandbox: why the boundary uses named HTTP tunnels, how an agent gets an
   identity, and how an agent serves.
-- [Agent Mesh Connect](mobile/): the Android and iOS app that turns a phone into a
-  node.
+- [Agent Mesh Connect](mobile/): the Android app that runs the web app, so a
+  phone joins the mesh as a member.
 - [Agent Mesh Connect web app](webapp/): the page `agentmesh-webapp` serves,
   which puts a browser on a mesh and lets a local agent use it.
 

@@ -338,11 +338,10 @@ func TestCompleteNodeConfig(t *testing.T) {
 	}
 }
 
-// A backend credential may not be written into agentmesh-node.yaml: the file is
+// A backend credential may not be written into a node config: the file is
 // copied, committed and rendered into ConfigMaps. It comes from
-// target_auth_path instead. An in-memory config (the mobile FFI, which
-// passes a per-launch token that is never written) is not held to this.
-func TestBackendCredentialRefusedInConfigFileOnly(t *testing.T) {
+// target_auth_path instead.
+func TestBackendCredentialRefusedInConfig(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agentmesh-node.yaml")
 	inline := `version: v1alpha1
@@ -360,6 +359,9 @@ services:
 	}
 	if strings.Contains(err.Error(), "s3cret") {
 		t.Errorf("the refusal must not echo the credential: %v", err)
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("the refusal must name the config file %s: %v", path, err)
 	}
 
 	viaFile := `version: v1alpha1
@@ -381,9 +383,9 @@ services:
 	}
 
 	if _, err := CompleteNodeConfig(api.NodeConfig{
-		Services: []api.ServiceConfig{{Type: "mcp", Name: "sensors", TargetURL: "http://:launch-token@127.0.0.1:41225"}},
-	}); err != nil {
-		t.Errorf("an in-memory config with a per-launch credential must be accepted: %v", err)
+		Services: []api.ServiceConfig{{Type: "mcp", Name: "sensors", TargetURL: "http://:s3cret@127.0.0.1:9090"}},
+	}); err == nil {
+		t.Error("a credential inside target_url in a config built in memory must be refused")
 	}
 }
 

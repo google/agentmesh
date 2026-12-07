@@ -18,10 +18,10 @@ data:
     - id: agentmesh-console
       redirectURIs:
       - ${CONSOLE_REDIRECT_URI}
-      # The agentmesh-node CLI and the mobile app log in through Dex's device flow or a
+      # The agentmesh-node CLI logs in through Dex's device flow or a
       # loopback browser callback; Dex rejects both unless listed here.
       - /device/callback
-      # Fixed ports from internal/node/oidc.go and mobile/agentmesh-node-app/lib/main.dart.
+      # Fixed ports from internal/node/oidc.go.
       - http://127.0.0.1:13000/callback
       - http://127.0.0.1:13001/callback
       - http://127.0.0.1:13002/callback

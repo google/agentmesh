@@ -107,22 +107,8 @@ updates:
         patterns:
           - "*"
 
-  - package-ecosystem: "pub"
-    directory: "/mobile/agentmesh-node-app"
-    schedule:
-      interval: "weekly"
-    cooldown:
-      default-days: 7
-    groups:
-      pub-deps:
-        patterns:
-          - "*"
-        update-types:
-          - "minor"
-          - "patch"
-
   - package-ecosystem: "gradle"
-    directory: "/mobile/agentmesh-node-app/android"
+    directory: "/mobile/android"
     schedule:
       interval: "weekly"
     cooldown:

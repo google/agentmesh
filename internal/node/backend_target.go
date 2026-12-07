@@ -61,10 +61,10 @@ func authorizationFor(user, pass string) string {
 	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
 }
 
-// rejectInlineBackendCredential refuses a credential written into a config
-// file's target_url; target_auth_path is the channel for that. Userinfo is
-// still honoured on the wire (parseBackendTarget) so an in-process caller,
-// e.g. the mobile app, can pass a per-launch token without ever writing it.
+// rejectInlineBackendCredential refuses a credential written into a node
+// config's target_url; target_auth_path is the channel for that.
+// parseBackendTarget still reads userinfo, because withBackendAuthFile hands it
+// the file's credential that way.
 func rejectInlineBackendCredential(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {

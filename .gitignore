@@ -63,7 +63,6 @@ __pycache__/
 .venv/
 *.egg-info/
 keys.db
-mobile/logcat.txt
 
 # Guest images built by scripts/build-rootfs.sh; gigabytes, and reproducible
 # from the script, so they belong in a bucket rather than in history.

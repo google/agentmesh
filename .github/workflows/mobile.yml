@@ -32,11 +32,7 @@ run-name: "mobile ${{ github.ref_name }}${{ inputs.track && format(' ({0})', inp
 permissions: {}
 
 env:
-  APP_DIR: mobile/agentmesh-node-app
-  PACKAGE_NAME: dev.sammesh.connect
-  # Pinned: a release build must use the Flutter version that CI tests.
-  # Keep in sync with test_flutter.yaml.
-  FLUTTER_VERSION: "3.50.0"
+  PACKAGE_NAME: dev.agentmesh.connect
 
 jobs:
   build:
@@ -53,46 +49,29 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: stable
-          cache: false
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: 'temurin'
-          java-version: '17'
-      - name: Set up Android NDK
-        run: |
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.1.10909125"
-      - name: Set up Flutter
-        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+          distribution: temurin
+          java-version: "21"
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          channel: 'stable'
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: sdk/js/package-lock.json
 
       - name: Determine version
         env:
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
           INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
-          if [[ "${REF_TYPE}" == "tag" ]]; then
-            name="${REF_NAME#v}"
-          else
-            name="$(git describe --tags --always)"; name="${name#v}"
-          fi
           number="${INPUT_BUILD_NUMBER:-${RUN_NUMBER}}"
           if ! [[ "${number}" =~ ^[0-9]+$ ]]; then
             echo "::error::build_number must be a positive integer (got '${number}')"; exit 1
           fi
-          echo "MOBILE_BUILD_NAME=${name}" >> "$GITHUB_ENV"
-          echo "MOBILE_BUILD_NUMBER=${number}" >> "$GITHUB_ENV"
-          echo "Building ${name} (versionCode ${number})"
+          echo "ANDROID_VERSION_CODE=${number}" >> "$GITHUB_ENV"
+          echo "Building versionCode ${number}"
 
       - name: Install upload key
         # Step-level `if` cannot read `secrets`, so surface presence as an output.
@@ -119,19 +98,17 @@ jobs:
 
       - name: Build APK
         env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: make mobile-app-apk
+        run: make android-release
       - name: Build Google Play bundle
         if: steps.upload-key.outputs.present == 'true'
         env:
-          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: make mobile-app-bundle
+        run: make android-bundle
       - name: Remove upload key
         if: always() && steps.upload-key.outputs.present == 'true'
         run: rm -f "$ANDROID_KEYSTORE_PATH"
@@ -140,14 +117,14 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: agentmesh-connect-apk
-          path: ${{ env.APP_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          path: bin/agentmesh-connect.apk
           if-no-files-found: error
       - name: Upload bundle artifact
         if: steps.upload-key.outputs.present == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: agentmesh-connect-aab
-          path: ${{ env.APP_DIR }}/build/app/outputs/bundle/release/app-release.aab
+          path: bin/agentmesh-connect.aab
           if-no-files-found: error
 
   attach-to-release:
@@ -213,4 +190,4 @@ jobs:
         env:
           PLAY_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
           TRACK: ${{ inputs.track }}
-        run: ./hack/publish-play.sh "$PACKAGE_NAME" "$TRACK" dist/app-release.aab
+        run: ./hack/publish-play.sh "$PACKAGE_NAME" "$TRACK" dist/agentmesh-connect.aab
