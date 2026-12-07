@@ -14,6 +14,11 @@
 
 package api
 
+import (
+	"maps"
+	"slices"
+)
+
 const (
 	// SystemAuthenticated is a special member string representing any authenticated user.
 	SystemAuthenticated = "mesh:system:authenticated"
@@ -193,6 +198,18 @@ type ManagedPolicy struct {
 	RequireInspectedInference bool              `yaml:"require_inspected_inference,omitempty"`
 	MandatoryEgressFloor      map[string]string `yaml:"mandatory_egress_floor,omitempty"`
 	Workspaces                []WorkspaceRule   `yaml:"workspaces,omitempty"`
+}
+
+// Clone returns a deep copy of m, or nil if m is nil.
+func (m *ManagedPolicy) Clone() *ManagedPolicy {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	cp.AllowedModes = slices.Clone(m.AllowedModes)
+	cp.MandatoryEgressFloor = maps.Clone(m.MandatoryEgressFloor)
+	cp.Workspaces = slices.Clone(m.Workspaces)
+	return &cp
 }
 
 // NodeConfigVersionV1Alpha1 is the only node config schema this build understands.

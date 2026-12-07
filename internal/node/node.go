@@ -641,7 +641,7 @@ func NewAgentMeshNode(cfg Options) (*AgentMeshNode, error) {
 		authenticatedRouters:    make(map[peer.ID]bool),
 		directory:               api.DefaultDirectorySettings(),
 		nodeConfig:              cfg.NodeConfig,
-		managedPolicy:           cfg.ManagedPolicy,
+		managedPolicy:           cfg.ManagedPolicy.Clone(),
 		AllowLoopback:           cfg.AllowLoopback,
 		authSuccess:             make(chan struct{}),
 		reprovideTrigger:        make(chan struct{}, 1),
@@ -3268,23 +3268,26 @@ func (n *AgentMeshNode) GatewayPolicy() *api.GatewayPolicy {
 }
 
 // SetManagedPolicy installs or clears the OS/MDM-managed policy enforced by
-// this node's egress label gate.
+// this node's egress label gate. The policy is defensively cloned so callers
+// cannot race with concurrent egress floor readers.
 func (n *AgentMeshNode) SetManagedPolicy(mp *api.ManagedPolicy) {
 	if n == nil {
 		return
 	}
+	cloned := mp.Clone()
 	n.MeshPolicyMu.Lock()
-	n.managedPolicy = mp
+	n.managedPolicy = cloned
 	n.MeshPolicyMu.Unlock()
 }
 
-// ManagedPolicy returns the OS/MDM-managed policy attached to this node, or nil.
+// ManagedPolicy returns a defensive copy of the OS/MDM-managed policy attached
+// to this node, or nil.
 func (n *AgentMeshNode) ManagedPolicy() *api.ManagedPolicy {
 	if n == nil {
 		return nil
 	}
 	n.MeshPolicyMu.RLock()
-	mp := n.managedPolicy
+	mp := n.managedPolicy.Clone()
 	n.MeshPolicyMu.RUnlock()
 	return mp
 }
