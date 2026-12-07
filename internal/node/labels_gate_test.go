@@ -734,10 +734,17 @@ func TestEffectiveEgressFloorEnforcesCPAndMDMAndFailsClosedOnConflict(t *testing
 		t.Fatalf("CP floor check(euOnly) = %v, want nil", err)
 	}
 
-	// 2. OS/MDM mandatory_egress_floor conjoins with CP floor.
+	// 2. OS/MDM mandatory_egress_floor conjoins with CP floor and is defensively cloned.
+	mdmFloor := map[string]string{"tier": "prod"}
 	node.SetManagedPolicy(&api.ManagedPolicy{
-		MandatoryEgressFloor: map[string]string{"tier": "prod"},
+		MandatoryEgressFloor: mdmFloor,
 	})
+	mdmFloor["tier"] = "mutated"
+	if got := node.ManagedPolicy(); got == nil || got.MandatoryEgressFloor["tier"] != "prod" {
+		t.Fatalf("ManagedPolicy() = %+v, want defensive copy with tier=prod", got)
+	} else {
+		got.MandatoryEgressFloor["tier"] = "caller-mutated"
+	}
 	if err := node.checkPeerLabels(euOnly, providerPeer, nil); !errors.Is(err, ErrLabelsNotSatisfied) {
 		t.Fatalf("CP+MDM floor check(euOnly) = %v, want ErrLabelsNotSatisfied", err)
 	}

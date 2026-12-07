@@ -212,6 +212,7 @@ func (n *AgentMeshNode) filterDiscoveredProvidersByLabels(ctx context.Context, p
 			logger.Debugf("[Discovery] hiding provider with invalid peer ID %q from discover_remote_services: %v", p.GetPeerId(), err)
 			continue
 		}
+		p.PeerId = pid.String()
 		decoded[i] = pid
 		if _, ok := seen[pid]; !ok {
 			seen[pid] = struct{}{}
