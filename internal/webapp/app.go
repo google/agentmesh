@@ -47,21 +47,12 @@ var contentTypes = map[string]string{
 	".mjs":  "text/javascript; charset=utf-8",
 }
 
-// connect-src allows any ws/wss/https host because the person names the control
-// plane and the control plane names the routers; WebTransport dials a router as
-// https://<ip>:<port>. Plain http reaches only a control plane on this computer;
-// CSP has no source for an IPv6 literal, so the page takes localhost and 127.0.0.1 only.
-// no-cache plus the ETag makes a phone revalidate instead of running stale JS after an upgrade.
-var securityHeaders = map[string]string{
-	"Content-Security-Policy": "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; " +
-		"img-src 'self'; connect-src 'self' ws: wss: https: http://localhost:* http://127.0.0.1:*; manifest-src 'self'; base-uri 'none'; " +
-		"form-action 'none'; frame-ancestors 'none'",
-	"X-Content-Type-Options":     "nosniff",
-	"Referrer-Policy":            "no-referrer",
-	"X-Frame-Options":            "DENY",
-	"Cross-Origin-Opener-Policy": "same-origin",
-	"Cache-Control":              "no-cache",
-}
+//go:embed security-headers.txt
+var securityHeadersFile string
+
+// securityHeaders is read from security-headers.txt, which the Android app
+// serves the page with too.
+var securityHeaders = parseHeaders(securityHeadersFile)
 
 const versionPlaceholder = "__AGENTMESH_VERSION__"
 
@@ -132,6 +123,24 @@ func newHandler(files fs.FS, buildVersion string) (*handler, error) {
 		return nil
 	})
 	return h, err
+}
+
+// parseHeaders reads one "Name: value" per line; blank lines and lines
+// starting with # are skipped.
+func parseHeaders(text string) map[string]string {
+	headers := map[string]string{}
+	for line := range strings.Lines(text) {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, value, ok := strings.Cut(line, ": ")
+		if !ok {
+			panic(`security-headers.txt: no ": " in ` + line)
+		}
+		headers[name] = value
+	}
+	return headers
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

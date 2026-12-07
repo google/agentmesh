@@ -1,0 +1,14 @@
+# The headers the page is served with, one "Name: value" per line. internal/webapp
+# and the Android app (mobile/android) both read this file.
+#
+# connect-src allows any ws/wss/https host because the person names the control
+# plane and the control plane names the routers; WebTransport dials a router as
+# https://<ip>:<port>. Plain http reaches only a control plane on this computer;
+# CSP has no source for an IPv6 literal, so the page takes localhost and 127.0.0.1 only.
+Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self' ws: wss: https: http://localhost:* http://127.0.0.1:*; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+X-Content-Type-Options: nosniff
+Referrer-Policy: no-referrer
+X-Frame-Options: DENY
+Cross-Origin-Opener-Policy: same-origin
+# no-cache plus the ETag makes a phone revalidate instead of running stale JS after an upgrade.
+Cache-Control: no-cache

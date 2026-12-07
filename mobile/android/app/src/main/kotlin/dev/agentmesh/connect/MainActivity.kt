@@ -1,0 +1,120 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package dev.agentmesh.connect
+
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.util.Log
+import android.view.WindowInsets
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.webkit.WebViewAssetLoader
+import java.io.FileNotFoundException
+
+/** One WebView that runs the web app bundled in the APK. */
+class MainActivity : Activity() {
+    private lateinit var web: WebView
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WebView.setWebContentsDebuggingEnabled(applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0)
+        web = WebView(this)
+        web.settings.javaScriptEnabled = true
+        web.settings.domStorageEnabled = true
+        web.settings.allowFileAccess = false
+        web.settings.allowContentAccess = false
+        val headers = assets.open("security-headers.txt").bufferedReader().use { parseHeaders(it.readText()) }
+        web.webViewClient = PageClient(pageLoader(headers))
+        web.setOnApplyWindowInsetsListener { view, insets ->
+            val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
+        }
+        setContentView(web)
+        // Keeps a pasted token out of the Recents thumbnail.
+        if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(false)
+        web.loadUrl(PAGE_URL + (if (savedInstanceState == null) enrollment(intent) else null).orEmpty())
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        enrollment(intent)?.let { web.loadUrl(PAGE_URL + it) }
+    }
+
+    override fun onDestroy() {
+        web.destroy()
+        super.onDestroy()
+    }
+
+    /** The page fragment a shared text or a scanned code carries, read once. */
+    private fun enrollment(intent: Intent): String? {
+        // Reopening the task from Recents delivers the launching intent again.
+        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null
+        val text = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            else -> intent.getStringExtra(EXTRA_ENROLLMENT)
+        } ?: return null
+        intent.removeExtra(Intent.EXTRA_TEXT)
+        intent.removeExtra(EXTRA_ENROLLMENT)
+        val fragment = pageFragment(text)
+        if (fragment == null) {
+            Log.w(TAG, "refused an enrollment text: no mesh://enroll code or link with a token")
+            Toast.makeText(this, "That is not an Agent Mesh enrollment code or link.", Toast.LENGTH_LONG).show()
+        }
+        return fragment
+    }
+
+    private fun pageLoader(headers: Map<String, String>) = WebViewAssetLoader.Builder()
+        .addPathHandler("/") { path ->
+            val type = CONTENT_TYPES[path.substringAfterLast('.', "")]
+            try {
+                if (type == null) throw FileNotFoundException(path)
+                WebResourceResponse(type, "utf-8", 200, "OK", headers, assets.open("page/$path"))
+            } catch (e: FileNotFoundException) {
+                WebResourceResponse("text/plain", "utf-8", 404, "Not Found", headers, "Not Found".byteInputStream())
+            }
+        }
+        .build()
+
+    private inner class PageClient(private val loader: WebViewAssetLoader) : WebViewClient() {
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+            loader.shouldInterceptRequest(request.url)
+
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            if (request.url.host == WebViewAssetLoader.DEFAULT_DOMAIN) return false
+            startActivity(Intent(Intent.ACTION_VIEW, request.url))
+            return true
+        }
+    }
+
+    companion object {
+        const val EXTRA_ENROLLMENT = "dev.agentmesh.connect.ENROLLMENT"
+        private const val TAG = "AgentMesh"
+        private val PAGE_URL = "https://${WebViewAssetLoader.DEFAULT_DOMAIN}/index.html"
+
+        // The content types internal/webapp/app.go serves the page with.
+        private val CONTENT_TYPES = mapOf(
+            "html" to "text/html", "js" to "text/javascript", "mjs" to "text/javascript", "css" to "text/css",
+            "json" to "application/json", "wasm" to "application/wasm", "png" to "image/png",
+        )
+    }
+}

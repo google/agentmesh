@@ -41,6 +41,9 @@ site/
 **/coverage.*
 mobile/agentmesh-node-app/build/
 sdk/js/build/
+mobile/android/.gradle/
+mobile/android/.kotlin/
+mobile/android/**/build/
 internal/webapp/public/sdk/
 rootfs.ext4
 rootfs.tar

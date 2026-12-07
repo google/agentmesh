@@ -214,6 +214,25 @@ sdk/js/node_modules/.package-lock.json: sdk/js/package-lock.json
 app-test:
 	node --test internal/webapp/model.test.mjs
 
+# Agent Mesh Connect for Android, a WebView around the web app. Needs JDK 17+ and ANDROID_HOME.
+# Android refuses an update with a lower versionCode, so it is HEAD's commit time in minutes.
+ANDROID_DIR := mobile/android
+ANDROID_VERSION_CODE ?= $(shell expr $$(git log -1 --format=%ct) / 60)
+
+.PHONY: android-test android-apk android-e2e
+android-test: $(APP_SDK_BUNDLE)
+	cd $(ANDROID_DIR) && ./gradlew --no-daemon testDebugUnitTest
+
+android-apk: $(APP_SDK_BUNDLE)
+	cd $(ANDROID_DIR) && ./gradlew --no-daemon assembleDebug -PversionCode=$(ANDROID_VERSION_CODE) -PversionName=$(VERSION)
+	mkdir -p "$(OUT_DIR)"
+	cp $(ANDROID_DIR)/app/build/outputs/apk/debug/app-debug.apk "$(OUT_DIR)/agentmesh-connect-debug.apk"
+
+# Joins the debug app on a running emulator to a local agentmesh-one. Clears the app's data.
+android-e2e: android-apk
+	go build -ldflags "$(VERSION_LDFLAGS)" -o "$(OUT_DIR)/agentmesh-one" ./cmd/agentmesh-one
+	bats --verbose-run $(ANDROID_DIR)/e2e/
+
 .PHONY: ui-test
 ui-test: app-test
 	$(MAKE) all

@@ -74,7 +74,13 @@ func TestHandlerSetsSecurityHeadersOnEveryResponse(t *testing.T) {
 				t.Errorf("GET %s Content-Security-Policy = %q, want it to contain %q", target, csp, want)
 			}
 		}
-		for name, want := range map[string]string{"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache"} {
+		for name, want := range map[string]string{
+			"X-Content-Type-Options":     "nosniff",
+			"Referrer-Policy":            "no-referrer",
+			"X-Frame-Options":            "DENY",
+			"Cross-Origin-Opener-Policy": "same-origin",
+			"Cache-Control":              "no-cache",
+		} {
 			if got := rec.Header().Get(name); got != want {
 				t.Errorf("GET %s %s = %q, want %q", target, name, got, want)
 			}
