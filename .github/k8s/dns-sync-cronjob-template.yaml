@@ -77,7 +77,7 @@ spec:
             emptyDir: {}
           containers:
           - name: sync-dns
-            image: gcr.io/google.com/cloudsdktool/google-cloud-cli:520.0.0
+            image: gcr.io/google.com/cloudsdktool/google-cloud-cli:594.0.1@sha256:a93b21b913b5707798577fdc0c1ec6487c045cd4993f4c1d162f2191af4a4e15
             securityContext:
               runAsNonRoot: true
               runAsUser: 1000

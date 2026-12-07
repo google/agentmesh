@@ -516,9 +516,10 @@ jobs:
           kubectl delete job dns-sync-rollout-${ENV_NAME} -n ${NAMESPACE} --ignore-not-found || true
           kubectl create job --from=cronjob/dns-sync-cronjob dns-sync-rollout-${ENV_NAME} -n ${NAMESPACE}
           echo "Waiting for DNS sync job to complete..."
-          kubectl wait --for=condition=complete job/dns-sync-rollout-${ENV_NAME} -n ${NAMESPACE} --timeout=180s || {
+          kubectl wait --for=condition=complete job/dns-sync-rollout-${ENV_NAME} -n ${NAMESPACE} --timeout=300s || {
             echo "DNS sync job failed or timed out!"
-            kubectl describe job/dns-sync-rollout-${ENV_NAME} -n ${NAMESPACE}
+            kubectl describe job/dns-sync-rollout-${ENV_NAME} -n ${NAMESPACE} || true
+            kubectl describe pods -n ${NAMESPACE} -l job-name=dns-sync-rollout-${ENV_NAME} || true
             kubectl logs -n ${NAMESPACE} -l job-name=dns-sync-rollout-${ENV_NAME} --tail=-1 || true
             exit 1
           }
