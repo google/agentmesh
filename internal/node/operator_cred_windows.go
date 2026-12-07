@@ -17,6 +17,7 @@
 package node
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -187,33 +188,37 @@ func isDescendantOfAny(pid int, blocked, wrapperPIDs map[int]bool) bool {
 	if pid <= 0 {
 		return true
 	}
-	parentOf, ok := snapshotWindowsParentPIDs()
-	if !ok {
+	parentOf, err := snapshotWindowsParentPIDs()
+	if err != nil {
+		logger.Warnw("failed to snapshot Windows parent PIDs; failing closed", "pid", pid, "error", err.Error())
 		return true
 	}
 	return isDescendantInWindowsSnapshot(uint32(pid), blocked, wrapperPIDs, parentOf)
 }
 
-func snapshotWindowsParentPIDs() (map[uint32]uint32, bool) {
+func snapshotWindowsParentPIDs() (map[uint32]uint32, error) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return nil, false
+		return nil, fmt.Errorf("CreateToolhelp32Snapshot: %w", err)
 	}
 	defer func() { _ = windows.CloseHandle(snap) }()
 
 	var pe windows.ProcessEntry32
 	pe.Size = uint32(unsafe.Sizeof(pe))
 	if err := windows.Process32First(snap, &pe); err != nil {
-		return nil, false
+		return nil, fmt.Errorf("Process32First: %w", err)
 	}
 	parentOf := make(map[uint32]uint32, 128)
 	for {
 		parentOf[pe.ProcessID] = pe.ParentProcessID
 		if err := windows.Process32Next(snap, &pe); err != nil {
-			break
+			if errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+				break
+			}
+			return nil, fmt.Errorf("Process32Next: %w", err)
 		}
 	}
-	return parentOf, true
+	return parentOf, nil
 }
 
 func isDescendantInWindowsSnapshot(pid uint32, blocked, wrapperPIDs map[int]bool, parentOf map[uint32]uint32) bool {
