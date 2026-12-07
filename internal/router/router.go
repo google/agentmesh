@@ -242,6 +242,21 @@ func (r *Router) forgetPeer(p peer.ID) {
 	}
 }
 
+// connectionClosed forgets a peer once its last connection to the router
+// closes, and logs it when the peer had authenticated.
+func (r *Router) connectionClosed(c network.Conn) {
+	p := c.RemotePeer()
+	if len(r.Host.Network().ConnsToPeer(p)) != 0 {
+		return
+	}
+	// Each closed connection notifies from its own goroutine; only the first logs.
+	if _, authenticated := r.authenticatedPeers.LoadAndDelete(p); authenticated {
+		logger.Infof("[AuthN] Peer %s disconnected: its last connection closed after %s",
+			p, time.Since(c.Stat().Opened).Round(time.Second))
+	}
+	r.forgetPeer(p)
+}
+
 // AdmittedUntil reports when this router's admission of p lapses: the
 // expiry of the biscuit p last presented on the auth handshake. A peer that
 // never authenticated, or whose admission has lapsed, is not admitted.
@@ -648,11 +663,8 @@ func (r *Router) Start() (retErr error) {
 		ConnectedF: func(_ network.Network, c network.Conn) {
 			r.enforceAuthDeadline(c)
 		},
-		DisconnectedF: func(n network.Network, c network.Conn) {
-			p := c.RemotePeer()
-			if len(hostNode.Network().ConnsToPeer(p)) == 0 {
-				r.forgetPeer(p)
-			}
+		DisconnectedF: func(_ network.Network, c network.Conn) {
+			r.connectionClosed(c)
 		},
 	})
 
