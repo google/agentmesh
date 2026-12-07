@@ -1,4 +1,4 @@
-google-adk==2.15.0
+google-adk==2.15.1
 google-cloud-aiplatform[adk,agent_engines]==2.10.0
 google-genai==3.6.1
 google-auth>=2.63.1,<3
