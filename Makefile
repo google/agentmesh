@@ -9,21 +9,11 @@ VERSION_LDFLAGS = -X github.com/google/agentmesh/internal/version.Version=$(VERS
 CGO_ENABLED=0
 export GOROOT GO111MODULE CGO_ENABLED
 
-# Autodetect Android SDK and NDK
-ANDROID_HOME_RESOLVED:=$(if $(ANDROID_HOME),$(ANDROID_HOME),$(firstword $(wildcard $(HOME)/Android/Sdk $(HOME)/Library/Android/sdk)))
-ANDROID_NDK_LATEST:=$(shell ls -d $(ANDROID_HOME_RESOLVED)/ndk/* 2>/dev/null | sort -V | tail -n 1)
-
 UNAME_S := $(shell uname -s)
-HOST_OS_NAME := linux-x86_64
 TRAY_CGO := 0
 ifeq ($(UNAME_S),Darwin)
-  HOST_OS_NAME := darwin-x86_64
   TRAY_CGO := 1
 endif
-
-ANDROID_NDK_TOOLCHAIN=$(ANDROID_NDK_LATEST)/toolchains/llvm/prebuilt/$(HOST_OS_NAME)/bin
-ANDROID_CC_ARM64=$(ANDROID_NDK_TOOLCHAIN)/aarch64-linux-android30-clang
-ANDROID_CC_X86_64=$(ANDROID_NDK_TOOLCHAIN)/x86_64-linux-android30-clang
 
 
 build:
@@ -43,92 +33,6 @@ build:
 all:
 	$(MAKE) app
 	$(MAKE) build
-
-.PHONY: mobile-ffi-host mobile-ffi-android mobile-ffi-android-x86_64 mobile-ffi-ios mobile-ffi mobile-app-apk mobile-app-apk-emulator mobile-app-bundle
-mobile-ffi-host:
-	mkdir -p "$(OUT_DIR)"
-	CGO_ENABLED=1 go build -v -ldflags "$(VERSION_LDFLAGS)" -buildmode=c-shared -o "$(OUT_DIR)/libagentmesh.so" ./mobile/agentmesh-node-ffi
-
-mobile-ffi-android:
-	@if [ -z "$(ANDROID_NDK_LATEST)" ]; then \
-		echo "Error: Android NDK not found under $(ANDROID_HOME_RESOLVED)/ndk/. Please install NDK (Side-by-side) via Android Studio or sdkmanager." >&2; \
-		exit 1; \
-	fi
-	GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC=$(ANDROID_CC_ARM64) go build -v -ldflags="-checklinkname=0 $(VERSION_LDFLAGS)" -buildmode=c-shared -o "$(OUT_DIR)/android/libagentmesh.so" ./mobile/agentmesh-node-ffi
-
-mobile-ffi-android-x86_64:
-	@if [ -z "$(ANDROID_NDK_LATEST)" ]; then \
-		echo "Error: Android NDK not found under $(ANDROID_HOME_RESOLVED)/ndk/. Please install NDK (Side-by-side) via Android Studio or sdkmanager." >&2; \
-		exit 1; \
-	fi
-	mkdir -p "$(OUT_DIR)/android-x86_64"
-	GOOS=android GOARCH=amd64 CGO_ENABLED=1 CC=$(ANDROID_CC_X86_64) go build -v -ldflags="-checklinkname=0 $(VERSION_LDFLAGS)" -buildmode=c-shared -o "$(OUT_DIR)/android-x86_64/libagentmesh.so" ./mobile/agentmesh-node-ffi
-
-mobile-ffi-ios:
-	mkdir -p "$(OUT_DIR)/ios"
-	GOOS=ios GOARCH=arm64 CGO_ENABLED=1 go build -v -ldflags "$(VERSION_LDFLAGS)" -buildmode=c-archive -o "$(OUT_DIR)/ios/libagentmesh.a" ./mobile/agentmesh-node-ffi
-
-mobile-ffi: mobile-ffi-host mobile-ffi-android mobile-ffi-android-x86_64 mobile-ffi-ios
-
-MOBILE_APP_DIR=mobile/agentmesh-node-app
-# Optional overrides of pubspec.yaml's `version: X.Y.Z+N`. Google Play rejects
-# a bundle whose versionCode (N) it has already seen, so CI passes a fresh one.
-MOBILE_BUILD_NAME?=
-MOBILE_BUILD_NUMBER?=
-MOBILE_FLUTTER_BUILD_FLAGS=$(if $(MOBILE_BUILD_NAME),--build-name=$(MOBILE_BUILD_NAME)) $(if $(MOBILE_BUILD_NUMBER),--build-number=$(MOBILE_BUILD_NUMBER))
-
-.PHONY: mobile-app-google-services
-mobile-app-google-services:
-	@if [ -n "$$GOOGLE_SERVICES_JSON" ]; then \
-		echo "Decoding google-services.json from GOOGLE_SERVICES_JSON environment variable..."; \
-		echo "$$GOOGLE_SERVICES_JSON" | base64 --decode > $(MOBILE_APP_DIR)/android/app/google-services.json; \
-	elif [ -n "$$GOOGLE_SERVICES_JSON_BASE64" ]; then \
-		echo "Decoding google-services.json from GOOGLE_SERVICES_JSON_BASE64 environment variable..."; \
-		echo "$$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > $(MOBILE_APP_DIR)/android/app/google-services.json; \
-	elif [ ! -f $(MOBILE_APP_DIR)/android/app/google-services.json ]; then \
-		if [ -f $(MOBILE_APP_DIR)/android/app/google-services.json.tmpl ]; then \
-			echo "Copying google-services.json from template..."; \
-			cp $(MOBILE_APP_DIR)/android/app/google-services.json.tmpl $(MOBILE_APP_DIR)/android/app/google-services.json; \
-		else \
-			echo "Error: google-services.json is missing."; \
-			echo "Please set GOOGLE_SERVICES_JSON or GOOGLE_SERVICES_JSON_BASE64 environment variable with the base64-encoded configuration, or place the file directly at $(MOBILE_APP_DIR)/android/app/google-services.json"; \
-			exit 1; \
-		fi; \
-	fi
-
-.PHONY: mobile-app-jnilibs-arm64 mobile-app-jnilibs-x86_64
-mobile-app-jnilibs-arm64: mobile-ffi-android
-	mkdir -p $(MOBILE_APP_DIR)/android/app/src/main/jniLibs/arm64-v8a
-	cp "$(OUT_DIR)/android/libagentmesh.so" $(MOBILE_APP_DIR)/android/app/src/main/jniLibs/arm64-v8a/libagentmesh.so
-
-mobile-app-jnilibs-x86_64: mobile-ffi-android-x86_64
-	mkdir -p $(MOBILE_APP_DIR)/android/app/src/main/jniLibs/x86_64
-	cp "$(OUT_DIR)/android-x86_64/libagentmesh.so" $(MOBILE_APP_DIR)/android/app/src/main/jniLibs/x86_64/libagentmesh.so
-
-mobile-app-apk: mobile-app-jnilibs-arm64 mobile-app-jnilibs-x86_64 mobile-app-google-services
-	cd $(MOBILE_APP_DIR) && flutter build apk --release --target-platform android-arm64,android-x64 $(MOBILE_FLUTTER_BUILD_FLAGS)
-
-mobile-app-apk-emulator: mobile-app-jnilibs-x86_64 mobile-app-google-services
-	cd $(MOBILE_APP_DIR) && flutter build apk --release $(MOBILE_FLUTTER_BUILD_FLAGS)
-
-# Android App Bundle for Google Play. Play rejects debug-signed bundles, so an
-# upload key is required: either $(MOBILE_APP_DIR)/android/key.properties or
-# the ANDROID_KEYSTORE_PATH / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS /
-# ANDROID_KEY_PASSWORD environment variables (see mobile/agentmesh-node-app/README.md).
-#
-# Play serves each device the split for its own ABI, so the bundle must only
-# contain ABIs that have a libagentmesh.so: Flutter's default set also includes
-# armeabi-v7a, which would install and then die opening the FFI library.
-.PHONY: mobile-app-bundle
-mobile-app-bundle: mobile-app-jnilibs-arm64 mobile-app-jnilibs-x86_64 mobile-app-google-services
-	@if [ ! -f $(MOBILE_APP_DIR)/android/key.properties ] && \
-	   { [ -z "$$ANDROID_KEYSTORE_PATH" ] || [ -z "$$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$$ANDROID_KEY_ALIAS" ] || [ -z "$$ANDROID_KEY_PASSWORD" ]; }; then \
-		echo "Error: no upload key configured; Google Play rejects debug-signed bundles." >&2; \
-		echo "Create $(MOBILE_APP_DIR)/android/key.properties or export ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD. See $(MOBILE_APP_DIR)/README.md#publishing-to-google-play." >&2; \
-		exit 1; \
-	fi
-	cd $(MOBILE_APP_DIR) && flutter build appbundle --release --target-platform android-arm64,android-x64 $(MOBILE_FLUTTER_BUILD_FLAGS)
-	@echo "Bundle: $(MOBILE_APP_DIR)/build/app/outputs/bundle/release/app-release.aab"
 
 .PHONY: proto
 proto:
@@ -219,12 +123,14 @@ app-test:
 ANDROID_DIR := mobile/android
 ANDROID_VERSION_CODE ?= $(shell expr $$(git log -1 --format=%ct) / 60)
 
-.PHONY: android-test android-apk android-e2e
+ANDROID_GRADLE = cd $(ANDROID_DIR) && ./gradlew --no-daemon -PversionCode=$(ANDROID_VERSION_CODE) -PversionName=$(VERSION:v%=%)
+
+.PHONY: android-test android-apk android-e2e android-release android-bundle
 android-test: $(APP_SDK_BUNDLE)
 	cd $(ANDROID_DIR) && ./gradlew --no-daemon testDebugUnitTest
 
 android-apk: $(APP_SDK_BUNDLE)
-	cd $(ANDROID_DIR) && ./gradlew --no-daemon assembleDebug -PversionCode=$(ANDROID_VERSION_CODE) -PversionName=$(VERSION)
+	$(ANDROID_GRADLE) assembleDebug
 	mkdir -p "$(OUT_DIR)"
 	cp $(ANDROID_DIR)/app/build/outputs/apk/debug/app-debug.apk "$(OUT_DIR)/agentmesh-connect-debug.apk"
 
@@ -232,6 +138,23 @@ android-apk: $(APP_SDK_BUNDLE)
 android-e2e: android-apk
 	go build -ldflags "$(VERSION_LDFLAGS)" -o "$(OUT_DIR)/agentmesh-one" ./cmd/agentmesh-one
 	bats --verbose-run $(ANDROID_DIR)/e2e/
+
+# Signed with the upload key in ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and
+# ANDROID_KEY_PASSWORD, or else with the debug key.
+android-release: $(APP_SDK_BUNDLE)
+	$(ANDROID_GRADLE) assembleRelease
+	mkdir -p "$(OUT_DIR)"
+	cp $(ANDROID_DIR)/app/build/outputs/apk/release/app-release.apk "$(OUT_DIR)/agentmesh-connect.apk"
+
+# The bundle for Google Play, which refuses one signed with the debug key.
+android-bundle: $(APP_SDK_BUNDLE)
+	@if [ -z "$$ANDROID_KEYSTORE_PATH" ] || [ -z "$$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$$ANDROID_KEY_ALIAS" ] || [ -z "$$ANDROID_KEY_PASSWORD" ]; then \
+		echo "Error: no upload key: set ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD." >&2; \
+		exit 1; \
+	fi
+	$(ANDROID_GRADLE) bundleRelease
+	mkdir -p "$(OUT_DIR)"
+	cp $(ANDROID_DIR)/app/build/outputs/bundle/release/app-release.aab "$(OUT_DIR)/agentmesh-connect.aab"
 
 .PHONY: ui-test
 ui-test: app-test

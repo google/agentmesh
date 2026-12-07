@@ -137,7 +137,7 @@ libp2p key:
 
 | Property | SVID key as the libp2p key | Agent Mesh design |
 | :--- | :--- | :--- |
-| **Algorithm** | SPIRE issues EC P-256 or RSA keys, not Ed25519. The TypeScript/Python SDKs, mobile FFI, and portable `MemberCredential` state directories are Ed25519-only. | Ed25519 for every member. |
+| **Algorithm** | SPIRE issues EC P-256 or RSA keys, not Ed25519. The TypeScript/Python SDKs and portable `MemberCredential` state directories are Ed25519-only. | Ed25519 for every member. |
 | **Rotation** | SPIRE rotates X509-SVIDs with a fresh key pair (every 30 minutes by default) and accepts no CSR on the Workload API. Every rotation would change the peer ID, drop active streams, and break `node:<peer_id>` bindings. | The Ed25519 key is stable for the life of the enrollment; the Biscuit is the rotating credential (`POST /refresh`). |
 | **Transport** | The libp2p TLS handshake requires a self-signed certificate carrying the libp2p host-key extension, which an enterprise SVID cannot carry. | Noise or libp2p TLS with the member's Ed25519 key. |
 | **Attestation** | A key copied out of an SVID attests nothing to the control plane without an enrollment step. | Enrollment (`POST /register`) uses a platform OIDC token or SPIFFE JWT-SVID as attestation evidence for the member's Ed25519 key. |

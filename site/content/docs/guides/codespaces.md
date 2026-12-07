@@ -138,7 +138,8 @@ agentmesh-node run --control-plane http://127.0.0.1:8080 \
   --data-dir ~/node-a --bind-addr= --allow-loopback
 ```
 
-Scan the QR code under the banner with the mobile app to enroll a phone.
+Scan the QR code under the banner with the phone's camera. It opens
+[Agent Mesh Connect](../../preview/mobile/), which asks to join the mesh.
 
 ## 5. Develop against it
 

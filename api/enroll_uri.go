@@ -37,7 +37,7 @@ import (
 // passes to `agentmesh-node join`, and the same transport rule applies
 // (ValidateControlPlaneTransport): https, or plaintext http only to a
 // loopback host, because whoever answers that URL becomes the device's trust
-// root. Clients (the mobile app, CLIs) parse the URI with ParseEnrollURI and
+// root. Go clients parse the URI with ParseEnrollURI, and every client
 // must reject anything else; there is deliberately no second form to keep
 // the scanner-to-enrollment path free of guesswork.
 

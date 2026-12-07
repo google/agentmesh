@@ -5,38 +5,38 @@ weight: 900
 description: "Privacy policy and data transparency declaration for Agent Mesh and Agent Mesh Connect."
 ---
 
-**Last Updated:** September 17, 2026
+**Last Updated:** December 6, 2026
 
 This Privacy Policy explains how Agent Mesh Connect ("we", "us", or "our") collects, uses, and protects your information when you use our mobile application.
 Agent Mesh Connect is an open-source Agent Mesh network client designed for zero-trust, peer-to-peer connectivity.
 
 ## 1. Information We Collect
 
-To function as a background mesh network node, Agent Mesh Connect requests the following device permissions and data:
+Agent Mesh Connect runs only while it is open. It requests the following device permissions and data:
 
-* **Location Data (Foreground and Background):** We request access to your device's precise and coarse location (`ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION`, and `ACCESS_BACKGROUND_LOCATION`).
-* **Network State:** We monitor your WiFi and network connections to maintain the mesh tunnel.
-* **Node Identity:** Cryptographic keys (such as Ed25519 root keys), biscuits, and local API tokens used for mesh authentication and zero-trust identity federation.
+* **Internet:** The app connects to the control plane and the routers of the mesh you join.
+* **Nearby devices (`ACCESS_LOCAL_NETWORK`):** Requested only if the mesh you join is on your local network, the first time Android blocks a request to it. A mesh on a public address never needs it.
+* **Node Identity:** A cryptographic key (Ed25519) and the credential (a Biscuit) the mesh issues to it, used for mesh authentication.
 
-## 2. How We Use Location Data
+The app does not request location, camera, contacts or microphone access, and it runs no background service. A QR code is scanned with the phone's own camera app, which hands the code to Agent Mesh Connect.
 
-Because Agent Mesh Connect operates as a continuous mesh network router, it requires **Background Location** access to maintain network stability, handle routing via the Model Context Protocol (MCP), and keep the foreground service alive even when the app is closed.
+## 2. How We Use This Data
 
-* **Ephemeral Processing:** Your location data is processed ephemerally in memory to facilitate real-time mesh routing.
-* **No Server Storage:** We do not store your location history on any central servers, control planes, or databases.
+* **Node Identity:** The app shows its public key and its credential to the mesh you join, and signs with its private key, which never leaves the device. The mesh uses them to admit the phone and to apply its access policy.
+* **Enrollment codes:** A scanned or pasted enrollment code is sent only to the control plane it names.
 
 ## 3. Data Sharing and End-to-End Encryption
 
 Agent Mesh Connect does **not** sell, rent, or share your personal data with third-party data brokers, analytics companies, or advertising networks. The architecture contains no telemetry, tracking, or proprietary phone-home mechanisms. 
 
-* **Within the Mesh:** Information necessary for routing (which may optionally include location data if configured by the user via MCP) is transmitted strictly to other authorized participants within your specific Agent Mesh network.
+* **Within the Mesh:** The phone's peer ID, labels and credential are sent to the control plane and routers of the mesh you join, and the requests you make reach the services you call. Besides the mesh, the app contacts only the sign-in provider that the mesh names, to read its public configuration.
 * **Encrypted in Transit:** All data transmitted across the mesh network is secured using end-to-end encryption. The centralized control plane cannot access or decrypt your local node traffic.
 
 ## 4. Data Retention and Deletion
 
-Cryptographic keys and local identity tokens are stored strictly locally on your device. Because we do not store your personal data or location history on our servers, there is no centralized data to delete. 
+The key and the credential are stored only in the app's storage on your device. The control plane of the mesh you join keeps the record of your enrollment until its operator removes it. Because we do not store your personal data on our servers, there is no centralized data to delete.
 
-You can instantly erase all app data, destroy your local node identity, and revoke access by uninstalling the Agent Mesh Connect application or clearing the app's local storage in your device settings.
+You can instantly erase all app data and destroy your local node identity by uninstalling the Agent Mesh Connect application or clearing the app's local storage in your device settings.
 
 ## 5. Contact Us
 

@@ -218,8 +218,7 @@ regardless of how carefully the rest of the system handles them.
 3. **Flag the wrong encoding for the surface.** A new mesh-protocol message
    as JSON, or a new operator endpoint that only the console will call as
    protobuf, needs a stated reason. The tell for "mesh protocol" is a
-   consumer in `internal/node`, `internal/router`, `internal/sambox` or the
-   FFI.
+   consumer in `internal/node`, `internal/router` or `internal/sambox`.
 4. **Flag secrets as flag values.** Any `Flags().StringVar(&x, "...token"|
    "...secret"|"...password", ...)` whose value is the credential itself,
    rather than a `--*-path` or an env var name, is a finding; so is a

@@ -166,7 +166,7 @@ func (r *ServiceRegistry) Register(ctx context.Context, svc Service) error {
 		return fmt.Errorf("cannot register service with unspecified type")
 	}
 	// The same check the config loader runs, for services that arrive by
-	// other routes (FFI, tests): a name carrying its own scheme, such as
+	// other routes, such as tests: a name carrying its own scheme, such as
 	// "plugin://x", would be addressed as type://plugin://x and dispatch
 	// could no longer tell which type the policy was evaluated on.
 	typeStr, err := api.ServiceTypeToString(info.Type)

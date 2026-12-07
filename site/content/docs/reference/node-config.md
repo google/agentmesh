@@ -147,9 +147,6 @@ Facts available:
 The dialect has no `!=`; write a negation with `!`, as in
 `deny if method($m), !($m == "GET")`.
 
-The mobile app has the same three lists in its settings, with the same
-syntax and the same errors.
-
 ## `egress`
 
 | Key | Meaning |

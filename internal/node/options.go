@@ -296,7 +296,7 @@ func (o *Options) Validate() error {
 		return fmt.Errorf("RouterPrefer: %w", err)
 	}
 	// ed25519 verification panics on a wrong-size key, and this one comes
-	// from a flag or FFI config.
+	// from a flag or the store.
 	if len(o.ControlPlanePubKey) > 0 && len(o.ControlPlanePubKey) != ed25519.PublicKeySize {
 		return fmt.Errorf("control plane public key must be %d bytes, got %d", ed25519.PublicKeySize, len(o.ControlPlanePubKey))
 	}

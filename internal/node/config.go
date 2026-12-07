@@ -83,23 +83,15 @@ func LoadNodeConfig(path string) (*NodeConfigComplete, error) {
 			path, config.Version, api.NodeConfigVersionV1Alpha1)
 	}
 
-	// A credential written into a file on disk is refused here, not in
-	// CompleteNodeConfig: the mobile FFI builds its config in memory with a
-	// per-launch token that is never written anywhere.
-	for _, svc := range config.Services {
-		if svc.TargetURL != "" {
-			if err := rejectInlineBackendCredential(svc.TargetURL); err != nil {
-				return nil, fmt.Errorf("node config %s, service %q: %w", path, svc.Name, err)
-			}
-		}
+	complete, err := CompleteNodeConfig(config)
+	if err != nil {
+		return nil, fmt.Errorf("node config %s: %w", path, err)
 	}
-
-	return CompleteNodeConfig(config)
+	return complete, nil
 }
 
 // CompleteNodeConfig validates the services and labels and parses the Datalog
-// of a decoded node config. Shared with the mobile FFI so both report the same
-// errors.
+// of a decoded node config, whether it came from a file or was built in memory.
 func CompleteNodeConfig(config api.NodeConfig) (*NodeConfigComplete, error) {
 	// The control plane attests this set at enrollment, so a malformed label
 	// must stop the node here rather than surface as a refused enrollment.
@@ -172,6 +164,11 @@ func CompleteNodeConfig(config api.NodeConfig) (*NodeConfigComplete, error) {
 		if typeErr == nil && sType == api.ServiceType_SERVICE_TYPE_EGRESS {
 			return nil, fmt.Errorf("service %q: egress destinations are assigned by the control plane (PolicyConfig.egress), not declared in the node config", svc.Name)
 		}
+		if svc.TargetURL != "" {
+			if err := rejectInlineBackendCredential(svc.TargetURL); err != nil {
+				return nil, fmt.Errorf("service %q: %w", svc.Name, err)
+			}
+		}
 		if svc.Ingress != nil {
 			if typeErr != nil {
 				return nil, fmt.Errorf("service %q: %w", svc.Name, typeErr)
@@ -183,11 +180,6 @@ func CompleteNodeConfig(config api.NodeConfig) (*NodeConfigComplete, error) {
 			if api.EffectiveIngressAuthMode(ing) == api.IngressAuthMode_INGRESS_AUTH_MODE_PASSTHROUGH {
 				if svc.TargetAuthPath != "" {
 					return nil, fmt.Errorf("service %q: ingress auth_mode %q cannot be combined with target_auth_path (would expose backend credential without caller authentication)", svc.Name, api.IngressAuthModeStringPassthrough)
-				}
-				if svc.TargetURL != "" {
-					if bt, pErr := parseBackendTarget(svc.TargetURL); pErr == nil && bt.auth != "" {
-						return nil, fmt.Errorf("service %q: ingress auth_mode %q cannot be combined with an inline target_url credential (would expose backend credential without caller authentication)", svc.Name, api.IngressAuthModeStringPassthrough)
-					}
 				}
 			}
 		}

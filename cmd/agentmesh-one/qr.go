@@ -28,8 +28,8 @@ import (
 
 // printEnrollQR writes the device onboarding block: the URL the device will
 // enroll against, the mesh:// payload for copy-paste, and the same payload
-// as a half-block QR code that the Agent Mesh mobile app (or a stock camera app,
-// via the mesh:// link) scans. The server must pass the control-plane
+// as a half-block QR code that a phone's camera scans and hands to Agent Mesh
+// Connect through the mesh:// link. The server must pass the control-plane
 // transport rule a device enforces, or the code would scan and then fail.
 // maxUsages is how many devices the code admits; the token id lets the
 // operator revoke a shared code before it is exhausted.
