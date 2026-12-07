@@ -278,6 +278,7 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 					"mesh_task", callerCtx.task,
 					"tier", "model_armor",
 					"verdict", "error_fail_open",
+					"phase", "request",
 					"error", err.Error(),
 				)
 			} else if blocked {
@@ -328,6 +329,7 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 					"mesh_task", callerCtx.task,
 					"tier", "ext_proc",
 					"verdict", "error_fail_open",
+					"phase", "request",
 					"error", err.Error(),
 				)
 				continue
@@ -431,6 +433,14 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 				refuse(w, http.StatusBadGateway, "ext_proc response inspection error", proxyStatusConfigurationError)
 				return
 			}
+			logger.Warnw("Egress Inspection Verdict",
+				"destination", s.info.Name,
+				"mesh_task", callerCtx.task,
+				"tier", "ext_proc",
+				"verdict", "error_fail_open",
+				"phase", "response",
+				"error", err.Error(),
+			)
 			continue
 		}
 		if imm != nil {
@@ -489,6 +499,14 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 				refuse(w, http.StatusBadGateway, "Model Armor response inspection unavailable", proxyStatusConfigurationError)
 				return
 			}
+			logger.Warnw("Egress Inspection Verdict",
+				"destination", s.info.Name,
+				"mesh_task", callerCtx.task,
+				"tier", "model_armor",
+				"verdict", "error_fail_open",
+				"phase", "response",
+				"error", err.Error(),
+			)
 		} else if blocked {
 			logger.Infow("Egress Inspection Verdict",
 				"destination", s.info.Name,
