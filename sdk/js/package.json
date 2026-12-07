@@ -75,7 +75,7 @@
     "@bufbuild/protoc-gen-es": "^2.16.0",
     "@mcp-b/webmcp-local-relay": "6.2.0",
     "@types/node": "^26.6.4",
-    "@w3c/webmcp-polyfill": "0.2.0",
+    "@w3c/webmcp-polyfill": "0.2.1",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
   },
