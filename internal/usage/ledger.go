@@ -189,10 +189,25 @@ func openLedgerOnce(dbPath string, pricer *Pricer, retentionDays int) (*Ledger, 
 }
 
 func sqliteFileDSN(dbPath, rawQuery string) string {
+	return formatSQLiteFileURI(filepath.ToSlash(dbPath), rawQuery)
+}
+
+// formatSQLiteFileURI formats a forward-slash filesystem path as an RFC 8089 /
+// SQLite file: URI so Windows drive paths ("C:/...") and relative paths are not
+// misinterpreted by SQLite as a URI authority.
+func formatSQLiteFileURI(slashPath, rawQuery string) string {
 	u := &url.URL{
 		Scheme:   "file",
-		Path:     dbPath,
 		RawQuery: rawQuery,
+	}
+	switch {
+	case len(slashPath) >= 2 && ((slashPath[0] >= 'a' && slashPath[0] <= 'z') || (slashPath[0] >= 'A' && slashPath[0] <= 'Z')) && slashPath[1] == ':':
+		u.Path = "/" + slashPath
+	case strings.HasPrefix(slashPath, "/"):
+		u.Path = slashPath
+	default:
+		u.OmitHost = true
+		u.Path = slashPath
 	}
 	return u.String()
 }
