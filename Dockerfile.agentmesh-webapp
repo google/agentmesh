@@ -1,5 +1,5 @@
 # The web app embeds the SDK bundle; JavaScript and wasm are the same on every platform.
-FROM --platform=$BUILDPLATFORM node:22-bookworm-slim@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392 AS sdk-bundle
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS sdk-bundle
 WORKDIR /src/sdk/js
 COPY sdk/js/package.json sdk/js/package-lock.json sdk/js/.npmrc ./
 RUN npm ci --no-fund --no-audit
