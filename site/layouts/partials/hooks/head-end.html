@@ -1,8 +1,18 @@
-<!-- Default Theme Initialization: Dark mode first-time default -->
+<!-- Google Sans & Google Sans Code shared across landing, portal, and docs -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&family=Google+Sans+Code:wght@400;500&display=swap">
+
+<!-- Apply saved or system color theme before first paint -->
 <script>
-  if (!localStorage.getItem('td-color-theme')) {
-    localStorage.setItem('td-color-theme', 'dark');
-  }
+  (function () {
+    var mode = 'auto';
+    try { mode = localStorage.getItem('td-color-theme') || 'auto'; } catch (e) {}
+    if (mode === 'auto') {
+      mode = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    }
+    document.documentElement.setAttribute('data-bs-theme', mode === 'dark' ? 'dark' : 'light');
+  })();
 </script>
 
 <!-- Agent Mesh Custom Favicons -->

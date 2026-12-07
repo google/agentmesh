@@ -22,6 +22,8 @@ and its URL** (`https://...`).
 
 ## How to get a control plane and its URL
 
+> **Interactive launcher:** Use the zero-server [Control Plane Portal](../../portal/) to configure your control plane with dropdown menus (Codespaces, Cloud Run, Docker, SkyPilot, Kubernetes, or local binary), download a scoped `policy.json`, and check live `/info` status from your browser.
+
 Pick the option that matches what you want to do:
 
 | Control plane option | How to run it and obtain its URL | Architecture & Ingress | Best for |
