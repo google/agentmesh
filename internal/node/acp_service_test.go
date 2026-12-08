@@ -24,12 +24,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
 	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-msgio"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -39,7 +41,15 @@ import (
 // TestFakeNodeACPCommandHelper echoes line-delimited JSON-RPC lines on stdin/stdout
 // to exercise command-backed /mesh/acp/1.0.0 pass-through without absorbing protocol logic.
 func TestFakeNodeACPCommandHelper(t *testing.T) {
-	if os.Getenv("GO_WANT_FAKE_NODE_ACP_CMD") != "1" {
+	mode := os.Getenv("GO_WANT_FAKE_NODE_ACP_CMD")
+	if mode == "" {
+		return
+	}
+	if mode == "burst-exit" {
+		_, _ = io.WriteString(os.Stdout, `{"ready":true}`+"\n")
+		os.Exit(0)
+	}
+	if mode != "1" {
 		return
 	}
 	sc := bufio.NewScanner(os.Stdin)
@@ -544,4 +554,124 @@ func TestACPService_TeardownCancelsActivePassThroughAndReleasesSlot(t *testing.T
 	if got := len(acpSvc.sessionSlots()); got != 0 {
 		t.Fatalf("session slots still occupied after Teardown: %d, want 0", got)
 	}
+}
+
+type blockingACPStream struct {
+	network.Stream
+	blockWrite bool
+	blockRead  bool
+	resetOnce  sync.Once
+	resetCh    chan struct{}
+}
+
+func newBlockingACPStream(blockRead, blockWrite bool) *blockingACPStream {
+	return &blockingACPStream{
+		blockRead:  blockRead,
+		blockWrite: blockWrite,
+		resetCh:    make(chan struct{}),
+	}
+}
+
+func (s *blockingACPStream) Read(_ []byte) (int, error) {
+	if !s.blockRead {
+		return 0, io.EOF
+	}
+	<-s.resetCh
+	return 0, network.ErrReset
+}
+
+func (s *blockingACPStream) Write(p []byte) (int, error) {
+	if !s.blockWrite {
+		return len(p), nil
+	}
+	<-s.resetCh
+	return 0, network.ErrReset
+}
+
+func (s *blockingACPStream) Close() error      { return nil }
+func (s *blockingACPStream) CloseWrite() error { return nil }
+func (s *blockingACPStream) Reset() error {
+	s.resetOnce.Do(func() { close(s.resetCh) })
+	return nil
+}
+
+func TestACPService_TeardownWaitGroupRaceAndStalledDrain(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("concurrent HandleStreamPassThrough and Teardown", func(t *testing.T) {
+		for range 10 {
+			rawSvc, err := NewServiceFromRequest(&api.RegisterServiceRequest{
+				Service: &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_ACP, Name: "racebox"},
+				Backend: &api.RegisterServiceRequest_Command{
+					Command: &api.CommandBackend{
+						Command: []string{exe, "-test.run=TestFakeNodeACPCommandHelper"},
+						Env:     map[string]string{"GO_WANT_FAKE_NODE_ACP_CMD": "burst-exit"},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc := rawSvc.(*ACPService)
+
+			var wg sync.WaitGroup
+			for range 6 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					st := newBlockingACPStream(true, false)
+					svc.HandleStreamPassThrough(st, RequestContext{}, nil)
+				}()
+			}
+			if err := svc.Teardown(); err != nil {
+				t.Fatalf("Teardown: %v", err)
+			}
+			wg.Wait()
+			if got := len(svc.sessionSlots()); got != 0 {
+				t.Fatalf("occupied slots after Teardown = %d, want 0", got)
+			}
+		}
+	})
+
+	t.Run("stalled write and unclosed client read unblock and free slot", func(t *testing.T) {
+		origTimeout := acpStreamDrainTimeout
+		acpStreamDrainTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { acpStreamDrainTimeout = origTimeout })
+
+		rawSvc, err := NewServiceFromRequest(&api.RegisterServiceRequest{
+			Service: &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_ACP, Name: "stallbox"},
+			Backend: &api.RegisterServiceRequest_Command{
+				Command: &api.CommandBackend{
+					Command: []string{exe, "-test.run=TestFakeNodeACPCommandHelper"},
+					Env:     map[string]string{"GO_WANT_FAKE_NODE_ACP_CMD": "burst-exit"},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc := rawSvc.(*ACPService)
+		t.Cleanup(func() { _ = svc.Teardown() })
+
+		// Stream whose Write() stalls on full yamux window and whose Read() never gets FIN on Close().
+		st := newBlockingACPStream(true, true)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			svc.HandleStreamPassThrough(st, RequestContext{}, nil)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			_ = st.Reset()
+			t.Fatal("HandleStreamPassThrough deadlocked on stalled stream write/read")
+		}
+		if got := len(svc.sessionSlots()); got != 0 {
+			t.Fatalf("occupied slots after stalled stream = %d, want 0", got)
+		}
+	})
 }

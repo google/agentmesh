@@ -167,22 +167,28 @@ func (s *ACPService) HandleStreamPassThrough(stream network.Stream, reqCtx Reque
 		return
 	}
 
-	slots := s.sessionSlots()
-	select {
-	case <-s.stopChan():
+	s.stopMu.Lock()
+	if s.stopped {
+		s.stopMu.Unlock()
 		_ = stream.Reset()
 		return
+	}
+	slots := s.sessionSlots()
+	select {
 	case slots <- struct{}{}:
-		defer func() { <-slots }()
 	default:
+		s.stopMu.Unlock()
 		logger.Warnf("[ACPService] Refusing /mesh/acp/1.0.0 stream for %q from %s: max concurrent command sessions (%d) reached",
 			s.info.GetName(), reqCtx.PeerID, cap(slots))
 		_ = stream.Reset()
 		return
 	}
-
 	s.activeWG.Add(1)
-	defer s.activeWG.Done()
+	s.stopMu.Unlock()
+	defer func() {
+		<-slots
+		s.activeWG.Done()
+	}()
 
 	cmdSpec := cmdBackend.Command
 	cmd := exec.Command(cmdSpec.Command[0], cmdSpec.Command[1:]...) // #nosec G204 -- operator-configured command backend
@@ -344,9 +350,14 @@ func (s *ACPService) HandleStreamPassThrough(stream network.Stream, reqCtx Reque
 	drainPipesAfterExit := func() {
 		select {
 		case <-outDone:
+		case <-s.stopChan():
+			_ = stdoutR.Close()
+			_ = stream.Reset()
 		case <-time.After(acpPostExitPipeDrainTime):
-			logger.Warnw("[ACPService] Child exited but stdout remained open (detached grandchild); closing read end",
+			logger.Warnw("[ACPService] Child exited but stdout drain stalled (detached grandchild or full stream window); resetting stream and closing pipe",
 				"service", s.info.GetName(), "peer_id", reqCtx.PeerID.String())
+			_ = stdoutR.Close()
+			_ = stream.Reset()
 		}
 		_ = stdoutR.Close()
 		<-outDone
@@ -362,14 +373,17 @@ func (s *ACPService) HandleStreamPassThrough(stream network.Stream, reqCtx Reque
 	drainStreamForClient := func() {
 		// After stream.CloseWrite() sends FIN, give the client a brief window
 		// to finish reading final yamux frames and close its write half before
-		// stream.Close() tears down the stream.
+		// resetting the stream and closing stdinW so a stalled client or full
+		// child stdin pipe cannot pin a command session slot indefinitely.
 		select {
 		case <-inDone:
 			return
 		case <-s.stopChan():
 			_ = stream.Reset()
+			_ = stdinW.Close()
 		case <-time.After(acpStreamDrainTimeout):
-			_ = stream.Close()
+			_ = stream.Reset()
+			_ = stdinW.Close()
 		}
 		<-inDone
 	}
