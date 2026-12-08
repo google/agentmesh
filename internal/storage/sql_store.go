@@ -674,10 +674,10 @@ func logSchemaMigrated(from, to int) {
 		return
 	}
 	if from == 0 {
-		logger.Infof("Initialized database schema at version %d", to)
+		logger.Infow("Initialized database schema", "version", to)
 		return
 	}
-	logger.Infof("Migrated database schema from version %d to %d", from, to)
+	logger.Infow("Migrated database schema", "from_version", from, "to_version", to)
 }
 
 func (s *SQLStore) initSchemaDefault() error {
@@ -725,7 +725,7 @@ func (s *SQLStore) initSchemaDefault() error {
 			if err := tx.Commit(); err != nil {
 				return err
 			}
-			logger.Debugf("Applied schema migration version %d", m.version)
+			logger.Debugw("Applied schema migration", "version", m.version)
 			currentVersion = m.version
 			return nil
 		}()
@@ -780,7 +780,7 @@ func (s *SQLStore) initSchemaPostgres() error {
 			return fmt.Errorf("failed to update schema_migrations version: %w", err)
 		}
 
-		logger.Debugf("Applied schema migration version %d", m.version)
+		logger.Debugw("Applied schema migration", "version", m.version)
 		currentVersion = m.version
 	}
 
