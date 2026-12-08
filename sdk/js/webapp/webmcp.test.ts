@@ -105,3 +105,22 @@ test("an agent's cancel stops that call on the mesh", async () => {
 
   assert.deepEqual((await pending).content, [{ type: "text", text: "the agent cancelled" }]);
 });
+
+test("registerWebMCPTools tolerates missing options.signal and null/undefined input", async () => {
+  const session = {
+    peerId: Identity.generate().peerId, routers: [], isHeldRouter: () => false,
+    node: { getPeers: () => [] },
+    async discover() { return []; },
+    async openMCP(): Promise<never> { throw new Error("not used"); },
+  };
+  const registered: Registered[] = [];
+  await registerWebMCPTools({ registerTool(tool) { registered.push(tool); } }, meshTools(session), new CallVerifier(() => [agent]), recorder(), new AbortController().signal);
+  const discover = registered.find((tool) => tool.name === "discover_remote_services")!;
+
+  const nullRes = await discover.execute(undefined as unknown as Record<string, unknown>, {} as unknown as { signal: AbortSignal });
+  assert.equal(nullRes.isError, true);
+
+  const signed = await signCall(agent, "discover_remote_services", { type: "mcp" });
+  const okRes = await discover.execute(signed, {} as unknown as { signal: AbortSignal });
+  assert.equal(okRes.isError, undefined);
+});

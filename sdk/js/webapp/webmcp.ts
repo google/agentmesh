@@ -58,16 +58,18 @@ export async function registerWebMCPTools(modelContext: ModelContext, tools: Mes
       annotations: tool.annotations,
       // The agent cancels one call through options; signal withdraws every tool.
       async execute(input, options) {
+        const safeInput = input !== null && typeof input === "object" && !Array.isArray(input) ? input : {};
         let call;
         try {
-          call = await verifier.verify(tool.name, input);
+          call = await verifier.verify(tool.name, safeInput);
         } catch (err) {
           log.refused(tool.name, messageOf(err));
           return failure(messageOf(err));
         }
         log.called(tool.name, call.agent, call.args);
         try {
-          return await tool.run(schema.parse(call.args), { signal: options === undefined ? signal : AbortSignal.any([signal, options.signal]) });
+          const callSignal = options?.signal instanceof AbortSignal ? AbortSignal.any([signal, options.signal]) : signal;
+          return await tool.run(schema.parse(call.args), { signal: callSignal });
         } catch (err) {
           return failure(messageOf(err));
         }

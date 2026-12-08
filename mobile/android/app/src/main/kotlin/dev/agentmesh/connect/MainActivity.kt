@@ -16,6 +16,7 @@ package dev.agentmesh.connect
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
@@ -73,9 +74,11 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         if (requestCode != REQUEST_LOCAL_NETWORK) return
+        val pendingFragment = fragment
+        fragment = null
         if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
             Log.i(TAG, "local network allowed; reloading the page")
-            web.loadUrl(PAGE_URL + fragment.orEmpty())
+            web.loadUrl(PAGE_URL + pendingFragment.orEmpty())
         } else {
             Log.w(TAG, "local network refused; a mesh on the LAN stays unreachable")
             Toast.makeText(this, "To reach a mesh on your local network, allow Nearby devices for this app in Settings.", Toast.LENGTH_LONG).show()
@@ -122,8 +125,18 @@ class MainActivity : Activity() {
             loader.shouldInterceptRequest(request.url)
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-            if (request.url.host == WebViewAssetLoader.DEFAULT_DOMAIN) return false
-            startActivity(Intent(Intent.ACTION_VIEW, request.url))
+            val url = request.url
+            if (isInternalPageUri(url.scheme, url.host, WebViewAssetLoader.DEFAULT_DOMAIN)) return false
+            if (!isAllowedExternalScheme(url.scheme)) {
+                Log.w(TAG, "refused external navigation to disallowed scheme: ${url.scheme}")
+                return true
+            }
+            val external = Intent(Intent.ACTION_VIEW, url).addCategory(Intent.CATEGORY_BROWSABLE)
+            try {
+                startActivity(external)
+            } catch (e: ActivityNotFoundException) {
+                Log.w(TAG, "no browser available to open external URL", e)
+            }
             return true
         }
 

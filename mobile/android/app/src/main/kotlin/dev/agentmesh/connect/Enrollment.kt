@@ -37,3 +37,11 @@ internal fun pageFragment(text: String): String? {
     }
     return null
 }
+
+/** True only for HTTPS navigations targeting the bundled WebViewAssetLoader origin. */
+internal fun isInternalPageUri(scheme: String?, host: String?, defaultDomain: String): Boolean =
+    scheme.equals("https", ignoreCase = true) && host.equals(defaultDomain, ignoreCase = true)
+
+/** True only for http(s) links permitted to open in an external browser via ACTION_VIEW. */
+internal fun isAllowedExternalScheme(scheme: String?): Boolean =
+    scheme.equals("https", ignoreCase = true) || scheme.equals("http", ignoreCase = true)

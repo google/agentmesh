@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Strings from the network reach the DOM through textContent only.
-import { NODE_SHORT_TITLE, NODE_TITLE, classify, createMachine, lockRefusal, parseLabels, parseOffer, parseServer, agentCallTarget, agentPrompt, pairWithToken, relayInstallCommand, relayServerConfig, withPairedAgent, retryDelayMs, shouldRefreshBeforeJoin, signInUrl, takeFragmentACP, takeFragmentOffer, takeSignInReturn } from "./model.js";
+import { NODE_SHORT_TITLE, NODE_TITLE, classify, createMachine, isAllowedOidcUrl, lockRefusal, parseLabels, parseOffer, parseServer, agentCallTarget, agentPrompt, pairWithToken, relayInstallCommand, relayServerConfig, withPairedAgent, retryDelayMs, shouldRefreshBeforeJoin, signInUrl, takeFragmentACP, takeFragmentOffer, takeSignInReturn } from "./model.js";
 import { createACPController } from "./acp.js";
 
 // The provider's answer to a sign-in arrives in the query; strip it as the token below.
@@ -285,6 +285,9 @@ async function findSignIn(server, signal) {
   try {
     const info = await new sdk.ControlPlaneClient({ url: server }).info(signal);
     if (info.oidcIssuer === "") return;
+    if (!isAllowedOidcUrl(info.oidcIssuer, server)) {
+      throw new Error("the sign-in provider issuer URL must use https");
+    }
     // Bounded as the token request is, so a provider that stops answering is no longer offered.
     const res = await fetch(`${info.oidcIssuer.replace(/\/$/, "")}/.well-known/openid-configuration`, { signal: AbortSignal.any([signal, AbortSignal.timeout(SIGN_IN_TIMEOUT_MS)]) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -292,6 +295,9 @@ async function findSignIn(server, signal) {
     // OIDC Discovery 1.0 section 4.3: the document must name the issuer that was asked.
     if (discovery.issuer !== info.oidcIssuer || typeof discovery.authorization_endpoint !== "string" || typeof discovery.token_endpoint !== "string") {
       throw new Error("the discovery document does not name this issuer's endpoints");
+    }
+    if (!isAllowedOidcUrl(discovery.authorization_endpoint, server) || !isAllowedOidcUrl(discovery.token_endpoint, server)) {
+      throw new Error("the discovery document endpoints must use https");
     }
     found = {
       server,
@@ -354,6 +360,9 @@ async function finishSignIn(returned) {
   // A failed sign-in comes back to the same mesh, so Sign in shows again.
   serverInput.value = pending.server;
   if ("error" in returned) throw new Error(`The sign-in failed: ${returned.error}`);
+  if (!isAllowedOidcUrl(pending.tokenEndpoint, pending.server)) {
+    throw new Error("The sign-in provider's token endpoint must use https.");
+  }
   let res;
   try {
     // Bounded, because boot waits for it before it reports booted.

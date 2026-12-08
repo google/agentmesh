@@ -400,6 +400,16 @@ async function resolvePermission(rpcId, optionId, isReject, clickedBtn) {
   }
 }
 
+function isLoopbackHttpUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "http:") return false;
+    return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1" || u.hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 function saveResumeState() {
   try {
     sessionStorage.setItem(
@@ -409,7 +419,6 @@ function saveResumeState() {
         peerId: $("target-peer").value.trim(),
         service: $("service-name").value.trim() || "devbox",
         sessionId: activeSessionId,
-        allowInsecure: new URLSearchParams(location.search).get("allowInsecure") === "true",
       }),
     );
   } catch {
@@ -447,11 +456,7 @@ async function joinMesh() {
     showAlert("error", "Enter the Mesh Control Plane URL");
     return;
   }
-  const allowInsecure =
-    new URLSearchParams(location.search).get("allowInsecure") === "true" ||
-    loadResumeState()?.allowInsecure === true ||
-    controlPlaneUrl.startsWith("http://127.0.0.1") ||
-    controlPlaneUrl.startsWith("http://localhost");
+  const allowInsecure = isLoopbackHttpUrl(controlPlaneUrl);
 
   $("btn-join").disabled = true;
   showAlert("", "");
@@ -475,13 +480,10 @@ async function joinMesh() {
     $("peer-badge").className = "pill pill-ok";
     $("btn-connect").disabled = false;
     $("bootstrap-token").value = "";
-    // Remove bootstrapToken from the URL bar so a subsequent tab reload
+    // Remove any fragment carrying bootstrapToken so a subsequent tab reload
     // proves IndexedDB credential persistence with zero token re-entry.
-    const cleanParams = new URLSearchParams(location.search);
-    if (cleanParams.has("bootstrapToken")) {
-      cleanParams.delete("bootstrapToken");
-      const qs = cleanParams.toString();
-      history.replaceState(null, "", qs ? `${location.pathname}?${qs}` : location.pathname);
+    if (location.hash) {
+      history.replaceState(null, "", location.pathname + location.search);
     }
     setStatus(`Joined mesh as ${meshSession.peerId}`);
     saveResumeState();
@@ -789,12 +791,19 @@ $("prompt-input").addEventListener("keydown", (e) => {
   }
 });
 
-// Initialize from query params or saved reload state.
+// Initialize from query params, fragment (for bootstrapToken only), or saved reload state.
 const params = new URLSearchParams(location.search);
+const hashParams = new URLSearchParams(location.hash.startsWith("#") ? location.hash.slice(1) : location.hash);
+const initialBootstrapToken = hashParams.get("bootstrapToken") || "";
+if (hashParams.has("bootstrapToken")) {
+  hashParams.delete("bootstrapToken");
+  const nextHash = hashParams.toString();
+  history.replaceState(null, "", location.pathname + location.search + (nextHash ? `#${nextHash}` : ""));
+}
 const resumed = loadResumeState();
 
 $("control-plane-url").value = params.get("controlPlaneUrl") || resumed?.controlPlaneUrl || location.origin;
-$("bootstrap-token").value = params.get("bootstrapToken") || "";
+$("bootstrap-token").value = initialBootstrapToken;
 $("target-peer").value = params.get("peerId") || resumed?.peerId || "";
 $("service-name").value = params.get("service") || resumed?.service || "devbox";
 
@@ -807,7 +816,7 @@ window.__acpBrowserState = () => ({
   status: $("session-status-pill").textContent,
 });
 
-if (resumed?.sessionId && !params.get("bootstrapToken")) {
+if (resumed?.sessionId && !initialBootstrapToken) {
   // Full reload path: resume IndexedDB identity (no token!) and replay session from acp.db.
   (async () => {
     try {

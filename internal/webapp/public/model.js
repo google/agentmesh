@@ -317,13 +317,47 @@ export function takeSignInReturn(search) {
   return code && state ? { code, state } : undefined;
 }
 
+function isLoopbackHost(hostname) {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
+}
+
+/**
+ * Returns true when rawUrl is an https: URL, or an http: loopback URL paired with
+ * an http: loopback control plane. Rejects inline credentials and non-HTTP schemes
+ * (such as javascript: or intent:) so OIDC discovery cannot downgrade or hijack navigation.
+ * @param {string} rawUrl
+ * @param {string} [serverUrl]
+ */
+export function isAllowedOidcUrl(rawUrl, serverUrl = "") {
+  if (typeof rawUrl !== "string" || rawUrl.trim() === "") return false;
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (url.username !== "" || url.password !== "") return false;
+  if (url.protocol === "https:") return true;
+  if (url.protocol !== "http:" || !isLoopbackHost(url.hostname)) return false;
+  if (!serverUrl) return false;
+  try {
+    const server = new URL(serverUrl);
+    return server.protocol === "http:" && isLoopbackHost(server.hostname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The provider's sign-in page: the authorization code flow with PKCE, back to the page itself.
- * @param {{ authorizationEndpoint: string, clientId: string, audience: string }} provider
+ * @param {{ authorizationEndpoint: string, clientId: string, audience: string, server?: string }} provider
  * @param {string} appUrl the page's own address, which the provider must list as a redirect URI
  * @param {string} state @param {string} challenge
  */
 export function signInUrl(provider, appUrl, state, challenge) {
+  if (!isAllowedOidcUrl(provider.authorizationEndpoint, provider.server)) {
+    throw new Error("The sign-in provider's authorization endpoint must use https.");
+  }
   const url = new URL(provider.authorizationEndpoint);
   const params = { response_type: "code", client_id: provider.clientId, redirect_uri: appUrl, scope: "openid email profile", state, code_challenge: challenge, code_challenge_method: "S256" };
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
@@ -535,18 +569,19 @@ export function withPairedAgent(agents, agent) {
  * @param {Record<string, unknown>} input
  */
 export function agentCallTarget(tool, input) {
+  const args = input !== null && typeof input === "object" ? input : {};
   /** @param {unknown} value */
   const text = (value) => (typeof value === "string" ? value.trim() : "");
-  const peerId = text(input.peer_id);
+  const peerId = text(args.peer_id);
   const on = peerId === "" ? "" : `on ${peerId.length > 16 ? `${peerId.slice(0, 8)}…${peerId.slice(-4)}` : peerId}`;
   switch (tool) {
     case "call_remote_tool":
     case "describe_remote_tool":
-      return [text(input.tool_name), on].filter(Boolean).join(" ");
+      return [text(args.tool_name), on].filter(Boolean).join(" ");
     case "find_remote_tools":
-      return [text(input.tool_name) || text(input.service_name), on].filter(Boolean).join(" ");
+      return [text(args.tool_name) || text(args.service_name), on].filter(Boolean).join(" ");
     case "discover_remote_services":
-      return [text(input.type), text(input.name)].filter(Boolean).join(" ");
+      return [text(args.type), text(args.name)].filter(Boolean).join(" ");
     default:
       return "";
   }
