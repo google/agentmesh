@@ -15,6 +15,9 @@
 package api
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -411,6 +414,41 @@ func TestMatchWorkspaceRuleRootGlobAndExactTieBreak(t *testing.T) {
 	r, ok = MatchWorkspaceRule("/tmp/exact", "/home/alice", rules)
 	if !ok || r.Mode != "public" {
 		t.Fatalf("exact match tie-break got (%+v, %v), want public", r, ok)
+	}
+}
+
+func TestMatchWorkspaceRuleSymlinkAndCaseFolding(t *testing.T) {
+	root := t.TempDir()
+	corpDir := filepath.Join(root, "corp", "payments")
+	if err := os.MkdirAll(corpDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	linkDir := filepath.Join(root, "work-alias")
+	if err := os.Symlink(filepath.Join(root, "corp"), linkDir); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	rules := []WorkspaceRule{
+		{Path: filepath.Join(root, "corp") + "/**", Mode: "mesh"},
+	}
+
+	// Symlinked directory pointing into a locked workspace must still match.
+	r, ok := MatchWorkspaceRule(filepath.Join(linkDir, "payments"), root, rules)
+	if !ok || r.Mode != "mesh" {
+		t.Fatalf("symlinked workspace got (%+v, %v), want mesh", r, ok)
+	}
+
+	// Non-existent descendant under a symlinked parent must still canonicalize and match.
+	r, ok = MatchWorkspaceRule(filepath.Join(linkDir, "payments", "new-subdir"), root, rules)
+	if !ok || r.Mode != "mesh" {
+		t.Fatalf("symlinked non-existent descendant got (%+v, %v), want mesh", r, ok)
+	}
+
+	// Case-insensitive OS matching folds casing differences on both cwd and rule.
+	upperCWD := strings.ToUpper(filepath.Join(root, "corp", "payments"))
+	r, ok = matchWorkspaceRule(upperCWD, root, rules, true)
+	if !ok || r.Mode != "mesh" {
+		t.Fatalf("case-folded workspace got (%+v, %v), want mesh", r, ok)
 	}
 }
 

@@ -83,4 +83,30 @@ func TestBuildWrapEnvWithExtraScrub(t *testing.T) {
 			t.Fatalf("MergeLoopbackNoProxy = %q", got)
 		}
 	})
+
+	t.Run("case-insensitive mode scrubs mixed-case provider, cloud, and custom keys", func(t *testing.T) {
+		winBase := []string{
+			"Path=C:\\Windows",
+			"openai_api_key=sk-real-openai",
+			"Anthropic_Api_Key=sk-real-ant",
+			"aws_secret_access_key=aws-real",
+			"deepseek_api_key=sk-real-deepseek",
+			"no_proxy=corp.internal",
+		}
+		got := envToMap(buildWrapEnvWithCase(winBase, "codex", "http://127.0.0.1:9999", "ws_win", "amw_llm_win", "amw_proxy_win", false, []string{"DEEPSEEK_API_KEY"}, true))
+		for k, v := range got {
+			if strings.Contains(v, "sk-real") || strings.Contains(v, "aws-real") {
+				t.Errorf("case-insensitive scrub leaked %s=%q", k, v)
+			}
+		}
+		if got["OPENAI_API_KEY"] != "amw_llm_win" {
+			t.Fatalf("OPENAI_API_KEY = %q, want amw_llm_win", got["OPENAI_API_KEY"])
+		}
+		if _, dup := got["openai_api_key"]; dup {
+			t.Fatalf("duplicate lowercase openai_api_key must be removed in case-insensitive mode")
+		}
+		if _, dup := got["http_proxy"]; dup {
+			t.Fatalf("duplicate lowercase http_proxy must not be emitted in case-insensitive mode")
+		}
+	})
 }

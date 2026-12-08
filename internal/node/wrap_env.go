@@ -16,6 +16,7 @@ package node
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 )
 
@@ -31,6 +32,17 @@ func BuildWrapEnv(baseEnv []string, client, gwURL, sessionID, llmTok, proxyTok s
 // operator-configured secret env var names (such as gateway.providers[].api_key_env)
 // to scrub from child coding-agent environments.
 func BuildWrapEnvWithExtraScrub(baseEnv []string, client, gwURL, sessionID, llmTok, proxyTok string, oauthPassthrough bool, extraScrub []string) []string {
+	return buildWrapEnvWithCase(baseEnv, client, gwURL, sessionID, llmTok, proxyTok, oauthPassthrough, extraScrub, runtime.GOOS == "windows")
+}
+
+func buildWrapEnvWithCase(baseEnv []string, client, gwURL, sessionID, llmTok, proxyTok string, oauthPassthrough bool, extraScrub []string, caseInsensitive bool) []string {
+	normKey := func(k string) string {
+		if caseInsensitive {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+
 	// Always scrub daemon/enrollment/cloud/VCS credentials even if gwURL is empty.
 	alwaysRemove := map[string]bool{
 		"AGENTMESH_API_TOKEN":            true,
@@ -46,7 +58,7 @@ func BuildWrapEnvWithExtraScrub(baseEnv []string, client, gwURL, sessionID, llmT
 	}
 	for _, k := range extraScrub {
 		if trimmed := strings.TrimSpace(k); trimmed != "" {
-			alwaysRemove[trimmed] = true
+			alwaysRemove[normKey(trimmed)] = true
 		}
 	}
 
@@ -78,7 +90,7 @@ func BuildWrapEnvWithExtraScrub(baseEnv []string, client, gwURL, sessionID, llmT
 		case "antigravity":
 			set["AGY_LLM_GATEWAY_URL"] = gwURL
 			set["AGY_LLM_GATEWAY_API_KEY"] = llmTok
-			if lookupEnvKey(baseEnv, "AGY_LLM_GATEWAY_WIRE_PROTOCOL") == "" {
+			if lookupEnvKeyWithCase(baseEnv, caseInsensitive, "AGY_LLM_GATEWAY_WIRE_PROTOCOL") == "" {
 				set["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = "genai"
 			}
 		case "claude":
@@ -117,10 +129,15 @@ func BuildWrapEnvWithExtraScrub(baseEnv []string, client, gwURL, sessionID, llmT
 		set["NO_PROXY"] = "127.0.0.1,localhost,::1"
 		set["no_proxy"] = "127.0.0.1,localhost,::1"
 	} else {
-		existingNoProxy := lookupEnvKey(baseEnv, "NO_PROXY", "no_proxy")
+		existingNoProxy := lookupEnvKeyWithCase(baseEnv, caseInsensitive, "NO_PROXY", "no_proxy")
 		mergedNoProxy := MergeLoopbackNoProxy(existingNoProxy)
 		set["NO_PROXY"] = mergedNoProxy
 		set["no_proxy"] = mergedNoProxy
+	}
+
+	replacedKeys := make(map[string]bool, len(set))
+	for k := range set {
+		replacedKeys[normKey(k)] = true
 	}
 
 	out := make([]string, 0, len(baseEnv)+len(set))
@@ -129,27 +146,39 @@ func BuildWrapEnvWithExtraScrub(baseEnv []string, client, gwURL, sessionID, llmT
 		if !ok {
 			continue
 		}
-		if _, replaced := set[k]; replaced {
+		nk := normKey(k)
+		if replacedKeys[nk] {
 			continue
 		}
 		if strings.HasPrefix(strings.ToUpper(k), "AGENTMESH_") {
 			continue
 		}
-		if alwaysRemove[k] || providerRemove[k] {
+		if alwaysRemove[nk] || providerRemove[nk] {
 			continue
 		}
 		out = append(out, kv)
 	}
 	for k, v := range set {
+		if caseInsensitive && k != strings.ToUpper(k) {
+			// On Windows, env keys are case-insensitive; avoid emitting duplicate
+			// lowercase http_proxy/https_proxy/no_proxy entries alongside uppercase ones.
+			if _, hasUpper := set[strings.ToUpper(k)]; hasUpper {
+				continue
+			}
+		}
 		out = append(out, k+"="+v)
 	}
 	return out
 }
 
-func lookupEnvKey(env []string, keys ...string) string {
+func lookupEnvKeyWithCase(env []string, caseInsensitive bool, keys ...string) string {
 	for _, want := range keys {
 		for _, kv := range env {
-			if k, v, ok := strings.Cut(kv, "="); ok && k == want && strings.TrimSpace(v) != "" {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok || strings.TrimSpace(v) == "" {
+				continue
+			}
+			if (caseInsensitive && strings.EqualFold(k, want)) || k == want {
 				return v
 			}
 		}

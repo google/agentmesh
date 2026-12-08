@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -395,12 +396,17 @@ func isValidCloudRegion(region string) bool {
 }
 
 // MatchWorkspaceRule evaluates workspace rules against cwd (normalized against
-// homeDir for leading "~") and returns the most specific matching rule.
+// homeDir for leading "~", resolved through symlinks, and case-folded on
+// case-insensitive OSes) and returns the most specific matching rule.
 func MatchWorkspaceRule(cwd, homeDir string, rules []WorkspaceRule) (WorkspaceRule, bool) {
+	return matchWorkspaceRule(cwd, homeDir, rules, runtime.GOOS == "darwin" || runtime.GOOS == "windows")
+}
+
+func matchWorkspaceRule(cwd, homeDir string, rules []WorkspaceRule, caseInsensitive bool) (WorkspaceRule, bool) {
 	if cwd == "" || len(rules) == 0 {
 		return WorkspaceRule{}, false
 	}
-	cleanCWD := filepath.Clean(cwd)
+	cleanCWD := canonicalizeWorkspacePath(cwd, caseInsensitive)
 	bestScore := -1
 	var best WorkspaceRule
 	for _, r := range rules {
@@ -413,9 +419,10 @@ func MatchWorkspaceRule(cwd, homeDir string, rules []WorkspaceRule) (WorkspaceRu
 		} else if pat == "~" && homeDir != "" {
 			pat = homeDir
 		}
-		if matchDirPattern(cleanCWD, pat) {
-			specificity := len(strings.TrimRight(pat, "/*")) * 2
-			if !strings.ContainsAny(pat, "*?[") {
+		canonicalPat, isRecursive := canonicalizeWorkspacePattern(pat, caseInsensitive)
+		if matchCanonicalDirPattern(cleanCWD, canonicalPat, isRecursive) {
+			specificity := len(strings.TrimRight(canonicalPat, "/\\*")) * 2
+			if !isRecursive && !strings.ContainsAny(canonicalPat, "*?[") {
 				specificity++
 			}
 			if specificity > bestScore {
@@ -430,23 +437,82 @@ func MatchWorkspaceRule(cwd, homeDir string, rules []WorkspaceRule) (WorkspaceRu
 	return best, true
 }
 
-func matchDirPattern(cwd, pattern string) bool {
+func resolveSymlinksBestEffort(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return resolved
+	}
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved
+		}
+	}
+}
+
+func canonicalizeWorkspacePath(p string, caseInsensitive bool) string {
+	resolved := resolveSymlinksBestEffort(p)
+	if caseInsensitive {
+		return strings.ToLower(resolved)
+	}
+	return resolved
+}
+
+func canonicalizeWorkspacePattern(pattern string, caseInsensitive bool) (string, bool) {
 	if strings.HasSuffix(pattern, "/**") {
 		rawPrefix := strings.TrimSuffix(pattern, "/**")
 		if rawPrefix == "" {
-			return strings.HasPrefix(cwd, string(filepath.Separator))
+			return string(filepath.Separator), true
 		}
-		prefix := filepath.Clean(rawPrefix)
-		if prefix == string(filepath.Separator) {
-			return strings.HasPrefix(cwd, prefix)
-		}
-		return cwd == prefix || strings.HasPrefix(cwd, prefix+string(filepath.Separator))
+		return canonicalizeWorkspacePath(rawPrefix, caseInsensitive), true
 	}
-	cleanPat := filepath.Clean(pattern)
-	if cwd == cleanPat {
+	clean := filepath.Clean(pattern)
+	if !strings.ContainsAny(clean, "*?[") {
+		return canonicalizeWorkspacePath(clean, caseInsensitive), false
+	}
+	var tail []string
+	cur := clean
+	for strings.ContainsAny(cur, "*?[") {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+	if !strings.ContainsAny(cur, "*?[") {
+		cur = resolveSymlinksBestEffort(cur)
+	}
+	for i := len(tail) - 1; i >= 0; i-- {
+		cur = filepath.Join(cur, tail[i])
+	}
+	if caseInsensitive {
+		cur = strings.ToLower(cur)
+	}
+	return cur, false
+}
+
+func matchCanonicalDirPattern(cwd, pattern string, isRecursive bool) bool {
+	if isRecursive {
+		if pattern == string(filepath.Separator) {
+			return strings.HasPrefix(cwd, pattern)
+		}
+		return cwd == pattern || strings.HasPrefix(cwd, pattern+string(filepath.Separator))
+	}
+	if cwd == pattern {
 		return true
 	}
-	matched, err := filepath.Match(cleanPat, cwd)
+	matched, err := filepath.Match(pattern, cwd)
 	return err == nil && matched
 }
 

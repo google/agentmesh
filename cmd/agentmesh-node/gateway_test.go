@@ -115,6 +115,20 @@ func TestBuildWrapEnv(t *testing.T) {
 		}
 	})
 
+	t.Run("extraScrubEnvFromConfig scrubs custom gateway provider api_key_env", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "agentmesh-node.yaml")
+		cfgYAML := "gateway:\n  providers:\n    - name: deepseek\n      protocol: openai-chat\n      base_url: https://api.deepseek.com/v1\n      api_key_env: DEEPSEEK_CUSTOM_KEY\n"
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		extra := extraScrubEnvFromConfig(cfgPath, nil)
+		customBase := append([]string{"DEEPSEEK_CUSTOM_KEY=sk-deep-secret"}, base...)
+		got := envSliceToMap(buildWrapEnvWithExtraScrub(customBase, "claude", "http://127.0.0.1:8080", "ws_7", "amw_llm_777", "", false, extra))
+		if _, exists := got["DEEPSEEK_CUSTOM_KEY"]; exists {
+			t.Fatalf("custom api_key_env DEEPSEEK_CUSTOM_KEY must be scrubbed")
+		}
+	})
+
 	t.Run("preserves existing NO_PROXY and adds loopback hosts", func(t *testing.T) {
 		corpBase := append([]string{"HTTP_PROXY=http://corp-proxy:3128", "NO_PROXY=.corp.example,10.0.0.0/8"}, base...)
 		got := envSliceToMap(buildWrapEnv(corpBase, "claude", "http://127.0.0.1:8080", "ws_4", "amw_llm_444", "", false))
