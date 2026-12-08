@@ -15,6 +15,7 @@
 package node
 
 import (
+	"github.com/google/agentmesh/api"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -50,6 +51,8 @@ var (
 )
 
 const (
+	egressDestinationUnknown = "unknown"
+
 	egressOutcomeAllow = "allow"
 	egressOutcomeDeny  = "deny"
 	// egressOutcomeInspectionBlocked is a verdict: an inspector read the
@@ -70,7 +73,22 @@ const (
 )
 
 func recordEgressDecision(destination, outcome string) {
+	if destination == "" {
+		destination = egressDestinationUnknown
+	}
 	egressDecisionsTotal.WithLabelValues(destination, outcome).Inc()
+}
+
+// egressMetricDestination returns host only when it is an egress destination
+// currently assigned to n, bucketing arbitrary/unassigned caller-supplied hosts
+// to "unknown" so Prometheus series stay bounded by the node's policy document.
+func egressMetricDestination(n *AgentMeshNode, host string) string {
+	if n != nil && n.services != nil && host != "" {
+		if _, ok := n.services.GetTyped(api.ServiceType_SERVICE_TYPE_EGRESS, host); ok {
+			return host
+		}
+	}
+	return egressDestinationUnknown
 }
 
 func recordEgressAssignment(outcome string, count int) {

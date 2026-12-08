@@ -17,6 +17,7 @@ package usage
 import (
 	"context"
 	"strconv"
+	"sync"
 
 	"github.com/google/agentmesh/api"
 	"github.com/prometheus/client_golang/prometheus"
@@ -98,16 +99,30 @@ func SetGatewayModeMetric(active api.GatewayMode) {
 	}
 }
 
-// PrometheusSink records low-cardinality gateway telemetry into Prometheus.
-type PrometheusSink struct{}
+const (
+	maxTrackedGatewayModels = 128
+	maxGatewayModelLabelLen = 64
+)
 
-func NewPrometheusSink() *PrometheusSink { return &PrometheusSink{} }
+// PrometheusSink records low-cardinality gateway telemetry into Prometheus.
+type PrometheusSink struct {
+	mu           sync.RWMutex
+	trackedModel map[string]struct{}
+	modelLimit   int
+}
+
+func NewPrometheusSink() *PrometheusSink {
+	return &PrometheusSink{
+		trackedModel: make(map[string]struct{}),
+		modelLimit:   maxTrackedGatewayModels,
+	}
+}
 
 func (p *PrometheusSink) Record(rec Record) {
 	rec.Sanitize()
 	zone := fallbackLabel(rec.TrustZone)
-	provider := fallbackLabel(rec.Provider)
-	model := prometheusModelLabel(rec)
+	provider := prometheusProviderLabel(rec)
+	model := p.prometheusModelLabel(rec)
 	client := fallbackLabel(rec.Client)
 	inProto := fallbackLabel(rec.IngressProtocol)
 	upProto := fallbackLabel(rec.UpstreamProtocol)
@@ -158,17 +173,55 @@ func firstNonEmpty(a, b string) string {
 	return b
 }
 
+// prometheusProviderLabel prevents arbitrary CONNECT/HTTP proxy target hosts
+// from creating unbounded Prometheus series on egress proxy records.
+func prometheusProviderLabel(rec Record) string {
+	if rec.RouteKind == "egress" {
+		if rec.Decision == "deny" {
+			return "egress_denied"
+		}
+		return "egress"
+	}
+	return fallbackLabel(rec.Provider)
+}
+
 // prometheusModelLabel prevents unbounded time-series cardinality from arbitrary
-// client-supplied model strings on denied or rejected requests.
-func prometheusModelLabel(rec Record) string {
+// client-supplied model strings on denied, unserved, or overflow requests.
+func (p *PrometheusSink) prometheusModelLabel(rec Record) string {
 	if rec.ServedModel != "" {
-		return rec.ServedModel
+		return p.boundModelLabel(rec.ServedModel)
 	}
 	if rec.Decision == "deny" || rec.HTTPStatus == 400 || rec.HTTPStatus == 401 || rec.HTTPStatus == 403 || rec.HTTPStatus == 404 {
 		return "denied"
 	}
-	if len(rec.RequestedModel) > 64 {
-		return rec.RequestedModel[:64]
+	return "unknown"
+}
+
+func (p *PrometheusSink) boundModelLabel(model string) string {
+	if len(model) > maxGatewayModelLabelLen {
+		model = model[:maxGatewayModelLabelLen]
 	}
-	return fallbackLabel(rec.RequestedModel)
+	limit := p.modelLimit
+	if limit <= 0 {
+		limit = maxTrackedGatewayModels
+	}
+	p.mu.RLock()
+	_, ok := p.trackedModel[model]
+	p.mu.RUnlock()
+	if ok {
+		return model
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.trackedModel == nil {
+		p.trackedModel = make(map[string]struct{})
+	}
+	if _, ok := p.trackedModel[model]; ok {
+		return model
+	}
+	if len(p.trackedModel) >= limit {
+		return "other"
+	}
+	p.trackedModel[model] = struct{}{}
+	return model
 }
