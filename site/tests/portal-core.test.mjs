@@ -83,7 +83,9 @@ test('codespaces generator handles devcontainer selection and cloudflare tunnel 
     stable.deploy.primaryAction.url,
     'https://codespaces.new/google/agentmesh?quickstart=1&devcontainer_path=.devcontainer%2Ftestnet%2Fdevcontainer.json'
   );
-  assert.ok(stable.deploy.content.includes('make testnet'));
+  assert.ok(stable.deploy.content.includes('agentmesh-one'));
+  assert.ok(stable.deploy.content.includes('--tunnel=codespaces'));
+  assert.ok(!stable.deploy.content.includes('make testnet ARGS='));
 
   const latest = core.generateAll({
     platform: 'codespaces',
@@ -274,4 +276,31 @@ test('landing page top bar exposes Docs and Portal links on desktop and mobile',
   assert.ok(navMatch[0].includes('"docs/" | relURL'), 'Docs link present in top bar');
   assert.ok(navMatch[0].includes('"portal/" | relURL'), 'Portal link present in top bar');
   assert.ok(!scss.includes('.gm-nav-docs { display: none'), 'Docs link is not hidden on desktop');
+});
+
+test('codespaces with extra flags invokes agentmesh-one directly with individually quoted args (no make ARGS injection)', () => {
+  const out = core.generateAll({
+    platform: 'codespaces',
+    codespacesTunnel: 'codespaces',
+    workloadIssuer: '$(id)'
+  });
+  assert.ok(!out.deploy.content.includes('make testnet ARGS='), 'must not pass user flags through unquoted Makefile ARGS');
+  assert.ok(out.deploy.content.includes('agentmesh-one'), 'invokes agentmesh-one directly');
+  assert.ok(out.deploy.content.includes('--tunnel=codespaces'), 'keeps codespaces tunnel mode');
+  assert.ok(out.deploy.content.includes("'--workload-issuer=$(id)'"), 'individually single-quotes shell metacharacters');
+});
+
+test('skypilot and local recipes expand ${HOME} without literal tilde or single-quoted ${HOME}', () => {
+  const sky = core.generateAll({
+    platform: 'skypilot',
+    policyPreset: 'inference-mesh'
+  });
+  assert.ok(sky.deploy.content.includes('--policy-file="${HOME}/agentmesh-one/policy.json"'), 'skypilot double-quotes ${HOME} policy path');
+  assert.ok(!sky.deploy.content.includes("'--policy-file=${HOME}"), 'skypilot must not single-quote ${HOME}');
+
+  const localDefault = core.generateAll({ platform: 'local' });
+  assert.ok(localDefault.deploy.content.includes('--data-dir="${HOME}/agentmesh-one"'), 'local default uses ${HOME} instead of literal ~');
+
+  const localInjection = core.generateAll({ platform: 'local', dataDir: '~/$(id)' });
+  assert.ok(localInjection.deploy.content.includes('--data-dir="${HOME}/"\'$(id)\''), 'custom ~/ suffix stays single-quoted');
 });

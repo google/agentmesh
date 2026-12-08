@@ -611,16 +611,17 @@
       lines.push('export AGENTMESH_DB_DSN="postgres://user:pass@host:5432/agentmesh?sslmode=require"');
     }
     lines.push('');
-    if (cfg.codespacesTunnel === 'cloudflare') {
+    if (cfg.codespacesTunnel === 'codespaces' && extraFlags.length === 0) {
+      lines.push('make testnet');
+    } else {
       var cmdParts = ['agentmesh-one', '--data-dir=/workspaces/agentmesh/.agentmesh-one', '--port=8080'];
+      if (cfg.codespacesTunnel === 'codespaces') {
+        cmdParts.push('--tunnel=codespaces');
+      }
       for (var i = 0; i < extraFlags.length; i++) {
         cmdParts.push(shellQuote(extraFlags[i]));
       }
       lines.push(cmdParts.join(' \\\n  '));
-    } else if (extraFlags.length === 0) {
-      lines.push('make testnet');
-    } else {
-      lines.push('make testnet ARGS=' + shellQuote(extraFlags.join(' ')));
     }
 
     if (cfg.codespacesTunnel === 'codespaces') {
@@ -773,7 +774,7 @@
     var port = cfg.port || '8080';
     var dataDir = cfg.dataDir || '~/agentmesh-one';
 
-    var flags = ['--data-dir=' + dataDir, '--port=' + port];
+    var flags = ['--port=' + port];
     if (cfg.exposure === 'loopback') {
       flags.push('--bind-address=127.0.0.1');
     } else if (cfg.exposure === 'cloudflare-quick') {
@@ -813,7 +814,18 @@
       lines.push('export AGENTMESH_DB_DSN="postgres://user:pass@host:5432/agentmesh?sslmode=require"');
     }
     lines.push('# 2. Start your control plane, router, and web console');
-    var cmd = ['agentmesh-one'];
+    var dataDirArg;
+    if (dataDir === '~') {
+      dataDirArg = '--data-dir="${HOME}"';
+    } else if (dataDir.indexOf('~/') === 0) {
+      var relDir = dataDir.slice(2);
+      dataDirArg = relDir === 'agentmesh-one'
+        ? '--data-dir="${HOME}/agentmesh-one"'
+        : '--data-dir="${HOME}/"' + shellQuote(relDir);
+    } else {
+      dataDirArg = shellQuote('--data-dir=' + dataDir);
+    }
+    var cmd = ['agentmesh-one', dataDirArg];
     for (var i = 0; i < flags.length; i++) {
       cmd.push(shellQuote(flags[i]));
     }
@@ -971,7 +983,7 @@
     var cluster = cfg.skyCluster || 'agentmesh-hub';
     var policyJson = getPolicyJson(cfg.policyPreset);
     var extraFlags = buildCommonOneFlags(cfg, {
-      policyPath: policyJson ? '${HOME}/agentmesh-one/policy.json' : '',
+      policyPath: '',
       includeQrFlag: false
     });
 
@@ -1037,6 +1049,9 @@
     yaml.push('    --port 8080');
     yaml.push('    --tunnel cloudflare');
     yaml.push('    --tunnel-install');
+    if (policyJson) {
+      yaml.push('    --policy-file="${HOME}/agentmesh-one/policy.json"');
+    }
     for (var i = 0; i < extraFlags.length; i++) {
       yaml.push('    ' + shellQuote(extraFlags[i]));
     }

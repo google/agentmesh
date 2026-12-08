@@ -392,9 +392,20 @@
       if (!raw) return [];
       var parsed = JSON.parse(raw);
       if (!Array.isArray(parsed)) return [];
-      return parsed.filter(function (item) {
-        return item && typeof item.url === 'string' && typeof item.name === 'string';
-      });
+      var out = [];
+      for (var i = 0; i < parsed.length; i++) {
+        var item = parsed[i];
+        if (!item || typeof item.url !== 'string' || typeof item.name !== 'string') {
+          continue;
+        }
+        try {
+          var safeUrl = core.normalizeControlPlaneUrl(item.url);
+          out.push(Object.assign({}, item, { url: safeUrl }));
+        } catch (_badUrl) {
+          // Drop untrusted or malformed URLs (e.g. javascript: on a shared origin).
+        }
+      }
+      return out;
     } catch (_err) {
       return [];
     }
@@ -513,12 +524,19 @@
       title.textContent = mesh.name;
       headLeft.appendChild(title);
 
+      var safeMeshUrl;
+      try {
+        safeMeshUrl = core.normalizeControlPlaneUrl(mesh.url);
+      } catch (_badUrl) {
+        return;
+      }
+
       var urlLink = document.createElement('a');
       urlLink.className = 'portal-mesh-url';
-      urlLink.href = mesh.url;
+      urlLink.href = safeMeshUrl;
       urlLink.target = '_blank';
       urlLink.rel = 'noopener noreferrer';
-      urlLink.textContent = mesh.url;
+      urlLink.textContent = safeMeshUrl;
       headLeft.appendChild(urlLink);
       top.appendChild(headLeft);
 
@@ -566,7 +584,7 @@
 
       var consoleLink = document.createElement('a');
       consoleLink.className = 'gm-btn gm-btn-filled portal-btn-sm';
-      consoleLink.href = mesh.url + '/console';
+      consoleLink.href = safeMeshUrl + '/console';
       consoleLink.target = '_blank';
       consoleLink.rel = 'noopener noreferrer';
       consoleLink.textContent = 'Open /console ↗';
