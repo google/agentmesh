@@ -632,7 +632,7 @@ func (s *Server) seedPolicyOnFirstBoot(ctx context.Context) error {
 	}
 	if len(roles) > 0 {
 		if s.opts.PolicyFile != "" {
-			logger.Warnf("Mesh policy already present; ignoring --policy-file %s (edit via POST /policies)", s.opts.PolicyFile)
+			logger.Warnw("Mesh policy already present; ignoring --policy-file (edit via POST /policies)", "path", s.opts.PolicyFile)
 		}
 		return nil
 	}
@@ -646,7 +646,7 @@ func (s *Server) seedPolicyOnFirstBoot(ctx context.Context) error {
 		if err := protojson.Unmarshal(data, &seed); err != nil {
 			return fmt.Errorf("failed to parse policy file %s (expects protojson PolicyConfig): %w", s.opts.PolicyFile, err)
 		}
-		logger.Infof("Seeding mesh policy from %s", s.opts.PolicyFile)
+		logger.Infow("Seeding mesh policy from file", "path", s.opts.PolicyFile)
 	} else {
 		seed.Roles = defaultDevPolicyRoles()
 		logger.Warn("Seeding OPEN development mesh policy (enrolled nodes may declare any label and register any service); provide --policy-file to restrict")
