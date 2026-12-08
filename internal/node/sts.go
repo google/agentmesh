@@ -57,12 +57,21 @@ func (n *AgentMeshNode) GetRequestIdentity(ctx context.Context) []byte {
 	return n.GetIdentity()
 }
 
-// GetOutboundRequestIdentity returns the caller Biscuit from ctx when present,
-// falling back to a sealed copy of this node's standing Biscuit so outbound P2P
-// requests never transmit an unsealed Member Biscuit to remote peers.
+// GetOutboundRequestIdentity returns a sealed copy of the caller Biscuit from
+// ctx when present, falling back to a sealed copy of this node's standing
+// Biscuit so outbound P2P requests never transmit an unsealed Biscuit to remote
+// peers.
 func (n *AgentMeshNode) GetOutboundRequestIdentity(ctx context.Context) []byte {
 	if b := CallerBiscuitFromContext(ctx); len(b) > 0 {
-		return b
+		sealed, err := identity.SealBiscuitForWire(b)
+		if err != nil {
+			if errors.Is(err, identity.ErrNotABiscuit) {
+				return b
+			}
+			logger.Errorf("[AuthN] Failed to seal caller biscuit for wire transmission: %v", err)
+			return nil
+		}
+		return sealed
 	}
 	return n.GetSealedIdentity()
 }
@@ -257,6 +266,12 @@ func (n *AgentMeshNode) MintBorderJWT(ctx context.Context, callerBiscuit []byte,
 	}
 	cache := n.stsTokenCache
 	n.mu.Unlock()
+	if b, _, err := identity.UnmarshalInbound(callerBiscuit); err == nil && n.IsBiscuitRevoked(b) {
+		if cache != nil {
+			cache.Remove(cacheKey)
+		}
+		return nil, errors.New("biscuit is revoked")
+	}
 	if cache != nil {
 		if cached, ok := cache.Get(cacheKey); ok && cached != nil {
 			if cached.GetExpireTime().IsValid() && cached.GetExpireTime().AsTime().After(time.Now().Add(10*time.Second)) {

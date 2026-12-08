@@ -41,6 +41,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
+	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"google.golang.org/grpc/codes"
@@ -905,6 +906,9 @@ func TestExtAuthzUpstreamCredentialNeedsTrustedTransport(t *testing.T) {
 			if got := rec.Header().Get("Authorization"); got != tc.wantAuth {
 				t.Errorf("Authorization in the answer = %q, want %q", got, tc.wantAuth)
 			}
+			if tc.wantAuth != "" && rec.Header().Get(api.HeaderMeshBiscuit) != "" {
+				t.Errorf("%s must be omitted when brokering egress upstream credentials", api.HeaderMeshBiscuit)
+			}
 			if strings.Contains(rec.Body.String(), secret) {
 				t.Errorf("body %q carries the upstream credential", rec.Body.String())
 			}
@@ -1050,6 +1054,82 @@ func TestWireBiscuitSealingAndRouterCredentialRejection(t *testing.T) {
 	}
 	if got := h.node.GetOutboundRequestIdentity(context.Background()); !bytes.Equal(got, sealed) {
 		t.Fatal("GetOutboundRequestIdentity must default to sealed node identity")
+	}
+
+	// 1b. Unsealed caller Biscuit in context must also be sealed before outbound transmission.
+	callerSealed := h.node.GetOutboundRequestIdentity(WithCallerBiscuit(context.Background(), h.nodeBiscuit))
+	if len(callerSealed) == 0 || bytes.Equal(callerSealed, h.nodeBiscuit) {
+		t.Fatal("GetOutboundRequestIdentity must seal unsealed caller Biscuit from context")
+	}
+	if _, err := identity.AttenuateBiscuit(callerSealed, &api.TaskAuthorizationRule{
+		Name:  "forged-caller-wildcard",
+		Rules: []*api.TaskRule{{AllowedServices: []string{"*"}}},
+	}); err == nil {
+		t.Fatal("sealed caller Biscuit from GetOutboundRequestIdentity must reject offline attenuation")
+	}
+
+	// 1c. GatewayRuntime.ResolveTargets must attach a sealed wire Biscuit to remote
+	// mesh peer transports for both standing node identity and unsealed caller Biscuits.
+	nodeHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("libp2p.New nodeHost: %v", err)
+	}
+	t.Cleanup(func() { _ = nodeHost.Close() })
+	routerHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("libp2p.New routerHost: %v", err)
+	}
+	t.Cleanup(func() { _ = routerHost.Close() })
+	if err := nodeHost.Connect(context.Background(), peer.AddrInfo{ID: routerHost.ID(), Addrs: routerHost.Addrs()}); err != nil {
+		t.Fatalf("nodeHost.Connect: %v", err)
+	}
+	h.node.Host = nodeHost
+	h.node.authenticatedRouters = map[peer.ID]bool{routerHost.ID(): true}
+
+	rt := &GatewayRuntime{
+		mesh: &meshSession{
+			node: h.node,
+			facade: &openAIFacade{
+				localServices: func() []Service { return nil },
+				discover:      func(ctx context.Context) ([]*api.DiscoveredProvider, error) { return nil, nil },
+				viewProviders: func(model string) []modelProvider {
+					return []modelProvider{{peerID: routerHost.ID().String(), service: "vllm"}}
+				},
+				verifyPeerLabels: func(ctx context.Context, peerID, service string, required map[string]string) error {
+					return nil
+				},
+			},
+		},
+	}
+	for _, tc := range []struct {
+		name   string
+		caller []byte
+	}{
+		{name: "standing identity", caller: nil},
+		{name: "unsealed caller biscuit", caller: h.nodeBiscuit},
+	} {
+		t.Run("ResolveTargets/"+tc.name, func(t *testing.T) {
+			targets, err := rt.ResolveTargets(context.Background(), "llama-3", nil, tc.caller)
+			if err != nil {
+				t.Fatalf("ResolveTargets: %v", err)
+			}
+			if len(targets) != 1 {
+				t.Fatalf("got %d targets, want 1", len(targets))
+			}
+			mpr, ok := targets[0].Client.Transport.(*meshPeerRoundTripper)
+			if !ok {
+				t.Fatalf("transport type = %T, want *meshPeerRoundTripper", targets[0].Client.Transport)
+			}
+			if bytes.Equal(mpr.biscuit, h.nodeBiscuit) {
+				t.Fatal("ResolveTargets attached unsealed wire Biscuit to meshPeerRoundTripper")
+			}
+			if _, err := identity.AttenuateBiscuit(mpr.biscuit, &api.TaskAuthorizationRule{
+				Name:  "forged-from-inference-provider",
+				Rules: []*api.TaskRule{{AllowedServices: []string{"*"}}},
+			}); err == nil {
+				t.Fatal("ResolveTargets Biscuit must reject offline tar_block attenuation")
+			}
+		})
 	}
 
 	// 2. Router Biscuits (unattenuated and task-attenuated) must be rejected by
@@ -1287,5 +1367,56 @@ func TestNodeOAuthTokenBorderJWTNeedsTrustedTransport(t *testing.T) {
 				t.Errorf("access_token %v, want the border JWT of the control plane", body["access_token"])
 			}
 		})
+	}
+}
+
+func TestMintBorderJWTRejectsRevokedCachedBiscuit(t *testing.T) {
+	h := newSTSNodeHarness(t)
+	var mints atomic.Int32
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sts/token" {
+			http.NotFound(w, r)
+			return
+		}
+		mints.Add(1)
+		respBytes, err := proto.Marshal(&api.STSTokenResponse{
+			Jwt:        "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig",
+			ExpireTime: timestamppb.New(time.Now().Add(5 * time.Minute)),
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		_, _ = w.Write(respBytes)
+	}))
+	defer cp.Close()
+	if err := h.node.Store.SaveControlPlaneURL(cp.URL); err != nil {
+		t.Fatalf("SaveControlPlaneURL: %v", err)
+	}
+
+	resp, err := h.node.MintBorderJWT(context.Background(), h.nodeBiscuit, "api.github.com", "https://sts.example")
+	if err != nil {
+		t.Fatalf("initial MintBorderJWT: %v", err)
+	}
+	if resp.GetJwt() == "" || mints.Load() != 1 {
+		t.Fatalf("unexpected initial mint result: jwt=%q mints=%d", resp.GetJwt(), mints.Load())
+	}
+
+	// Second call hits the cache cleanly while unrevoked.
+	if _, err := h.node.MintBorderJWT(context.Background(), h.nodeBiscuit, "api.github.com", "https://sts.example"); err != nil {
+		t.Fatalf("cached MintBorderJWT: %v", err)
+	}
+	if mints.Load() != 1 {
+		t.Fatalf("expected cache hit, got %d mints", mints.Load())
+	}
+
+	// Revoking the Biscuit must immediately invalidate the cached border JWT.
+	if _, err := h.node.RevokeBiscuitToken(h.nodeBiscuit, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("RevokeBiscuitToken: %v", err)
+	}
+
+	if _, err := h.node.MintBorderJWT(context.Background(), h.nodeBiscuit, "api.github.com", "https://sts.example"); err == nil {
+		t.Fatal("MintBorderJWT returned cached border JWT for a revoked Biscuit")
 	}
 }

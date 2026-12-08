@@ -276,6 +276,9 @@ func evaluateExtAuthz(ctx context.Context, node *AgentMeshNode, in extAuthzCheck
 				if authHdr != "" {
 					respHeaders["Authorization"] = authHdr
 				}
+				// Do not forward internal mesh Biscuits to external upstreams
+				// when this PEP is brokering an egress credential.
+				delete(respHeaders, api.HeaderMeshBiscuit)
 			}
 		}
 	} else if mcpTargetAuth != "" {
