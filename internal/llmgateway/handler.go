@@ -303,7 +303,7 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 			res := serveNativePassthrough(r.Context(), w, r, ingressProtocol, target, body, meta.PassthroughAuth, httpClient, gcpCreds, start)
 			if res.retryable && !res.committed && i+1 < maxAttempts {
 				failovers++
-				logger.Warnw("[Gateway] passthrough upstream returned a retryable status; failing over within trust zone", "provider", target.name, "status", res.status, "trust_zone", target.trustZone)
+				logger.Warnw("[Gateway] passthrough upstream returned a retryable status; failing over within trust zone", "request_id", meta.RequestID, "actor_node", meta.ActorNode, "provider", target.name, "status", res.status, "trust_zone", target.trustZone)
 				continue
 			}
 			decision := "allow"
@@ -420,7 +420,7 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 			lastErr = ce
 			if ce.Retryable && i+1 < maxAttempts {
 				failovers++
-				logger.Warnw("[Gateway] upstream failed; failing over within trust zone", "provider", target.name, "status", ce.StatusCode, "code", ce.Code, "trust_zone", target.trustZone)
+				logger.Warnw("[Gateway] upstream failed; failing over within trust zone", "request_id", meta.RequestID, "actor_node", meta.ActorNode, "provider", target.name, "status", ce.StatusCode, "code", ce.Code, "trust_zone", target.trustZone)
 				continue
 			}
 			g.emitRecord(usage.Record{
