@@ -306,8 +306,8 @@ func (g *Gateway) clampModeToPolicyLocked() {
 	if next == api.GatewayMode_GATEWAY_MODE_UNSPECIFIED || !api.ModeAllowedByManagedModes(next, g.allowedModes) {
 		next = api.StrictestAllowedMode(g.allowedModes, locked)
 	}
-	logger.Warnf("[Gateway] policy tightened active mode from %s to %s",
-		api.GatewayModeString(g.mode), api.GatewayModeString(next))
+	logger.Warnw("[Gateway] policy tightened active mode",
+		"from_mode", api.GatewayModeString(g.mode), "to_mode", api.GatewayModeString(next))
 	g.mode = next
 	usage.SetGatewayModeMetric(g.mode)
 	g.clearIncompatiblePinLocked()
