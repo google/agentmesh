@@ -267,18 +267,25 @@ jobs:
           fi
 
   deploy-pages:
-    # Releases created by GITHUB_TOKEN never trigger on: release: published;
-    # invoke the reusable GitHub Pages workflow explicitly after GoReleaser
-    # publishes .deb/.rpm release assets so APT/RPM repos stay in sync.
+    # Releases created by GITHUB_TOKEN never trigger on: release: published,
+    # and the github-pages environment restricts deployments to main.
+    # Dispatch deploy-github-pages.yml on main once GoReleaser has uploaded
+    # the .deb/.rpm assets so APT/RPM repos stay in sync.
     if: github.event_name == 'push' && !contains(github.ref_name, '-')
     needs:
       - goreleaser
       - build-macos-tray
+    runs-on: ubuntu-latest
     permissions:
-      contents: read
-      pages: write
-      id-token: write
-    uses: ./.github/workflows/deploy-github-pages.yml
-    secrets:
-      REPO_GPG_PRIVATE_KEY: ${{ secrets.REPO_GPG_PRIVATE_KEY }}
-      REPO_GPG_PASSPHRASE: ${{ secrets.REPO_GPG_PASSPHRASE }}
+      actions: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Trigger GitHub Pages APT/RPM repository rebuild on main
+        run: |
+          set -euo pipefail
+          gh workflow run deploy-github-pages.yml \
+            --repo "${REPO}" \
+            --ref main \
+            -f include_releases=true
