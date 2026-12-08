@@ -25,6 +25,10 @@ type resettableConn interface {
 	Reset() error
 }
 
+type closeWriteConn interface {
+	CloseWrite() error
+}
+
 // resetOnCloseConn wraps a gostream net.Conn so closing it before reaching
 // io.EOF calls network.Stream.Reset() (sending yamux flagRST) instead of a
 // write-only half-close (flagFIN). Without Reset, a remote HTTP handler
@@ -50,6 +54,13 @@ func (c *resetOnCloseConn) Read(p []byte) (int, error) {
 		c.readEOF.Store(true)
 	}
 	return n, err
+}
+
+func (c *resetOnCloseConn) CloseWrite() error {
+	if cw, ok := c.Conn.(closeWriteConn); ok {
+		return cw.CloseWrite()
+	}
+	return c.Close()
 }
 
 func (c *resetOnCloseConn) Close() error {

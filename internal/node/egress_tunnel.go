@@ -49,6 +49,10 @@ const (
 	clientHelloReadTimeout = 5 * time.Second
 )
 
+// tunnelHandshakeTimeout bounds writes/reads during the CONNECT/Upgrade tunnel
+// handshake before raw bidirectional proxying begins. A var so tests can tighten it.
+var tunnelHandshakeTimeout = 10 * time.Second
+
 type egressTunnelPortKey struct{}
 
 // WithEgressTunnelPort attaches the verified requested TCP destination port to
@@ -229,10 +233,14 @@ func (s *EgressService) ServeTunnel(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 	defer func() { _ = clientConn.Close() }()
+	stopClientCancel := context.AfterFunc(ctx, func() { _ = clientConn.Close() })
+	defer stopClientCancel()
 
+	_ = clientConn.SetWriteDeadline(time.Now().Add(tunnelHandshakeTimeout))
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
+	_ = clientConn.SetWriteDeadline(time.Time{})
 
 	var reader io.Reader = clientConn
 	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
@@ -273,19 +281,28 @@ func (s *EgressService) ServeTunnel(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 	defer func() { _ = upstreamConn.Close() }()
+	stopUpstreamCancel := context.AfterFunc(ctx, func() { _ = upstreamConn.Close() })
+	defer stopUpstreamCancel()
 
 	start := time.Now()
+	_ = upstreamConn.SetWriteDeadline(time.Now().Add(tunnelHandshakeTimeout))
 	if _, err := upstreamConn.Write(rawHello); err != nil {
 		return
 	}
+	_ = upstreamConn.SetWriteDeadline(time.Time{})
 
 	var txBytes, rxBytes int64
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(upstreamConn, reader)
+		n, copyErr := io.Copy(upstreamConn, reader)
 		txBytes = int64(len(rawHello)) + n
+		if copyErr != nil {
+			_ = upstreamConn.Close()
+			_ = clientConn.Close()
+			return
+		}
 		if cw, ok := upstreamConn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		} else {
@@ -294,7 +311,13 @@ func (s *EgressService) ServeTunnel(ctx context.Context, w http.ResponseWriter, 
 	}()
 	go func() {
 		defer wg.Done()
-		rxBytes, _ = io.Copy(clientConn, upstreamConn)
+		var copyErr error
+		rxBytes, copyErr = io.Copy(clientConn, upstreamConn)
+		if copyErr != nil {
+			_ = clientConn.Close()
+			_ = upstreamConn.Close()
+			return
+		}
 		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		} else {
@@ -480,7 +503,10 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 	}
 	meshConn = p2plimits.WrapResetOnClose(meshConn)
 	defer func() { _ = meshConn.Close() }()
+	stopMeshCancel := context.AfterFunc(r.Context(), func() { _ = meshConn.Close() })
+	defer stopMeshCancel()
 
+	_ = meshConn.SetDeadline(time.Now().Add(tunnelHandshakeTimeout))
 	reqLine := fmt.Sprintf("GET /egress/%s HTTP/1.1\r\nHost: %s:%d\r\nConnection: Upgrade\r\nUpgrade: %s\r\n%s: %d\r\n%s: %s\r\n\r\n",
 		host,
 		host,
@@ -513,6 +539,7 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 		http.Error(w, strings.TrimSpace(string(body)), resp.StatusCode)
 		return
 	}
+	_ = meshConn.SetDeadline(time.Time{})
 
 	rc := http.NewResponseController(w)
 	clientConn, clientBuf, err := rc.Hijack()
@@ -521,10 +548,17 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 		return
 	}
 	defer func() { _ = clientConn.Close() }()
+	stopClientCancel := context.AfterFunc(r.Context(), func() {
+		_ = clientConn.Close()
+		_ = meshConn.Close()
+	})
+	defer stopClientCancel()
 
+	_ = clientConn.SetWriteDeadline(time.Now().Add(tunnelHandshakeTimeout))
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
+	_ = clientConn.SetWriteDeadline(time.Time{})
 
 	var clientReader io.Reader = clientConn
 	if clientBuf != nil && clientBuf.Reader.Buffered() > 0 {
@@ -544,13 +578,29 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(meshConn, clientReader)
-		_ = meshConn.Close()
+		if _, copyErr := io.Copy(meshConn, clientReader); copyErr != nil {
+			_ = meshConn.Close()
+			_ = clientConn.Close()
+			return
+		}
+		if cw, ok := meshConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = meshConn.Close()
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(clientConn, meshReader)
-		_ = clientConn.Close()
+		if _, copyErr := io.Copy(clientConn, meshReader); copyErr != nil {
+			_ = clientConn.Close()
+			_ = meshConn.Close()
+			return
+		}
+		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = clientConn.Close()
+		}
 	}()
 	wg.Wait()
 }
