@@ -31,6 +31,17 @@ func TestWindowsDefaultManagedPolicyPathAndRejection(t *testing.T) {
 		t.Fatalf("DefaultManagedPolicyPath %q must not be drive-relative Unix path on Windows", DefaultManagedPolicyPath)
 	}
 
+	// Overriding the ProgramData env var must not redirect defaultManagedPolicyPath.
+	spoofDir := t.TempDir()
+	t.Setenv("ProgramData", spoofDir)
+	got := defaultManagedPolicyPath()
+	if strings.HasPrefix(strings.ToLower(got), strings.ToLower(spoofDir)) {
+		t.Fatalf("defaultManagedPolicyPath() = %q followed spoofed ProgramData env %q", got, spoofDir)
+	}
+	if !strings.EqualFold(got, DefaultManagedPolicyPath) {
+		t.Fatalf("defaultManagedPolicyPath() = %q after ProgramData override, want %q", got, DefaultManagedPolicyPath)
+	}
+
 	// Missing file returns (nil, nil).
 	missing := filepath.Join(t.TempDir(), "managed-policy.yaml")
 	if mp, err := LoadManagedPolicy(missing); err != nil || mp != nil {

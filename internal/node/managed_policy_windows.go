@@ -32,10 +32,15 @@ import (
 const (
 	maxManagedPolicyBytes = 1 << 20
 
-	// Any write, append, attribute/ACL modification, or delete permission bit.
+	// FILE_DELETE_CHILD (WinNT.h): permits deleting child files/directories
+	// even if DELETE is absent on the child object itself.
+	windowsFileDeleteChild = 0x00000040
+
+	// Any write, append, child-delete, attribute/ACL modification, or delete permission bit.
 	windowsWriteAccessMask = windows.FILE_WRITE_DATA |
 		windows.FILE_APPEND_DATA |
 		windows.FILE_WRITE_EA |
+		windowsFileDeleteChild |
 		windows.FILE_WRITE_ATTRIBUTES |
 		windows.WRITE_DAC |
 		windows.WRITE_OWNER |
@@ -80,8 +85,12 @@ func isTrustedWindowsAdminSID(sid *windows.SID) bool {
 }
 
 func defaultManagedPolicyPath() string {
-	pd := strings.TrimSpace(os.Getenv("ProgramData"))
-	if pd == "" {
+	// Resolve ProgramData via the Windows Known Folder API rather than
+	// os.Getenv("ProgramData") so an unprivileged user cannot redirect or
+	// disable MDM managed policy by overriding the environment variable.
+	pd, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, windows.KF_FLAG_DEFAULT)
+	pd = strings.TrimSpace(pd)
+	if err != nil || pd == "" {
 		pd = `C:\ProgramData`
 	}
 	return filepath.Join(pd, "agentmesh", "managed-policy.yaml")
