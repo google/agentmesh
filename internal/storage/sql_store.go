@@ -291,8 +291,8 @@ var migrations = []migration{
 				role VARCHAR(64) NOT NULL,
 				created_at BIGINT NOT NULL
 			)`,
-			`ALTER TABLE nodes ADD COLUMN owner_id VARCHAR(255) REFERENCES users(id)`,
-			`ALTER TABLE bootstrap_tokens ADD COLUMN owner_id VARCHAR(255) REFERENCES users(id)`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS owner_id VARCHAR(255) REFERENCES users(id)`,
+			`ALTER TABLE bootstrap_tokens ADD COLUMN IF NOT EXISTS owner_id VARCHAR(255) REFERENCES users(id)`,
 		},
 		sqlite: []string{
 			`CREATE TABLE IF NOT EXISTS users (
@@ -349,8 +349,8 @@ var migrations = []migration{
 	{
 		version: 5,
 		postgres: []string{
-			`ALTER TABLE nodes ADD COLUMN region VARCHAR(16) DEFAULT '' NOT NULL`,
-			`ALTER TABLE enrollment_requests ADD COLUMN region VARCHAR(16) DEFAULT '' NOT NULL`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS region VARCHAR(16) DEFAULT '' NOT NULL`,
+			`ALTER TABLE enrollment_requests ADD COLUMN IF NOT EXISTS region VARCHAR(16) DEFAULT '' NOT NULL`,
 		},
 		sqlite: []string{
 			`ALTER TABLE nodes ADD COLUMN region TEXT DEFAULT '' NOT NULL`,
@@ -766,12 +766,8 @@ func (s *SQLStore) initSchemaPostgres() error {
 		}
 
 		for _, query := range m.postgres {
-			if _, err := tx.Exec(query); err != nil {
-				errStr := strings.ToLower(err.Error())
-				if strings.Contains(errStr, "duplicate column") || strings.Contains(errStr, "already exists") {
-					continue
-				}
-				return fmt.Errorf("migration version %d failed: query %q failed: %w", m.version, query, err)
+			if err := execIdempotentPostgresMigrationStmt(tx, m.version, query); err != nil {
+				return err
 			}
 		}
 
@@ -789,6 +785,37 @@ func (s *SQLStore) initSchemaPostgres() error {
 	}
 	logSchemaMigrated(startVersion, currentVersion)
 
+	return nil
+}
+
+type sqlTxExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// execIdempotentPostgresMigrationStmt wraps each migration statement in a
+// PostgreSQL SAVEPOINT so an idempotent "duplicate column"/"already exists"
+// error rolls back only the subtransaction instead of aborting the outer
+// migration transaction (SQLSTATE 25P02).
+func execIdempotentPostgresMigrationStmt(tx sqlTxExecer, version int, query string) error {
+	if _, err := tx.Exec("SAVEPOINT migration_stmt"); err != nil {
+		return fmt.Errorf("migration version %d failed: savepoint failed: %w", version, err)
+	}
+	if _, err := tx.Exec(query); err != nil {
+		errStr := strings.ToLower(err.Error())
+		if strings.Contains(errStr, "duplicate column") || strings.Contains(errStr, "already exists") {
+			if _, rbErr := tx.Exec("ROLLBACK TO SAVEPOINT migration_stmt"); rbErr != nil {
+				return fmt.Errorf("migration version %d failed: rollback to savepoint failed: %w", version, rbErr)
+			}
+			if _, relErr := tx.Exec("RELEASE SAVEPOINT migration_stmt"); relErr != nil {
+				return fmt.Errorf("migration version %d failed: release savepoint failed: %w", version, relErr)
+			}
+			return nil
+		}
+		return fmt.Errorf("migration version %d failed: query %q failed: %w", version, query, err)
+	}
+	if _, err := tx.Exec("RELEASE SAVEPOINT migration_stmt"); err != nil {
+		return fmt.Errorf("migration version %d failed: release savepoint failed: %w", version, err)
+	}
 	return nil
 }
 
