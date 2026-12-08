@@ -91,7 +91,7 @@ func main() {
 				logger.Fatalf("OIDC issuer is required (use --issuer or --workload-issuer flag)")
 			}
 			if insecureSkipTLSVerify {
-				logger.Warnf("--insecure-skip-tls-verify is set: identity provider TLS certificates are not verified, so anyone on the path to the provider can forge the identities this control plane admits. For development only.")
+				logger.Warn("--insecure-skip-tls-verify is set: identity provider TLS certificates are not verified, so anyone on the path to the provider can forge the identities this control plane admits. For development only.")
 			}
 
 			adminToken, err := secrets.FromPathOrEnv("admin-token", adminTokenPath, "AGENTMESH_ADMIN_TOKEN")
@@ -127,7 +127,7 @@ func main() {
 			}
 			defer func() {
 				if err := store.Close(); err != nil {
-					logger.Errorf("Failed to close database: %v", err)
+					logger.Errorw("Failed to close database", "error", err)
 				}
 			}()
 
@@ -165,7 +165,7 @@ func main() {
 			}
 			defer func() {
 				if err := srv.Close(); err != nil {
-					logger.Errorf("Failed to stop control plane: %v", err)
+					logger.Errorw("Failed to stop control plane", "error", err)
 				}
 			}()
 
@@ -177,7 +177,7 @@ func main() {
 			}
 			defer func() {
 				if err := mesh.Close(); err != nil {
-					logger.Errorf("Failed to stop mesh event publisher: %v", err)
+					logger.Errorw("Failed to stop mesh event publisher", "error", err)
 				}
 			}()
 			srv.SetMeshAdapter(mesh)
@@ -191,10 +191,10 @@ func main() {
 					logger.Fatalf("Failed to serve profiles on %s: %v", pprofAddr, err)
 				}
 				defer func() { _ = pprofSrv.Close() }()
-				logger.Infof("Profiles at http://%s/debug/pprof/", pprofSrv.Addr)
+				logger.Infow("Serving profiles", "url", "http://"+pprofSrv.Addr+"/debug/pprof/")
 			}
 
-			logger.Infof("Agent Mesh Control Plane Online on %s", bindAddress)
+			logger.Infow("Agent Mesh Control Plane Online", "address", bindAddress)
 			<-cmd.Context().Done()
 		},
 	}
@@ -261,7 +261,7 @@ func main() {
 			if err := setBan(cmd.Context(), peerIDFlag, true); err != nil {
 				logger.Fatalf("Failed to ban node: %v", err)
 			}
-			logger.Infof("Successfully banned node %s", peerIDFlag)
+			logger.Infow("Successfully banned node", "peer_id", peerIDFlag)
 		},
 	}
 	banCmd.Flags().StringVar(&peerIDFlag, "peer", "", "Node Peer ID to ban")
@@ -274,7 +274,7 @@ func main() {
 			if err := setBan(cmd.Context(), peerIDFlag, false); err != nil {
 				logger.Fatalf("Failed to unban node: %v", err)
 			}
-			logger.Infof("Successfully unbanned node %s", peerIDFlag)
+			logger.Infow("Successfully unbanned node", "peer_id", peerIDFlag)
 		},
 	}
 	unbanCmd.Flags().StringVar(&peerIDFlag, "peer", "", "Node Peer ID to unban")
