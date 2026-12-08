@@ -499,7 +499,12 @@ func (g *Gateway) StatusSnapshot(ctx context.Context) (
 	g.mu.RUnlock()
 
 	for _, cp := range provs {
-		models := cp.listKnownModels(ctx, g.homeDir)
+		var models []string
+		if api.ModeAllowsTrustZone(mode, cp.trustZone) && localProviderOrgPolicyError(cp, mode, effPolicy) == nil {
+			models = cp.listKnownModels(ctx, g.homeDir)
+		} else {
+			models = cp.staticKnownModels()
+		}
 		healthy := g.providerKeyHealthy(cp)
 		var labels map[string]string
 		if len(cp.cfg.Labels) > 0 {
@@ -515,7 +520,7 @@ func (g *Gateway) StatusSnapshot(ctx context.Context) (
 			Labels:    labels,
 		})
 	}
-	if mesh != nil && mesh.IsConnected() {
+	if api.ModeAllowsTrustZone(mode, api.TrustZonePrivate) && mesh != nil && mesh.IsConnected() {
 		if mModels, err := mesh.ListModels(ctx); err == nil {
 			meshModelCount = len(mModels)
 		} else {
@@ -847,7 +852,13 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 			if !slices.Contains(zones, cp.trustZone) {
 				continue
 			}
-			if !cp.matchesModel(ctx, bareModel, g.homeDir) {
+			var matchedModel bool
+			if localProviderOrgPolicyError(cp, effMode, effPolicy) != nil {
+				matchedModel = cp.matchesStaticModel(bareModel)
+			} else {
+				matchedModel = cp.matchesModel(ctx, bareModel, g.homeDir)
+			}
+			if !matchedModel {
 				continue
 			}
 			t, err := buildDirect(cp, bareModel)
@@ -871,7 +882,7 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 			if !slices.Contains(zones, cp.trustZone) {
 				continue
 			}
-			if cp.matchesModel(ctx, bareModel, g.homeDir) {
+			if cp.matchesStaticModel(bareModel) {
 				return cp
 			}
 		}
@@ -1150,11 +1161,20 @@ func matchesAnyGlob(s string, patterns []string) bool {
 	return false
 }
 
-func (cp *configuredProvider) matchesModel(ctx context.Context, model, homeDir string) bool {
+func (cp *configuredProvider) staticKnownModels() []string {
+	return append([]string(nil), cp.cfg.Models...)
+}
+
+func (cp *configuredProvider) matchesStaticModel(model string) bool {
 	if len(cp.cfg.Models) > 0 && matchesAnyGlob(model, cp.cfg.Models) {
 		return true
 	}
-	if _, ok := cp.cfg.ModelAliases[model]; ok {
+	_, ok := cp.cfg.ModelAliases[model]
+	return ok
+}
+
+func (cp *configuredProvider) matchesModel(ctx context.Context, model, homeDir string) bool {
+	if cp.matchesStaticModel(model) {
 		return true
 	}
 	if cp.cfg.DiscoverModels {
@@ -1192,8 +1212,12 @@ func (cp *configuredProvider) listKnownModels(ctx context.Context, homeDir strin
 		cp.cacheDiscoveryFailure()
 		return out
 	}
-	if key, kErr := ResolveProviderAPIKey(cp.cfg, homeDir); kErr == nil && key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
+	if cp.cfg.Auth != api.GatewayAuthPassthrough && cp.cfg.Auth != api.GatewayAuthNone &&
+		cp.cfg.Auth != api.GatewayAuthADC && cp.cfg.Auth != api.GatewayAuthAWSDefault &&
+		cp.cfg.Auth != api.GatewayAuthBorderJWT {
+		if key, kErr := ResolveProviderAPIKey(cp.cfg, homeDir); kErr == nil && key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
 	}
 	resp, err := cp.httpClient.Do(req)
 	if err != nil {

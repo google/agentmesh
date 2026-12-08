@@ -626,3 +626,74 @@ func TestClampModeToPolicyPreservesLockedMode(t *testing.T) {
 		t.Fatalf("mode under contradictory policy = %v, want GATEWAY_MODE_OFFLINE", got)
 	}
 }
+
+func TestNoOutboundModelProbesInOfflineOrOrgLockedModes(t *testing.T) {
+	var probes atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probes.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o"}]}`))
+	}))
+	defer upstream.Close()
+
+	t.Setenv("TEST_NO_PROBE_KEY", "sk-test-secret")
+	baseCfg := api.GatewayConfig{
+		Mode: "offline",
+		Providers: []api.GatewayProviderConfig{{
+			Name:           "public-openai",
+			Protocol:       api.GatewayProtocolOpenAIChat,
+			Backend:        api.GatewayBackendDirect,
+			TrustZone:      api.TrustZonePublic,
+			BaseURL:        upstream.URL + "/v1",
+			APIKeyEnv:      "TEST_NO_PROBE_KEY",
+			DiscoverModels: true,
+		}},
+	}
+
+	// 1. OFFLINE mode: neither StatusSnapshot nor chat routing may probe /v1/models on a public provider.
+	gw, err := New(t.Context(), Options{Config: baseCfg})
+	if err != nil {
+		t.Fatalf("New offline: %v", err)
+	}
+	_, _, _, _, _, _, _ = gw.StatusSnapshot(t.Context())
+	_, _, _ = gw.resolveCandidates(t.Context(), "gpt-4o", RequestMeta{})
+	if got := probes.Load(); got != 0 {
+		t.Fatalf("OFFLINE mode sent %d outbound /v1/models probe(s), want 0", got)
+	}
+
+	// 2. Org policy forbid_static_local_api_keys in PUBLIC mode: must not probe /v1/models with forbidden static key.
+	pubCfg := baseCfg
+	pubCfg.Mode = "public"
+	gwPub, err := New(t.Context(), Options{Config: pubCfg})
+	if err != nil {
+		t.Fatalf("New public: %v", err)
+	}
+	gwPub.UpdateEffectivePolicy(&api.GatewayPolicy{ForbidStaticLocalApiKeys: true})
+	_, _, _, _, _, _, _ = gwPub.StatusSnapshot(t.Context())
+	_, _, _ = gwPub.resolveCandidates(t.Context(), "gpt-4o", RequestMeta{})
+	if got := probes.Load(); got != 0 {
+		t.Fatalf("forbid_static_local_api_keys sent %d outbound /v1/models probe(s), want 0", got)
+	}
+
+	// 3. Org policy locked_mode=MESH: must not probe public provider /v1/models.
+	gwMesh, err := New(t.Context(), Options{Config: pubCfg})
+	if err != nil {
+		t.Fatalf("New mesh-locked: %v", err)
+	}
+	gwMesh.UpdateEffectivePolicy(&api.GatewayPolicy{LockedMode: api.GatewayMode_GATEWAY_MODE_MESH})
+	_, _, _, _, _, _, _ = gwMesh.StatusSnapshot(t.Context())
+	_, _, _ = gwMesh.resolveCandidates(t.Context(), "gpt-4o", RequestMeta{})
+	if got := probes.Load(); got != 0 {
+		t.Fatalf("locked_mode=MESH sent %d outbound /v1/models probe(s), want 0", got)
+	}
+
+	// 4. Positive control: unrestricted PUBLIC mode discovers models normally.
+	gwOpen, err := New(t.Context(), Options{Config: pubCfg})
+	if err != nil {
+		t.Fatalf("New unrestricted public: %v", err)
+	}
+	_, _, _, _, _, _, _ = gwOpen.StatusSnapshot(t.Context())
+	if got := probes.Load(); got != 1 {
+		t.Fatalf("unrestricted PUBLIC mode sent %d /v1/models probe(s), want 1", got)
+	}
+}
