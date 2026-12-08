@@ -98,7 +98,7 @@ func NewPricer(overrides map[string]api.GatewayModelPricing) *Pricer {
 	}
 	for k, v := range overrides {
 		if err := ValidateModelPricing(v); err != nil {
-			logger.Warnf("[Usage] ignoring invalid pricing override for %q: %v", k, err)
+			logger.Warnw("[Usage] ignoring invalid pricing override", "model", k, "error", err)
 			continue
 		}
 		rates[strings.ToLower(strings.TrimSpace(k))] = v

@@ -213,18 +213,18 @@ func NewOTLPSink(endpoint string, headers map[string]string, client *http.Client
 	}
 	targetURL, logEndpoint, err := buildOTLPMetricsURL(endpoint)
 	if err != nil {
-		logger.Warnf("[Usage/OTLP] ignoring invalid OTLP endpoint: %v", err)
+		logger.Warnw("[Usage/OTLP] ignoring invalid OTLP endpoint", "error", err)
 		return nil
 	}
 	u, _ := url.Parse(targetURL)
 	if u.Scheme == "http" && !api.IsLoopbackURL(targetURL) {
-		logger.Warnf("[Usage/OTLP] refusing plaintext HTTP OTLP endpoint %s (require https:// for non-loopback hosts)", u.Host)
+		logger.Warnw("[Usage/OTLP] refusing plaintext HTTP OTLP endpoint (require https:// for non-loopback hosts)", "host", u.Host)
 		return nil
 	}
 	if client == nil {
 		client, err = NewOTLPHTTPClient(api.IsLoopbackURL(targetURL), "")
 		if err != nil {
-			logger.Warnf("[Usage/OTLP] failed to initialize OTLP HTTP client: %v", err)
+			logger.Warnw("[Usage/OTLP] failed to initialize OTLP HTTP client", "error", err)
 			return nil
 		}
 	}
@@ -343,7 +343,7 @@ func (s *OTLPSink) sendBatch(batch []Record) {
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		logger.Warnf("[Usage/OTLP] failed to marshal OTLP batch: %v", err)
+		logger.Warnw("[Usage/OTLP] failed to marshal OTLP batch", "error", err)
 		return
 	}
 	targetURL := s.endpoint
@@ -356,7 +356,7 @@ func (s *OTLPSink) sendBatch(batch []Record) {
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 		if err != nil {
 			cancel()
-			logger.Warnf("[Usage/OTLP] failed to build OTLP request for %s: %s", s.logEndpoint, sanitizeOTLPError(err, s.logEndpoint))
+			logger.Warnw("[Usage/OTLP] failed to build OTLP request", "endpoint", s.logEndpoint, "error", sanitizeOTLPError(err, s.logEndpoint))
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
@@ -395,7 +395,7 @@ func (s *OTLPSink) sendBatch(batch []Record) {
 			backoff *= 2
 		}
 	}
-	logger.Warnf("[Usage/OTLP] failed to export %d private usage records to %s (status=%d err=%s)", len(batch), s.logEndpoint, lastStatus, sanitizeOTLPError(lastErr, s.logEndpoint))
+	logger.Warnw("[Usage/OTLP] failed to export private usage records", "records", len(batch), "endpoint", s.logEndpoint, "status", lastStatus, "error", sanitizeOTLPError(lastErr, s.logEndpoint))
 }
 
 func buildOTLPMetricsPayload(batch []Record) (map[string]any, bool) {
