@@ -598,3 +598,122 @@ func TestEgressTunnelSmugglingRefusal(t *testing.T) {
 		}
 	})
 }
+
+func TestForwardConnectTunnelHalfCloseAndHandshakeTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	callerHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("callerHost: %v", err)
+	}
+	t.Cleanup(func() { _ = callerHost.Close() })
+
+	providerHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatalf("providerHost: %v", err)
+	}
+	t.Cleanup(func() { _ = providerHost.Close() })
+
+	if err := callerHost.Connect(ctx, peer.AddrInfo{ID: providerHost.ID(), Addrs: providerHost.Addrs()}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	callerNode := &AgentMeshNode{Host: callerHost}
+
+	t.Run("client half-close preserves streaming server response without RST", func(t *testing.T) {
+		providerHost.SetStreamHandler("/libp2p-http", func(s network.Stream) {
+			defer func() { _ = s.Close() }()
+			br := bufio.NewReader(s)
+			if _, err := http.ReadRequest(br); err != nil {
+				return
+			}
+			_, _ = io.WriteString(s, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			// Wait until the client sends its payload AND half-closes (EOF).
+			reqBody, err := io.ReadAll(br)
+			if err != nil || string(reqBody) != "REQUEST-PAYLOAD" {
+				return
+			}
+			// Stream response chunks AFTER receiving client FIN.
+			for i := range 4 {
+				time.Sleep(15 * time.Millisecond)
+				_, _ = fmt.Fprintf(s, "chunk-%d\n", i)
+			}
+			_ = s.CloseWrite()
+		})
+		t.Cleanup(func() { providerHost.RemoveStreamHandler("/libp2p-http") })
+
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			forwardConnectTunnelToPeer(callerNode, w, r, providerHost.ID(), "stream.internal.example", 443, []byte("test-biscuit"))
+		}))
+		defer proxySrv.Close()
+
+		rawConn, err := net.DialTimeout("tcp", strings.TrimPrefix(proxySrv.URL, "http://"), 5*time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer func() { _ = rawConn.Close() }()
+		tcpConn := rawConn.(*net.TCPConn)
+
+		req := &http.Request{
+			Method: http.MethodConnect,
+			URL:    &url.URL{Opaque: "stream.internal.example:443"},
+			Host:   "stream.internal.example:443",
+			Header: make(http.Header),
+		}
+		if err := req.Write(tcpConn); err != nil {
+			t.Fatalf("write CONNECT: %v", err)
+		}
+		br := bufio.NewReader(tcpConn)
+		resp, err := http.ReadResponse(br, req)
+		if err != nil {
+			t.Fatalf("read CONNECT response: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+		}
+
+		if _, err := io.WriteString(tcpConn, "REQUEST-PAYLOAD"); err != nil {
+			t.Fatalf("write payload: %v", err)
+		}
+		if err := tcpConn.CloseWrite(); err != nil {
+			t.Fatalf("CloseWrite: %v", err)
+		}
+
+		_ = tcpConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		got, err := io.ReadAll(br)
+		if err != nil {
+			t.Fatalf("read streaming response after half-close: %v", err)
+		}
+		want := "chunk-0\nchunk-1\nchunk-2\nchunk-3\n"
+		if string(got) != want {
+			t.Fatalf("got response %q, want %q", string(got), want)
+		}
+	})
+
+	t.Run("stalled tunnel handshake times out with 502", func(t *testing.T) {
+		origTimeout := tunnelHandshakeTimeout
+		tunnelHandshakeTimeout = 150 * time.Millisecond
+		t.Cleanup(func() { tunnelHandshakeTimeout = origTimeout })
+
+		hangDone := make(chan struct{})
+		t.Cleanup(func() { close(hangDone) })
+		providerHost.SetStreamHandler("/libp2p-http", func(s network.Stream) {
+			defer func() { _ = s.Reset() }()
+			<-hangDone
+		})
+		t.Cleanup(func() { providerHost.RemoveStreamHandler("/libp2p-http") })
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodConnect, "http://hang.internal.example:443", nil)
+		req.Host = "hang.internal.example:443"
+		start := time.Now()
+		forwardConnectTunnelToPeer(callerNode, rec, req, providerHost.ID(), "hang.internal.example", 443, []byte("test-biscuit"))
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", rec.Code)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("stalled handshake took %v, expected prompt timeout", elapsed)
+		}
+	})
+}
