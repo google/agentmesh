@@ -518,3 +518,41 @@ func TestValidateLocalDashboardURL(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildServiceConfigPreservesSymlinkPath(t *testing.T) {
+	root := t.TempDir()
+	cellarBin := filepath.Join(root, "Cellar", "agentmesh", "0.4.0", "bin", "agentmesh-node")
+	if err := os.MkdirAll(filepath.Dir(cellarBin), 0o755); err != nil {
+		t.Fatalf("MkdirAll cellar: %v", err)
+	}
+	if err := os.WriteFile(cellarBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile cellarBin: %v", err)
+	}
+	symlinkBin := filepath.Join(root, "bin", "agentmesh-node")
+	if err := os.MkdirAll(filepath.Dir(symlinkBin), 0o755); err != nil {
+		t.Fatalf("MkdirAll bin: %v", err)
+	}
+	if err := os.Symlink(cellarBin, symlinkBin); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	origExe := serviceExecutablePath
+	origDataDir := dataDirFlag
+	origConfigFile := configFile
+	serviceExecutablePath = func() (string, error) { return symlinkBin, nil }
+	dataDirFlag = filepath.Join(root, "data")
+	configFile = ""
+	t.Cleanup(func() {
+		serviceExecutablePath = origExe
+		dataDirFlag = origDataDir
+		configFile = origConfigFile
+	})
+
+	cfg, err := buildServiceConfig("", "")
+	if err != nil {
+		t.Fatalf("buildServiceConfig: %v", err)
+	}
+	if cfg.BinaryPath != symlinkBin {
+		t.Fatalf("BinaryPath = %q, want preserved symlink path %q", cfg.BinaryPath, symlinkBin)
+	}
+}
