@@ -326,6 +326,9 @@ def _bad_gateway(reason: str) -> StreamedResponse:
     return _BufferedResponse(502, {"content-type": "text/plain", "content-length": str(len(payload))}, payload)
 
 
+_MAX_INFORMATIONAL_RESPONSES = 10
+
+
 async def _open_http_request(
     host: IHost,
     peer_id: ID,
@@ -337,7 +340,11 @@ async def _open_http_request(
     body: bytes,
     timeout: float,
 ) -> StreamedResponse:
-    out = [(k.lower(), v) for k, v in (headers or {}).items() if k.lower() not in ("host", "content-length", HEADER_MESH_BISCUIT, HEADER_PEER_ID)]
+    out = [
+        (k.lower(), v)
+        for k, v in (headers or {}).items()
+        if k.lower() not in ("host", "content-length", "transfer-encoding", HEADER_MESH_BISCUIT.lower(), HEADER_PEER_ID.lower())
+    ]
     out.append(("host", str(peer_id)))
     out.append((HEADER_MESH_BISCUIT, base64.b64encode(biscuit).decode()))
     out.append(("content-length", str(len(body))))
@@ -350,6 +357,7 @@ async def _open_http_request(
             data += conn.send(h11.Data(data=body)) or b""
             data += conn.send(h11.EndOfMessage()) or b""
             await stream.write(data)
+            informational_count = 0
             while True:
                 event = conn.next_event()
                 if event is h11.NEED_DATA:
@@ -359,6 +367,11 @@ async def _open_http_request(
                     resp_headers = {k.decode("latin-1"): v.decode("latin-1") for k, v in event.headers}
                     return StreamedResponse(stream, conn, event.status_code, resp_headers, peer_id, raw_headers=tuple(event.headers))
                 if isinstance(event, h11.InformationalResponse):
+                    if event.status_code == 101:
+                        raise ConnectionError(f"peer {peer_id} sent unsupported 101 Switching Protocols on /libp2p-http")
+                    informational_count += 1
+                    if informational_count > _MAX_INFORMATIONAL_RESPONSES:
+                        raise ConnectionError(f"peer {peer_id} exceeded {_MAX_INFORMATIONAL_RESPONSES} informational 1xx responses")
                     continue
                 raise ConnectionError(f"peer {peer_id} closed the stream before answering")
     except BaseException:

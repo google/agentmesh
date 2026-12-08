@@ -220,7 +220,7 @@ export class MeshSession {
   readonly #refreshRetryMs: number;
   readonly #syncIntervalMs: number;
   readonly #syncJitterMs: number;
-  #policyRules: string[] | undefined;
+  readonly #policyRulesRef: { current: string[] | undefined };
   readonly #egressRequireLabels: Record<string, string> | undefined;
   /** Peers verified as enrolled and holding the floor, until when; misses are never kept. */
   readonly #egressVerdicts = new Map<string, Date>();
@@ -240,6 +240,7 @@ export class MeshSession {
       heldRouterIds: Set<string>;
       goAwayReceived: Map<string, number>;
       shunnedRouters: Map<string, number>;
+      policyRulesRef: { current: string[] | undefined };
     },
   ) {
     this.mesh = mesh;
@@ -249,6 +250,7 @@ export class MeshSession {
     this.goAwayReceived = sharedState?.goAwayReceived ?? new Map<string, number>();
     this.shunnedRouters = sharedState?.shunnedRouters ?? new Map<string, number>();
     this.#heldRouterIds = sharedState?.heldRouterIds ?? new Set(routers.map((r) => r.peerId));
+    this.#policyRulesRef = sharedState?.policyRulesRef ?? { current: undefined };
     this.#targetRouters = options.routers !== undefined && options.routers > 0 ? options.routers : DEFAULT_ROUTERS;
     this.#routerSelector = options.routerSelector;
     this.#routerPrefer = options.routerPrefer;
@@ -318,6 +320,7 @@ export class MeshSession {
       heldRouterIds: this.#heldRouterIds,
       goAwayReceived: this.goAwayReceived,
       shunnedRouters: this.shunnedRouters,
+      policyRulesRef: this.#policyRulesRef,
     });
   }
 
@@ -538,12 +541,12 @@ export class MeshSession {
         const addrs = this.#candidateAddressesFor(r.peerId, r.addr);
         let conn: Connection;
         try {
-          conn = await this.node.dial(addrs);
+          conn = await this.node.dial(addrs, { signal: boundSignal(this.#closeController.signal, DIAL_STEP_TIMEOUT_MS) });
         } catch {
           continue;
         }
         try {
-          const credential = await this.#authenticateRouter(conn);
+          const credential = await this.#authenticateRouter(conn, this.#closeController.signal);
           requireRole(credential, ROLE_ROUTER);
           this.#upsertHeldRouter({ peerId: r.peerId, addr: connectedAddress(conn, r.peerId), credential });
           reconnected = true;
@@ -560,7 +563,7 @@ export class MeshSession {
     }
 
     if (!this.#closed && this.#heldRouterIds.size < this.#wantRouters()) {
-      await this.topUpRouters();
+      await this.topUpRouters(this.#closeController.signal);
     }
   }
 
@@ -576,6 +579,9 @@ export class MeshSession {
     const candidates = this.#candidatesForHolding();
     const tried = new Set<string>();
     while (!this.#closed && this.#heldRouterIds.size < want) {
+      if (aborted()) {
+        return failures;
+      }
       const need = want - this.#heldRouterIds.size;
       const exclude = new Set<string>([...this.#heldRouterIds, ...tried]);
       const picks = selectRouters(candidates, need, {
@@ -588,33 +594,41 @@ export class MeshSession {
         break;
       }
       let progress = false;
+      const attemptSignal = signal !== undefined ? AbortSignal.any([signal, this.#closeController.signal]) : this.#closeController.signal;
       for (const cand of picks) {
-        // A router not dialed yet is not tried under a signal that has
-        // already aborted: it would fail at once and be shunned for nothing.
-        if (aborted()) {
-          return failures;
-        }
         tried.add(cand.peerId);
-        // Each step has a timeout of its own; the failure names the one the
-        // router was in, so a join that hangs says where.
-        let step = `dial ${cand.addresses.map(String).join(", ")}`;
-        try {
-          const conn = await this.node.dial(cand.addresses, signal !== undefined ? { signal } : {});
-          step = "auth handshake";
-          const credential = await this.#authenticateRouter(conn, signal);
-          requireRole(credential, ROLE_ROUTER);
-          this.#upsertHeldRouter({ peerId: cand.peerId, addr: connectedAddress(conn, cand.peerId), credential });
-          progress = true;
-        } catch (err) {
-          failures.push(`${cand.peerId}: ${step}: ${errorText(err)}`);
-          await this.#hangUp(cand.peerId);
-          // A router cut off by the signal did not fail on its own, so it is
-          // not shunned.
-          if (aborted()) {
-            return failures;
+      }
+      await Promise.all(
+        picks.map(async (cand) => {
+          // A router not dialed yet is not tried under a signal that has
+          // already aborted: it would fail at once and be shunned for nothing.
+          if (aborted() || this.#closed) {
+            return;
           }
-          this.#shunRouter(cand.peerId, ROUTER_SHUN_DURATION_MS);
-        }
+          // Each step has a timeout of its own; the failure names the one the
+          // router was in, so a join that hangs says where.
+          let step = `dial ${cand.addresses.map(String).join(", ")}`;
+          try {
+            const conn = await this.node.dial(cand.addresses, { signal: boundSignal(attemptSignal, DIAL_STEP_TIMEOUT_MS) });
+            step = "auth handshake";
+            const credential = await this.#authenticateRouter(conn, attemptSignal);
+            requireRole(credential, ROLE_ROUTER);
+            this.#upsertHeldRouter({ peerId: cand.peerId, addr: connectedAddress(conn, cand.peerId), credential });
+            progress = true;
+          } catch (err) {
+            failures.push(`${cand.peerId}: ${step}: ${errorText(err)}`);
+            await this.#hangUp(cand.peerId);
+            // A router cut off by the signal did not fail on its own, so it is
+            // not shunned.
+            if (aborted() || this.#closed) {
+              return;
+            }
+            this.#shunRouter(cand.peerId, ROUTER_SHUN_DURATION_MS);
+          }
+        }),
+      );
+      if (aborted() || this.#closed) {
+        return failures;
       }
       if (!progress && picks.length < need) {
         break;
@@ -1111,12 +1125,12 @@ export class MeshSession {
    * Empty until the first control plane sync or syncPolicy().
    */
   get policyRules(): string[] {
-    return this.#policyRules ?? [];
+    return this.#policyRulesRef.current ?? [];
   }
 
   /** Re-reads the mesh policy from the control plane. */
   async syncPolicy(): Promise<void> {
-    this.#policyRules = await this.mesh.controlPlane.policyRules(this.mesh.identity, this.mesh.credential.biscuit);
+    this.#policyRulesRef.current = await this.mesh.controlPlane.policyRules(this.mesh.identity, this.mesh.credential.biscuit);
   }
 
   /**
@@ -1145,7 +1159,12 @@ export class MeshSession {
     requireRole(provider, ROLE_NODE);
     await requirePublish(provider, targetService, this.policyRules);
     requireEgressLabels(provider, this.#egressRequireLabels);
-    this.#egressVerdicts.set(verdict, new Date(Date.now() + EGRESS_VERDICT_TTL_MS));
+    const nowMs = Date.now();
+    const providerExpMs = provider.expiration instanceof Date ? provider.expiration.getTime() : nowMs + EGRESS_VERDICT_TTL_MS;
+    const verdictExpiryMs = Math.min(nowMs + EGRESS_VERDICT_TTL_MS, providerExpMs);
+    if (verdictExpiryMs > nowMs) {
+      this.#egressVerdicts.set(verdict, new Date(verdictExpiryMs));
+    }
     return conn;
   }
 
@@ -1159,7 +1178,8 @@ export class MeshSession {
     return async (input, init) => {
       const request = new Request(input, init);
       const { peerId, target } = splitMeshURL(new URL(request.url));
-      const [svcType = "", svcName = ""] = target.slice(1).split("/");
+      const targetPath = target.split("?", 1)[0] ?? target;
+      const [svcType = "", svcName = ""] = targetPath.slice(1).split("/");
       const callerSignal = init?.signal ?? undefined;
       // new Request() always creates a non-aborted signal even when the caller
       // passed none; combine with CONNECT_TIMEOUT_MS so connect() keeps its

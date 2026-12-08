@@ -402,3 +402,73 @@ def test_a_reset_mid_body_is_an_error_and_a_close_is_the_end():
             nursery.cancel_scope.cancel()
 
     trio.run(main)
+
+
+def test_http_client_strips_transfer_encoding_rejects_101_and_caps_1xx():
+    async def switching(stream, _request: bytes) -> None:
+        await stream.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+        await stream.close()
+
+    async def flood_1xx(stream, _request: bytes) -> None:
+        await stream.write(b"HTTP/1.1 100 Continue\r\n\r\n" * 12 + b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+        await stream.close()
+
+    async def echo_headers(stream, request: bytes) -> None:
+        headers_block = request.split(b"\r\n\r\n", 1)[0].lower()
+        has_te = b"transfer-encoding:" in headers_block
+        has_cl = b"content-length: 2" in headers_block
+        body = b"clean" if (not has_te and has_cl) else b"bad"
+        await stream.write(f"HTTP/1.1 200 OK\r\ncontent-length: {len(body)}\r\n\r\n".encode() + body)
+        await stream.close()
+
+    async def main():
+        async with trio.open_nursery() as nursery:
+            server = libp2p_host(Identity.generate())
+            handlers = {"/inference/101": switching, "/inference/1xx": flood_1xx, "/inference/te": echo_headers}
+
+            async def route(stream) -> None:
+                request = b""
+                while b"\r\n\r\n" not in request:
+                    chunk = await stream.read(4096)
+                    if not chunk:
+                        return
+                    request += chunk
+                path = request.split(b" ", 2)[1].decode()
+                await handlers[path](stream, request)
+
+            server.set_stream_handler(HTTP_PROTOCOL, route)
+            started = trio.Event()
+            addr_box = []
+
+            async def run():
+                async with server.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")]):
+                    addr_box.append(multiaddr.Multiaddr(f"{server.get_addrs()[0]}"))
+                    started.set()
+                    await trio.sleep_forever()
+
+            nursery.start_soon(run)
+            await started.wait()
+            caller = libp2p_host(Identity.generate())
+            async with caller.run(listen_addrs=[]):
+                await caller.connect(info_from_p2p_addr(addr_box[0]))
+                pid = server.get_id()
+                with trio.fail_after(10):
+                    resp = await open_http_request(
+                        caller, pid, b"x", "POST", "/inference/te",
+                        headers={"Transfer-Encoding": "chunked"}, body=b"hi",
+                    )
+                    assert resp.status == 200
+                    assert await resp.read() == b"clean"
+                    await resp.aclose()
+
+                    with pytest.raises(ConnectionError, match="101 Switching Protocols"):
+                        await open_http_request(
+                            caller, pid, b"x", "GET", "/inference/101",
+                            headers={"Connection": "upgrade", "Upgrade": "websocket"},
+                        )
+
+                    with pytest.raises(ConnectionError, match="informational 1xx"):
+                        await open_http_request(caller, pid, b"x", "GET", "/inference/1xx")
+            nursery.cancel_scope.cancel()
+
+    trio.run(main)

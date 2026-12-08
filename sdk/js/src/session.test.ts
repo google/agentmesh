@@ -1352,6 +1352,16 @@ test("session.fetch honors an aborted Request signal and connects concurrently w
       assert.equal(res.status, 200);
       assert.ok(took < AUTH_HANDSHAKE_TIMEOUT_MS, `session.fetch took ${took}ms, want concurrent connect without blocking on silent router`);
       assert.ok(session.routers.some((r) => r.peerId === routerB.peerId.toString()), "routerB should be admitted after fetch");
+
+      // Query-bearing service-root URLs must strip ?query when deriving targetService
+      // so publish-grant verification sees a2a://agent rather than a2a://agent?foo=bar.
+      const queryRootURL = `${MeshSession.meshURL(agentId, "a2a://agent")}?foo=bar`;
+      const queryRes = await session.fetch()(queryRootURL, { method: "POST" });
+      assert.equal(queryRes.status, 200);
+
+      // Derived task-scoped views share live synced policyRules with the parent session.
+      const sealedView = await session.seal();
+      assert.deepEqual(sealedView.policyRules, session.policyRules);
     } finally {
       await session.close();
       await agent.stop();
