@@ -694,7 +694,7 @@ func (rt *GatewayRuntime) ResolveTargets(ctx context.Context, model string, requ
 	if len(callerBiscuit) > 0 {
 		reqCtx = WithCallerBiscuit(ctx, callerBiscuit)
 	}
-	identity := ms.node.GetRequestIdentity(reqCtx)
+	identity := ms.node.GetOutboundRequestIdentity(reqCtx)
 	if len(identity) == 0 {
 		return nil, &llmgateway.CanonicalError{
 			StatusCode: http.StatusServiceUnavailable,
