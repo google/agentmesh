@@ -452,6 +452,31 @@ func TestMatchWorkspaceRuleSymlinkAndCaseFolding(t *testing.T) {
 	}
 }
 
+func TestValidateGatewayProviderBorderJWTBackendRestriction(t *testing.T) {
+	validVertex := GatewayProviderConfig{
+		Name:     "vertex-gemini",
+		Protocol: GatewayProtocolGemini,
+		Backend:  GatewayBackendVertex,
+		Project:  "corp-proj",
+		Location: "us-central1",
+		Auth:     GatewayAuthBorderJWT,
+	}
+	if err := ValidateGatewayProviderConfig(validVertex); err != nil {
+		t.Fatalf("valid vertex border_jwt rejected: %v", err)
+	}
+
+	invalid := []GatewayProviderConfig{
+		{Name: "bedrock-claude", Protocol: GatewayProtocolAnthropic, Backend: GatewayBackendBedrock, AWSRegion: "us-east-1", Auth: GatewayAuthBorderJWT},
+		{Name: "direct-openai", Protocol: GatewayProtocolOpenAIChat, Backend: GatewayBackendDirect, BaseURL: "https://api.openai.com/v1", Auth: GatewayAuthBorderJWT},
+		{Name: "azure-openai", Protocol: GatewayProtocolOpenAIChat, Backend: GatewayBackendAzure, BaseURL: "https://corp.openai.azure.com", Auth: GatewayAuthBorderJWT},
+	}
+	for _, cfg := range invalid {
+		if err := ValidateGatewayProviderConfig(cfg); err == nil {
+			t.Errorf("ValidateGatewayProviderConfig(%s/%s + border_jwt) = nil, want error", cfg.Name, cfg.Backend)
+		}
+	}
+}
+
 func TestParseRoutePreferenceAliases(t *testing.T) {
 	cases := []struct {
 		in      string

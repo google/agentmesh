@@ -1420,3 +1420,51 @@ func TestMintBorderJWTRejectsRevokedCachedBiscuit(t *testing.T) {
 		t.Fatal("MintBorderJWT returned cached border JWT for a revoked Biscuit")
 	}
 }
+
+type fakeCloudTokenExchanger struct {
+	token string
+	exp   time.Time
+	err   error
+}
+
+func (f *fakeCloudTokenExchanger) Exchange(_ context.Context, _ string, _ []*api.TaskAuthorizationRule) (string, time.Time, error) {
+	return f.token, f.exp, f.err
+}
+
+func TestBorderCredentialsUsesFederatedEgressExchanger(t *testing.T) {
+	h := newSTSNodeHarness(t)
+	h.node.services = NewServiceRegistry(&fakeDHT{}, 0)
+
+	rt := &GatewayRuntime{
+		mesh: &meshSession{node: h.node},
+	}
+
+	// 1. Without a matching federated egress service, Token() must fail closed
+	// rather than sending a raw Agent Mesh ES256 JWT to Vertex AI.
+	creds, err := rt.BorderCredentials(context.Background(), "us-central1-aiplatform.googleapis.com", "")
+	if err != nil {
+		t.Fatalf("BorderCredentials: %v", err)
+	}
+	if _, err := creds.Token(context.Background()); err == nil || !strings.Contains(err.Error(), "oidc_federation") {
+		t.Fatalf("Token without federated egress = %v, want oidc_federation error", err)
+	}
+
+	// 2. With an assigned aiplatform.googleapis.com EgressService backed by a
+	// cloud federation exchanger, Token() returns the exchanged GCP access token.
+	exp := time.Now().Add(30 * time.Minute).Truncate(time.Second)
+	egressSvc := &EgressService{
+		info:      &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_EGRESS, Name: "aiplatform.googleapis.com"},
+		node:      h.node,
+		exchanger: &fakeCloudTokenExchanger{token: "federated-gcp-access-token", exp: exp},
+	}
+	if err := h.node.services.Register(context.Background(), egressSvc); err != nil {
+		t.Fatalf("Register egress: %v", err)
+	}
+	tok, err := creds.Token(context.Background())
+	if err != nil {
+		t.Fatalf("Token with federated egress: %v", err)
+	}
+	if tok.Value != "federated-gcp-access-token" || tok.Type != "Bearer" || !tok.Expiry.Equal(exp) {
+		t.Fatalf("got token %+v, want federated GCP access token", tok)
+	}
+}

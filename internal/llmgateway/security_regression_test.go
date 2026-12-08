@@ -697,3 +697,35 @@ func TestNoOutboundModelProbesInOfflineOrOrgLockedModes(t *testing.T) {
 		t.Fatalf("unrestricted PUBLIC mode sent %d /v1/models probe(s), want 1", got)
 	}
 }
+
+func TestSecurityBorderJWTRejectsNonVertexAndBedrockFallback(t *testing.T) {
+	// Defense-in-depth: buildAnthropicClient must refuse border_jwt on Bedrock
+	// without loading ambient AWS credentials.
+	_, err := buildAnthropicClient(t.Context(), api.GatewayProviderConfig{
+		Name:      "bedrock-claude",
+		Protocol:  api.GatewayProtocolAnthropic,
+		Backend:   api.GatewayBackendBedrock,
+		AWSRegion: "us-east-1",
+		Auth:      api.GatewayAuthBorderJWT,
+	}, "", http.DefaultClient, nil)
+	if err == nil || !strings.Contains(err.Error(), "bedrock") {
+		t.Fatalf("buildAnthropicClient(bedrock + border_jwt) err = %v, want bedrock refusal", err)
+	}
+
+	// Defense-in-depth: clientForTarget must reject border_jwt on non-Vertex backends.
+	gw, err := New(t.Context(), Options{Config: api.GatewayConfig{Mode: "mesh"}})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, _, err = gw.clientForTarget(t.Context(), resolvedTarget{
+		cfg: api.GatewayProviderConfig{
+			Name:    "direct-openai",
+			Backend: api.GatewayBackendDirect,
+			Auth:    api.GatewayAuthBorderJWT,
+		},
+	})
+	var ce *CanonicalError
+	if !errors.As(err, &ce) || ce.Code != "border_jwt_unsupported_backend" {
+		t.Fatalf("clientForTarget(direct + border_jwt) err = %v, want border_jwt_unsupported_backend", err)
+	}
+}

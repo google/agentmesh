@@ -706,6 +706,14 @@ func (g *Gateway) clientForTarget(ctx context.Context, target resolvedTarget) (*
 
 	var gcpCreds *auth.Credentials
 	if target.cfg.Auth == api.GatewayAuthBorderJWT {
+		if target.cfg.Backend != api.GatewayBackendVertex {
+			logger.Warnw("Border JWT auth requested for unsupported backend", "provider", target.cfg.Name, "backend", target.cfg.Backend)
+			return nil, nil, &CanonicalError{
+				StatusCode: http.StatusBadRequest,
+				Code:       "border_jwt_unsupported_backend",
+				Message:    fmt.Sprintf("provider %q: border_jwt auth is supported with vertex backend only", target.cfg.Name),
+			}
+		}
 		if mesh == nil {
 			logger.Warnw("Border JWT auth requested without attached mesh", "provider", target.cfg.Name)
 			return nil, nil, &CanonicalError{
@@ -714,9 +722,10 @@ func (g *Gateway) clientForTarget(ctx context.Context, target resolvedTarget) (*
 				Message:    fmt.Sprintf("provider %q requires border_jwt auth, but no Agent Mesh is attached", target.cfg.Name),
 			}
 		}
-		creds, err := mesh.BorderCredentials(ctx, target.cfg.Name, "")
+		dest := vertexBorderDestination(target.cfg)
+		creds, err := mesh.BorderCredentials(ctx, dest, "")
 		if err != nil {
-			logger.Warnw("Border JWT credential exchange failed", "provider", target.cfg.Name, "error", err)
+			logger.Warnw("Border JWT credential exchange failed", "provider", target.cfg.Name, "destination", dest, "error", err)
 			return nil, nil, &CanonicalError{
 				StatusCode: http.StatusBadGateway,
 				Code:       "border_jwt_failed",
@@ -726,6 +735,18 @@ func (g *Gateway) clientForTarget(ctx context.Context, target resolvedTarget) (*
 		gcpCreds = creds
 	}
 	return httpClient, gcpCreds, nil
+}
+
+func vertexBorderDestination(cfg api.GatewayProviderConfig) string {
+	if cfg.BaseURL != "" {
+		if u, err := url.Parse(cfg.BaseURL); err == nil && u.Hostname() != "" {
+			return strings.ToLower(u.Hostname())
+		}
+	}
+	if loc := strings.ToLower(strings.TrimSpace(cfg.Location)); loc != "" && loc != "global" {
+		return loc + "-aiplatform.googleapis.com"
+	}
+	return "aiplatform.googleapis.com"
 }
 
 func (g *Gateway) invokeTranslatedUpstream(ctx context.Context, target resolvedTarget, req *CanonicalRequest, meta RequestMeta) (*CanonicalResponse, UpstreamStream, error) {
