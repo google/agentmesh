@@ -17,8 +17,10 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -350,5 +352,72 @@ func TestRouterIngressURLAndPolicyIngressRoundTrip(t *testing.T) {
 	gotGrant := roles[0].AllowedIngress[0]
 	if !reflect.DeepEqual(gotGrant.Services, wantGrant.Services) || !reflect.DeepEqual(gotGrant.AllowedAuthModes, wantGrant.AllowedAuthModes) {
 		t.Errorf("got grant %+v, want %+v", gotGrant, wantGrant)
+	}
+}
+
+type fakePostgresTx struct {
+	aborted      bool
+	hasSavepoint bool
+	failQueries  map[string]error
+	executed     []string
+}
+
+func (f *fakePostgresTx) Exec(query string, _ ...any) (sql.Result, error) {
+	f.executed = append(f.executed, query)
+	if query == "ROLLBACK TO SAVEPOINT migration_stmt" {
+		if !f.hasSavepoint {
+			return nil, errors.New("no such savepoint")
+		}
+		f.aborted = false
+		return nil, nil
+	}
+	if f.aborted {
+		return nil, errors.New("pq: current transaction is aborted, commands ignored until end of transaction block (SQLSTATE 25P02)")
+	}
+	switch query {
+	case "SAVEPOINT migration_stmt":
+		f.hasSavepoint = true
+		return nil, nil
+	case "RELEASE SAVEPOINT migration_stmt":
+		if !f.hasSavepoint {
+			return nil, errors.New("no such savepoint")
+		}
+		f.hasSavepoint = false
+		return nil, nil
+	}
+	if err, ok := f.failQueries[query]; ok {
+		f.aborted = true
+		return nil, err
+	}
+	return nil, nil
+}
+
+func TestPostgresMigrationSavepointRecoversIdempotentErrors(t *testing.T) {
+	tx := &fakePostgresTx{
+		failQueries: map[string]error{
+			"ALTER TABLE nodes ADD COLUMN owner_id VARCHAR(255)": errors.New(`pq: column "owner_id" of relation "nodes" already exists`),
+			"ALTER TABLE nodes ADD COLUMN dup_col TEXT":          errors.New("duplicate column name: dup_col"),
+			"ALTER TABLE nodes ADD COLUMN broken BADTYPE":        errors.New(`pq: type "badtype" does not exist`),
+		},
+	}
+
+	// Idempotent errors must roll back to the savepoint and keep the outer transaction usable.
+	if err := execIdempotentPostgresMigrationStmt(tx, 3, "ALTER TABLE nodes ADD COLUMN owner_id VARCHAR(255)"); err != nil {
+		t.Fatalf("already exists error not recovered: %v", err)
+	}
+	if err := execIdempotentPostgresMigrationStmt(tx, 3, "ALTER TABLE nodes ADD COLUMN dup_col TEXT"); err != nil {
+		t.Fatalf("duplicate column error not recovered: %v", err)
+	}
+	if tx.aborted {
+		t.Fatal("outer transaction remained aborted after idempotent error recovery")
+	}
+	// Subsequent statements in the same transaction must succeed (no SQLSTATE 25P02).
+	if err := execIdempotentPostgresMigrationStmt(tx, 3, "INSERT INTO schema_migrations (version) VALUES ($1)"); err != nil {
+		t.Fatalf("subsequent statement after savepoint recovery failed: %v", err)
+	}
+
+	// Non-idempotent errors must still fail loudly.
+	if err := execIdempotentPostgresMigrationStmt(tx, 3, "ALTER TABLE nodes ADD COLUMN broken BADTYPE"); err == nil || !strings.Contains(err.Error(), "badtype") {
+		t.Fatalf("non-idempotent error = %v, want badtype error", err)
 	}
 }
