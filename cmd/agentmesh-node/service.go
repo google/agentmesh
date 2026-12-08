@@ -24,13 +24,18 @@ import (
 	"github.com/spf13/cobra"
 )
 
+var serviceExecutablePath = os.Executable
+
 func buildServiceConfig(bindAddr, mode string) (service.Config, error) {
-	exe, err := os.Executable()
+	exe, err := serviceExecutablePath()
 	if err != nil {
 		return service.Config{}, fmt.Errorf("locating agentmesh-node binary: %w", err)
 	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = resolved
+	// Preserve symlinked package-manager paths (e.g. /opt/homebrew/bin/agentmesh-node
+	// or Scoop shims) rather than dereferencing via EvalSymlinks, so upgrades do not
+	// leave the installed OS service pointing at a removed versioned directory.
+	if abs, err := filepath.Abs(exe); err == nil {
+		exe = abs
 	}
 	dataDir := resolveDataDir()
 	_, tokenPath, err := ensureDaemonToken(dataDir)
