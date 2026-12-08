@@ -15,6 +15,8 @@
 package dev.agentmesh.connect
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EnrollmentTest {
@@ -45,5 +47,22 @@ class EnrollmentTest {
             val (name, text) = input
             assertEquals("$name: pageFragment(\"$text\")", want, pageFragment(text))
         }
+    }
+
+    @Test
+    fun navigationPolicyRequiresHttpsForAppOriginAndHttpOrHttpsForExternalIntents() {
+        val domain = "appassets.androidplatform.net"
+        assertTrue(isInternalPageUri("https", domain, domain))
+        assertFalse(isInternalPageUri("http", domain, domain))
+        assertFalse(isInternalPageUri("intent", domain, domain))
+        assertFalse(isInternalPageUri("https", "evil.example", domain))
+
+        assertTrue(isAllowedExternalScheme("https"))
+        assertTrue(isAllowedExternalScheme("http"))
+        assertFalse(isAllowedExternalScheme("intent"))
+        assertFalse(isAllowedExternalScheme("file"))
+        assertFalse(isAllowedExternalScheme("content"))
+        assertFalse(isAllowedExternalScheme("javascript"))
+        assertFalse(isAllowedExternalScheme(null))
     }
 }

@@ -134,7 +134,7 @@ export class CallVerifier {
 
   /** Returns the caller and its arguments, or throws an Error whose message the agent sees. */
   async verify(tool: string, input: Record<string, unknown>, now = Date.now()): Promise<{ agent: PairedAgent; args: Record<string, unknown> }> {
-    const call = input[CALL_FIELD] as Partial<SignedCall> | undefined;
+    const call = (typeof input === "object" && input !== null ? input[CALL_FIELD] : undefined) as Partial<SignedCall> | undefined;
     if (typeof call !== "object" || call === null || typeof call.body !== "string" || typeof call.mac !== "string") {
       throw new Error("This node accepts calls only from a paired agent. Press Connect a local agent on the page and paste the prompt into your agent.");
     }

@@ -90,10 +90,10 @@ jobs:
           echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${path}"
           echo "ANDROID_KEYSTORE_PATH=${path}" >> "$GITHUB_ENV"
           echo "present=true" >> "$GITHUB_OUTPUT"
-      - name: Refuse to publish without an upload key
-        if: github.event_name == 'workflow_dispatch' && inputs.track != 'none' && steps.upload-key.outputs.present != 'true'
+      - name: Refuse to release or publish without an upload key
+        if: (github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.track != 'none')) && steps.upload-key.outputs.present != 'true'
         run: |
-          echo "::error::Publishing to Google Play needs the ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD secrets."
+          echo "::error::Tag releases and Google Play publishes require the ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD secrets (refusing debug-signed APK release)."
           exit 1
 
       - name: Build APK

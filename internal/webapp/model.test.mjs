@@ -21,6 +21,7 @@ import {
   ROUTER_LOSS_GRACE_MS,
   classify,
   createMachine,
+  isAllowedOidcUrl,
   parseLabels,
   parseOffer,
   parseServer,
@@ -512,4 +513,23 @@ test("summarizeACPTool formats inputs, diffs and outputs as plain text", () => {
   assert.match(text, /"cmd": "go test \.\//);
   assert.match(text, /diff main\.go\n- old\n\+ new/);
   assert.match(text, /PASS/);
+});
+
+test("isAllowedOidcUrl and signInUrl reject insecure or non-HTTP OIDC endpoints", () => {
+  assert.equal(isAllowedOidcUrl("https://idp.example.com/auth", "https://mesh.example.com"), true);
+  assert.equal(isAllowedOidcUrl("http://127.0.0.1:5556/dex/auth", "http://127.0.0.1:8080"), true);
+  // Remote HTTPS mesh cannot be downgraded to loopback or cleartext HTTP.
+  assert.equal(isAllowedOidcUrl("http://127.0.0.1:5556/dex/auth", "https://mesh.example.com"), false);
+  assert.equal(isAllowedOidcUrl("http://idp.example.com/auth", "https://mesh.example.com"), false);
+  assert.equal(isAllowedOidcUrl("intent://evil/#Intent;end", "https://mesh.example.com"), false);
+  assert.equal(isAllowedOidcUrl("javascript:alert(1)", "https://mesh.example.com"), false);
+  assert.equal(isAllowedOidcUrl("https://user:pass@idp.example.com/auth", "https://mesh.example.com"), false);
+
+  assert.throws(() => signInUrl({ authorizationEndpoint: "intent://evil/#Intent;end", clientId: "c", audience: "", server: "https://mesh.example.com" }, "https://app.example/", "s", "ch"));
+  assert.throws(() => signInUrl({ authorizationEndpoint: "http://127.0.0.1:5556/auth", clientId: "c", audience: "", server: "https://mesh.example.com" }, "https://app.example/", "s", "ch"));
+});
+
+test("agentCallTarget tolerates null or undefined tool inputs", () => {
+  assert.equal(agentCallTarget("discover_remote_services", undefined), "");
+  assert.equal(agentCallTarget("call_remote_tool", null), "");
 });
