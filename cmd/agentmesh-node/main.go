@@ -124,7 +124,7 @@ var logger = golog.Logger("agentmesh-node-cli")
 // via /proc/<pid>/cmdline, shell history, and pod specs.
 func resolveSecretFlag(name, value, path string) string {
 	if value != "" {
-		logger.Warnf("--%s passes a secret on the command line; prefer --%s-path", name, name)
+		logger.Warnw("Secret passed on the command line; prefer the -path flag", "flag", "--"+name, "use_instead", "--"+name+"-path")
 	}
 	secret, err := secrets.Resolve(name, value, path)
 	if err != nil {
@@ -241,7 +241,7 @@ func parseRouterAddrs(addrs []string) []multiaddr.Multiaddr {
 	for _, s := range addrs {
 		ma, err := multiaddr.NewMultiaddr(s)
 		if err != nil {
-			logger.Warnf("Ignoring stored router address %q: %v", s, err)
+			logger.Warnw("Ignoring stored router address", "address", s, "error", err)
 			continue
 		}
 		out = append(out, ma)
@@ -374,7 +374,7 @@ func main() {
 			wantLocalGateway := gatewayFlag || gatewayModeFlag != "" || nodeConfig.Gateway.Enabled || nodeConfig.Gateway.Mode != "" || len(nodeConfig.Gateway.Providers) > 0
 			defer func() {
 				if err := store.Close(); err != nil {
-					logger.Errorf("closing store: %v", err)
+					logger.Errorw("Failed to close store", "error", err)
 				}
 			}()
 
@@ -385,7 +385,7 @@ func main() {
 			// control plane knows now before it starts (SyncControlPlane).
 			storedPubKey, storedAddrs, err := store.LoadMeshConfig()
 			if err != nil {
-				logger.Warnf("Failed to load stored mesh config: %v", err)
+				logger.Warnw("Failed to load stored mesh config", "error", err)
 			}
 			if len(storedPubKey) > 0 {
 				controlPlanePubKey = storedPubKey
@@ -538,14 +538,14 @@ func main() {
 						return nil, fmt.Errorf("initializing reconnected mesh node: %w", err)
 					}
 					if err := attached.SyncControlPlane(attachCtx); err != nil {
-						logger.Warnf("Control plane sync on reconnect failed (using stored config): %v", err)
+						logger.Warnw("Control plane sync on reconnect failed (using stored config)", "error", err)
 					}
 					if err := attached.Start(attachCtx); err != nil {
 						return nil, fmt.Errorf("starting reconnected mesh node: %w", err)
 					}
 					if nodeConfig != nil && len(nodeConfig.Services) > 0 {
 						if err := attached.RegisterStaticServices(attachCtx, nodeConfig.Services); err != nil {
-							logger.Warnf("Failed to register static services on reconnect: %v", err)
+							logger.Warnw("Failed to register static services on reconnect", "error", err)
 						}
 					}
 					attached.StartRenewalLoop(attachCtx, oidcIssuerFlag, clientIDFlag, clientSecretFlag, jwtPathFlag)
@@ -582,11 +582,11 @@ func main() {
 					return nil, fmt.Errorf("enrollment failed: %w", err)
 				}
 				if err := store.SaveControlPlaneURL(targetCP); err != nil {
-					logger.Warnf("Failed to persist control plane URL after attach: %v", err)
+					logger.Warnw("Failed to persist control plane URL after attach", "error", err)
 				}
 				if oidc := req.GetOidcSession(); oidc != nil && oidc.GetIssuer() != "" {
 					if err := store.SaveOIDCConfig(oidc.GetIssuer(), oidc.GetClientId(), oidc.GetAudience()); err != nil {
-						logger.Warnf("Failed to persist OIDC config after attach: %v", err)
+						logger.Warnw("Failed to persist OIDC config after attach", "error", err)
 					}
 				}
 				cpPub, addrs, err := store.LoadMeshConfig()
@@ -598,14 +598,14 @@ func main() {
 					return nil, fmt.Errorf("initializing attached mesh node: %w", err)
 				}
 				if err := attached.SyncControlPlane(attachCtx); err != nil {
-					logger.Warnf("Control plane sync after attach failed (using enrollment config): %v", err)
+					logger.Warnw("Control plane sync after attach failed (using enrollment config)", "error", err)
 				}
 				if err := attached.Start(attachCtx); err != nil {
 					return nil, fmt.Errorf("starting attached mesh node: %w", err)
 				}
 				if nodeConfig != nil && len(nodeConfig.Services) > 0 {
 					if err := attached.RegisterStaticServices(attachCtx, nodeConfig.Services); err != nil {
-						logger.Warnf("Failed to register static services on attach: %v", err)
+						logger.Warnw("Failed to register static services on attach", "error", err)
 					}
 				}
 				attached.StartRenewalLoop(attachCtx, oidcIssuerFlag, clientIDFlag, clientSecretFlag, jwtPathFlag)
@@ -615,7 +615,7 @@ func main() {
 			if jwtStr == "" && bootstrapTokenFlag == "" {
 				token, idErr := store.LoadIdentity()
 				if idErr != nil && !errors.Is(idErr, node.ErrNoIdentity) {
-					logger.Warnf("Failed to load stored identity: %v", idErr)
+					logger.Warnw("Failed to load stored identity", "error", idErr)
 				}
 				if len(token) == 0 {
 					if wantLocalGateway {
@@ -687,7 +687,7 @@ func main() {
 							displayControlPlane = h
 						}
 					}
-					logger.Infof("No identity found. Starting unauthenticated sidecar for enrollment over MCP...")
+					logger.Info("No identity found. Starting unauthenticated sidecar for enrollment over MCP...")
 					unauthSrv, err := node.StartUnauthSidecarServer(displayControlPlane, bindAddrFlag, resolveSocketPath(cmd), tlsCertFlag, tlsKeyFlag)
 					if err != nil {
 						logger.Fatalf("Failed to start unauthenticated sidecar: %v", err)
@@ -720,7 +720,7 @@ func main() {
 					logger.Fatalf("Failed to initialize mesh node: %v", err)
 				}
 				if err := meshNode.SyncControlPlane(ctx); err != nil {
-					logger.Warnf("Control plane sync before start failed (using stored config): %v", err)
+					logger.Warnw("Control plane sync before start failed (using stored config)", "error", err)
 				}
 				if err := meshNode.Start(ctx); err != nil {
 					logger.Fatalf("Failed to start mesh node: %v", err)
@@ -777,22 +777,22 @@ func main() {
 				}
 				if err != nil {
 					if teardownErr := meshNode.Teardown(); teardownErr != nil {
-						logger.Errorf("Teardown failed during enrollment error cleanup: %v", teardownErr)
+						logger.Errorw("Teardown failed during enrollment error cleanup", "error", teardownErr)
 					}
 					enrollCancel()
 					logger.Fatalf("Enrollment failed: %v", err)
 				}
 				if err := store.SaveControlPlaneURL(controlPlaneAddr); err != nil {
-					logger.Warnf("Failed to save control plane URL: %v", err)
+					logger.Warnw("Failed to save control plane URL", "error", err)
 				}
 				if controlPlaneInfo != nil {
 					if err := store.SaveOIDCConfig(controlPlaneInfo.OidcIssuer, controlPlaneInfo.ClientId, controlPlaneInfo.Audience); err != nil {
-						logger.Warnf("Failed to save OIDC config: %v", err)
+						logger.Warnw("Failed to save OIDC config", "error", err)
 					}
 				}
 
 				if teardownErr := meshNode.Teardown(); teardownErr != nil {
-					logger.Errorf("Failed to teardown enrollment node: %v", teardownErr)
+					logger.Errorw("Failed to teardown enrollment node", "error", teardownErr)
 				}
 				enrollCancel()
 
@@ -804,13 +804,13 @@ func main() {
 					logger.Fatalf("Failed to load mesh config after enrollment: %v", err)
 				}
 
-				logger.Debugf("listenAddrs: %v, allowLoopback: %v", listenAddrs, allowLoopbackFlag)
+				logger.Debugw("Initializing node after enrollment", "listen_addrs", listenAddrs, "allow_loopback", allowLoopbackFlag)
 				meshNode, err = node.NewAgentMeshNode(buildRuntimeNodeOptions(priv, controlPlanePubKey, parseRouterAddrs(storedAddrs)))
 				if err != nil {
 					logger.Fatalf("Failed to initialize node after enrollment: %v", err)
 				}
 				if err := meshNode.SyncControlPlane(ctx); err != nil {
-					logger.Warnf("Control plane sync after enrollment failed (using enrollment config): %v", err)
+					logger.Warnw("Control plane sync after enrollment failed (using enrollment config)", "error", err)
 				}
 				if err := meshNode.Start(ctx); err != nil {
 					logger.Fatalf("Failed to start node after enrollment: %v", err)
@@ -903,7 +903,7 @@ func main() {
 					logger.Fatalf("Failed to serve profiles on %s: %v", pprofAddrFlag, err)
 				}
 				defer func() { _ = pprofSrv.Close() }()
-				logger.Infof("Profiles at http://%s/debug/pprof/", pprofSrv.Addr)
+				logger.Infow("Serving profiles", "url", "http://"+pprofSrv.Addr+"/debug/pprof/")
 			}
 
 			fmt.Printf("Agent Mesh Node Online.\nPeerID: %s\nListening on: %v\n", meshNode.Host.ID(), meshNode.Host.Addrs())
@@ -1010,7 +1010,7 @@ func main() {
 			}
 			defer func() {
 				if err := store.Close(); err != nil {
-					logger.Errorf("closing store: %v", err)
+					logger.Errorw("Failed to close store", "error", err)
 				}
 			}()
 
@@ -1084,7 +1084,7 @@ func main() {
 			}
 			defer func() {
 				if err := meshNode.Teardown(); err != nil {
-					logger.Warnf("Error during mesh node teardown: %v", err)
+					logger.Warnw("Error during mesh node teardown", "error", err)
 				}
 			}()
 
@@ -1097,11 +1097,11 @@ func main() {
 				logger.Fatalf("Enrollment failed: %v", err)
 			}
 			if err := store.SaveControlPlaneURL(targetControlPlane); err != nil {
-				logger.Warnf("Failed to save control plane URL: %v", err)
+				logger.Warnw("Failed to save control plane URL", "error", err)
 			}
 			if bootstrapTokenFlag == "" {
 				if err := store.SaveOIDCConfig(controlPlaneInfo.OidcIssuer, controlPlaneInfo.ClientId, controlPlaneInfo.Audience); err != nil {
-					logger.Warnf("Failed to save OIDC config: %v", err)
+					logger.Warnw("Failed to save OIDC config", "error", err)
 				}
 			}
 
@@ -1154,7 +1154,7 @@ func main() {
 			}
 			defer func() {
 				if err := store.Close(); err != nil {
-					logger.Errorf("closing store: %v", err)
+					logger.Errorw("Failed to close store", "error", err)
 				}
 			}()
 			if err := store.ResetMeshIdentity(); err != nil {

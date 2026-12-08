@@ -80,7 +80,7 @@ func (c *acpController) ensureStoreLocked(maxEvents int) (*acp.Store, error) {
 		return nil, err
 	}
 	if err := st.MarkActiveSessionsExited(); err != nil {
-		logger.Warnf("ACP failed to reconcile stale sessions on startup: %v", err)
+		logger.Warnw("ACP failed to reconcile stale sessions on startup", "error", err)
 	}
 	c.store = st
 	return st, nil
@@ -150,7 +150,7 @@ func (c *acpController) AttachToNode(n *node.AgentMeshNode) {
 				continue
 			}
 			if err := n.Services().Register(context.Background(), m.svc); err != nil {
-				logger.Warnf("ACP failed to register service %q on mesh node: %v", m.sup.ServiceName(), err)
+				logger.Warnw("ACP failed to register service on mesh node", "service", m.sup.ServiceName(), "error", err)
 			}
 		}
 	}
