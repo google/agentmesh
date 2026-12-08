@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -152,7 +153,8 @@ func newWrapCmd() *cobra.Command {
 			child.Stdin = os.Stdin
 			child.Stdout = os.Stdout
 			child.Stderr = os.Stderr
-			child.Env = buildWrapEnv(os.Environ(), clientName, gwURL, sess.GetSessionId(), sess.GetLlmToken(), sess.GetProxyToken(), oauthPassthrough)
+			extraScrub := extraScrubEnvFromConfig(configFile, cmd.ErrOrStderr())
+			child.Env = buildWrapEnvWithExtraScrub(os.Environ(), clientName, gwURL, sess.GetSessionId(), sess.GetLlmToken(), sess.GetProxyToken(), oauthPassthrough, extraScrub)
 
 			start := time.Now()
 			if err := child.Start(); err != nil {
@@ -281,6 +283,33 @@ func detectClientName(bin string) string {
 
 func buildWrapEnv(baseEnv []string, client, gwURL, sessionID, llmTok, proxyTok string, oauthPassthrough bool) []string {
 	return node.BuildWrapEnv(baseEnv, client, gwURL, sessionID, llmTok, proxyTok, oauthPassthrough)
+}
+
+func buildWrapEnvWithExtraScrub(baseEnv []string, client, gwURL, sessionID, llmTok, proxyTok string, oauthPassthrough bool, extraScrub []string) []string {
+	return node.BuildWrapEnvWithExtraScrub(baseEnv, client, gwURL, sessionID, llmTok, proxyTok, oauthPassthrough, extraScrub)
+}
+
+func extraScrubEnvFromConfig(cfgPath string, warnOut io.Writer) []string {
+	if strings.TrimSpace(cfgPath) == "" {
+		return nil
+	}
+	cfg, err := node.LoadNodeConfig(cfgPath)
+	if err != nil {
+		if warnOut != nil {
+			_, _ = fmt.Fprintf(warnOut, "warning: unable to read %s for custom api_key_env scrubbing: %v\n", cfgPath, err)
+		}
+		return nil
+	}
+	if cfg == nil {
+		return nil
+	}
+	var extra []string
+	for _, p := range cfg.Gateway.Providers {
+		if k := strings.TrimSpace(p.APIKeyEnv); k != "" {
+			extra = append(extra, k)
+		}
+	}
+	return extra
 }
 
 func holdWrapSession(ctx context.Context, opSock, sessionID string, ready chan<- error) {
