@@ -466,29 +466,66 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 		refuse(w, http.StatusNotFound, fmt.Sprintf("no provider found for egress://%s", host), proxyStatusDestinationNotFound)
 		return
 	}
-	// A provider that was heard from and refused is a verdict; one that
-	// never answered is not, and when every provider is in that state the
-	// caller is told so rather than told it was denied.
-	var denied bool
+	service := api.ServiceTypeStringEgress + "://" + host
+	var refusals []error
 	for _, p := range providers {
 		targetPeer, decErr := peer.Decode(p.GetPeerId())
 		if decErr != nil {
 			continue
 		}
-		if err := node.VerifyProvider(r.Context(), targetPeer, requiredLabels, api.ServiceTypeStringEgress+"://"+host); err != nil {
+		if err := node.VerifyProvider(r.Context(), targetPeer, requiredLabels, service); err != nil {
 			logger.Warnf("[Egress] CONNECT label gate refused egress to %s: %v", targetPeer, err)
-			denied = denied || !errors.Is(err, ErrProviderUnreachable)
+			refusals = append(refusals, err)
 			continue
 		}
 		forwardConnectTunnelToPeer(node, w, r, targetPeer, host, port, identity)
 		return
 	}
-	if !denied {
-		refuse(w, http.StatusBadGateway, "Bad Gateway: no provider answered", proxyStatusDestinationUnreachable)
-		return
+	status, text, errorType := connectRefusal(refusals, requiredLabels, node.egressFloor(), service)
+	if status == http.StatusForbidden {
+		recordEgressDecision(egressMetricDestination(node, host), egressOutcomeDeny)
 	}
-	recordEgressDecision(egressMetricDestination(node, host), egressOutcomeDeny)
-	refuse(w, http.StatusForbidden, "Required labels not attested by provider", proxyStatusDenied)
+	refuse(w, status, text, errorType)
+}
+
+// connectRefusal is the answer to a CONNECT that no provider passed, from
+// the label gate's error for each provider tried. It answers as the egress
+// proxy does for one provider (labelGateStatus). A provider that was heard
+// from and refused is a verdict, so any refusal makes the answer a 403. An
+// authorizer that stopped at a run limit reached no verdict: with no refusal
+// the answer is 504 when the limit was time, which a retry may pass, and 500
+// otherwise. A provider that never answered is not a verdict either, and
+// only when no provider answered is the caller told so with a 502. The 403
+// names the check that failed when every provider that refused failed the
+// same one.
+func connectRefusal(errs []error, required, floor map[string]string, service string) (status int, text, errorType string) {
+	var denial string
+	var mixed bool
+	var limit error
+	for _, err := range errs {
+		if errors.Is(err, ErrProviderUnreachable) {
+			continue
+		}
+		if stopped, transient := authorizerLimit(err); stopped {
+			if limit == nil || transient {
+				limit = err
+			}
+			continue
+		}
+		d := labelGateDenial(err, required, floor, service)
+		mixed = mixed || (denial != "" && d != denial)
+		denial = d
+	}
+	switch {
+	case mixed:
+		return http.StatusForbidden, "Forbidden: no provider of " + service + " passed the label gate", proxyStatusDenied
+	case denial != "":
+		return http.StatusForbidden, denial, proxyStatusDenied
+	case limit != nil:
+		text, status := labelGateStatus(limit, "")
+		return status, text, proxyStatusInternalError
+	}
+	return http.StatusBadGateway, "Bad Gateway: no provider answered", proxyStatusDestinationUnreachable
 }
 
 func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *http.Request, targetPeer peer.ID, host string, port int, biscuitBytes []byte) {

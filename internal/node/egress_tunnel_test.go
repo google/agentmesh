@@ -18,12 +18,14 @@ import (
 	"bufio"
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -37,7 +39,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/identity"
 	"github.com/libp2p/go-libp2p"
 	gostream "github.com/libp2p/go-libp2p-gostream"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -280,6 +284,71 @@ func TestHandleConnectTunnelRequiredLabels(t *testing.T) {
 	handleConnectTunnel(nil, rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("malformed X-Mesh-Required-Labels on CONNECT: got %d, want 400", rec.Code)
+	}
+}
+
+// A CONNECT tries every provider of the destination, so its answer weighs
+// the label gate's error for each. It answers as the egress proxy does for
+// one: a refusal names the check that failed, an authorizer that stopped at
+// a run limit is not reported as a denial, and a provider that never
+// answered decides the answer only when no provider did.
+func TestConnectRefusalAnswersLikeTheEgressProxy(t *testing.T) {
+	cpPub, cpPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := peer.ID("provider-peer-id")
+	const service = "egress://pg.example"
+	mint := func(roles []*api.PolicyRole, region string) []byte {
+		t.Helper()
+		b, err := identity.MintBootstrapBiscuitToken(cpPriv, provider, api.RoleNode, time.Now().Add(time.Hour), roles, map[string]string{"region": region})
+		if err != nil {
+			t.Fatalf("mint: %v", err)
+		}
+		return b
+	}
+	grant := []*api.PolicyRole{{Name: api.RoleNode, AllowedPublish: []string{service}}}
+	required := map[string]string{"region": "eu"}
+	trusted := []TrustedKey{{Key: cpPub, ReceivedAt: time.Now()}}
+	refusal := func(n *AgentMeshNode, providerBiscuit []byte, want error) error {
+		t.Helper()
+		err := n.checkProvider(providerBiscuit, provider, required, service)
+		if !errors.Is(err, want) {
+			t.Fatalf("checkProvider = %v, want an error wrapping %v", err, want)
+		}
+		return err
+	}
+	node := &AgentMeshNode{trustedKeys: trusted, BiscuitTimeout: 500 * time.Millisecond}
+	notGranted := refusal(node, mint(nil, "eu"), ErrProviderNotGranted)
+	labelsMissing := refusal(node, mint(grant, "na"), ErrLabelsNotSatisfied)
+	timedOut := refusal(&AgentMeshNode{trustedKeys: trusted, BiscuitTimeout: time.Nanosecond}, mint(grant, "eu"), datalog.ErrWorldRunLimitTimeout)
+	overLimit := refusal(&AgentMeshNode{trustedKeys: trusted, BiscuitTimeout: 500 * time.Millisecond, MeshPolicyRules: authorizerFactLimitRules()}, mint(grant, "eu"), datalog.ErrWorldRunLimitMaxFacts)
+	unreachable := fmt.Errorf("provider %s labels unverifiable: %w: %w", provider, ErrProviderUnreachable, errors.New("no addresses"))
+
+	tests := []struct {
+		name      string
+		errs      []error
+		status    int
+		text      string
+		errorType string
+	}{
+		{"provider not granted the destination", []error{notGranted}, http.StatusForbidden, "Forbidden: provider is not granted egress://pg.example", proxyStatusDenied},
+		{"required label not attested", []error{labelsMissing}, http.StatusForbidden, "Required labels not attested by provider", proxyStatusDenied},
+		{"authorizer timed out", []error{timedOut}, http.StatusGatewayTimeout, "Gateway Timeout: the provider's credential was not checked in time", proxyStatusInternalError},
+		{"authorizer over its facts limit", []error{overLimit}, http.StatusInternalServerError, "Internal Server Error: the provider's credential exceeds the authorizer's limits", proxyStatusInternalError},
+		{"a timeout, which a retry may pass, outranks the facts limit", []error{overLimit, timedOut}, http.StatusGatewayTimeout, "Gateway Timeout: the provider's credential was not checked in time", proxyStatusInternalError},
+		{"a refusal outranks a timeout and a silent provider", []error{unreachable, timedOut, labelsMissing}, http.StatusForbidden, "Required labels not attested by provider", proxyStatusDenied},
+		{"providers refused for different checks", []error{notGranted, labelsMissing}, http.StatusForbidden, "Forbidden: no provider of egress://pg.example passed the label gate", proxyStatusDenied},
+		{"no provider answered", []error{unreachable, unreachable}, http.StatusBadGateway, "Bad Gateway: no provider answered", proxyStatusDestinationUnreachable},
+		{"no provider could be tried", nil, http.StatusBadGateway, "Bad Gateway: no provider answered", proxyStatusDestinationUnreachable},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			status, text, errorType := connectRefusal(tt.errs, required, nil, service)
+			if status != tt.status || text != tt.text || errorType != tt.errorType {
+				t.Errorf("connectRefusal = %d %q %s, want %d %q %s", status, text, errorType, tt.status, tt.text, tt.errorType)
+			}
+		})
 	}
 }
 
