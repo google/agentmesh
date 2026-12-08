@@ -110,7 +110,7 @@ func OpenLedger(dir string, pricer *Pricer, retentionDays int) (*Ledger, error) 
 		return nil, err
 	}
 	backupPath := quarantineCorruptLedger(dbPath)
-	logger.Warnf("[Usage] usage ledger %s failed integrity check (%v); quarantined to %s and recreating", dbPath, err, backupPath)
+	logger.Warnw("[Usage] usage ledger failed integrity check; quarantined and recreating", "path", dbPath, "backup_path", backupPath, "error", err)
 	return openLedgerOnce(dbPath, pricer, retentionDays)
 }
 
@@ -217,7 +217,7 @@ func tightenSQLiteSidecarPerms(dbPath string) {
 		sidecar := dbPath + suffix
 		if _, err := os.Stat(sidecar); err == nil {
 			if err := os.Chmod(sidecar, 0600); err != nil {
-				logger.Warnf("[Usage] failed to set 0600 permissions on %s: %v", sidecar, err)
+				logger.Warnw("[Usage] failed to set 0600 permissions on SQLite sidecar", "path", sidecar, "error", err)
 			}
 		}
 	}
@@ -311,7 +311,7 @@ func (l *Ledger) Record(rec Record) {
 		n := l.dropped.Add(1)
 		gatewayUsageDroppedTotal.WithLabelValues("ledger").Inc()
 		if n == 1 || n%100 == 0 {
-			logger.Warnf("[Usage] async ledger queue full; dropped %d usage records", n)
+			logger.Warnw("[Usage] async ledger queue full; dropping usage records", "dropped_total", n)
 		}
 	}
 	l.closeMu.RUnlock()
@@ -448,7 +448,7 @@ func (l *Ledger) writerLoop() {
 	// Run an initial retention sweep on startup so short CLI sessions still
 	// bound usage.db growth.
 	if err := l.Prune(l.workerCtx); err != nil && l.workerCtx.Err() == nil {
-		logger.Warnf("[Usage] startup retention prune failed: %v", err)
+		logger.Warnw("[Usage] startup retention prune failed", "error", err)
 	}
 
 	batch := make([]Record, 0, 128)
@@ -457,7 +457,7 @@ func (l *Ledger) writerLoop() {
 			return
 		}
 		if err := l.insertBatch(l.workerCtx, batch); err != nil {
-			logger.Warnf("[Usage] failed to persist %d usage records: %v", len(batch), err)
+			logger.Warnw("[Usage] failed to persist usage records", "records", len(batch), "error", err)
 		}
 		batch = batch[:0]
 	}
@@ -507,7 +507,7 @@ func (l *Ledger) writerLoop() {
 			_, err := l.writeDB.ExecContext(l.workerCtx, `DELETE FROM gateway_usage`)
 			if err == nil {
 				if _, cpErr := l.writeDB.ExecContext(l.workerCtx, `PRAGMA wal_checkpoint(TRUNCATE)`); cpErr != nil {
-					logger.Warnf("[Usage] WAL checkpoint after reset failed: %v", cpErr)
+					logger.Warnw("[Usage] WAL checkpoint after reset failed", "error", cpErr)
 				}
 			}
 			reply <- err
@@ -520,7 +520,7 @@ func (l *Ledger) writerLoop() {
 		case <-pruneTicker.C:
 			flush()
 			if err := l.Prune(l.workerCtx); err != nil && l.workerCtx.Err() == nil {
-				logger.Warnf("[Usage] retention prune failed: %v", err)
+				logger.Warnw("[Usage] retention prune failed", "error", err)
 			}
 		}
 	}
@@ -573,7 +573,7 @@ func (l *Ledger) Prune(ctx context.Context) error {
 		return err
 	}
 	if _, err := l.writeDB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil && ctx.Err() == nil {
-		logger.Warnf("[Usage] WAL checkpoint after prune failed: %v", err)
+		logger.Warnw("[Usage] WAL checkpoint after prune failed", "error", err)
 	}
 	return nil
 }
