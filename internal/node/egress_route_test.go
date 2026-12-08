@@ -131,7 +131,7 @@ func TestLocalEgressRoute(t *testing.T) {
 		return counterValue(t, egressDecisionsTotal.WithLabelValues(destination, outcome))
 	}
 	before := map[[2]string]float64{}
-	for _, k := range [][2]string{{"api.github.com", egressOutcomeAllow}, {"api.github.com", egressOutcomeDeny}, {"open.example", egressOutcomeAllow}, {"other.example", egressOutcomeNotAssigned}} {
+	for _, k := range [][2]string{{"api.github.com", egressOutcomeAllow}, {"api.github.com", egressOutcomeDeny}, {"open.example", egressOutcomeAllow}, {egressDestinationUnknown, egressOutcomeNotAssigned}, {"other.example", egressOutcomeNotAssigned}} {
 		before[k] = decisions(k[0], k[1])
 	}
 
@@ -151,13 +151,14 @@ func TestLocalEgressRoute(t *testing.T) {
 	}
 
 	// Every decision above is one increment of the decisions counter, by
-	// destination and outcome, so an operator can alert on denials and on
-	// requests for destinations nobody assigned.
+	// destination and outcome. Unassigned destinations are bucketed under
+	// "unknown" so Prometheus label cardinality stays bounded by the policy.
 	for k, want := range map[[2]string]float64{
-		{"api.github.com", egressOutcomeAllow}:      1,
-		{"api.github.com", egressOutcomeDeny}:       3,
-		{"open.example", egressOutcomeAllow}:        1,
-		{"other.example", egressOutcomeNotAssigned}: 1,
+		{"api.github.com", egressOutcomeAllow}:               1,
+		{"api.github.com", egressOutcomeDeny}:                3,
+		{"open.example", egressOutcomeAllow}:                 1,
+		{egressDestinationUnknown, egressOutcomeNotAssigned}: 2,
+		{"other.example", egressOutcomeNotAssigned}:          0,
 	} {
 		if got := decisions(k[0], k[1]) - before[k]; got != want {
 			t.Errorf("decisions{destination=%q,outcome=%q} moved by %v, want %v", k[0], k[1], got, want)

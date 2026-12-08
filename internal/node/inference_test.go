@@ -290,3 +290,23 @@ func TestInferenceService_TokenAccountability_SSE(t *testing.T) {
 		t.Errorf("Expected %d response bytes, got %f", len(body), respBytes)
 	}
 }
+
+func TestBoundedInferenceModelLabels(t *testing.T) {
+	tracker := newBoundedModelLabels(3)
+	if got := tracker.normalize(""); got != "unknown" {
+		t.Fatalf("empty model = %q, want unknown", got)
+	}
+	for _, m := range []string{"m1", "m2", "m3"} {
+		if got := tracker.normalize(m); got != m {
+			t.Fatalf("normalize(%q) = %q, want %q", m, got, m)
+		}
+	}
+	// Already-tracked models keep their label even at capacity.
+	if got := tracker.normalize("m2"); got != "m2" {
+		t.Fatalf("normalize(m2) = %q, want m2", got)
+	}
+	// Overflow models collapse to "other" so Prometheus series remain bounded.
+	if got := tracker.normalize("m4-unbounded"); got != overflowModelLabel {
+		t.Fatalf("normalize(m4-unbounded) = %q, want %q", got, overflowModelLabel)
+	}
+}

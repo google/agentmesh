@@ -381,7 +381,7 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 
 	floor, floorErr := node.effectiveEgressFloor()
 	if floorErr != nil {
-		recordEgressDecision(host, egressOutcomeDeny)
+		recordEgressDecision(egressMetricDestination(node, host), egressOutcomeDeny)
 		refuse(w, http.StatusForbidden, "Forbidden: provider does not attest the egress floor", proxyStatusDenied)
 		return
 	}
@@ -464,7 +464,7 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 		refuse(w, http.StatusBadGateway, "Bad Gateway: no provider answered", proxyStatusDestinationUnreachable)
 		return
 	}
-	recordEgressDecision(host, egressOutcomeDeny)
+	recordEgressDecision(egressMetricDestination(node, host), egressOutcomeDeny)
 	refuse(w, http.StatusForbidden, "Required labels not attested by provider", proxyStatusDenied)
 }
 

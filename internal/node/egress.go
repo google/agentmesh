@@ -564,7 +564,7 @@ func handleLocalEgress(node *AgentMeshNode, w http.ResponseWriter, r *http.Reque
 	}
 	svc, ok := node.services.GetTyped(api.ServiceType_SERVICE_TYPE_EGRESS, host)
 	if !ok || svc.Handler() == nil {
-		recordEgressDecision(host, egressOutcomeNotAssigned)
+		recordEgressDecision(egressDestinationUnknown, egressOutcomeNotAssigned)
 		refuse(w, http.StatusNotFound, fmt.Sprintf("no egress destination %q is assigned to this node", host), proxyStatusDestinationNotFound)
 		return
 	}

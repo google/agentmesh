@@ -2914,14 +2914,16 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 			}
 			var tunnelPort int
 			var isTCPTunnel bool
+			egressMetricDest := egressDestinationUnknown
 			if serviceType == api.ServiceType_SERVICE_TYPE_EGRESS {
 				if svc, ok := n.services.GetTyped(serviceType, serviceName); ok {
 					reqCtx.Egress = egressFactsFor(svc)
+					egressMetricDest = serviceName
 				}
 				if r.Method == http.MethodConnect || strings.EqualFold(r.Header.Get("Upgrade"), HeaderMeshTunnelUpgrade) {
 					p, pErr := strconv.Atoi(strings.TrimSpace(r.Header.Get(HeaderMeshEgressPort)))
 					if pErr != nil || p <= 0 || p > 65535 {
-						recordEgressDecision(serviceName, egressOutcomeDeny)
+						recordEgressDecision(egressMetricDest, egressOutcomeDeny)
 						refuse(w, http.StatusBadRequest, "Invalid X-Mesh-Egress-Port header", proxyStatusDenied)
 						return
 					}
@@ -2953,13 +2955,13 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 			if err != nil {
 				logger.Warnf("[Ingress] AuthZ Denied for %s: %v", remotePeer, err)
 				if serviceType == api.ServiceType_SERVICE_TYPE_EGRESS {
-					recordEgressDecision(serviceName, egressOutcomeDeny)
+					recordEgressDecision(egressMetricDest, egressOutcomeDeny)
 				}
 				refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
 				return
 			}
 			if serviceType == api.ServiceType_SERVICE_TYPE_EGRESS {
-				recordEgressDecision(serviceName, egressOutcomeAllow)
+				recordEgressDecision(egressMetricDest, egressOutcomeAllow)
 			}
 
 			// Strip the biscuit header and any caller-supplied X-Mesh-* headers so

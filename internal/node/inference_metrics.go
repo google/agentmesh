@@ -15,9 +15,57 @@
 package node
 
 import (
+	"sync"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
+
+const (
+	maxTrackedInferenceModels = 128
+	maxInferenceModelLabelLen = 64
+	overflowModelLabel        = "other"
+)
+
+type boundedModelLabels struct {
+	mu    sync.RWMutex
+	limit int
+	seen  map[string]struct{}
+}
+
+func newBoundedModelLabels(limit int) *boundedModelLabels {
+	return &boundedModelLabels{
+		limit: limit,
+		seen:  make(map[string]struct{}),
+	}
+}
+
+func (b *boundedModelLabels) normalize(model string) string {
+	if model == "" {
+		return "unknown"
+	}
+	if len(model) > maxInferenceModelLabelLen {
+		model = model[:maxInferenceModelLabelLen]
+	}
+	b.mu.RLock()
+	_, ok := b.seen[model]
+	b.mu.RUnlock()
+	if ok {
+		return model
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.seen[model]; ok {
+		return model
+	}
+	if len(b.seen) >= b.limit {
+		return overflowModelLabel
+	}
+	b.seen[model] = struct{}{}
+	return model
+}
+
+var trackedInferenceModels = newBoundedModelLabels(maxTrackedInferenceModels)
 
 var (
 	inferenceRequestsTotal = promauto.NewCounterVec(
@@ -112,9 +160,7 @@ func recordTokens(peerID, service, model string, promptTokens, completionTokens 
 	if service == "" {
 		service = "unknown"
 	}
-	if model == "" {
-		model = "unknown"
-	}
+	model = trackedInferenceModels.normalize(model)
 	if promptTokens > 0 {
 		inferenceTokensTotal.WithLabelValues(peerID, service, model, "prompt").Add(float64(promptTokens))
 	}

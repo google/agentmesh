@@ -818,3 +818,43 @@ func TestPricingValidationAndNegativeTokenSanitization(t *testing.T) {
 		t.Fatalf("non-finite EstimatedSavedUSD not sanitized: %v", rec.EstimatedSavedUSD)
 	}
 }
+
+func TestPrometheusSinkBoundsEgressAndModelCardinality(t *testing.T) {
+	sink := &PrometheusSink{
+		trackedModel: make(map[string]struct{}),
+		modelLimit:   2,
+	}
+
+	// Egress proxy records bucket arbitrary host:port providers.
+	if got := prometheusProviderLabel(Record{RouteKind: "egress", Provider: "unique-123.evil.example:443", Decision: "deny"}); got != "egress_denied" {
+		t.Fatalf("denied egress provider label = %q, want egress_denied", got)
+	}
+	if got := prometheusProviderLabel(Record{RouteKind: "egress", Provider: "api.github.com:443", Decision: "allow"}); got != "egress" {
+		t.Fatalf("allowed egress provider label = %q, want egress", got)
+	}
+	if got := prometheusProviderLabel(Record{RouteKind: "local-provider", Provider: "openai", Decision: "allow"}); got != "openai" {
+		t.Fatalf("local provider label = %q, want openai", got)
+	}
+
+	// Unserved 5xx requests must not emit raw caller-supplied RequestedModel strings.
+	if got := sink.prometheusModelLabel(Record{RequestedModel: "attacker-unique-500-model", HTTPStatus: 502, Decision: "error"}); got != "unknown" {
+		t.Fatalf("unserved 502 model label = %q, want unknown", got)
+	}
+	if got := sink.prometheusModelLabel(Record{RequestedModel: "attacker-unique-403-model", HTTPStatus: 403, Decision: "deny"}); got != "denied" {
+		t.Fatalf("denied 403 model label = %q, want denied", got)
+	}
+
+	// Served models stay tracked up to modelLimit and overflow into "other".
+	if got := sink.prometheusModelLabel(Record{ServedModel: "gpt-4o"}); got != "gpt-4o" {
+		t.Fatalf("served model 1 = %q, want gpt-4o", got)
+	}
+	if got := sink.prometheusModelLabel(Record{ServedModel: "claude-sonnet-4"}); got != "claude-sonnet-4" {
+		t.Fatalf("served model 2 = %q, want claude-sonnet-4", got)
+	}
+	if got := sink.prometheusModelLabel(Record{ServedModel: "overflow-model-3"}); got != "other" {
+		t.Fatalf("overflow served model = %q, want other", got)
+	}
+	if got := sink.prometheusModelLabel(Record{ServedModel: "gpt-4o"}); got != "gpt-4o" {
+		t.Fatalf("previously tracked model = %q, want gpt-4o", got)
+	}
+}
