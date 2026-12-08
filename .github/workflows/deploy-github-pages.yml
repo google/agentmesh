@@ -35,6 +35,11 @@ on:
         required: false
         default: true
         type: boolean
+      deploy:
+        description: "Deploy built Pages artifact when called as a reusable workflow"
+        required: false
+        default: true
+        type: boolean
     secrets:
       REPO_GPG_PRIVATE_KEY:
         description: "ASCII-armored GPG private key for signing APT/RPM repositories"
@@ -222,7 +227,7 @@ jobs:
 
   deploy:
     needs: build
-    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_call' || github.event_name == 'workflow_dispatch') }}
+    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' || inputs.deploy == true) }}
     permissions:
       contents: read
       pages: write
