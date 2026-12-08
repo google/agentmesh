@@ -58,7 +58,7 @@ func daemonizeRun(socketPath string) error {
 	if !wantLocalGateway && configFile != "" {
 		cfg, cfgErr := node.LoadNodeConfig(configFile)
 		if cfgErr != nil {
-			logger.Warnf("Failed to inspect node config %s for gateway mode: %v", configFile, cfgErr)
+			logger.Warnw("Failed to inspect node config for gateway mode", "path", configFile, "error", cfgErr)
 		} else if cfg != nil {
 			if cfg.Gateway.Enabled || cfg.Gateway.Mode != "" || len(cfg.Gateway.Providers) > 0 {
 				wantLocalGateway = true
@@ -118,7 +118,7 @@ func daemonizeRun(socketPath string) error {
 
 	pidPath := filepath.Join(dataDir, daemonPIDFile)
 	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(child.Process.Pid)), 0644); err != nil {
-		logger.Warnf("Failed to write %s: %v", pidPath, err)
+		logger.Warnw("Failed to write daemon PID file", "path", pidPath, "error", err)
 	}
 
 	exited := make(chan error, 1)
@@ -141,7 +141,7 @@ func storedEnrollment(dataDir string) (bool, string, error) {
 	}
 	defer func() {
 		if err := store.Close(); err != nil {
-			logger.Errorf("closing store: %v", err)
+			logger.Errorw("Failed to close store", "error", err)
 		}
 	}()
 	identity, _ := store.LoadIdentity()
