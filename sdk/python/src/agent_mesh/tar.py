@@ -20,7 +20,7 @@ from __future__ import annotations
 import base64
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from importlib import resources
 from typing import Callable, Sequence
 
@@ -248,11 +248,17 @@ def parse_tar_block_source(block_source: str) -> agentmesh_pb2.TaskAuthorization
     return decode_tar_block_payload(m.group(1))
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
 def _tar_expire_datetime(rule: agentmesh_pb2.TaskAuthorizationRule) -> datetime | None:
     if not rule.HasField("expire_time"):
         return None
     ts = rule.expire_time
-    return datetime.fromtimestamp(ts.seconds + ts.nanos / 1e9, tz=timezone.utc)
+    # Use exact integer arithmetic instead of float64 seconds+nanos/1e9, which
+    # rounds max valid protobuf Timestamp (9999-12-31T23:59:59.999999999Z) up
+    # into year 10000 and raises ValueError.
+    return _EPOCH + timedelta(seconds=ts.seconds, microseconds=ts.nanos // 1000)
 
 
 def effective_tar_expiration(authority_expiration: datetime, rules: Sequence[agentmesh_pb2.TaskAuthorizationRule]) -> datetime:

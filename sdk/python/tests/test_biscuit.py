@@ -117,3 +117,16 @@ def test_a_peer_biscuit_with_a_tar_chain_lapses_at_its_earliest_tar_block():
     verified = _verify_tar_vector("two_hop_intersection_mcp_allowed")
     assert [r.name for r in verified.task_rules] == ["orchestrator-hop", "subagent-hop"]
     assert verified.expiration == datetime(2034, 3, 1, tzinfo=timezone.utc)
+
+
+def test_tar_expire_datetime_handles_max_valid_protobuf_timestamp():
+    from google.protobuf.timestamp_pb2 import Timestamp
+    from agent_mesh._proto import agentmesh_pb2
+    from agent_mesh.tar import _tar_expire_datetime
+
+    rule = agentmesh_pb2.TaskAuthorizationRule(
+        name="max-ts",
+        expire_time=Timestamp(seconds=253402300799, nanos=999999999),
+    )
+    got = _tar_expire_datetime(rule)
+    assert got == datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
