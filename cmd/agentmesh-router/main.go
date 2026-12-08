@@ -137,7 +137,7 @@ func main() {
 			}
 			defer func() {
 				if err := r.Close(); err != nil {
-					logger.Errorf("Failed to stop router: %v", err)
+					logger.Errorw("Failed to stop router", "error", err)
 				}
 			}()
 
@@ -151,7 +151,7 @@ func main() {
 					logger.Fatalf("Failed to serve profiles on %s: %v", pprofAddr, err)
 				}
 				defer func() { _ = pprofSrv.Close() }()
-				logger.Infof("Profiles at http://%s/debug/pprof/", pprofSrv.Addr)
+				logger.Infow("Serving profiles", "url", "http://"+pprofSrv.Addr+"/debug/pprof/")
 			}
 
 			<-cmd.Context().Done()
