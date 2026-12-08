@@ -183,14 +183,14 @@ func main() {
 			}
 			defer func() {
 				if err := srv.Close(); err != nil {
-					logger.Errorf("Shutdown: %v", err)
+					logger.Errorw("Shutdown failed", "error", err)
 				}
 			}()
 
 			printBanner(srv, tun, bannerSecrets{adminSupplied: adminToken != "", joinSupplied: joinToken != ""})
 			if enrollQR {
 				if err := printBootEnrollQR(cmd.Context(), srv, enrollQRMaxUsages); err != nil {
-					logger.Errorf("Device enrollment QR: %v", err)
+					logger.Errorw("Failed to print device enrollment QR", "error", err)
 				}
 			}
 			if tun != nil {
@@ -203,7 +203,7 @@ func main() {
 						return
 					}
 					if err := tun.Err(); err != nil {
-						logger.Errorf("Tunnel %s closed: %v; remote devices can no longer reach %s", tunnelProvider, err, tun.URL())
+						logger.Errorw("Tunnel closed; remote devices can no longer reach the mesh", "provider", tunnelProvider, "url", tun.URL(), "error", err)
 					}
 				}()
 			}
@@ -365,7 +365,7 @@ func openTunnel(ctx context.Context, o tunnelOptions) (tunnel.Tunnel, error) {
 		host = "127.0.0.1"
 	}
 	target := "http://" + net.JoinHostPort(host, strconv.Itoa(o.port))
-	logger.Infof("Opening %s tunnel to %s", p.Name(), target)
+	logger.Infow("Opening tunnel", "provider", p.Name(), "target", target)
 	return p.Open(ctx, target)
 }
 
