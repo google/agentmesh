@@ -69,6 +69,9 @@ func buildAnthropicClient(ctx context.Context, cfg api.GatewayProviderConfig, ap
 			opts = append(opts, vertex.WithCredentials(ctx, region, cfg.Project, gCreds))
 		}
 	case api.GatewayBackendBedrock:
+		if cfg.Auth == api.GatewayAuthBorderJWT {
+			return anthropic.Client{}, fmt.Errorf("provider %q: border_jwt auth is not supported on bedrock backend (refusing ambient AWS credential fallback)", cfg.Name)
+		}
 		var awsOpts []func(*config.LoadOptions) error
 		if cfg.AWSRegion != "" {
 			awsOpts = append(awsOpts, config.WithRegion(cfg.AWSRegion))

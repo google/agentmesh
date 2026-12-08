@@ -34,6 +34,7 @@ import (
 
 	"cloud.google.com/go/auth"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/credprovider"
 	"github.com/google/agentmesh/internal/llmgateway"
 	"github.com/google/agentmesh/internal/usage"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -800,15 +801,50 @@ func (b *borderJWTTokenProvider) Token(ctx context.Context) (*auth.Token, error)
 	if len(biscuit) == 0 {
 		return nil, errors.New("missing mesh identity for border JWT minting")
 	}
-	resp, err := ms.node.MintBorderJWT(ctx, biscuit, b.destination, b.audience)
+
+	es := findFederatedEgressService(ms.node, b.destination)
+	if es == nil {
+		return nil, fmt.Errorf("border_jwt for %q requires an assigned egress://%s destination configured with an oidc_federation credential broker", b.destination, b.destination)
+	}
+	callCtx := WithCallerBiscuit(ctx, biscuit)
+	ec := es.extractCallerContext(callCtx)
+	tok, exp, err := es.exchanger.Exchange(callCtx, ec.principal, ec.rules)
 	if err != nil {
 		return nil, err
 	}
-	var exp time.Time
-	if resp.GetExpireTime().IsValid() {
-		exp = resp.GetExpireTime().AsTime()
+	if tok == "" {
+		return nil, fmt.Errorf("egress credential broker for %q returned an empty access token", es.info.GetName())
 	}
-	return &auth.Token{Value: resp.GetJwt(), Type: "Bearer", Expiry: exp}, nil
+	return &auth.Token{Value: tok, Type: "Bearer", Expiry: exp}, nil
+}
+
+func findFederatedEgressService(node *AgentMeshNode, destination string) *EgressService {
+	if node == nil || node.services == nil {
+		return nil
+	}
+	dest := api.NormalizeMeshHost(destination)
+	if dest == "" {
+		return nil
+	}
+	candidates := []string{dest}
+	if strings.HasSuffix(dest, "-aiplatform.googleapis.com") {
+		candidates = append(candidates, "aiplatform.googleapis.com")
+	}
+	for _, cand := range candidates {
+		svc, ok := node.services.GetTyped(api.ServiceType_SERVICE_TYPE_EGRESS, cand)
+		if !ok {
+			continue
+		}
+		es, ok := svc.(*EgressService)
+		if !ok || es == nil || es.exchanger == nil || es.isStaticSecret {
+			continue
+		}
+		if _, isAWS := es.exchanger.(*credprovider.AWSAssumeRoleExchanger); isAWS {
+			continue
+		}
+		return es
+	}
+	return nil
 }
 
 type releaseOnCloseBody struct {

@@ -186,7 +186,7 @@ Each entry in `gateway.providers` accepts:
 | `backend` | no (`direct`) | Transport/auth backend: `direct`, `vertex` (`gemini`/`anthropic`), `bedrock` (`anthropic`), or `azure` (`openai-chat`/`openai-responses`). |
 | `trust_zone` | inferred | `private`, `public`, or `on-device`. Defaults to `on-device` for loopback URLs, `private` for `vertex`/`bedrock`/`azure`, and `public` otherwise. |
 | `base_url` | for `direct` / `azure` | HTTP(S) base URL without inline credentials. |
-| `auth` | no | `api_key`, `passthrough` (public mode only), `adc`, `aws_default`, `border_jwt`, or `none`. |
+| `auth` | no | `api_key`, `passthrough` (public mode only), `adc`, `aws_default`, `border_jwt` (`vertex` backend only; exchanges via an assigned `egress://` `oidc_federation` broker), or `none`. |
 | `api_key_path`, `api_key_env` | no | File path or environment variable name holding the provider API key (never inline). |
 | `project`, `location` | for `vertex` | Google Cloud project and region (for example `us-central1`). |
 | `aws_region`, `aws_profile` | for `bedrock` | AWS region and optional shared config profile. |

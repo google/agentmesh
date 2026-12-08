@@ -305,6 +305,9 @@ func ValidateGatewayProviderConfig(p GatewayProviderConfig) error {
 		if p.Auth == GatewayAuthPassthrough && InferProviderTrustZone(p) == TrustZonePrivate {
 			return fmt.Errorf("provider %q: passthrough auth is permitted in public mode only", name)
 		}
+		if p.Auth == GatewayAuthBorderJWT && backend != GatewayBackendVertex {
+			return fmt.Errorf("provider %q: border_jwt auth is supported with vertex backend only", name)
+		}
 	}
 
 	if len(p.Labels) > 0 {
