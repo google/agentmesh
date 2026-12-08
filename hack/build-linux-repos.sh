@@ -93,6 +93,8 @@ trap 'if [ -n "${GNUPG_TMP}" ]; then rm -rf "${GNUPG_TMP}"; fi; if [ -n "${WORK_
 GNUPG_TMP="$(mktemp -d)"
 WORK_TMP="$(mktemp -d)"
 chmod 700 "${GNUPG_TMP}"
+printf 'allow-loopback-pinentry\n' > "${GNUPG_TMP}/gpg-agent.conf"
+chmod 600 "${GNUPG_TMP}/gpg-agent.conf"
 export GNUPGHOME="${GNUPG_TMP}"
 
 printf '%s\n' "${REPO_GPG_PRIVATE_KEY}" | gpg --batch --yes --import >/dev/null 2>&1
@@ -188,13 +190,15 @@ if [ ${#RPM_FILES[@]} -gt 0 ]; then
     mkdir -p "${RPM_ROOT}/packages"
     cp "${RPM_FILES[@]}" "${RPM_ROOT}/packages/"
 
-    RPM_GPG_CMD="gpg --batch --no-armor --pinentry-mode loopback --no-secmem-warning -u ${GPG_KEY_ID}"
+    GPG_BIN="$(command -v gpg)"
+    RPM_GPG_EXTRA_ARGS="--batch --pinentry-mode loopback"
     if [ -n "${REPO_GPG_PASSPHRASE:-}" ]; then
-        RPM_GPG_CMD="${RPM_GPG_CMD} --passphrase-file ${GNUPG_TMP}/passphrase"
+        RPM_GPG_EXTRA_ARGS="${RPM_GPG_EXTRA_ARGS} --passphrase-file ${GNUPG_TMP}/passphrase"
     fi
-    RPM_GPG_CMD="${RPM_GPG_CMD} -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}"
-    if ! rpmsign --define "_gpg_name ${GPG_KEY_ID}" \
-        --define "__gpg_sign_cmd ${RPM_GPG_CMD}" \
+    if ! rpmsign --define "__gpg ${GPG_BIN}" \
+        --define "_gpg_name ${GPG_KEY_ID}" \
+        --define "_gpg_digest_algo sha256" \
+        --define "_gpg_sign_cmd_extra_args ${RPM_GPG_EXTRA_ARGS}" \
         --addsign "${RPM_ROOT}"/packages/*.rpm; then
         echo "Error: rpmsign failed to sign RPM packages" >&2
         exit 1

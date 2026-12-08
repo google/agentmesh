@@ -163,6 +163,60 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/ondemand-packages"
           cp pkg-src/dist/*.deb pkg-src/dist/*.rpm "${RUNNER_TEMP}/ondemand-packages/"
 
+      - name: Smoke test APT and RPM repository signing on PR
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils createrepo-c rpm gnupg
+
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE_DIR}"' EXIT
+          mkdir -p "${SMOKE_DIR}/pkgs" "${SMOKE_DIR}/deb/DEBIAN" "${SMOKE_DIR}/out" "${SMOKE_DIR}/gnupg" "${SMOKE_DIR}/verify-gnupg" "${SMOKE_DIR}/rpmdb"
+          chmod 700 "${SMOKE_DIR}/gnupg" "${SMOKE_DIR}/verify-gnupg"
+
+          cat > "${SMOKE_DIR}/deb/DEBIAN/control" <<'EOF'
+          Package: agentmesh-smoke
+          Version: 0.0.1
+          Architecture: amd64
+          Maintainer: Agent Mesh <dev@example.com>
+          Description: Smoke test package for build-linux-repos.sh
+          EOF
+          dpkg-deb --build "${SMOKE_DIR}/deb" "${SMOKE_DIR}/pkgs/agentmesh-smoke_0.0.1_amd64.deb" >/dev/null
+
+          cat > "${SMOKE_DIR}/dummy.spec" <<'EOF'
+          Name: agentmesh-smoke
+          Version: 0.0.1
+          Release: 1
+          Summary: Smoke test package
+          License: Apache-2.0
+          BuildArch: noarch
+          %description
+          Smoke test package for build-linux-repos.sh.
+          %files
+          EOF
+          rpmbuild --define "_topdir ${SMOKE_DIR}/rpmbuild" -bb "${SMOKE_DIR}/dummy.spec" >/dev/null
+          cp "${SMOKE_DIR}/rpmbuild/RPMS/noarch/"*.rpm "${SMOKE_DIR}/pkgs/"
+
+          TEST_PASS="smoke-test-passphrase"
+          printf 'allow-loopback-pinentry\n' > "${SMOKE_DIR}/gnupg/gpg-agent.conf"
+          chmod 600 "${SMOKE_DIR}/gnupg/gpg-agent.conf"
+          GNUPGHOME="${SMOKE_DIR}/gnupg" gpg --batch --passphrase "${TEST_PASS}" --pinentry-mode loopback \
+            --quick-generate-key "Agent Mesh Smoke <smoke@example.com>" default default never
+          KEY_ARMOR="$(GNUPGHOME="${SMOKE_DIR}/gnupg" gpg --batch --passphrase "${TEST_PASS}" --pinentry-mode loopback --armor --export-secret-keys)"
+
+          REPO_GPG_PRIVATE_KEY="${KEY_ARMOR}" REPO_GPG_PASSPHRASE="${TEST_PASS}" \
+            ./hack/build-linux-repos.sh \
+              --packages-dir "${SMOKE_DIR}/pkgs" \
+              --out-dir "${SMOKE_DIR}/out" \
+              --require-packages
+
+          GNUPGHOME="${SMOKE_DIR}/verify-gnupg" gpg --batch --import "${SMOKE_DIR}/out/gpg.key" >/dev/null 2>&1
+          GNUPGHOME="${SMOKE_DIR}/verify-gnupg" gpg --batch --verify "${SMOKE_DIR}/out/apt/dists/stable/InRelease"
+          GNUPGHOME="${SMOKE_DIR}/verify-gnupg" gpg --batch --verify "${SMOKE_DIR}/out/rpm/repodata/repomd.xml.asc" "${SMOKE_DIR}/out/rpm/repodata/repomd.xml"
+          rpm --dbpath "${SMOKE_DIR}/rpmdb" --import "${SMOKE_DIR}/out/gpg.key"
+          rpm --dbpath "${SMOKE_DIR}/rpmdb" --checksig "${SMOKE_DIR}/out/rpm/packages/"*.rpm | grep -q 'signatures OK'
+
       - name: Build signed APT and RPM repositories
         if: ${{ github.event_name != 'pull_request' }}
         env:
