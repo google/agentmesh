@@ -51,6 +51,7 @@ const (
 	proxyStatusDestinationNotFound    = "destination_not_found"
 	proxyStatusDestinationUnreachable = "destination_unavailable"
 	proxyStatusConfigurationError     = "proxy_configuration_error"
+	proxyStatusInternalError          = "proxy_internal_error"
 )
 
 // refuse answers a request the node refuses itself, naming the reason in
