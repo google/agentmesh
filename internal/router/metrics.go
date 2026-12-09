@@ -294,6 +294,6 @@ func (r *Router) serveMetrics(addr string) error {
 	go func() {
 		_ = r.metricsServer.Serve(listener)
 	}()
-	logger.Infof("Router metrics listening on http://%s", r.metricsAddr)
+	logger.Infow("Router metrics listening", "url", "http://"+r.metricsAddr.String())
 	return nil
 }
