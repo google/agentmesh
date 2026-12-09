@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -34,6 +35,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/acp"
+	"github.com/google/agentmesh/internal/mcpbridge"
 	"github.com/libp2p/go-libp2p/core/peer"
 	qrcode "github.com/skip2/go-qrcode"
 	"github.com/spf13/cobra"
@@ -502,7 +504,14 @@ func newLocalSidecarHTTPClient(cmd *cobra.Command, sockFlag, apiAddrFlag string)
 		if !strings.HasPrefix(apiAddr, "http://") && !strings.HasPrefix(apiAddr, "https://") {
 			apiAddr = "http://" + apiAddr
 		}
-		return &http.Client{}, strings.TrimRight(apiAddr, "/"), nil
+		if err := mcpbridge.ValidateEndpointURL(apiAddr); err != nil {
+			return nil, "", fmt.Errorf("invalid --api-addr %q: %w", apiAddr, err)
+		}
+		return &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}, strings.TrimRight(apiAddr, "/"), nil
 	}
 	sock := strings.TrimSpace(sockFlag)
 	if sock == "" {
@@ -512,6 +521,9 @@ func newLocalSidecarHTTPClient(cmd *cobra.Command, sockFlag, apiAddrFlag string)
 		return nil, "", fmt.Errorf("local agentmesh-node socket path is required (--socket-path or --api-addr)")
 	}
 	return &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", sock)
@@ -575,6 +587,7 @@ type acpStdioAttachBridge struct {
 	sseMu            sync.Mutex
 	sseStop          context.CancelFunc
 	sseBound         string
+	sseGen           uint64
 	wg               sync.WaitGroup
 }
 
@@ -588,10 +601,14 @@ func (b *acpStdioAttachBridge) Run(ctx context.Context) error {
 
 	br := bufio.NewReaderSize(b.in, 64*1024)
 	for {
-		line, err := br.ReadBytes('\n')
-		trimmed := bytes.TrimSpace(line)
-		if len(trimmed) > 0 {
-			b.handleStdinLine(runCtx, trimmed)
+		line, truncated, err := readBoundedAttachLine(br, maxAttachBodyBytes)
+		if truncated {
+			_, _ = fmt.Fprintf(b.errOut, "acp attach: dropped oversized stdin line (>%d bytes)\n", maxAttachBodyBytes)
+		} else {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
+				b.handleStdinLine(runCtx, trimmed)
+			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -883,48 +900,106 @@ func (b *acpStdioAttachBridge) startSSE(ctx context.Context, sessionID string, a
 	sseCtx, cancel := context.WithCancel(ctx)
 	b.sseStop = cancel
 	b.sseBound = sessionID
+	b.sseGen++
+	myGen := b.sseGen
 	b.sseMu.Unlock()
 
 	b.wg.Add(1)
 	go func() {
 		defer b.wg.Done()
-		u := fmt.Sprintf("%s?sessionId=%s&afterSeq=%d", b.remoteEndpoint, url.QueryEscape(sessionID), afterSeq)
-		req, err := http.NewRequestWithContext(sseCtx, http.MethodGet, u, nil)
-		if err != nil {
-			return
-		}
-		req.Header.Set("Accept", "text/event-stream")
-		b.applyHeaders(req)
-		resp, err := b.client.Do(req)
-		if err != nil {
-			if sseCtx.Err() == nil {
-				_, _ = fmt.Fprintf(b.errOut, "acp attach: SSE stream failed: %v\n", err)
+		defer func() {
+			b.sseMu.Lock()
+			if b.sseGen == myGen {
+				b.sseStop = nil
+				b.sseBound = ""
 			}
-			return
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			_, _ = fmt.Fprintf(b.errOut, "acp attach: SSE rejected (%s): %s\n", resp.Status, strings.TrimSpace(string(rawErr)))
-			return
-		}
-		br := bufio.NewReaderSize(resp.Body, 64*1024)
-		for {
-			line, err := br.ReadBytes('\n')
-			if len(line) > 0 {
-				s := strings.TrimRight(string(line), "\r\n")
-				if strings.HasPrefix(s, "data: ") {
-					data := strings.TrimPrefix(s, "data: ")
-					if data != "" {
-						b.writeStdoutJSON([]byte(data))
-					}
-				}
-			}
-			if err != nil {
+			b.sseMu.Unlock()
+		}()
+
+		lastSeq := afterSeq
+		backoff := 250 * time.Millisecond
+		const maxBackoff = 5 * time.Second
+
+		for sseCtx.Err() == nil {
+			gotEvent, fatal, err := b.runSSEOnce(sseCtx, sessionID, &lastSeq)
+			if sseCtx.Err() != nil || fatal {
 				return
+			}
+			if gotEvent {
+				backoff = 250 * time.Millisecond
+			}
+			_, _ = fmt.Fprintf(b.errOut, "acp attach: SSE stream disconnected (%v); reconnecting from seq %d\n", err, lastSeq)
+			select {
+			case <-sseCtx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
 			}
 		}
 	}()
+}
+
+func (b *acpStdioAttachBridge) runSSEOnce(sseCtx context.Context, sessionID string, lastSeq *uint64) (gotEvent bool, fatal bool, err error) {
+	u := fmt.Sprintf("%s?sessionId=%s&afterSeq=%d", b.remoteEndpoint, url.QueryEscape(sessionID), *lastSeq)
+	req, err := http.NewRequestWithContext(sseCtx, http.MethodGet, u, nil)
+	if err != nil {
+		return false, true, err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	b.applyHeaders(req)
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return false, false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_, _ = fmt.Fprintf(b.errOut, "acp attach: SSE rejected (%s): %s\n", resp.Status, strings.TrimSpace(string(rawErr)))
+		isFatal := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound
+		return false, isFatal, fmt.Errorf("HTTP %s", resp.Status)
+	}
+	br := bufio.NewReaderSize(resp.Body, 64*1024)
+	for {
+		line, truncated, rErr := readBoundedAttachLine(br, maxAttachBodyBytes)
+		if truncated {
+			_, _ = fmt.Fprintf(b.errOut, "acp attach: dropped oversized SSE line (>%d bytes)\n", maxAttachBodyBytes)
+		} else if len(line) > 0 {
+			gotEvent = true
+			s := strings.TrimRight(string(line), "\r\n")
+			if idStr, ok := strings.CutPrefix(s, "id:"); ok {
+				if seq, pErr := strconv.ParseUint(strings.TrimSpace(idStr), 10, 64); pErr == nil && seq > *lastSeq {
+					*lastSeq = seq
+				}
+			} else if data, ok := strings.CutPrefix(s, "data: "); ok && data != "" {
+				b.writeStdoutJSON([]byte(data))
+			}
+		}
+		if rErr != nil {
+			return gotEvent, false, rErr
+		}
+	}
+}
+
+func readBoundedAttachLine(br *bufio.Reader, limit int) (line []byte, truncated bool, err error) {
+	var buf []byte
+	for {
+		frag, rErr := br.ReadSlice('\n')
+		if len(buf)+len(frag) <= limit {
+			buf = append(buf, frag...)
+		} else {
+			remain := limit - len(buf)
+			if remain > 0 {
+				buf = append(buf, frag[:remain]...)
+			}
+			truncated = true
+		}
+		if rErr == nil || !errors.Is(rErr, bufio.ErrBufferFull) {
+			return buf, truncated, rErr
+		}
+	}
 }
 
 func strconvQuote(s string) string {

@@ -206,7 +206,8 @@ func (s *Supervisor) handlePermissionResponse(w http.ResponseWriter, r *http.Req
 		writeJSONRPCError(w, http.StatusConflict, env.ID, -32005, fmt.Sprintf("pending permission %q not found or already resolved", permID))
 		return
 	}
-	if _, ok := s.authorizeHTTP(w, r, env.ID, sessID, false, true); !ok {
+	caller, ok := s.authorizeHTTP(w, r, env.ID, sessID, false, true)
+	if !ok {
 		return
 	}
 
@@ -235,6 +236,16 @@ func (s *Supervisor) handlePermissionResponse(w http.ResponseWriter, r *http.Req
 		writeJSONRPCError(w, http.StatusConflict, env.ID, -32005, err.Error())
 		return
 	}
+	logger.Infow("ACP permission resolved",
+		"service", s.serviceName,
+		"session_id", sessID,
+		"method", "session/request_permission",
+		"peer_id", caller.PeerID,
+		"principal", canonicalPairingPrincipal(caller),
+		"permission_id", permID,
+		"option_id", optionID,
+		"cancelled", cancelled,
+	)
 	writeJSONRPCResult(w, http.StatusOK, env.ID, map[string]any{
 		"resolved":     true,
 		"sessionId":    sessID,
@@ -308,7 +319,8 @@ func (s *Supervisor) handleRPCSessionList(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Supervisor) handleRPCSessionNew(w http.ResponseWriter, r *http.Request, env rpcEnvelope) {
-	if _, ok := s.authorizeHTTP(w, r, env.ID, "", true, true); !ok {
+	caller, ok := s.authorizeHTTP(w, r, env.ID, "", true, true)
+	if !ok {
 		return
 	}
 	var params struct {
@@ -354,6 +366,13 @@ func (s *Supervisor) handleRPCSessionNew(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
+	logger.Infow("ACP session created by caller",
+		"service", s.serviceName,
+		"session_id", created.Session.SessionID,
+		"method", "session/new",
+		"peer_id", caller.PeerID,
+		"principal", canonicalPairingPrincipal(caller),
+	)
 	res := s.buildSessionStateResult(r.Context(), created.Session, created.InitializeResultJSON, created.SessionNewResultJSON)
 	writeJSONRPCResult(w, http.StatusOK, env.ID, res)
 }
@@ -389,7 +408,8 @@ func (s *Supervisor) handleRPCSessionForward(w http.ResponseWriter, r *http.Requ
 		writeJSONRPCError(w, http.StatusOK, env.ID, -32602, "params.sessionId is required")
 		return
 	}
-	if _, ok := s.authorizeHTTP(w, r, env.ID, sessionID, false, true); !ok {
+	caller, ok := s.authorizeHTTP(w, r, env.ID, sessionID, false, true)
+	if !ok {
 		return
 	}
 	sess, err := s.GetLiveSession(sessionID)
@@ -397,6 +417,13 @@ func (s *Supervisor) handleRPCSessionForward(w http.ResponseWriter, r *http.Requ
 		writeJSONRPCError(w, http.StatusOK, env.ID, rpcCodeFor(err), err.Error())
 		return
 	}
+	logger.Infow("ACP session RPC",
+		"service", s.serviceName,
+		"session_id", sessionID,
+		"method", env.Method,
+		"peer_id", caller.PeerID,
+		"principal", canonicalPairingPrincipal(caller),
+	)
 	respBytes, err := sess.SendRPC(r.Context(), rawBody)
 	if err != nil {
 		writeJSONRPCError(w, http.StatusOK, env.ID, rpcCodeFor(err), err.Error())
@@ -418,7 +445,8 @@ func (s *Supervisor) handleRPCSessionCancel(w http.ResponseWriter, r *http.Reque
 		writeJSONRPCError(w, http.StatusOK, env.ID, -32602, "params.sessionId is required")
 		return
 	}
-	if _, ok := s.authorizeHTTP(w, r, env.ID, sessionID, false, true); !ok {
+	caller, ok := s.authorizeHTTP(w, r, env.ID, sessionID, false, true)
+	if !ok {
 		return
 	}
 	sess, err := s.GetLiveSession(sessionID)
@@ -426,6 +454,13 @@ func (s *Supervisor) handleRPCSessionCancel(w http.ResponseWriter, r *http.Reque
 		writeJSONRPCError(w, http.StatusOK, env.ID, rpcCodeFor(err), err.Error())
 		return
 	}
+	logger.Infow("ACP session RPC",
+		"service", s.serviceName,
+		"session_id", sessionID,
+		"method", env.Method,
+		"peer_id", caller.PeerID,
+		"principal", canonicalPairingPrincipal(caller),
+	)
 	if err := sess.CancelTurn(); err != nil {
 		writeJSONRPCError(w, http.StatusOK, env.ID, -32000, err.Error())
 		return
@@ -447,13 +482,21 @@ func (s *Supervisor) handleRPCSessionClose(w http.ResponseWriter, r *http.Reques
 		writeJSONRPCError(w, http.StatusOK, env.ID, -32602, "params.sessionId is required")
 		return
 	}
-	if _, ok := s.authorizeHTTP(w, r, env.ID, sessionID, false, true); !ok {
+	caller, ok := s.authorizeHTTP(w, r, env.ID, sessionID, false, true)
+	if !ok {
 		return
 	}
 	if err := s.CloseSession(sessionID); err != nil {
 		writeJSONRPCError(w, http.StatusOK, env.ID, rpcCodeFor(err), err.Error())
 		return
 	}
+	logger.Infow("ACP session closed by caller",
+		"service", s.serviceName,
+		"session_id", sessionID,
+		"method", "session/close",
+		"peer_id", caller.PeerID,
+		"principal", canonicalPairingPrincipal(caller),
+	)
 	writeJSONRPCResult(w, http.StatusOK, env.ID, map[string]any{
 		"sessionId": sessionID,
 		"status":    SessionStatusExited.String(),

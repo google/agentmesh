@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/agentmesh/api"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -351,5 +352,52 @@ func TestValidateLoopbackBrowserURLAndDynamicTCPFallback(t *testing.T) {
 	}
 	if len(models) != 1 || models[0].ID != "ollama:llama3" {
 		t.Fatalf("ListModels = %+v, want [ollama:llama3]", models)
+	}
+}
+
+func TestOperatorClientDefersTimeoutToCallerContext(t *testing.T) {
+	dir, err := os.MkdirTemp("", "amtray-timeout-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	opSock := filepath.Join(dir, "op.sock")
+	opLn, err := net.Listen("unix", opSock)
+	if err != nil {
+		t.Fatalf("listen op.sock: %v", err)
+	}
+	t.Cleanup(func() { _ = opLn.Close() })
+
+	opMux := http.NewServeMux()
+	opMux.HandleFunc("POST /gateway/mesh/attach", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(40 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		b, _ := protojson.MarshalOptions{UseProtoNames: true}.Marshal(&api.GatewayStatusResponse{
+			Mode:         api.GatewayMode_GATEWAY_MODE_MESH,
+			MeshAttached: true,
+		})
+		_, _ = w.Write(b)
+	})
+	opSrv := &http.Server{Handler: opMux}
+	go func() { _ = opSrv.Serve(opLn) }()
+	t.Cleanup(func() { _ = opSrv.Close() })
+
+	client := NewClient(opSock, filepath.Join(dir, "missing.sock"), "", "http://127.0.0.1:1")
+	if client.opHTTP.Timeout != 0 {
+		t.Fatalf("opHTTP.Timeout = %v, want 0 so caller context controls request deadline", client.opHTTP.Timeout)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	st, err := client.AttachStoredMesh(ctx, api.GatewayMode_GATEWAY_MODE_MESH)
+	if err != nil {
+		t.Fatalf("AttachStoredMesh failed: %v", err)
+	}
+	if !st.GetMeshAttached() {
+		t.Fatalf("expected MeshAttached=true, got %+v", st)
 	}
 }

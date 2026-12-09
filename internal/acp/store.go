@@ -41,6 +41,8 @@ const (
 	pruneEveryNEvents  = 256
 )
 
+var defaultReplayByteBudget = 16 * 1024 * 1024
+
 var acpStoreErrorsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 	Name: "agentmesh_acp_store_errors_total",
 	Help: "Total ACP SQLite storage decode or persistence errors by operation.",
@@ -497,6 +499,15 @@ func (s *Store) HasAnyPairedGrant(serviceName, peerID, principal string) bool {
 	return err == nil && count > 0
 }
 
+// DeletePairedPeersForService removes all persisted pairing grants for serviceName.
+func (s *Store) DeletePairedPeersForService(serviceName string) error {
+	if s == nil || serviceName == "" {
+		return nil
+	}
+	_, err := s.writeDB.Exec(`DELETE FROM acp_paired_peers WHERE service_name = ?`, serviceName)
+	return err
+}
+
 // AppendEvent assigns the next monotonic sequence number for ev.SessionID,
 // persists the event durably, updates acp_sessions.last_seq, and prunes old
 // events beyond maxEventsPerSession.
@@ -656,6 +667,8 @@ func (s *Store) eventsAfterPage(sessionID, serviceName string, afterSeq uint64, 
 	defer func() { _ = rows.Close() }()
 
 	var out []*Event
+	hasMore := false
+	totalBytes := 0
 	for rows.Next() {
 		var (
 			seq               int64
@@ -670,6 +683,11 @@ func (s *Store) eventsAfterPage(sessionID, serviceName string, afterSeq uint64, 
 		)
 		if err := rows.Scan(&seq, &kind, &eventNS, &jsonrpcPayload, &permJSON, &status, &stderrLine, &resolvedOptionID, &resolvedCancelled); err != nil {
 			return nil, false, err
+		}
+		evBytes := len(jsonrpcPayload) + len(permJSON) + len(stderrLine)
+		if len(out) > 0 && defaultReplayByteBudget > 0 && totalBytes+evBytes > defaultReplayByteBudget {
+			hasMore = true
+			break
 		}
 		ev := &Event{
 			Seq:               uint64(seq),
@@ -692,15 +710,16 @@ func (s *Store) eventsAfterPage(sessionID, serviceName string, afterSeq uint64, 
 				ev.Permission = &perm
 			}
 		}
+		totalBytes += evBytes
 		out = append(out, ev)
+		if len(out) > limit {
+			hasMore = true
+			out = out[:limit]
+			break
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, false, err
-	}
-	hasMore := false
-	if len(out) > limit {
-		hasMore = true
-		out = out[:limit]
 	}
 	return out, hasMore, nil
 }

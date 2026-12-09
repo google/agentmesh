@@ -163,6 +163,7 @@ type Supervisor struct {
 	pairCodes        map[string]*pairCodeEntry
 	authFails        map[string]*authFailureState
 	closed           bool
+	createWG         sync.WaitGroup
 }
 
 // NewSupervisor initializes an ACP supervisor with safe defaults.
@@ -300,7 +301,8 @@ func (s *Supervisor) AuthorizeCaller(caller CallerIdentity, pairCode, targetSess
 		}
 	}
 
-	if s.isAuthRateLimited(caller.PeerID) {
+	failKey := authFailureKey(caller)
+	if s.isAuthRateLimited(failKey) {
 		acpAuthDecisionsTotal.WithLabelValues("deny", "rate_limited").Inc()
 		logger.Warnw("ACP caller denied: auth rate limit exceeded", "service", s.serviceName, "peer_id", caller.PeerID)
 		return fmt.Errorf("%w: too many failed authentication attempts", ErrUnauthorized)
@@ -319,7 +321,7 @@ func (s *Supervisor) AuthorizeCaller(caller CallerIdentity, pairCode, targetSess
 
 	if len(allowedPrincipals) > 0 {
 		if !api.MatchIngressAllow(allowedPrincipals, claims) {
-			s.recordAuthFailure(caller.PeerID)
+			s.recordAuthFailure(failKey)
 			acpAuthDecisionsTotal.WithLabelValues("deny", "principal_not_allowed").Inc()
 			logger.Warnw("ACP caller denied: not in allowed_principals",
 				"service", s.serviceName, "peer_id", caller.PeerID, "email", caller.Email, "user", caller.User)
@@ -329,7 +331,7 @@ func (s *Supervisor) AuthorizeCaller(caller CallerIdentity, pairCode, targetSess
 		// When host has an attested email, require exact email match (or self);
 		// do not fall back to non-globally-unique user/sub claims across issuers.
 		if !isSelf && (caller.Email == "" || !strings.EqualFold(caller.Email, ownerEmail)) {
-			s.recordAuthFailure(caller.PeerID)
+			s.recordAuthFailure(failKey)
 			acpAuthDecisionsTotal.WithLabelValues("deny", "owner_mismatch").Inc()
 			logger.Warnw("ACP caller denied: owner email mismatch",
 				"service", s.serviceName, "peer_id", caller.PeerID, "caller_email", caller.Email)
@@ -337,7 +339,7 @@ func (s *Supervisor) AuthorizeCaller(caller CallerIdentity, pairCode, targetSess
 		}
 	} else if ownerUser != "" {
 		if !isSelf && (caller.User == "" || caller.User != ownerUser) {
-			s.recordAuthFailure(caller.PeerID)
+			s.recordAuthFailure(failKey)
 			acpAuthDecisionsTotal.WithLabelValues("deny", "owner_mismatch").Inc()
 			logger.Warnw("ACP caller denied: owner user mismatch",
 				"service", s.serviceName, "peer_id", caller.PeerID, "caller_user", caller.User)
@@ -347,7 +349,7 @@ func (s *Supervisor) AuthorizeCaller(caller CallerIdentity, pairCode, targetSess
 		// Fail closed on bootstrap-enrolled / node-only hosts with no attested
 		// user/email and empty acp.allowed_principals: admit only self.
 		if !isSelf {
-			s.recordAuthFailure(caller.PeerID)
+			s.recordAuthFailure(failKey)
 			acpAuthDecisionsTotal.WithLabelValues("deny", "no_owner_identity").Inc()
 			logger.Warnw("ACP caller denied: host has no attested owner identity and acp.allowed_principals is empty",
 				"service", s.serviceName, "peer_id", caller.PeerID)
@@ -358,7 +360,7 @@ func (s *Supervisor) AuthorizeCaller(caller CallerIdentity, pairCode, targetSess
 	if requirePairCode && !isSelf {
 		principal := canonicalPairingPrincipal(caller)
 		if err := s.authorizePairGrant(caller.PeerID, principal, pairCode, targetSessionID, requireUnscoped); err != nil {
-			s.recordAuthFailure(caller.PeerID)
+			s.recordAuthFailure(failKey)
 			acpAuthDecisionsTotal.WithLabelValues("deny", "pair_code_invalid").Inc()
 			logger.Warnw("ACP caller denied: pairing check failed",
 				"service", s.serviceName, "peer_id", caller.PeerID, "principal", principal, "session_id", targetSessionID, "error", err.Error())
@@ -401,8 +403,14 @@ func (s *Supervisor) authorizePairGrant(peerID, principal, pairCode, targetSessi
 	}
 
 	// 2. Otherwise redeem a valid single-use pairing code and bind the grant to (peerID, principal).
+	// Try redeeming pairCode first so a fresh code for a second session (multi-session QR pairing)
+	// is always consumed; if that fails on a service-level call, fall back to an existing
+	// session-scoped grant so clients that re-send a used pairCode header are not locked out.
 	scopedSession, err := s.ConsumePairCode(pairCode, targetSessionID, requireUnscoped)
 	if err != nil {
+		if targetSessionID == "" && !requireUnscoped && s.store != nil && s.store.HasAnyPairedGrant(s.serviceName, peerID, principal) {
+			return nil
+		}
 		return err
 	}
 	if s.store != nil {
@@ -413,20 +421,30 @@ func (s *Supervisor) authorizePairGrant(peerID, principal, pairCode, targetSessi
 	return nil
 }
 
-func (s *Supervisor) isAuthRateLimited(peerID string) bool {
-	if peerID == "" {
+func authFailureKey(caller CallerIdentity) string {
+	if caller.PeerID == "" {
+		return ""
+	}
+	if p := canonicalPairingPrincipal(caller); p != "" {
+		return caller.PeerID + "|" + p
+	}
+	return caller.PeerID
+}
+
+func (s *Supervisor) isAuthRateLimited(key string) bool {
+	if key == "" {
 		return false
 	}
 	now := time.Now().UTC()
 	s.mu.RLock()
-	st, ok := s.authFails[peerID]
+	st, ok := s.authFails[key]
 	limited := ok && now.Sub(st.windowStart) < authFailWindow && st.count >= maxAuthFailsPerMin
 	s.mu.RUnlock()
 	return limited
 }
 
-func (s *Supervisor) recordAuthFailure(peerID string) {
-	if peerID == "" {
+func (s *Supervisor) recordAuthFailure(key string) {
+	if key == "" {
 		return
 	}
 	now := time.Now().UTC()
@@ -439,9 +457,17 @@ func (s *Supervisor) recordAuthFailure(peerID string) {
 			}
 		}
 	}
-	st, ok := s.authFails[peerID]
-	if !ok || now.Sub(st.windowStart) >= authFailWindow {
-		s.authFails[peerID] = &authFailureState{windowStart: now, count: 1}
+	st, ok := s.authFails[key]
+	if !ok {
+		if len(s.authFails) >= maxTrackedAuthPeers {
+			logger.Warnw("ACP auth failure tracker at capacity; skipping new entry", "service", s.serviceName)
+			return
+		}
+		s.authFails[key] = &authFailureState{windowStart: now, count: 1}
+		return
+	}
+	if now.Sub(st.windowStart) >= authFailWindow {
+		s.authFails[key] = &authFailureState{windowStart: now, count: 1}
 		return
 	}
 	st.count++
@@ -718,15 +744,22 @@ func (s *Supervisor) CreateSession(ctx context.Context, req CreateSessionParams)
 		return nil, fmt.Errorf("maximum concurrent ACP sessions (%d) reached", s.cfg.MaxSessions)
 	}
 	s.startingSessions++
+	s.createWG.Add(1)
 	s.mu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
 		s.startingSessions--
 		s.mu.Unlock()
+		s.createWG.Done()
 	}()
 
-	sess, err := spawnSupervisedSession(ctx, spawnParams{
+	spawnCtx, spawnCancel := context.WithCancel(s.ctx)
+	stopCancel := context.AfterFunc(ctx, spawnCancel)
+	defer stopCancel()
+	defer spawnCancel()
+
+	sess, err := spawnSupervisedSession(spawnCtx, spawnParams{
 		serviceName:         s.serviceName,
 		agent:               agent,
 		cwd:                 validatedCWD,
@@ -751,7 +784,9 @@ func (s *Supervisor) CreateSession(ctx context.Context, req CreateSessionParams)
 		_ = sess.Close()
 		return nil, fmt.Errorf("ACP supervisor is shutting down")
 	}
-	s.sessions[sess.sessionID] = sess
+	if !sess.IsExited() {
+		s.sessions[sess.sessionID] = sess
+	}
 	s.mu.Unlock()
 
 	s.refreshMetrics()
@@ -939,6 +974,7 @@ func (s *Supervisor) Close() error {
 	for _, sess := range sessions {
 		_ = sess.Close()
 	}
+	s.createWG.Wait()
 	s.refreshMetrics()
 	if s.ownsStore && s.store != nil {
 		return s.store.Close()

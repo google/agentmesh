@@ -33,3 +33,5 @@ func signalACPChildGroup(cmd *exec.Cmd, kill bool) {
 	}
 	_ = cmd.Process.Signal(os.Interrupt)
 }
+
+func reapACPChildGroup(*exec.Cmd) {}

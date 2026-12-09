@@ -19,6 +19,7 @@ package node
 import (
 	"os/exec"
 	"syscall"
+	"time"
 )
 
 func configureACPChildProcess(cmd *exec.Cmd) {
@@ -38,5 +39,28 @@ func signalACPChildGroup(cmd *exec.Cmd, kill bool) {
 	}
 	if err := syscall.Kill(-cmd.Process.Pid, sig); err != nil {
 		_ = cmd.Process.Signal(sig)
+	}
+}
+
+func reapACPChildGroup(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
+		return
+	}
+	pgid := cmd.Process.Pid
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	deadline := time.Now().Add(50 * time.Millisecond)
+	for {
+		var ws syscall.WaitStatus
+		pid, err := syscall.Wait4(-pgid, &ws, syscall.WNOHANG, nil)
+		if pid > 0 {
+			continue
+		}
+		if err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(1 * time.Millisecond)
 	}
 }

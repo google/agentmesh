@@ -33,3 +33,5 @@ func signalChildGroup(cmd *exec.Cmd, kill bool) {
 	}
 	_ = cmd.Process.Signal(os.Interrupt)
 }
+
+func reapChildGroup(_ *exec.Cmd) {}

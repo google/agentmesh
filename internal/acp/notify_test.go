@@ -138,3 +138,45 @@ func TestNotifier_ValidationThrottlingWebhookAndFailClosedToken(t *testing.T) {
 		t.Fatalf("shortID short = %q, want short", got)
 	}
 }
+
+func TestNotificationHTTPClientDisablesEnvProxy(t *testing.T) {
+	var proxyHit atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHit.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer proxySrv.Close()
+
+	var targetHit atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+
+	c := newNotificationHTTPClient(targetSrv.URL)
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("c.Transport type = %T, want *http.Transport", c.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatalf("tr.Proxy != nil, want nil to bypass env proxy")
+	}
+
+	resp, err := c.Post(targetSrv.URL, "application/json", nil)
+	if err != nil {
+		t.Fatalf("Post failed: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	if proxyHit.Load() != 0 {
+		t.Fatalf("proxyHit = %d, want 0", proxyHit.Load())
+	}
+	if targetHit.Load() != 1 {
+		t.Fatalf("targetHit = %d, want 1", targetHit.Load())
+	}
+}

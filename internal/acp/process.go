@@ -137,11 +137,13 @@ type SupervisedSession struct {
 	onChange    func()       // optional metrics/state refresh callback
 	onExit      func(string) // optional callback when process exits
 
-	cmd           *exec.Cmd
-	stdin         io.WriteCloser
-	stdinCh       chan stdinWriteReq
-	stdinStop     chan struct{}
-	stdinStopOnce sync.Once
+	cmd            *exec.Cmd
+	stdin          io.WriteCloser
+	stdinCh        chan stdinWriteReq
+	stdinStop      chan struct{}
+	stdinStopOnce  sync.Once
+	stdinCloseOnce sync.Once
+	stdinDone      chan struct{}
 
 	notifyCtx    context.Context
 	notifyCancel context.CancelFunc
@@ -335,6 +337,7 @@ func spawnSupervisedSession(ctx context.Context, p spawnParams) (*SupervisedSess
 		stdin:          stdinW,
 		stdinCh:        make(chan stdinWriteReq, stdinWriteQueueSize),
 		stdinStop:      make(chan struct{}),
+		stdinDone:      make(chan struct{}),
 		notifyCtx:      notifyCtx,
 		notifyCancel:   notifyCancel,
 		title:          p.title,
@@ -846,6 +849,9 @@ func (s *SupervisedSession) SendRPC(ctx context.Context, rawPayload []byte) ([]b
 
 	_, hasID := rawMap["id"]
 	isPrompt := method == "session/prompt"
+	if isPrompt && !hasID {
+		return nil, fmt.Errorf("ACP session/prompt requires a JSON-RPC id")
+	}
 
 	if isPrompt {
 		s.recordEvent(&Event{
@@ -1123,8 +1129,17 @@ func (s *SupervisedSession) stopStdin() {
 	})
 }
 
+func (s *SupervisedSession) closeStdin() {
+	s.stdinCloseOnce.Do(func() {
+		if s.stdin != nil {
+			_ = s.stdin.Close()
+		}
+	})
+}
+
 func (s *SupervisedSession) stdinWriterLoop() {
-	defer func() { _ = s.stdin.Close() }()
+	defer close(s.stdinDone)
+	defer s.closeStdin()
 	for {
 		select {
 		case <-s.stdinStop:
@@ -1438,7 +1453,17 @@ func (s *SupervisedSession) readStderrLoop(r io.Reader) {
 
 func (s *SupervisedSession) reapProcess(ioWG *sync.WaitGroup, stdoutR, stderrR io.Closer) {
 	waitErr := s.cmd.Wait()
+	reapChildGroup(s.cmd)
 	s.stopStdin()
+	// Close s.stdin so a blocked stdinWriterLoop write wakes up promptly even if
+	// a detached setsid() grandchild inherited fd 0.
+	s.closeStdin()
+	select {
+	case <-s.stdinDone:
+	case <-time.After(postExitPipeDrainTimeout):
+		logger.Warnw("ACP stdin writer loop did not exit promptly after stdin close",
+			"session_id", s.sessionID)
+	}
 	if s.notifyCancel != nil {
 		s.notifyCancel()
 	}
@@ -1535,8 +1560,18 @@ func (s *SupervisedSession) reapProcess(ioWG *sync.WaitGroup, stdoutR, stderrR i
 	}
 }
 
+func (s *SupervisedSession) IsExited() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.closed || s.status == SessionStatusExited || s.status == SessionStatusError
+}
+
 func (s *SupervisedSession) setStatus(st SessionStatus, errMsg string) {
 	s.mu.Lock()
+	if s.closed || s.status == SessionStatusExited || s.status == SessionStatusError {
+		s.mu.Unlock()
+		return
+	}
 	changed := s.status != st || (errMsg != "" && s.errorMessage != errMsg)
 	s.status = st
 	if errMsg != "" {
@@ -1597,16 +1632,19 @@ func (s *SupervisedSession) recordEvent(ev *Event) {
 	s.mu.Unlock()
 
 	// Fan out cloned events in strict seq order to live subscribers (non-blocking;
-	// slow subscribers drop and can re-attach with afterSeq from durable SQLite).
+	// slow subscribers are closed and removed so the SSE client reconnects with
+	// afterSeq and fills any gap from durable SQLite without losing events).
 	s.subMu.Lock()
-	for _, ch := range s.subscribers {
+	for id, ch := range s.subscribers {
 		cloned := ev.Clone()
 		select {
 		case ch <- cloned:
 		default:
 			acpEventsDroppedTotal.WithLabelValues("slow_subscriber").Inc()
-			logger.Warnw("ACP subscriber buffer full; event dropped for live stream (client may replay via afterSeq)",
-				"session_id", s.sessionID, "seq", ev.Seq)
+			logger.Warnw("ACP subscriber buffer full; closing live stream so client replays via afterSeq",
+				"session_id", s.sessionID, "seq", ev.Seq, "subscriber_id", id)
+			close(ch)
+			delete(s.subscribers, id)
 		}
 	}
 	s.subMu.Unlock()

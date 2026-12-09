@@ -313,6 +313,7 @@ func (c *acpController) Serve(ctx context.Context, req *api.ACPServeRequest) (*a
 func (c *acpController) Unregister(ctx context.Context, name string) error {
 	c.mu.Lock()
 	m, ok := c.services[name]
+	store := c.store
 	if ok {
 		delete(c.services, name)
 		c.order = slices.DeleteFunc(c.order, func(s string) bool { return s == name })
@@ -332,7 +333,11 @@ func (c *acpController) Unregister(ctx context.Context, name string) error {
 			release()
 		}
 	}
-	return m.svc.Close()
+	err := m.svc.Close()
+	if store != nil {
+		_ = store.DeletePairedPeersForService(name)
+	}
+	return err
 }
 
 func (c *acpController) Pair(_ context.Context, req *api.ACPPairRequest) (*api.ACPPairResponse, error) {

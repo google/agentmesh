@@ -120,7 +120,10 @@ func NewNotifier(homeDir, webappURL string, cfg api.ACPNotificationsConfig) *Not
 }
 
 func newNotificationHTTPClient(targetURL string) *http.Client {
-	c := llmgateway.HardenedHTTPClient(api.IsLoopbackURL(targetURL), true)
+	// stripTelemetry=false so HardenedHTTPClient returns the raw *http.Transport
+	// (notify requests are constructed from scratch with no SDK telemetry headers),
+	// allowing Proxy=nil to be set directly on the underlying transport.
+	c := llmgateway.HardenedHTTPClient(api.IsLoopbackURL(targetURL), false)
 	c.Timeout = 5 * time.Second
 	// Disable environment HTTP_PROXY/HTTPS_PROXY so proxies cannot bypass
 	// the hardened private-IP / IMDS SSRF dialer.
