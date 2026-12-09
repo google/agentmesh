@@ -36,12 +36,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { AUTH_HANDSHAKE_TIMEOUT_MS, AUTH_PROTOCOL, AuthRejectedError, GOAWAY_MAX_RETRY_AFTER_MS, GOAWAY_PROTOCOL, ROUTER_SHUN_DURATION_MS, authenticateWithPeer, clampGoAwayRetryAfterMs } from "./auth.ts";
-import { BiscuitVerificationError, ROLE_ROUTER, loadBiscuit, verifyPeerBiscuit } from "./biscuit.ts";
+import { ACP_PROTOCOL, AUTH_HANDSHAKE_TIMEOUT_MS, AUTH_PROTOCOL, AuthRejectedError, GOAWAY_MAX_RETRY_AFTER_MS, GOAWAY_PROTOCOL, MAX_AUTH_FRAME_BYTES, MCP_PROTOCOL, ROUTER_SHUN_DURATION_MS, authenticateWithPeer, clampGoAwayRetryAfterMs } from "./auth.ts";
+import { BiscuitVerificationError, ROLE_ROUTER, attenuateBiscuit, loadBiscuit, verifyPeerBiscuit } from "./biscuit.ts";
 import { fromBase64 } from "./bytes.ts";
 import { ROLE_NODE } from "./controlplane.ts";
 import { AUTH_HANDLER_OPTIONS, authStreamHandler } from "./fake-peer.test-util.ts";
-import { BootstrapEnrollRequestSchema, BootstrapEnrollResponseSchema, ControlPlaneInfoResponseSchema, EnrollmentStatus, KeysResponseSchema, DirectoryRequestSchema, DirectoryResponseSchema, PeerRecordSchema, RouterGoAwaySchema, RouterGoAway_Reason, RouterInfoSchema, TokenRefreshRequestSchema, TokenRefreshResponseSchema, type RouterInfo } from "./gen/agentmesh_pb.ts";
+import { AuthFrameSchema, AuthResponseSchema, BootstrapEnrollRequestSchema, BootstrapEnrollResponseSchema, ControlPlaneInfoResponseSchema, EnrollmentStatus, KeysResponseSchema, DirectoryRequestSchema, DirectoryResponseSchema, PeerRecordSchema, PolicyConfigGetResponseSchema, RouterGoAwaySchema, RouterGoAway_Reason, RouterInfoSchema, TokenRefreshRequestSchema, TokenRefreshResponseSchema, type RouterInfo } from "./gen/agentmesh_pb.ts";
 import { Identity } from "./identity.ts";
 import { ByteReader, MAX_HEAD_BYTES, sendAll, streamSource } from "./http1.ts";
 import { HTTP_PROTOCOL } from "./libp2p-http.ts";
@@ -992,6 +992,18 @@ test("session.attenuate and session.seal narrow outbound requests across hops an
       name: "tasks/hop-1",
       rules: [{ allowedServices: ["a2a://agent"], operation: { allowedMethods: ["GET", "POST"], allowedPaths: ["/v1/*"] } }],
     });
+    // An unsealed task-attenuated view still transmits a sealed wire Biscuit
+    // while keeping its local source Biscuit unsealed for further attenuation.
+    assert.equal((await hop1.request(providerAddr, "a2a://agent", "/v1/hop1")).status, 200);
+    const hop1Wire = received.at(-1)!;
+    const hop1Verified = await verifyPeerBiscuit(hop1Wire, mesh.peerId, [cpKey]);
+    assert.deepEqual(hop1Verified.taskRules.map((r) => r.name), ["tasks/hop-1"]);
+    await assert.rejects(
+      attenuateBiscuit(hop1Wire, { name: "tasks/forged-hop1", rules: [{ allowedServices: ["*"] }] }, [cpKey]),
+      BiscuitVerificationError,
+      "wire biscuit from unsealed attenuated view must be sealed against offline tar_block append",
+    );
+
     const hop2 = await (
       await hop1.attenuate({
         name: "tasks/hop-2",
@@ -1009,7 +1021,18 @@ test("session.attenuate and session.seal narrow outbound requests across hops an
     await hop2.close();
     // Closing the derived task view leaves the parent session open.
     assert.equal((await session.request(providerAddr, "a2a://agent", "/v2/anything")).status, 200);
-    assert.deepEqual(received.at(-1), mesh.credential.biscuit, "the parent session carries the unattenuated credential");
+    const parentWire = received.at(-1)!;
+    assert.notDeepEqual(parentWire, mesh.credential.biscuit, "parent session must transmit a sealed copy, never the raw unsealed credential");
+    const parentVerified = await verifyPeerBiscuit(parentWire, mesh.peerId, [cpKey]);
+    assert.deepEqual(parentVerified.taskRules, [], "the parent session carries the unattenuated standing credential");
+    await assert.rejects(
+      attenuateBiscuit(parentWire, { name: "tasks/forged", rules: [{ allowedServices: ["*"] }] }, [cpKey]),
+      BiscuitVerificationError,
+      "parent wire biscuit must reject offline tar_block attenuation",
+    );
+    // The local standing credential remains unsealed for local attenuation and /refresh.
+    const localNext = await mesh.attenuate({ name: "tasks/local-ok", rules: [{ allowedServices: ["a2a://agent"] }] });
+    assert.equal((await verifyPeerBiscuit(localNext.biscuit, mesh.peerId, [cpKey])).taskRules.length, 1);
   } finally {
     await Promise.all([session.close(), provider.stop()]);
   }
@@ -1331,12 +1354,22 @@ test("session.fetch honors an aborted Request signal and connects concurrently w
     await serveHTTP(agent);
     const agentId = agent.peerId.toString();
 
+    let syncedRules: string[] = [];
+    const baseFetch = fakeControlPlane([routerAddr, silentAddr, routerBAddr]);
+    const policyFetch: typeof fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const req = new Request(input, init);
+      if (req.method === "GET" && new URL(req.url).pathname === "/policies") {
+        return proto(toBinary(PolicyConfigGetResponseSchema, create(PolicyConfigGetResponseSchema, { datalogRules: syncedRules })));
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
     const caller = await AgentMesh.enroll({
       controlPlaneUrl: "http://127.0.0.1:1",
       bootstrapToken: "sbt",
-      fetch: fakeControlPlane([routerAddr, silentAddr, routerBAddr]),
+      fetch: policyFetch,
     });
-    const session = await caller.join({ refreshLeadMs: 0, routerAddresses: [routerAddr] });
+    const session = await caller.join({ refreshLeadMs: 0, routerAddresses: [routerAddr], controlPlaneSyncIntervalMs: 0 });
     try {
       const cardURL = MeshSession.meshURL(agentId, "a2a://agent", "/card");
       const reason = new Error("caller aborted");
@@ -1361,13 +1394,392 @@ test("session.fetch honors an aborted Request signal and connects concurrently w
 
       // Derived task-scoped views share live synced policyRules with the parent session.
       const sealedView = await session.seal();
-      assert.deepEqual(sealedView.policyRules, session.policyRules);
+      assert.deepEqual(sealedView.policyRules, []);
+      syncedRules = ['granted_publish_exact("a2a", "agent") <- role("mesh:role:node")'];
+      await session.syncPolicy();
+      assert.deepEqual(session.policyRules, syncedRules);
+      assert.deepEqual(sealedView.policyRules, syncedRules);
     } finally {
       await session.close();
       await agent.stop();
     }
   } finally {
     await Promise.all([silent.stop(), routerB.stop()]);
+  }
+});
+
+test("every P2P wire surface (/mesh/auth, /mesh/mcp, /mesh/acp, /libp2p-http) transmits only sealed Biscuits", async () => {
+  const wireTokens: Array<{ surface: string; token: Uint8Array }> = [];
+  const provId = Identity.generate();
+  const provider = await createLibp2p({
+    privateKey: privateKeyFromProtobuf(provId.toLibp2pPrivateKey()),
+    addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+    transports: [tcp()],
+    connectionEncrypters: [tls()],
+    streamMuxers: [yamux()],
+    services: { identify: identify() },
+  });
+  const providerBiscuit = mint(provId.peerId, ROLE_NODE);
+
+  await provider.handle(
+    AUTH_PROTOCOL,
+    authStreamHandler({
+      ownBiscuit: () => providerBiscuit,
+      trustedKeys: () => [cpKey],
+      onAuthenticated: (_peerId, verified) => {
+        wireTokens.push({ surface: "/mesh/auth", token: verified.token });
+      },
+    }),
+    AUTH_HANDLER_OPTIONS,
+  );
+  await provider.handle(
+    ACP_PROTOCOL,
+    async (stream) => {
+      const auth = lpStream(stream, { maxDataLength: MAX_AUTH_FRAME_BYTES });
+      const frame = fromBinary(AuthFrameSchema, (await auth.read()).subarray());
+      wireTokens.push({ surface: "/mesh/acp", token: frame.biscuit });
+      await auth.write(toBinary(AuthResponseSchema, create(AuthResponseSchema, { success: true, biscuit: providerBiscuit })));
+      await stream.close();
+    },
+    AUTH_HANDLER_OPTIONS,
+  );
+  await provider.handle(
+    MCP_PROTOCOL,
+    async (stream) => {
+      const auth = lpStream(stream, { maxDataLength: MAX_AUTH_FRAME_BYTES });
+      const frame = fromBinary(AuthFrameSchema, (await auth.read()).subarray());
+      wireTokens.push({ surface: "/mesh/mcp", token: frame.biscuit });
+      // Reject after recording the wire Biscuit so we need not spin up an MCP server here.
+      await auth.write(toBinary(AuthResponseSchema, create(AuthResponseSchema, { success: false, error: "recorded" })));
+      await stream.close();
+    },
+    AUTH_HANDLER_OPTIONS,
+  );
+  const httpTokens: Uint8Array[] = [];
+  await serveHTTP(provider, httpTokens);
+
+  // Also capture the Biscuit presented on /mesh/auth to a dedicated router.
+  const routerId = Identity.generate();
+  const sealedRouter = await createLibp2p({
+    privateKey: privateKeyFromProtobuf(routerId.toLibp2pPrivateKey()),
+    addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+    transports: [tcp()],
+    connectionEncrypters: [tls()],
+    streamMuxers: [yamux()],
+    services: { identify: identify() },
+  });
+  const sealedRouterBiscuit = mint(routerId.peerId, ROLE_ROUTER);
+  await sealedRouter.handle(
+    AUTH_PROTOCOL,
+    authStreamHandler({
+      ownBiscuit: () => sealedRouterBiscuit,
+      trustedKeys: () => [cpKey],
+      onAuthenticated: (_peerId, verified) => {
+        wireTokens.push({ surface: "router:/mesh/auth", token: verified.token });
+      },
+    }),
+    AUTH_HANDLER_OPTIONS,
+  );
+
+  const sealedRouterAddr = (sealedRouter.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
+  const providerAddr = (provider.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
+
+  const mesh = await AgentMesh.enroll({
+    controlPlaneUrl: "http://127.0.0.1:1",
+    bootstrapToken: "sbt",
+    fetch: fakeControlPlane([sealedRouterAddr]),
+  });
+  const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 0 });
+  try {
+    await session.authenticate(providerAddr);
+    const acp = await session.openACPStream(providerAddr, "devbox");
+    await acp.close();
+    await assert.rejects(session.openMCP(providerAddr, "mcp://calc"), AuthRejectedError);
+    assert.equal((await session.request(providerAddr, "a2a://agent", "/x")).status, 200);
+    const fetchUrl = MeshSession.meshURL(provId.peerId, "a2a://agent", "/y");
+    // Connect direct first so fetch() reuses the provider connection.
+    assert.equal((await session.fetch()(fetchUrl)).status, 200);
+    for (const t of httpTokens) {
+      wireTokens.push({ surface: "/libp2p-http", token: t });
+    }
+
+    const surfaces = new Set(wireTokens.map((w) => w.surface));
+    for (const expected of ["router:/mesh/auth", "/mesh/auth", "/mesh/acp", "/mesh/mcp", "/libp2p-http"]) {
+      assert.ok(surfaces.has(expected), `missing wire Biscuit capture for ${expected}`);
+    }
+    for (const { surface, token } of wireTokens) {
+      assert.notDeepEqual(token, mesh.credential.biscuit, `${surface} transmitted raw unsealed Biscuit`);
+      const verified = await verifyPeerBiscuit(token, mesh.peerId, [cpKey]);
+      assert.equal(verified.peerId, mesh.peerId, surface);
+      await assert.rejects(
+        attenuateBiscuit(token, { name: "forged", rules: [{ allowedServices: ["*"] }] }, [cpKey]),
+        BiscuitVerificationError,
+        `${surface} wire Biscuit must reject offline tar_block attenuation`,
+      );
+    }
+  } finally {
+    await Promise.all([session.close(), provider.stop(), sealedRouter.stop()]);
+  }
+});
+
+test("joinMesh applies pre-join bannedPeerIds immediately and #evict detaches banned routers", async () => {
+  const router2Id = Identity.generate();
+  const router2 = await createLibp2p({
+    privateKey: privateKeyFromProtobuf(router2Id.toLibp2pPrivateKey()),
+    addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+    transports: [tcp()],
+    connectionEncrypters: [tls()],
+    streamMuxers: [yamux()],
+    services: { identify: identify(), relay: circuitRelayServer() },
+  });
+  const router2Biscuit = mint(router2Id.peerId, ROLE_ROUTER);
+  await router2.handle(AUTH_PROTOCOL, authStreamHandler({ ownBiscuit: () => router2Biscuit, trustedKeys: () => [cpKey] }), AUTH_HANDLER_OPTIONS);
+  const router2Addr = (router2.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
+
+  try {
+    const bannedPeers = [router.peerId.toString()];
+    const baseFetch = fakeControlPlane([routerAddr, router2Addr]);
+    const banFetch: typeof fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const req = new Request(input, init);
+      if (req.method === "GET" && new URL(req.url).pathname === "/info") {
+        return proto(
+          toBinary(
+            ControlPlaneInfoResponseSchema,
+            create(ControlPlaneInfoResponseSchema, {
+              routerAddresses: [routerAddr, router2Addr],
+              bannedPeerIds: [...bannedPeers],
+            }),
+          ),
+        );
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
+    const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: banFetch });
+    // Even with controlPlaneSyncIntervalMs: 0, pre-join bannedPeerIds must be populated and enforced immediately.
+    const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 0, routers: 2 });
+    try {
+      assert.equal(session.banned.has(router.peerId.toString()), true, "pre-join ban must populate session.banned");
+      assert.deepEqual(
+        session.routers.map((r) => r.peerId),
+        [router2Id.peerId],
+        "banned router must be excluded from pre-join topUpRouters",
+      );
+
+      // Now ban router2 at runtime and unban router1; sync() must detach router2 from held routers & topUp to router1.
+      bannedPeers.length = 0;
+      bannedPeers.push(router2Id.peerId);
+      await session.sync();
+      assert.equal(session.banned.has(router2Id.peerId), true);
+      assert.equal(session.isHeldRouter(router2Id.peerId), false, "#evict must remove banned router from heldRouterIds");
+      assert.equal(session.routers.some((r) => r.peerId === router2Id.peerId), false, "#evict must remove banned router from session.routers");
+      assert.equal(session.routers.some((r) => r.peerId === router.peerId.toString()), true, "session should fail over to unbanned router1");
+    } finally {
+      await session.close();
+    }
+  } finally {
+    await router2.stop();
+  }
+});
+
+test("egress verdicts invalidate on syncPolicy() across parent and derived views", async () => {
+  const provId = Identity.generate();
+  const provider = await createLibp2p({
+    privateKey: privateKeyFromProtobuf(provId.toLibp2pPrivateKey()),
+    addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+    transports: [tcp()],
+    connectionEncrypters: [tls()],
+    streamMuxers: [yamux()],
+    services: { identify: identify() },
+  });
+  // Provider holds NO baked-in granted_publish_* fact; publish depends solely on synced policy rules.
+  const b = wasm.Biscuit.builder();
+  b.addFact(wasm.Fact.fromString(`node(${JSON.stringify(provId.peerId)})`));
+  b.addFact(wasm.Fact.fromString("expiration(2035-01-01T00:00:00Z)"));
+  b.addFact(wasm.Fact.fromString(`role(${JSON.stringify(ROLE_NODE)})`));
+  const providerBiscuit = b.build(cpKeyPair.getPrivateKey()).toBytes();
+  await provider.handle(AUTH_PROTOCOL, authStreamHandler({ ownBiscuit: () => providerBiscuit, trustedKeys: () => [cpKey] }), AUTH_HANDLER_OPTIONS);
+  await serveHTTP(provider);
+  const providerAddr = (provider.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
+
+  let currentRules = ['granted_publish_exact("a2a", "agent") <- role("mesh:role:node")'];
+  const baseFetch = fakeControlPlane([routerAddr]);
+  const policyFetch: typeof fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const req = new Request(input, init);
+    if (req.method === "GET" && new URL(req.url).pathname === "/policies") {
+      return proto(toBinary(PolicyConfigGetResponseSchema, create(PolicyConfigGetResponseSchema, { datalogRules: currentRules })));
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: policyFetch });
+  const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 0 });
+  try {
+    await session.syncPolicy();
+    const view = await session.seal();
+    // Populates shared #egressVerdicts cache.
+    assert.equal((await session.request(providerAddr, "a2a://agent", "/ok")).status, 200);
+    assert.equal((await view.request(providerAddr, "a2a://agent", "/ok")).status, 200);
+
+    // Operator revokes publish permission; syncPolicy() must immediately invalidate cached verdicts
+    // for BOTH parent session and derived view.
+    currentRules = [];
+    await session.syncPolicy();
+    await assert.rejects(session.request(providerAddr, "a2a://agent", "/revoked"), /not granted serving/);
+    await assert.rejects(view.request(providerAddr, "a2a://agent", "/revoked"), /not granted serving/);
+  } finally {
+    await Promise.all([session.close(), provider.stop()]);
+  }
+});
+
+test("session.close() aborts a stalled #syncOnce() immediately", async () => {
+  const stalling = stallingControlPlane(fakeControlPlane([routerAddr]));
+  const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: stalling.fetch });
+  const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 0 });
+  stalling.stall();
+  const syncPromise = session.sync().catch(() => {});
+  await new Promise((r) => setTimeout(r, 30));
+  const started = Date.now();
+  await session.close();
+  await syncPromise;
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 3_000, `session.close() took ${elapsed}ms with stalled syncControlPlane`);
+});
+
+test("dialTargets skips malformed multiaddrs and mismatched peer IDs; long-lived credentials do not storm /refresh", async () => {
+  let refreshCalls = 0;
+  const baseFetch = fakeControlPlane([routerAddr]);
+  const longLivedFetch: typeof fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const req = new Request(input, init);
+    const path = new URL(req.url).pathname;
+    if (req.method === "POST" && path === "/enroll") {
+      const enroll = fromBinary(BootstrapEnrollRequestSchema, new Uint8Array(await req.arrayBuffer()));
+      // 40-day TTL exceeds 32-bit signed setTimeout max (~24.85 days).
+      return proto(
+        toBinary(
+          BootstrapEnrollResponseSchema,
+          create(BootstrapEnrollResponseSchema, {
+            status: EnrollmentStatus.APPROVED,
+            biscuitToken: mint(enroll.peerId, ROLE_NODE),
+            controlPlanePublicKey: cpKey,
+            routerAddresses: [routerAddr],
+            expireTime: timestampFromMs(Date.now() + 40 * 24 * 3600 * 1000),
+          }),
+        ),
+      );
+    }
+    if (req.method === "POST" && path === "/refresh") {
+      refreshCalls++;
+      return proto(
+        toBinary(
+          TokenRefreshResponseSchema,
+          create(TokenRefreshResponseSchema, {
+            biscuitToken: mint(fromBinary(TokenRefreshRequestSchema, new Uint8Array(await req.arrayBuffer())).peerId, ROLE_NODE),
+            expireTime: timestampFromMs(Date.now() + 40 * 24 * 3600 * 1000),
+          }),
+        ),
+      );
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: longLivedFetch });
+  const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 0 });
+  try {
+    // Wait briefly to confirm clamped refresh timer did not overflow into a 1ms storm.
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(refreshCalls, 0, "40-day credential must not trigger 32-bit setTimeout overflow refresh storm");
+
+    // Calling refresh() on a derived task view must work once without spawning a background refresh timer.
+    const view = await session.seal();
+    await view.refresh();
+    assert.equal(refreshCalls, 1);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(refreshCalls, 1);
+
+    // dialTargets skips malformed multiaddrs and direct addresses whose peer ID does not match.
+    const targetPeer = Identity.generate().peerId;
+    const otherPeer = Identity.generate().peerId;
+    const targets = session.dialTargets({
+      peerId: targetPeer,
+      addrs: [
+        "not-a-multiaddr",
+        `/ip4/127.0.0.1/tcp/9999/p2p/${otherPeer}`,
+        `/ip4/127.0.0.1/tcp/8888/p2p/${targetPeer}`,
+        "/ip4/127.0.0.1/tcp/7777",
+      ],
+    });
+    assert.equal(targets.peerId, targetPeer);
+    const texts = targets.addrs.map(String);
+    assert.ok(texts.includes(`/ip4/127.0.0.1/tcp/8888/p2p/${targetPeer}`));
+    assert.ok(texts.includes(`/ip4/127.0.0.1/tcp/7777/p2p/${targetPeer}`));
+    assert.equal(texts.some((a) => a.includes(otherPeer)), false, "mismatched direct peer ID must be skipped");
+  } finally {
+    await session.close();
+  }
+});
+
+test("#routedAddresses uses held router resolved addr instead of /dnsaddr and skips malformed directory entries", async () => {
+  const peerIdentity = Identity.generate();
+  const peerId = peerIdentity.peerId;
+  const heldRouterId = router.peerId.toString();
+  let peer: Libp2p | undefined;
+  let dirHits = 0;
+
+  // Step 1 dial fails because peer has not reserved on router yet, forcing
+  // connect() into #routedAddresses(). When the directory handler runs, peer
+  // acquires its relay reservation on router and the directory advertises a
+  // malformed multiaddr, a mismatched peer ID, and an unresolved /dnsaddr
+  // circuit through the held router. #routedAddresses() must skip the bad
+  // entries and build the circuit from held.addr instead of /dnsaddr.
+  await router.handle(DIRECTORY_PROTOCOL, (stream) => {
+    void (async () => {
+      dirHits++;
+      const lp = lpStream(stream, { maxDataLength: 64 * 1024 });
+      await lp.read();
+      peer = await createLibp2p({
+        privateKey: privateKeyFromProtobuf(peerIdentity.toLibp2pPrivateKey()),
+        addresses: { listen: [`${routerAddr}/p2p-circuit`] },
+        transports: [tcp(), circuitRelayTransport()],
+        connectionEncrypters: [tls()],
+        streamMuxers: [yamux()],
+        services: { identify: identify() },
+      });
+      const deadline = Date.now() + 5_000;
+      while (!peer.getMultiaddrs().some((ma) => ma.toString().includes("/p2p-circuit")) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await lp.write(
+        toBinary(
+          DirectoryResponseSchema,
+          create(DirectoryResponseSchema, {
+            peer: create(PeerRecordSchema, {
+              peerId,
+              addrs: [
+                "not-a-multiaddr",
+                `/ip4/127.0.0.1/tcp/1/p2p/${Identity.generate().peerId}`,
+                `/dnsaddr/unresolved.invalid/p2p/${heldRouterId}/p2p-circuit/p2p/${peerId}`,
+              ],
+            }),
+          }),
+        ),
+      );
+      await stream.close();
+    })();
+  });
+  try {
+    const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", fetch: fakeControlPlane([routerAddr]) });
+    const session = await mesh.join({ refreshLeadMs: 0, controlPlaneSyncIntervalMs: 0 });
+    try {
+      const conn = await session.connect(peerId);
+      assert.equal(dirHits, 1, "connect() must have fallen through to #routedAddresses()");
+      assert.equal(conn.remotePeer.toString(), peerId);
+    } finally {
+      await session.close();
+    }
+  } finally {
+    await router.unhandle(DIRECTORY_PROTOCOL);
+    await peer?.stop();
   }
 });
 

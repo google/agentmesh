@@ -98,11 +98,14 @@ describe("ACP /mesh/acp/1.0.0 raw pass-through stream", () => {
         await auth.write(
           toBinary(AuthResponseSchema, create(AuthResponseSchema, { success: true, biscuit: provBiscuit })),
         );
+        const raw = auth.unwrap();
         // Pure raw byte echo — proves the SDK imposes no proprietary frame wrapper.
-        for await (const chunk of stream) {
-          stream.send(chunk.subarray());
+        for await (const chunk of raw) {
+          if (!raw.send(chunk.subarray())) {
+            await raw.onDrain();
+          }
         }
-        await stream.close();
+        await raw.close();
       });
 
       const conn = await callHost.dial(provHost.getMultiaddrs()[0]!);
@@ -182,5 +185,127 @@ describe("ACP /mesh/acp/1.0.0 raw pass-through stream", () => {
       }
     }, /exceeded 6 bytes/);
     assert.equal(f3.getCloseCalls(), 1);
+
+    // 4. A maxLineBytes CRLF line split across chunks right between '\r' and '\n' succeeds.
+    const f4 = makeFakeStream([encoder.encode("123456\r"), encoder.encode("\n")]);
+    const s4 = new ACPStream(f4.stream, dummyProvider);
+    const got4: string[] = [];
+    for await (const line of s4.lines(6)) {
+      got4.push(line);
+    }
+    assert.deepEqual(got4, ["123456"]);
+
+    // 5. sendLine rejects non-JSON-serializable values (undefined/function) and post-close queued writes.
+    let sendCalls = 0;
+    let markFirstSent!: () => void;
+    const firstSent = new Promise<void>((resolve) => {
+      markFirstSent = resolve;
+    });
+    let releaseDrain!: () => void;
+    let closeSignalSeen = false;
+    let abortCalls = 0;
+    const queuedStream = {
+      send: () => {
+        sendCalls++;
+        markFirstSent();
+        return false;
+      },
+      onDrain: (opts?: { signal?: AbortSignal }) =>
+        new Promise<void>((resolve, reject) => {
+          releaseDrain = resolve;
+          opts?.signal?.addEventListener("abort", () => reject(opts.signal!.reason), { once: true });
+        }),
+      close: async (opts?: { signal?: AbortSignal }) => {
+        closeSignalSeen = opts?.signal !== undefined;
+        throw new Error("close timed out");
+      },
+      abort: () => {
+        abortCalls++;
+      },
+    } as unknown as Stream;
+    const s5 = new ACPStream(queuedStream, dummyProvider);
+    await assert.rejects(() => s5.sendLine(undefined), TypeError);
+    await assert.rejects(() => s5.sendLine(() => {}), TypeError);
+    assert.equal(sendCalls, 0);
+
+    const firstWrite = s5.sendLine("first");
+    const secondWrite = s5.sendLine("second");
+    await firstSent;
+    await s5.close();
+    assert.equal(closeSignalSeen, true, "ACPStream.close must pass timeout signal to stream.close()");
+    assert.equal(abortCalls, 1, "ACPStream.close must fall back to abort when stream.close() rejects");
+    await assert.rejects(firstWrite, /closed/);
+    await assert.rejects(secondWrite, /closed/);
+    assert.equal(sendCalls, 1, "queued second write must not call stream.send after close()");
+    releaseDrain?.();
+  });
+
+  it("unwraps auth lpStream so >4.5 MiB cumulative traffic and coalesced early lines succeed", async () => {
+    const wasm = await loadBiscuit();
+    const cpKey = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+    const cpPub = new Uint8Array(32);
+    cpKey.getPublicKey().toBytes(cpPub);
+    const provId = await Identity.generate();
+    const callId = await Identity.generate();
+
+    const provHost = await createLibp2p({
+      privateKey: privateKeyFromProtobuf(provId.toLibp2pPrivateKey()),
+      addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+      transports: [tcp()],
+      connectionEncrypters: [tls()],
+      streamMuxers: [yamux()],
+    });
+    const callHost = await createMeshHost(callId);
+    try {
+      const provBiscuit = makeSignedBiscuit(wasm, cpKey, provId.peerId, [`granted_publish_exact("acp", "devbox");`]);
+      const callBiscuit = makeSignedBiscuit(wasm, cpKey, callId.peerId, [`granted_service_exact("acp", "devbox");`]);
+      const encoder = new TextEncoder();
+      const bigLine = "x".repeat(256 * 1024);
+      const totalLines = 20; // > 5 MiB cumulative, exceeding default 4 MiB byteStream maxBufferSize
+
+      await provHost.handle(ACP_PROTOCOL, async (stream) => {
+        const auth = lpStream(stream, { maxDataLength: MAX_AUTH_FRAME_BYTES });
+        await auth.read();
+        const raw = auth.unwrap();
+        // Coalesce varint-framed AuthResponse + first NDJSON line into a single send() call.
+        const authPayload = toBinary(AuthResponseSchema, create(AuthResponseSchema, { success: true, biscuit: provBiscuit }));
+        const varintLen: number[] = [];
+        let n = authPayload.length;
+        while (n >= 0x80) {
+          varintLen.push((n & 0x7f) | 0x80);
+          n >>>= 7;
+        }
+        varintLen.push(n);
+        const earlyLine = encoder.encode('{"early":true}\n');
+        const coalesced = new Uint8Array(varintLen.length + authPayload.length + earlyLine.length);
+        coalesced.set(varintLen, 0);
+        coalesced.set(authPayload, varintLen.length);
+        coalesced.set(earlyLine, varintLen.length + authPayload.length);
+        if (!raw.send(coalesced)) {
+          await raw.onDrain();
+        }
+        const payload = encoder.encode(`${bigLine}\n`);
+        for (let i = 0; i < totalLines; i++) {
+          if (!raw.send(payload)) {
+            await raw.onDrain();
+          }
+        }
+        await raw.close();
+      });
+
+      const conn = await callHost.dial(provHost.getMultiaddrs()[0]!);
+      const acp = await openACPStream(conn, encodeAuthFrame(callBiscuit, "acp://devbox"), [cpPub]);
+      const received: string[] = [];
+      for await (const line of acp.lines()) {
+        received.push(line);
+      }
+      assert.equal(received.length, totalLines + 1);
+      assert.equal(received[0], '{"early":true}');
+      assert.equal(received[1]?.length, bigLine.length);
+      assert.equal(received.at(-1)?.length, bigLine.length);
+    } finally {
+      await callHost.stop();
+      await provHost.stop();
+    }
   });
 });

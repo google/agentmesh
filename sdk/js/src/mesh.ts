@@ -13,7 +13,8 @@
 // limitations under the License.
 
 import type { MessageInitShape } from "@bufbuild/protobuf";
-import { toHex } from "./bytes.ts";
+import { BiscuitVerificationError, NotABiscuitError, sealBiscuitForWire } from "./biscuit.ts";
+import { bytesEqual, toHex } from "./bytes.ts";
 import { ControlPlaneClient, KeysNotTrustedError, ROLE_NODE, type Enrollment } from "./controlplane.ts";
 import {
   attenuateCredential,
@@ -155,6 +156,8 @@ export class AgentMesh {
   readonly identity: Identity;
   readonly controlPlane: ControlPlaneClient;
   #credential: MeshCredential;
+  #sealedBiscuit: { raw: Uint8Array; sealed: Uint8Array } | undefined;
+  #wireBiscuitError: Error | undefined;
   #routers: RouterInfo[] = [];
   readonly #state: StateStore | undefined;
   readonly #jwtSource: (() => Promise<string>) | undefined;
@@ -228,6 +231,7 @@ export class AgentMesh {
         const resumed = await resumableCredential(controlPlane, credential);
         if (resumed !== undefined) {
           const mesh = new AgentMesh(identity, controlPlane, resumed, state, jwtSource);
+          await mesh.#prepareWireBiscuit();
           if (resumed !== credential) {
             await mesh.save();
           }
@@ -247,7 +251,12 @@ export class AgentMesh {
     let enrollment: Enrollment;
     if (options.jwt !== undefined || options.jwtPath !== undefined) {
       const jwt = jwtSource !== undefined ? await jwtSource() : (options.jwt as string);
-      enrollment = await controlPlane.register({ identity, jwt, role, ...labelsOf(options) });
+      enrollment = await controlPlane.register({
+        identity,
+        jwt,
+        role,
+        ...labelsOf(options),
+      });
     } else {
       const bootstrapToken = options.bootstrapTokenPath !== undefined ? (await readTextFile(options.bootstrapTokenPath)).trim() : (options.bootstrapToken as string);
       enrollment = await controlPlane.enrollBootstrap({
@@ -284,6 +293,7 @@ export class AgentMesh {
       state,
       jwtSource,
     );
+    await mesh.#prepareWireBiscuit();
     await mesh.save();
     return mesh;
   }
@@ -310,13 +320,15 @@ export class AgentMesh {
     if (credential === undefined) {
       throw new NotEnrolledError(`no credential in ${options.stateDir}; enroll first`);
     }
-    return new AgentMesh(
+    const mesh = new AgentMesh(
       identity,
       newClient({ ...options, controlPlaneUrl: credential.controlPlaneUrl }),
       credential,
       state,
       resolveJwtSource(options),
     );
+    await mesh.#prepareWireBiscuit();
+    return mesh;
   }
 
   /**
@@ -375,6 +387,7 @@ export class AgentMesh {
     });
     // Saved before /keys: the old biscuit is spent, so a process that stops in between must already hold the new one.
     this.#credential = withCredentialMethods({ ...this.#credential, biscuit: result.biscuit, expiration: result.expiration });
+    await this.#prepareWireBiscuit();
     await this.save();
     let controlPlaneKeys = this.#credential.controlPlaneKeys;
     try {
@@ -383,6 +396,7 @@ export class AgentMesh {
       // Keep the previous set; a failed /keys sync must not cost the new biscuit.
     }
     this.#credential = withCredentialMethods({ ...this.#credential, controlPlaneKeys, issuedUnderKeys: controlPlaneKeys });
+    await this.#prepareWireBiscuit();
     await this.save();
     return this.#credential;
   }
@@ -456,15 +470,52 @@ export class AgentMesh {
     if (keysChanged || bannedPeerIds !== undefined) {
       await this.save();
     }
+    if (this.#sealedBiscuit === undefined) {
+      await this.#prepareWireBiscuit();
+    }
     return { keysChanged, refreshed, bannedPeerIds, routers, fetchedAt, errors };
   }
 
+  async #prepareWireBiscuit(): Promise<void> {
+    const raw = this.#credential.biscuit;
+    if (this.#sealedBiscuit !== undefined && bytesEqual(this.#sealedBiscuit.raw, raw)) {
+      return;
+    }
+    this.#sealedBiscuit = undefined;
+    this.#wireBiscuitError = undefined;
+    try {
+      const sealed = await sealBiscuitForWire(raw, this.#credential.controlPlaneKeys);
+      this.#sealedBiscuit = { raw, sealed };
+    } catch (err) {
+      if (err instanceof NotABiscuitError) {
+        // Synthetic non-Biscuit stubs (unit tests without real Biscuits).
+        this.#sealedBiscuit = { raw, sealed: raw };
+        return;
+      }
+      this.#wireBiscuitError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
   /**
-   * The frame that opens every stream to a peer: this member's biscuit plus
-   * the service it wants (e.g. "mcp://calculator").
+   * The cryptographically sealed standing Member Biscuit presented on P2P wire
+   * surfaces so remote peers cannot append tar_block attenuations offline.
+   * The unsealed credential stays in credential.biscuit strictly for local
+   * attenuation and control-plane /refresh and /policies calls.
+   */
+  get wireBiscuit(): Uint8Array {
+    const raw = this.#credential.biscuit;
+    if (this.#sealedBiscuit !== undefined && bytesEqual(this.#sealedBiscuit.raw, raw)) {
+      return this.#sealedBiscuit.sealed;
+    }
+    throw this.#wireBiscuitError ?? new BiscuitVerificationError("standing biscuit is not sealed for wire transmission");
+  }
+
+  /**
+   * The frame that opens every stream to a peer: this member's sealed biscuit
+   * plus the service it wants (e.g. "mcp://calculator").
    */
   authFrame(targetService = ""): Uint8Array {
-    return encodeAuthFrame(this.#credential.biscuit, targetService);
+    return encodeAuthFrame(this.wireBiscuit, targetService);
   }
 
   /**

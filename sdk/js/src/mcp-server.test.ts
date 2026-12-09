@@ -68,7 +68,13 @@ async function fixture(t: TestContext, mode = "normal") {
           await new Promise<void>((resolve) => { extra.signal.addEventListener("abort", () => { resolve(); }, { once: true }); });
         }
         calls.push({ service, name: req.params.name, args: req.params.arguments, labels: options.requiredLabels });
-        if (service === "system://mesh.catalog") return { content: [{ type: "text", text: JSON.stringify([{ type: 1, name: "calc", description: "calculator" }, { type: 1, name: "denied" }]) }] };
+        if (service === "system://mesh.catalog") {
+          const reqType = (req.params.arguments as { type?: string } | undefined)?.type;
+          if (reqType === "acp") {
+            return { content: [{ type: "text", text: JSON.stringify([{ type: 5, name: "devbox", description: "coding agent" }]) }] };
+          }
+          return { content: [{ type: "text", text: JSON.stringify([{ type: 1, name: "calc", description: "calculator" }, { type: 1, name: "denied" }]) }] };
+        }
         return { content: [{ type: "text", text: "3" }, { type: "image", data: "AA==", mimeType: "image/png" }], structuredContent: { answer: 3 }, isError: mode === "error" };
       });
       const [a, b] = InMemoryTransport.createLinkedPair();
@@ -177,6 +183,74 @@ test("discovery returns service metadata without inventing an HTTP proxy", async
   ]);
   assert.deepEqual(payload(await client.callTool({ name: "discover_remote_services", arguments: { type: "mcp", offset: 99 } })), []);
   assert.equal((await client.callTool({ name: "discover_remote_services", arguments: { type: "invalid" } })).isError, true);
+
+  // Prototype properties must never bypass type validation.
+  for (const protoType of ["constructor", "__proto__", "toString", "valueOf"]) {
+    assert.equal((await client.callTool({ name: "discover_remote_services", arguments: { type: protoType } })).isError, true, protoType);
+  }
+
+  // ACP services (ServiceType = 5) are discoverable both by name and mesh-wide.
+  assert.deepEqual(payload(await client.callTool({ name: "discover_remote_services", arguments: { type: "ACP", name: "devbox" } })), [
+    { peer_id: peerId, srv_name: "acp://devbox", srv_description: "" },
+  ]);
+  assert.deepEqual(payload(await client.callTool({ name: "discover_remote_services", arguments: { type: "acp" } })), [
+    { peer_id: peerId, srv_name: "acp://devbox", srv_description: "coding agent" },
+  ]);
+});
+
+test("discover_remote_services isolates a peer returning malformed service names from healthy peers", async (t) => {
+  const goodPeer = Identity.generate().peerId;
+  const badPeer = Identity.generate().peerId;
+  const self = Identity.generate().peerId;
+  const session = {
+    peerId: self,
+    routers: [],
+    isHeldRouter: () => false,
+    node: { getPeers: () => [] },
+    async discover() {
+      return [{ peerId: badPeer, addrs: [] }, { peerId: goodPeer, addrs: [] }];
+    },
+    async openMCP(peer: unknown): Promise<MCPSession> {
+      const pid = (peer as { peerId?: string }).peerId;
+      const remote = new Server({ name: "fixture", version: "1" }, { capabilities: { tools: {} } });
+      remote.setRequestHandler(CallToolRequestSchema, async () => ({
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              pid === badPeer
+                ? [{ type: 1, name: "http://evil", description: "malformed" }]
+                : [{ type: 1, name: "calc", description: "healthy" }],
+            ),
+          },
+        ],
+      }));
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "fixture-client", version: "1" }, { jsonSchemaValidator: new CfWorkerJsonSchemaValidator() });
+      await remote.connect(a);
+      await client.connect(b);
+      return {
+        client,
+        provider: {} as MCPSession["provider"],
+        async close() {
+          await client.close();
+          await remote.close();
+        },
+      };
+    },
+  };
+  const server = createMeshMCPServer(session, "1");
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "1" }, { jsonSchemaValidator: new CfWorkerJsonSchemaValidator() });
+  await server.connect(a);
+  await client.connect(b);
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+
+  const rows = payload(await client.callTool({ name: "discover_remote_services", arguments: { type: "mcp" } }));
+  assert.deepEqual(rows, [{ peer_id: goodPeer, srv_name: "mcp://calc", srv_description: "healthy" }]);
 });
 
 test("CLI configuration failures and help write no non-MCP stdout", async () => {

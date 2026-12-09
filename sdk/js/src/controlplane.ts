@@ -50,6 +50,10 @@ export const KEYS_RESPONSE_FRESHNESS_MS = 5 * 60 * 1000;
 
 const ED25519_PUBLIC_KEY_SIZE = 32;
 const MAX_RESPONSE_BYTES = 1024 * 1024;
+/** Maximum 32-bit signed setTimeout delay in Node.js and browsers (~24.85 days). */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+/** Upper bound on server-suggested pending-enrollment poll intervals (1 hour). */
+const MAX_POLL_INTERVAL_SECONDS = 3600;
 
 /** A non-2xx answer from the control plane. */
 export class ControlPlaneError extends Error {
@@ -131,6 +135,7 @@ export interface RegisterParams {
   jwt: string;
   role?: string;
   labels?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 export interface RefreshParams {
@@ -144,6 +149,7 @@ export interface RefreshParams {
 export interface PolicyRulesParams {
   identity: Identity;
   biscuit: Uint8Array;
+  signal?: AbortSignal;
 }
 
 export interface RefreshResult {
@@ -229,16 +235,58 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       reject(abortError(signal));
       return;
     }
+    const clamped = Math.min(MAX_TIMEOUT_MS, Math.max(0, Number.isFinite(ms) ? ms : 0));
     const timer = setTimeout(() => {
       signal?.removeEventListener("abort", onAbort);
       resolve();
-    }, ms);
+    }, clamped);
     const onAbort = () => {
       clearTimeout(timer);
       reject(abortError(signal as AbortSignal));
     };
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+async function readResponseBytes(resp: Response, limit: number, path: string): Promise<Uint8Array> {
+  if (resp.body === null) {
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (buf.length > limit) {
+      throw new Error(`control plane ${path}: response of ${buf.length} bytes exceeds the ${limit} byte limit`);
+    }
+    return buf;
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let overflow = false;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) {
+        break;
+      }
+      total += next.value.byteLength;
+      if (total > limit) {
+        overflow = true;
+        throw new Error(`control plane ${path}: response exceeds the ${limit} byte limit`);
+      }
+      chunks.push(next.value);
+    }
+  } finally {
+    if (overflow) {
+      await reader.cancel().catch(() => {});
+    } else {
+      reader.releaseLock();
+    }
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 export class ControlPlaneClient {
@@ -277,30 +325,38 @@ export class ControlPlaneClient {
    */
   async enrollBootstrap(params: EnrollBootstrapParams): Promise<Enrollment> {
     const { identity, signal } = params;
+    signal?.throwIfAborted();
     const role = params.role ?? ROLE_NODE;
-    const raw = await this.#requestWithChallenge("POST", "/enroll", (ts) => {
-      const req = create(BootstrapEnrollRequestSchema, {
-        bootstrapToken: params.bootstrapToken,
-        peerId: identity.peerId,
-        publicKey: identity.libp2pPublicKey,
-        requestedRole: role,
-        labels: params.labels ?? {},
-        challengeUnixMs: BigInt(ts),
-        challengeSignature: identity.sign(enrollChallenge(identity.peerId, ts)),
-      });
-      return { body: toBinary(BootstrapEnrollRequestSchema, req) };
-    });
+    const raw = await this.#requestWithChallenge(
+      "POST",
+      "/enroll",
+      (ts) => {
+        const req = create(BootstrapEnrollRequestSchema, {
+          bootstrapToken: params.bootstrapToken,
+          peerId: identity.peerId,
+          publicKey: identity.libp2pPublicKey,
+          requestedRole: role,
+          labels: params.labels ?? {},
+          challengeUnixMs: BigInt(ts),
+          challengeSignature: identity.sign(enrollChallenge(identity.peerId, ts)),
+        });
+        return { body: toBinary(BootstrapEnrollRequestSchema, req) };
+      },
+      signal,
+    );
     let resp = fromBinary(BootstrapEnrollResponseSchema, raw);
 
     while (resp.status === EnrollmentStatus.PENDING) {
-      const waitMs = params.pollIntervalMs ?? Math.max(1, resp.pollIntervalSeconds) * 1000;
+      const suggestedSec = Number.isFinite(resp.pollIntervalSeconds) ? resp.pollIntervalSeconds : 1;
+      const clampedSec = Math.min(MAX_POLL_INTERVAL_SECONDS, Math.max(1, suggestedSec));
+      const waitMs = Math.min(MAX_TIMEOUT_MS, params.pollIntervalMs ?? clampedSec * 1000);
       await sleep(waitMs, signal);
-      resp = await this.#enrollStatus(identity);
+      resp = await this.#enrollStatus(identity, signal);
     }
     return enrollmentFromBootstrapResponse(resp);
   }
 
-  async #enrollStatus(identity: Identity): Promise<BootstrapEnrollResponse> {
+  async #enrollStatus(identity: Identity, signal?: AbortSignal): Promise<BootstrapEnrollResponse> {
     const body = await this.#requestWithChallenge(
       "GET",
       `/enroll/status?peer_id=${encodeURIComponent(identity.peerId)}`,
@@ -313,25 +369,32 @@ export class ControlPlaneClient {
           },
         };
       },
+      signal,
     );
     return fromBinary(BootstrapEnrollResponseSchema, body);
   }
 
   /** POST /register with an OIDC ID token. */
   async register(params: RegisterParams): Promise<Enrollment> {
-    const { identity } = params;
-    const raw = await this.#requestWithChallenge("POST", "/register", (ts) => {
-      const req = create(EnrollRequestSchema, {
-        jwt: params.jwt,
-        peerId: identity.peerId,
-        publicKey: identity.libp2pPublicKey,
-        requestedRole: params.role ?? ROLE_NODE,
-        labels: params.labels ?? {},
-        challengeUnixMs: BigInt(ts),
-        challengeSignature: identity.sign(registerChallenge(identity.peerId, ts)),
-      });
-      return { body: toBinary(EnrollRequestSchema, req) };
-    });
+    const { identity, signal } = params;
+    signal?.throwIfAborted();
+    const raw = await this.#requestWithChallenge(
+      "POST",
+      "/register",
+      (ts) => {
+        const req = create(EnrollRequestSchema, {
+          jwt: params.jwt,
+          peerId: identity.peerId,
+          publicKey: identity.libp2pPublicKey,
+          requestedRole: params.role ?? ROLE_NODE,
+          labels: params.labels ?? {},
+          challengeUnixMs: BigInt(ts),
+          challengeSignature: identity.sign(registerChallenge(identity.peerId, ts)),
+        });
+        return { body: toBinary(EnrollRequestSchema, req) };
+      },
+      signal,
+    );
     const resp = fromBinary(EnrollResponseSchema, raw);
     if (resp.errorMessage) {
       throw new EnrollmentRejectedError(`enrollment failed: ${resp.errorMessage}`);
@@ -377,33 +440,46 @@ export class ControlPlaneClient {
    * its authorizer, one per entry, rendered by the control plane. The text
    * is the contract; nothing here derives rules from roles and bindings.
    */
-  async policyRules(identity: Identity, biscuit: Uint8Array): Promise<string[]>;
+  async policyRules(identity: Identity, biscuit: Uint8Array, signal?: AbortSignal): Promise<string[]>;
   async policyRules(params: PolicyRulesParams): Promise<string[]>;
-  async policyRules(identityOrParams: Identity | PolicyRulesParams, maybeBiscuit?: Uint8Array): Promise<string[]> {
+  async policyRules(identityOrParams: Identity | PolicyRulesParams, maybeBiscuit?: Uint8Array, maybeSignal?: AbortSignal): Promise<string[]> {
     const identity = "identity" in identityOrParams ? identityOrParams.identity : identityOrParams;
     const biscuit = "identity" in identityOrParams ? identityOrParams.biscuit : (maybeBiscuit as Uint8Array);
+    const signal = "identity" in identityOrParams ? identityOrParams.signal : maybeSignal;
     const authHeader = `Bearer ${toBase64(biscuit)}`;
-    const body = await this.#requestWithChallenge("GET", "/policies", (ts) => {
-      const sig = identity.sign(policiesChallenge(identity.peerId, ts));
-      return {
-        headers: {
-          Authorization: authHeader,
-          [HEADER_CHALLENGE_TIMESTAMP]: String(ts),
-          [HEADER_CHALLENGE_SIGNATURE]: toBase64Url(sig),
-        },
-      };
-    });
+    const body = await this.#requestWithChallenge(
+      "GET",
+      "/policies",
+      (ts) => {
+        const sig = identity.sign(policiesChallenge(identity.peerId, ts));
+        return {
+          headers: {
+            Authorization: authHeader,
+            [HEADER_CHALLENGE_TIMESTAMP]: String(ts),
+            [HEADER_CHALLENGE_SIGNATURE]: toBase64Url(sig),
+          },
+        };
+      },
+      signal,
+    );
     const resp = fromBinary(PolicyConfigGetResponseSchema, body);
     return resp.datalogRules;
+  }
+
+  #endpointURL(path: string): URL {
+    const basePath = this.url.pathname.replace(/\/+$/, "");
+    const suffix = path.startsWith("/") ? path : `/${path}`;
+    return new URL(`${basePath}${suffix}`, this.url.origin);
   }
 
   async #requestWithChallenge(
     method: "GET" | "POST",
     path: string,
     build: (ts: number) => { body?: Uint8Array; headers?: Record<string, string> },
+    signal?: AbortSignal,
   ): Promise<Uint8Array> {
     const first = build(this.#now());
-    const outcome = await this.#fetchOnce(method, path, first.body, first.headers);
+    const outcome = await this.#fetchOnce(method, path, first.body, first.headers, signal);
     if (outcome.ok) {
       return outcome.buf;
     }
@@ -412,7 +488,7 @@ export class ControlPlaneClient {
       const serverMs = Date.parse(outcome.dateHeader);
       if (Number.isFinite(serverMs) && serverMs > 0) {
         const retry = build(serverMs);
-        return this.#request(method, path, retry.body, retry.headers);
+        return this.#request(method, path, retry.body, retry.headers, signal);
       }
     }
     throw new ControlPlaneError(path, outcome.status, text);
@@ -425,23 +501,22 @@ export class ControlPlaneClient {
     headers: Record<string, string> = {},
     signal?: AbortSignal,
   ): Promise<{ ok: boolean; status: number; buf: Uint8Array; dateHeader: string | null }> {
+    signal?.throwIfAborted();
     // The caller's signal cancels the request itself, not only the wait for it.
     const timeout = AbortSignal.timeout(this.#timeoutMs);
     try {
       const init: RequestInit = {
         method,
         headers: { Accept: PROTOBUF_CONTENT_TYPE, ...headers },
+        redirect: "error",
         signal: signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
       };
       if (body !== undefined) {
         init.body = new Uint8Array(body);
         init.headers = { ...init.headers, "Content-Type": PROTOBUF_CONTENT_TYPE };
       }
-      const resp = await this.#fetch(new URL(path, this.url), init);
-      const buf = new Uint8Array(await resp.arrayBuffer());
-      if (buf.length > MAX_RESPONSE_BYTES) {
-        throw new Error(`control plane ${path}: response of ${buf.length} bytes exceeds the ${MAX_RESPONSE_BYTES} byte limit`);
-      }
+      const resp = await this.#fetch(this.#endpointURL(path), init);
+      const buf = await readResponseBytes(resp, MAX_RESPONSE_BYTES, path);
       return { ok: resp.ok, status: resp.status, buf, dateHeader: resp.headers.get("date") };
     } catch (err) {
       if (timeout.aborted && signal?.aborted !== true) {

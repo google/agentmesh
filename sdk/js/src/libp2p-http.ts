@@ -284,6 +284,43 @@ function badGateway(reason: string): Response {
   return new Response(`Bad Gateway: ${reason}`, { status: 502, headers: { "content-type": "text/plain" } });
 }
 
+/** Reads a body up to limit bytes, cancelling and throwing immediately on overflow. */
+async function readBounded(body: ReadableStream<Uint8Array> | null, limit: number): Promise<Uint8Array> {
+  if (body === null) {
+    return new Uint8Array(0);
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let overflow = false;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) {
+        break;
+      }
+      total += next.value.byteLength;
+      if (total > limit) {
+        overflow = true;
+        throw new Error("response body too large");
+      }
+      chunks.push(next.value);
+    }
+  } finally {
+    if (overflow) {
+      await reader.cancel().catch(() => {});
+    } else {
+      reader.releaseLock();
+    }
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}
 /** The first limit bytes of a body, the rest dropped, as io.LimitReader bounds the node. */
 async function readLimited(body: ReadableStream<Uint8Array> | null, limit: number): Promise<Uint8Array> {
   const chunks: Uint8Array[] = [];
@@ -381,7 +418,7 @@ async function sendOverStream(conn: Connection, biscuit: Uint8Array, request: Re
     signal.throwIfAborted();
     await sendAll(stream, encodeRequestHead(request.method, target, headers));
     await sendAll(stream, body);
-    const reader = new ByteReader(streamSource(stream));
+    const reader = new ByteReader(streamSource(stream, signal));
     let head = await readResponseHead(reader);
     for (let informational = 0; head.status >= 100 && head.status < 200; informational++) {
       if (head.status === 101) {
@@ -451,10 +488,7 @@ export async function httpRequestOverStream(
   const request = new Request(meshURL(conn.remotePeer.toString(), targetService, path), init);
   const streamOptions: HTTPStreamOptions = { signal };
   const response = await fetchOverStream(conn, biscuit, request, streamOptions);
-  const buf = new Uint8Array(await response.arrayBuffer());
-  if (buf.length > MAX_RESPONSE_BODY_BYTES) {
-    throw new Error("response body too large");
-  }
+  const buf = await readBounded(response.body, MAX_RESPONSE_BODY_BYTES);
   const flat: Record<string, string> = {};
   response.headers.forEach((value, key) => {
     flat[key] = value;

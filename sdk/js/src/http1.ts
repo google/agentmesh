@@ -19,12 +19,13 @@
 // is written here rather than borrowed from Node and runs wherever the SDK
 // does, a browser included.
 
-import type { Stream } from "@libp2p/interface";
+import type { Stream, StreamCloseEvent, StreamMessageEvent } from "@libp2p/interface";
 import { concatBytes } from "./bytes.ts";
 
 /** Longest response head (status line and headers) accepted. */
 export const MAX_HEAD_BYTES = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES = 1024;
+const MAX_TRAILER_LINES = 1024;
 
 const CR = 0x0d;
 const LF = 0x0a;
@@ -37,33 +38,84 @@ export interface ByteSource {
 }
 
 /** Reads a libp2p stream, holding the remote back while nobody is reading. */
-export function streamSource(stream: Stream): ByteSource {
+export function streamSource(stream: Stream, signal?: AbortSignal): ByteSource {
   const queue: Uint8Array[] = [];
   let ended = false;
+  let failure: Error | undefined;
   let waiter: (() => void) | undefined;
   const wake = () => {
     waiter?.();
     waiter = undefined;
   };
-  stream.addEventListener("message", (evt) => {
-    queue.push(evt.data.subarray());
-    stream.pause();
-    wake();
-  });
-  const end = () => {
+  const asError = (reason: unknown): Error =>
+    reason instanceof Error ? reason : new Error(String(reason ?? "aborted"));
+  const fail = (err: Error) => {
+    if (failure === undefined) {
+      failure = err;
+    }
     ended = true;
     wake();
   };
-  // 'end' fires once the read buffer has drained after the remote closed its
-  // writable end; 'remoteCloseWrite' can fire while data is still buffered.
-  stream.addEventListener("end", end);
-  stream.addEventListener("close", end);
-  if (stream.readableEnded) {
+  const onMessage = (evt: StreamMessageEvent) => {
+    queue.push(evt.data.subarray());
+    stream.pause();
+    wake();
+  };
+  const onEnd = () => {
     ended = true;
+    wake();
+  };
+  const onClose = (evt: StreamCloseEvent) => {
+    cleanup();
+    if (signal?.aborted) {
+      fail(asError(signal.reason));
+      return;
+    }
+    if (evt.error !== undefined) {
+      fail(evt.error);
+      return;
+    }
+    if (stream.status === "aborted" || stream.status === "reset") {
+      fail(new Error(`stream ${stream.status}`));
+      return;
+    }
+    ended = true;
+    wake();
+  };
+  const onAbort = () => {
+    cleanup();
+    fail(asError(signal?.reason));
+  };
+  const cleanup = () => {
+    stream.removeEventListener("message", onMessage);
+    stream.removeEventListener("end", onEnd);
+    stream.removeEventListener("close", onClose);
+    signal?.removeEventListener("abort", onAbort);
+  };
+
+  if (signal?.aborted) {
+    fail(asError(signal.reason));
+  } else if (stream.status === "aborted" || stream.status === "reset") {
+    fail(new Error(`stream ${stream.status}`));
+  } else {
+    stream.addEventListener("message", onMessage);
+    // 'end' fires once the read buffer has drained after the remote closed its
+    // writable end; 'remoteCloseWrite' can fire while data is still buffered.
+    stream.addEventListener("end", onEnd);
+    stream.addEventListener("close", onClose);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (stream.readableEnded) {
+      ended = true;
+    }
   }
+
   return {
     async read() {
       for (;;) {
+        if (signal?.aborted) {
+          cleanup();
+          throw failure ?? asError(signal.reason);
+        }
         const next = queue.shift();
         if (next !== undefined) {
           if (queue.length === 0 && !ended) {
@@ -71,7 +123,12 @@ export function streamSource(stream: Stream): ByteSource {
           }
           return next;
         }
+        if (failure !== undefined) {
+          cleanup();
+          throw failure;
+        }
         if (ended) {
+          cleanup();
           return null;
         }
         stream.resume();
@@ -265,12 +322,22 @@ async function* chunkedBody(reader: ByteReader): AsyncGenerator<Uint8Array> {
     const size = parseInt(sizeText, 16);
     if (size === 0) {
       // Trailer fields, then the empty line that ends the message.
-      for (let t = await reader.readLine(MAX_HEAD_BYTES); t !== ""; t = await reader.readLine(MAX_HEAD_BYTES)) {
+      let trailerBudget = MAX_HEAD_BYTES;
+      let trailerLines = 0;
+      for (;;) {
+        const t = await reader.readLine(trailerBudget);
         if (t === null) {
           throw new HTTPParseError("unexpected end of input in trailers");
         }
+        if (t === "") {
+          return;
+        }
+        trailerLines++;
+        trailerBudget -= encoder.encode(t).byteLength + 2;
+        if (trailerLines > MAX_TRAILER_LINES || trailerBudget < 0) {
+          throw new HTTPParseError(`trailers exceed ${MAX_HEAD_BYTES} bytes`);
+        }
       }
-      return;
     }
     let remaining = size;
     while (remaining > 0) {
@@ -362,5 +429,11 @@ function headerLines(headers: Headers): string {
 
 /** A request head on the wire. */
 export function encodeRequestHead(method: string, target: string, headers: Headers): Uint8Array {
+  if (!TOKEN.test(method)) {
+    throw new HTTPParseError(`malformed request method ${JSON.stringify(method)}`);
+  }
+  if (target === "" || /[\x00-\x20\x7f]/.test(target)) {
+    throw new HTTPParseError(`malformed request target ${JSON.stringify(target)}`);
+  }
   return encoder.encode(`${method} ${target} HTTP/1.1\r\n${headerLines(headers)}\r\n`);
 }

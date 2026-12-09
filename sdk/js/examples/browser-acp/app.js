@@ -39,6 +39,7 @@ let sessions = [];
 let activeSessionId = "";
 let activeLastSeq = 0;
 let sseAbort = null;
+let promptAbort = null;
 let activeAgentBubble = null;
 let activeThoughtEl = null;
 const toolCards = new Map();
@@ -344,16 +345,20 @@ function authHeaders(extra = {}) {
   return headers;
 }
 
-async function rpcCall(method, params = {}) {
+async function rpcCall(method, params = {}, options = {}) {
   if (!meshFetch) {
     throw new Error("Join the mesh first");
   }
   const id = `browser_${++rpcCounter}`;
-  const resp = await meshFetch(acpEndpointURL("/acp"), {
+  const init = {
     method: "POST",
     headers: authHeaders({ "content-type": "application/json" }),
     body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-  });
+  };
+  if (options.signal) {
+    init.signal = options.signal;
+  }
+  const resp = await meshFetch(acpEndpointURL("/acp"), init);
   const text = await resp.text();
   let parsed = null;
   try {
@@ -487,7 +492,11 @@ async function joinMesh() {
     }
     setStatus(`Joined mesh as ${meshSession.peerId}`);
     saveResumeState();
-    window.addEventListener("pagehide", () => void meshSession?.close());
+    window.addEventListener("pagehide", () => {
+      promptAbort?.abort();
+      sseAbort?.abort();
+      void meshSession?.close();
+    });
     return meshSession.peerId;
   } catch (err) {
     $("btn-join").disabled = false;
@@ -716,6 +725,10 @@ async function openSSE(sessionId, afterSeq = 0, isReconnect = false, expectedRep
 }
 
 async function attachSession(sessionId, isReconnect = false) {
+  if (promptAbort) {
+    promptAbort.abort();
+    promptAbort = null;
+  }
   activeSessionId = sessionId;
   activeLastSeq = 0;
   pendingPerms.clear();
@@ -742,14 +755,31 @@ async function sendPrompt(text) {
   $("btn-send").disabled = true;
   setSessionStatus("running");
   showAlert("", "");
+  if (promptAbort) {
+    promptAbort.abort();
+  }
+  const ac = new AbortController();
+  promptAbort = ac;
   try {
-    await rpcCall("session/prompt", {
-      sessionId: activeSessionId,
-      prompt: [{ type: "text", text: trimmed }],
-    });
+    // Pass an explicit AbortSignal so MeshSession.fetch does not arm the
+    // default 60s header timeout while the remote agent runs a long turn or
+    // waits on permission approval.
+    await rpcCall(
+      "session/prompt",
+      {
+        sessionId: activeSessionId,
+        prompt: [{ type: "text", text: trimmed }],
+      },
+      { signal: ac.signal },
+    );
   } catch (err) {
-    showAlert("error", `session/prompt error: ${err.message}`);
+    if (!ac.signal.aborted) {
+      showAlert("error", `session/prompt error: ${err.message}`);
+    }
   } finally {
+    if (promptAbort === ac) {
+      promptAbort = null;
+    }
     $("btn-send").disabled = false;
   }
 }
@@ -827,6 +857,4 @@ if (resumed?.sessionId && !initialBootstrapToken) {
       // Errors are surfaced in the UI alert banner.
     }
   })();
-} else if (params.get("autoJoin") === "1") {
-  void joinMesh();
 }

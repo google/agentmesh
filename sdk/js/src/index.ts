@@ -69,10 +69,12 @@ export {
 } from "./session.ts";
 export {
   BiscuitVerificationError,
+  NotABiscuitError,
   ROLE_ROUTER,
   attenuateBiscuit,
   requireRole,
   sealBiscuit,
+  sealBiscuitForWire,
   verifyPeerBiscuit,
   type VerifiedBiscuit,
 } from "./biscuit.ts";

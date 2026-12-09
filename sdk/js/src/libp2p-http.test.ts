@@ -413,3 +413,86 @@ test("mesh URLs name a peer and a service", () => {
   assert.equal(meshHTTPTarget("egress://api.github.com", "/repos/acme/x"), "/egress/api.github.com/repos/acme/x");
   assert.throws(() => meshHTTPTarget("ftp://agent", "/"));
 });
+
+test("aborting an until-close HTTP response mid-body rejects instead of returning a truncated 200 body", async () => {
+  const rawHost = await newHost();
+  try {
+    await rawHost.handle(
+      HTTP_PROTOCOL,
+      (stream: Stream) => {
+        // Send HTTP/1.1 200 with no Content-Length and no Transfer-Encoding (until-close)
+        // followed by a partial body, then leave the stream open.
+        stream.addEventListener(
+          "message",
+          () => {
+            stream.send(new TextEncoder().encode("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npartial"));
+          },
+          { once: true },
+        );
+      },
+      { runOnLimitedConnection: true },
+    );
+    const conn = await caller.dial(rawHost.getMultiaddrs()[0] as Parameters<typeof caller.dial>[0]);
+    const base = meshURL(rawHost.peerId.toString(), "a2a://agent");
+
+    // fetchOverStream + response.text() must reject with the caller's abort reason.
+    const ctl = new AbortController();
+    const res = await fetchOverStream(conn, callerBiscuit, new Request(`${base}/slow`), { signal: ctl.signal });
+    assert.equal(res.status, 200);
+    const reason = new Error("aborted mid-body");
+    setTimeout(() => ctl.abort(reason), 50);
+    await assert.rejects(res.text(), (err: unknown) => err === reason);
+
+    // httpRequestOverStream must also reject on timeout rather than returning truncated "partial".
+    await assert.rejects(
+      httpRequestOverStream(conn, callerBiscuit, "a2a://agent", "/slow", { signal: AbortSignal.timeout(100) }),
+      (err: unknown) => err instanceof Error && err.name === "TimeoutError",
+    );
+  } finally {
+    await rawHost.stop();
+  }
+});
+
+test("httpRequestOverStream cancels oversized streaming responses past 8 MiB immediately", async () => {
+  const bigHost = await newHost();
+  try {
+    let chunksSent = 0;
+    let streamClosed = false;
+    await bigHost.handle(
+      HTTP_PROTOCOL,
+      (stream: Stream) => {
+        stream.addEventListener("close", () => {
+          streamClosed = true;
+        });
+        void (async () => {
+          await new Promise<void>((resolve) => {
+            stream.addEventListener("message", () => resolve(), { once: true });
+          });
+          const head = new TextEncoder().encode(`HTTP/1.1 200 OK\r\nContent-Length: ${64 * 1024 * 1024}\r\n\r\n`);
+          stream.send(head);
+          const block = new Uint8Array(1024 * 1024);
+          try {
+            for (let i = 0; i < 64 && !streamClosed && stream.status === "open"; i++) {
+              chunksSent++;
+              if (!stream.send(block)) {
+                await stream.onDrain({ signal: AbortSignal.timeout(2_000) });
+              }
+              await new Promise((r) => setTimeout(r, 5));
+            }
+          } catch {
+            // Expected once client aborts the stream on overflow.
+          }
+        })();
+      },
+      { runOnLimitedConnection: true },
+    );
+    const conn = await caller.dial(bigHost.getMultiaddrs()[0] as Parameters<typeof caller.dial>[0]);
+    await assert.rejects(
+      httpRequestOverStream(conn, callerBiscuit, "a2a://agent", "/huge", { signal: AbortSignal.timeout(10_000) }),
+      /response body too large/,
+    );
+    assert.ok(chunksSent < 64, `expected stream to abort on 8 MiB cap before all 64 MiB sent, sent ${chunksSent} chunks`);
+  } finally {
+    await bigHost.stop();
+  }
+});

@@ -14,7 +14,7 @@
 
 import type { Connection, Stream } from "@libp2p/interface";
 import { lpStream } from "@libp2p/utils";
-import { ACP_PROTOCOL, AUTH_HANDSHAKE_TIMEOUT_MS, AuthRejectedError, MAX_AUTH_FRAME_BYTES } from "./auth.ts";
+import { ACP_PROTOCOL, AUTH_HANDSHAKE_TIMEOUT_MS, AuthRejectedError, MAX_AUTH_FRAME_BYTES, STREAM_CLOSE_TIMEOUT_MS } from "./auth.ts";
 import { BiscuitVerificationError, requirePublish, requireRole, verifyPeerBiscuit, type VerifiedBiscuit } from "./biscuit.ts";
 import { ROLE_NODE } from "./controlplane.ts";
 import { decodeAuthFrame, decodeAuthResponse } from "./credential.ts";
@@ -58,6 +58,7 @@ export class ACPStream {
   readonly stream: Stream;
   readonly #encoder = new TextEncoder();
   readonly #decoder = new TextDecoder();
+  readonly #closeController = new AbortController();
   #writeChain: Promise<void> = Promise.resolve();
   #closed = false;
 
@@ -76,10 +77,16 @@ export class ACPStream {
       throw new Error("ACP stream is closed");
     }
     const raw = typeof lineOrMessage === "string" ? lineOrMessage : JSON.stringify(lineOrMessage);
+    if (raw === undefined) {
+      throw new TypeError("ACP message cannot be serialized to JSON");
+    }
     const bytes = this.#encoder.encode(raw.endsWith("\n") ? raw : `${raw}\n`);
     const write = this.#writeChain.then(async () => {
+      if (this.#closed) {
+        throw new Error("ACP stream is closed");
+      }
       if (!this.stream.send(bytes)) {
-        await this.stream.onDrain();
+        await this.stream.onDrain({ signal: this.#closeController.signal });
       }
     });
     this.#writeChain = write.catch(() => {});
@@ -117,11 +124,15 @@ export class ACPStream {
         while (view.byteLength > 0) {
           const nl = view.indexOf(0x0a);
           if (nl === -1) {
-            if (bufferedBytes + view.byteLength > maxLineBytes) {
+            // Allow one trailing CR byte so a maxLineBytes CRLF line split
+            // across chunks between '\r' and '\n' succeeds once stripCR runs.
+            const total = bufferedBytes + view.byteLength;
+            const endsWithCR = view[view.byteLength - 1] === 0x0d;
+            if (total > maxLineBytes + (endsWithCR ? 1 : 0)) {
               throw new Error(`ACP stream line exceeded ${maxLineBytes} bytes`);
             }
             parts.push(view.slice());
-            bufferedBytes += view.byteLength;
+            bufferedBytes = total;
             break;
           }
           const segment = view.subarray(0, nl);
@@ -160,7 +171,10 @@ export class ACPStream {
       return;
     }
     this.#closed = true;
-    await this.stream.close().catch(() => this.stream.abort(new Error("ACP stream closed")));
+    this.#closeController.abort(new Error("ACP stream is closed"));
+    await this.stream
+      .close({ signal: AbortSignal.timeout(STREAM_CLOSE_TIMEOUT_MS) })
+      .catch(() => this.stream.abort(new Error("ACP stream closed")));
   }
 }
 
@@ -179,11 +193,13 @@ export async function openACPStream(
   const timeoutSignal = AbortSignal.timeout(AUTH_HANDSHAKE_TIMEOUT_MS);
   const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
   const stream = await conn.newStream(ACP_PROTOCOL, { signal, runOnLimitedConnection: true });
+  let rawStream: Stream;
   let provider: VerifiedBiscuit;
   try {
     const auth = lpStream(stream, { maxDataLength: MAX_AUTH_FRAME_BYTES });
     await auth.write(frame, { signal });
     const resp = decodeAuthResponse((await auth.read({ signal })).subarray());
+    rawStream = auth.unwrap();
     if (!resp.success) {
       throw new AuthRejectedError(conn.remotePeer.toString(), resp.error || "no reason given");
     }
@@ -193,11 +209,13 @@ export async function openACPStream(
     requireLabels(provider, options.requiredLabels);
     requireEgressLabels(provider, egressRequireLabels);
   } catch (err) {
-    await stream.close().catch(() => stream.abort(err instanceof Error ? err : new Error(String(err))));
+    await stream
+      .close({ signal: AbortSignal.timeout(STREAM_CLOSE_TIMEOUT_MS) })
+      .catch(() => stream.abort(err instanceof Error ? err : new Error(String(err))));
     if (err instanceof BiscuitVerificationError) {
       throw new AuthRejectedError(conn.remotePeer.toString(), `provider credential rejected: ${err.message}`);
     }
     throw err;
   }
-  return new ACPStream(stream, provider);
+  return new ACPStream(rawStream, provider);
 }

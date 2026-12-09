@@ -37,7 +37,7 @@ export const MAX_AUTH_FRAME_BYTES = 64 * 1024;
 /** How long either side waits for the other's frame. */
 export const AUTH_HANDSHAKE_TIMEOUT_MS = 10_000;
 /** Bounds a graceful stream close before falling back to abort. */
-const STREAM_CLOSE_TIMEOUT_MS = 2_000;
+export const STREAM_CLOSE_TIMEOUT_MS = 2_000;
 
 /** The go-away message on /mesh/goaway/1.0.0 is capped at 1 KiB, with a 5s read timeout. */
 export const MAX_GOAWAY_MESSAGE_BYTES = 1024;
