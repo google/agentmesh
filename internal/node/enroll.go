@@ -100,7 +100,7 @@ func (n *AgentMeshNode) Enroll(ctx context.Context, controlPlaneURL string, jwt 
 	}
 	if n.Store != nil {
 		if saveErr := n.Store.SaveControlPlaneURL(controlPlaneURL); saveErr != nil {
-			logger.Warnf("Failed to save control plane URL: %v", saveErr)
+			logger.Warnw("Failed to save control plane URL", "error", saveErr)
 		}
 	}
 	if n.Host == nil {
@@ -150,7 +150,7 @@ func (n *AgentMeshNode) EnrollBootstrapCredential(ctx context.Context, controlPl
 func (n *AgentMeshNode) adoptEnrolledKeys(ctx context.Context, controlPlaneURL string, newest []byte) {
 	n.addTrustedKey(ed25519.PublicKey(newest))
 	if err := n.syncTrustedKeys(ctx, controlPlaneURL); err != nil {
-		logger.Warnf("Could not fetch the control plane's full key set after enrollment (continuing with the enrollment key only): %v", err)
+		logger.Warnw("Could not fetch the control plane's full key set after enrollment (continuing with the enrollment key only)", "error", err)
 	}
 	n.recordIdentityKeySet()
 }
@@ -168,7 +168,7 @@ func (n *AgentMeshNode) enrollHTTP(ctx context.Context, controlPlaneURL, jwt str
 		return nil, fmt.Errorf("control plane address must be an HTTP or HTTPS URL for enrollment: %s", controlPlaneURL)
 	}
 	url := controlPlaneURL + "/register"
-	logger.Infof("Enrolling via HTTP at %s", url)
+	logger.Infow("Enrolling via HTTP", "url", url)
 
 	client := n.cpHTTPClient(30 * time.Second)
 	resp, err := cpclient.DoWithChallengeRetry(ctx, client, time.Now, cpclient.DefaultEnrollBackoff, func(ts int64) (*http.Request, error) {
@@ -201,7 +201,7 @@ func (n *AgentMeshNode) enrollHTTP(ctx context.Context, controlPlaneURL, jwt str
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			logger.Errorf("failed to close response body: %v", err)
+			logger.Errorw("Failed to close response body", "error", err)
 		}
 	}()
 
@@ -305,7 +305,7 @@ func (n *AgentMeshNode) joinRouters(ctx context.Context, controlPlaneURL string,
 	if info, err := n.fetchControlPlaneInfo(ctx, controlPlaneURL); err == nil {
 		cands = candidatesFromInfo(ctx, info)
 	} else {
-		logger.Debugf("Routers not read from /info after enrollment, using the enrollment answer: %v", err)
+		logger.Debugw("Routers not read from /info after enrollment, using the enrollment answer", "error", err)
 	}
 	if len(cands) == 0 {
 		cands = candidatesFromAddrs(ctx, parseMultiaddrs(addrs))
@@ -365,7 +365,7 @@ func (n *AgentMeshNode) enrollBootstrapCredential(ctx context.Context, controlPl
 		return nil, fmt.Errorf("control plane address must be an HTTP or HTTPS URL for enrollment: %s", controlPlaneURL)
 	}
 	enrollURL := controlPlaneURL + "/enroll"
-	logger.Infof("Enrolling via Bootstrap token at %s", enrollURL)
+	logger.Infow("Enrolling via bootstrap token", "url", enrollURL)
 
 	client := n.cpHTTPClient(30 * time.Second)
 	resp, err := cpclient.DoWithChallengeRetry(ctx, client, time.Now, cpclient.DefaultEnrollBackoff, func(enrollTS int64) (*http.Request, error) {
@@ -418,7 +418,7 @@ func (n *AgentMeshNode) enrollBootstrapCredential(ctx context.Context, controlPl
 	}
 
 	if enrollResp.Status == api.EnrollmentStatus_ENROLLMENT_STATUS_PENDING {
-		logger.Infof("Enrollment is pending approval. Polling status...")
+		logger.Info("Enrollment is pending approval. Polling status...")
 
 		u, err := url.Parse(controlPlaneURL)
 		if err != nil {
@@ -451,27 +451,27 @@ func (n *AgentMeshNode) enrollBootstrapCredential(ctx context.Context, controlPl
 					return hReq, nil
 				})
 				if err != nil {
-					logger.Warnf("Failed to check enrollment status: %v", err)
+					logger.Warnw("Failed to check enrollment status", "error", err)
 					continue
 				}
 
 				if hResp.StatusCode != http.StatusOK {
 					body, _ := io.ReadAll(io.LimitReader(hResp.Body, maxControlPlaneBodyBytes))
 					_ = hResp.Body.Close()
-					logger.Warnf("Status check returned status %s: %s", hResp.Status, string(body))
+					logger.Warnw("Enrollment status check returned an error status", "status", hResp.Status, "body", string(body))
 					continue
 				}
 
 				hRespData, err := cpclient.ReadBody(hResp.Body)
 				_ = hResp.Body.Close()
 				if err != nil {
-					logger.Warnf("Enrollment status response: %v", err)
+					logger.Warnw("Enrollment status response not read", "error", err)
 					continue
 				}
 
 				statusResp := &api.BootstrapEnrollResponse{}
 				if err := proto.Unmarshal(hRespData, statusResp); err != nil {
-					logger.Warnf("Failed to unmarshal status response: %v", err)
+					logger.Warnw("Failed to unmarshal enrollment status response", "error", err)
 					continue
 				}
 
