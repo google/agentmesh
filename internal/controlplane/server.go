@@ -923,7 +923,7 @@ func (s *Server) HandleInfo(w http.ResponseWriter, r *http.Request) {
 	// Fetch active routers
 	activeRouters, err := s.store.GetActiveRouters(r.Context())
 	if err != nil {
-		logger.Errorf("Failed to retrieve active routers: %v", err)
+		logger.Errorw("Failed to retrieve active routers", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -937,7 +937,7 @@ func (s *Server) HandleInfo(w http.ResponseWriter, r *http.Request) {
 	// treated like any other failure to build this response.
 	bannedPeerIDs, err := s.store.ListBannedPeerIDs(r.Context())
 	if err != nil {
-		logger.Errorf("Failed to retrieve banned peers: %v", err)
+		logger.Errorw("Failed to retrieve banned peers", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1045,7 +1045,7 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	// A ban names the device key and the identity behind it; check both, or
 	// a banned node re-enrolls from a freshly generated keypair.
 	if banned, err := s.store.IsNodeBanned(ctx, canonical); err != nil {
-		logger.Errorf("Failed to check node ban for %s: %v", canonical, err)
+		logger.Errorw("Failed to check node ban", "peer_id", canonical, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	} else if banned {
@@ -1055,7 +1055,7 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	if key := oidcIdentityKey(claims); key != "" {
 		if banned, err := s.store.IsIdentityBanned(ctx, key); err != nil {
-			logger.Errorf("Failed to check identity ban for %s: %v", canonical, err)
+			logger.Errorw("Failed to check identity ban", "peer_id", canonical, "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		} else if banned {
@@ -1070,7 +1070,7 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	// Fetch current signing private key
 	privKey, pubKey, err := s.store.GetCurrentKey(ctx)
 	if err != nil {
-		logger.Errorf("Failed to retrieve current signing key: %v", err)
+		logger.Errorw("Failed to retrieve current signing key", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1089,7 +1089,7 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request) {
 
 	policyRoles, bindings, err := s.store.GetMeshPolicy(ctx)
 	if err != nil && err != storage.ErrNotFound {
-		logger.Errorf("Failed to load policy for registration: %v", err)
+		logger.Errorw("Failed to load policy for registration", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1143,7 +1143,7 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	attestedClaims, err := s.extractPolicyClaims(ctx, claims, bindings, canonical)
 	if err != nil {
-		logger.Errorf("Failed to load attested claims for registration: %v", err)
+		logger.Errorw("Failed to load attested claims for registration", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1158,7 +1158,7 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request) {
 
 	claimsBytes, err := json.Marshal(claims)
 	if err != nil {
-		logger.Errorf("Failed to marshal OIDC claims: %v", err)
+		logger.Errorw("Failed to marshal OIDC claims", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1190,7 +1190,7 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request) {
 
 	// Save to DB
 	if err := s.store.EnrollNode(ctx, nodeRecord); err != nil {
-		logger.Errorf("Failed to persist node enrollment: %v", err)
+		logger.Errorw("Failed to persist node enrollment", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1198,7 +1198,7 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request) {
 	// Fetch active routers
 	activeRouters, err := s.store.GetActiveRouters(ctx)
 	if err != nil {
-		logger.Errorf("Failed to retrieve active routers: %v", err)
+		logger.Errorw("Failed to retrieve active routers", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1258,7 +1258,7 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	// Fetch all valid signing keys
 	trustedKeys, err := s.store.GetAllValidPublicKeys(ctx)
 	if err != nil {
-		logger.Errorf("Failed to retrieve valid signing keys: %v", err)
+		logger.Errorw("Failed to retrieve valid signing keys", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1314,7 +1314,7 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 		unauthorized("Node not enrolled")
 		return
 	} else if err != nil {
-		logger.Errorf("Failed to retrieve node record: %v", err)
+		logger.Errorw("Failed to retrieve node record", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1338,7 +1338,7 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	// Verify challenge signature using stored node public key
 	pubKey, err := crypto.UnmarshalPublicKey(nodeRecord.PublicKey)
 	if err != nil {
-		logger.Errorf("Corrupted public key stored for node %s: %v", nodeRecord.PeerID, err)
+		logger.Errorw("Corrupted public key stored for node", "peer_id", nodeRecord.PeerID, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1398,7 +1398,7 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 		}
 		var storedClaims jwt.MapClaims
 		if err := json.Unmarshal([]byte(nodeRecord.ClaimsJSON), &storedClaims); err != nil {
-			logger.Errorf("Failed to unmarshal stored OIDC claims for node %s: %v", nodeRecord.PeerID, err)
+			logger.Errorw("Failed to unmarshal stored OIDC claims for node", "peer_id", nodeRecord.PeerID, "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -1410,7 +1410,7 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if banned, err := s.store.IsIdentityBanned(ctx, freshKey); err != nil {
-			logger.Errorf("Failed to check identity ban for %s: %v", canonical, err)
+			logger.Errorw("Failed to check identity ban", "peer_id", canonical, "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		} else if banned {
@@ -1420,7 +1420,7 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 		}
 		claimsBytes, err := json.Marshal(freshClaims)
 		if err != nil {
-			logger.Errorf("Failed to marshal refreshed OIDC claims for node %s: %v", nodeRecord.PeerID, err)
+			logger.Errorw("Failed to marshal refreshed OIDC claims for node", "peer_id", nodeRecord.PeerID, "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -1429,13 +1429,13 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	} else if nodeRecord.ClaimsJSON != "" {
 		var storedClaims jwt.MapClaims
 		if err := json.Unmarshal([]byte(nodeRecord.ClaimsJSON), &storedClaims); err != nil {
-			logger.Errorf("Failed to unmarshal stored OIDC claims for node %s: %v", nodeRecord.PeerID, err)
+			logger.Errorw("Failed to unmarshal stored OIDC claims for node", "peer_id", nodeRecord.PeerID, "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 		if storedKey := oidcIdentityKey(storedClaims); storedKey != "" {
 			if banned, err := s.store.IsIdentityBanned(ctx, storedKey); err != nil {
-				logger.Errorf("Failed to check identity ban for %s: %v", canonical, err)
+				logger.Errorw("Failed to check identity ban", "peer_id", canonical, "error", err)
 				http.Error(w, "Internal server error", http.StatusInternalServerError)
 				return
 			} else if banned {
@@ -1449,7 +1449,7 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	if nodeRecord.OwnerID != "" {
 		if owner, uErr := s.store.GetUser(ctx, nodeRecord.OwnerID); uErr == nil && owner != nil && owner.Issuer != "" {
 			if banned, bErr := s.store.IsIdentityBanned(ctx, owner.IdentityKey()); bErr != nil {
-				logger.Errorf("Failed to check owner ban for %s: %v", canonical, bErr)
+				logger.Errorw("Failed to check owner ban", "peer_id", canonical, "error", bErr)
 				http.Error(w, "Internal server error", http.StatusInternalServerError)
 				return
 			} else if banned {
@@ -1463,14 +1463,14 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	// Fetch current signing private key and policy config
 	privKey, _, err := s.store.GetCurrentKey(ctx)
 	if err != nil {
-		logger.Errorf("Failed to retrieve current signing key: %v", err)
+		logger.Errorw("Failed to retrieve current signing key", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	policyRoles, bindings, err := s.store.GetMeshPolicy(ctx)
 	if err != nil && err != storage.ErrNotFound {
-		logger.Errorf("Failed to load policy for node refresh: %v", err)
+		logger.Errorw("Failed to load policy for node refresh", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1486,7 +1486,7 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	if nodeRecord.EnrollmentType == "OIDC" {
 		var claims jwt.MapClaims
 		if err := json.Unmarshal([]byte(nodeRecord.ClaimsJSON), &claims); err != nil {
-			logger.Errorf("Failed to unmarshal OIDC claims for node %s: %v", nodeRecord.PeerID, err)
+			logger.Errorw("Failed to unmarshal OIDC claims for node", "peer_id", nodeRecord.PeerID, "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -1513,13 +1513,13 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 
 		attestedClaims, err := s.extractPolicyClaims(ctx, claims, bindings, canonical)
 		if err != nil {
-			logger.Errorf("Failed to load attested claims for refresh of node %s: %v", nodeRecord.PeerID, err)
+			logger.Errorw("Failed to load attested claims for node refresh", "peer_id", nodeRecord.PeerID, "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 		bBytes, _, err := identity.MintBiscuitTokenWithClaims(privKey, claims, nil, pID, biscuitExpiry, finalRoles, s.mintRoles(r.Context(), policyRoles, finalRoles, nodeRecord.Labels), nodeRecord.Labels, attestedClaims)
 		if err != nil {
-			logger.Errorf("Failed to mint refreshed token for node %s: %v", nodeRecord.PeerID, err)
+			logger.Errorw("Failed to mint refreshed token for node", "peer_id", nodeRecord.PeerID, "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -1530,7 +1530,7 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 		nodeRecord.Labels = labelsStillAllowed(canonical, allowedLabelPatterns(finalRoles, policyRoles), nodeRecord.Labels)
 		bBytes, err := identity.MintBootstrapBiscuitToken(privKey, pID, nodeRecord.Role, biscuitExpiry, s.mintRoles(r.Context(), policyRoles, []string{nodeRecord.Role}, nodeRecord.Labels), nodeRecord.Labels)
 		if err != nil {
-			logger.Errorf("Failed to mint refreshed token for node %s: %v", nodeRecord.PeerID, err)
+			logger.Errorw("Failed to mint refreshed token for node", "peer_id", nodeRecord.PeerID, "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -1541,7 +1541,7 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	nodeRecord.Biscuit = biscuitBytes
 	nodeRecord.EnrolledAt = time.Now()
 	if err := s.store.EnrollNode(ctx, nodeRecord); err != nil {
-		logger.Errorf("Failed to persist node refresh: %v", err)
+		logger.Errorw("Failed to persist node refresh", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1572,7 +1572,7 @@ func (s *Server) HandleKeys(w http.ResponseWriter, r *http.Request) {
 
 	validKeys, err := s.store.GetAllValidKeys(r.Context())
 	if err != nil {
-		logger.Errorf("Failed to retrieve valid keys: %v", err)
+		logger.Errorw("Failed to retrieve valid keys", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1586,7 +1586,7 @@ func (s *Server) HandleKeys(w http.ResponseWriter, r *http.Request) {
 	// Signed by every valid key: a receiver still on a key in its grace
 	// period verifies with that one and learns the new one from the set.
 	if err := api.SignKeysResponse(resp, privs, time.Now()); err != nil {
-		logger.Errorf("Failed to sign keys response: %v", err)
+		logger.Errorw("Failed to sign keys response", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1633,7 +1633,7 @@ func (s *Server) HandleRouterLease(w http.ResponseWriter, r *http.Request) {
 	// Fetch all valid public keys from CP to authorize router biscuit
 	cpPubKeys, err := s.store.GetAllValidPublicKeys(r.Context())
 	if err != nil {
-		logger.Errorf("Failed to retrieve valid keys: %v", err)
+		logger.Errorw("Failed to retrieve valid keys", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1641,14 +1641,14 @@ func (s *Server) HandleRouterLease(w http.ResponseWriter, r *http.Request) {
 	// Verify Biscuit and enforce expected remote peer id
 	b, verifyingKey, err := identity.VerifyBiscuitAndGetKey(req.Biscuit, pID, cpPubKeys, s.config.BiscuitTimeout)
 	if err != nil {
-		logger.Warnf("Router %s failed biscuit verification: %v", canonical, err)
+		logger.Warnw("Router failed biscuit verification", "peer_id", canonical, "error", err)
 		http.Error(w, "Biscuit verification failed: "+err.Error(), http.StatusUnauthorized)
 		return
 	}
 
 	// Enforce role("router") inside the biscuit
 	if err := identity.RequireRole(b, verifyingKey, api.RoleRouter, s.config.BiscuitTimeout); err != nil {
-		logger.Warnf("Router %s lacks router role in its biscuit: %v", canonical, err)
+		logger.Warnw("Router lacks router role in its biscuit", "peer_id", canonical, "error", err)
 		http.Error(w, "Unauthorized: entity is not a router", http.StatusForbidden)
 		return
 	}
@@ -1661,7 +1661,7 @@ func (s *Server) HandleRouterLease(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Router not enrolled", http.StatusUnauthorized)
 		return
 	} else if err != nil {
-		logger.Errorf("Failed to retrieve router record: %v", err)
+		logger.Errorw("Failed to retrieve router record", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1689,7 +1689,7 @@ func (s *Server) HandleRouterLease(w http.ResponseWriter, r *http.Request) {
 	// attacker addresses, false telemetry) for every joining peer.
 	routerKey, err := crypto.UnmarshalPublicKey(routerRecord.PublicKey)
 	if err != nil {
-		logger.Errorf("Router %s has an unparseable enrolled public key: %v", canonical, err)
+		logger.Errorw("Router has an unparseable enrolled public key", "peer_id", canonical, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1760,7 +1760,7 @@ func (s *Server) HandleRouterLease(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.store.UpsertRouterLease(r.Context(), lease); err != nil {
-		logger.Errorf("Failed to upsert router lease: %v", err)
+		logger.Errorw("Failed to upsert router lease", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
