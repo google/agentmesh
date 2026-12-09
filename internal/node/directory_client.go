@@ -187,7 +187,7 @@ func (d *routerDirectory) FindPeerDocuments(ctx context.Context, p peer.ID) (*ap
 	routers := d.routers()
 	if len(routers) == 0 {
 		directoryRequestsTotal.WithLabelValues(directoryOpFindPeer, directoryResultFailed).Inc()
-		logger.Warnw("[Directory] Ingress document lookup not sent", "operation", directoryOpFindPeer, "error", errNoDirectoryRouter)
+		logger.Warnw("[Directory] Ingress document lookup not sent", "operation", directoryOpFindPeer, "peer_id", p.String(), "error", errNoDirectoryRouter)
 		return nil, errNoDirectoryRouter
 	}
 
@@ -262,7 +262,7 @@ func (d *routerDirectory) FindProviders(ctx context.Context, key []byte, limit i
 	for _, rec := range resp.GetProviders() {
 		info, err := addrInfoOf(rec)
 		if err != nil {
-			logger.Warnw("[Directory] Skipping a provider record the router sent", "error", err)
+			logger.Warnw("[Directory] Skipping a provider record the router sent", "peer_id", rec.GetPeerId(), "error", err)
 			continue
 		}
 		out = append(out, info)

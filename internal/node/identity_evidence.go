@@ -152,7 +152,7 @@ func handleIdentityEvidence(n *AgentMeshNode, w http.ResponseWriter, r *http.Req
 	}
 	response, err := n.buildIdentityEvidence(time.Now().UTC())
 	if err != nil {
-		logger.Warnw("[IdentityEvidence] Local identity unavailable", "error", err)
+		logger.Warnw("[IdentityEvidence] Local identity unavailable", "peer_id", n.Host.ID().String(), "error", err)
 		writeEvidenceError(w, http.StatusServiceUnavailable, "Identity evidence unavailable")
 		return
 	}
