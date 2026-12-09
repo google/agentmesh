@@ -19,9 +19,11 @@ import {
   RELAY_FILE,
   RELAY_SCRIPT,
   ROUTER_LOSS_GRACE_MS,
+  SSE_MAX_BUFFER_CHARS,
   classify,
   createMachine,
   isAllowedOidcUrl,
+  matchScopedPairCode,
   parseLabels,
   parseOffer,
   parseServer,
@@ -39,6 +41,7 @@ import {
   relayServer,
   relayServerConfig,
   retryDelayMs,
+  shouldReconnectSSE,
   shouldRefreshBeforeJoin,
   signInUrl,
   takeFragmentACP,
@@ -532,4 +535,25 @@ test("isAllowedOidcUrl and signInUrl reject insecure or non-HTTP OIDC endpoints"
 test("agentCallTarget tolerates null or undefined tool inputs", () => {
   assert.equal(agentCallTarget("discover_remote_services", undefined), "");
   assert.equal(agentCallTarget("call_remote_tool", null), "");
+});
+
+test("matchScopedPairCode only releases pair code for matching peerId and service", () => {
+  const scoped = { peerId: "12D3KooWAlice", service: "devbox", code: "secret-pair-code" };
+  assert.equal(matchScopedPairCode(scoped, "12D3KooWAlice", "devbox"), "secret-pair-code");
+  assert.equal(matchScopedPairCode(scoped, "12D3KooWBob", "devbox"), "");
+  assert.equal(matchScopedPairCode(scoped, "12D3KooWAlice", "other"), "");
+  assert.equal(matchScopedPairCode(scoped, "12D3KooWAlice", ""), "");
+  assert.equal(matchScopedPairCode(undefined, "12D3KooWAlice", "devbox"), "");
+
+  const serviceOnly = { peerId: "", service: "devbox", code: "secret-pair-code" };
+  assert.equal(matchScopedPairCode(serviceOnly, "12D3KooWBob", "devbox"), "secret-pair-code");
+  assert.equal(matchScopedPairCode(serviceOnly, "12D3KooWBob", "other"), "");
+});
+
+test("shouldReconnectSSE skips exited sessions and SSE_MAX_BUFFER_CHARS is bounded", () => {
+  assert.equal(shouldReconnectSSE("exited"), false);
+  assert.equal(shouldReconnectSSE("running"), true);
+  assert.equal(shouldReconnectSSE("idle"), true);
+  assert.equal(shouldReconnectSSE("waiting_permission"), true);
+  assert.equal(SSE_MAX_BUFFER_CHARS, 4 * 1024 * 1024);
 });

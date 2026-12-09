@@ -60,7 +60,8 @@ sudo dnf install ./agentmesh-*.x86_64.rpm
 sudo apk add --allow-untrusted ./agentmesh_*_x86_64.apk
 ```
 
-The package installs `agentmesh-node` and `agentmesh-tray` in `/usr/bin`, the
+The package installs `agentmesh-node`, `agentmesh-tray`, `agentmesh-control-plane`,
+`agentmesh-router`, `agentmesh-one`, and `agentmesh-console` in `/usr/bin`, the
 `systemd --user` service unit at `/usr/lib/systemd/user/agentmesh-node.service`,
 and the portable Agent Plugins v1.0.0 package at `/usr/share/agentmesh/plugin/`.
 Enable the user service and launch the tray:
@@ -208,9 +209,10 @@ address of the running node and exits.
 
 The node's local API is an MCP server. `mcp-client` is included with the shell
 installers (`install.sh` / `install.ps1`) and `go install`, and is the quickest
-way to talk to it from the command line. If you installed via Homebrew,
-`.deb`/`.rpm`/`.apk`, or Scoop (which ship `agentmesh-node` and
-`agentmesh-tray` only), either install `mcp-client` with
+way to talk to it from the command line. If you installed via Homebrew
+(`agentmesh-node`, `agentmesh-one`, `agentmesh-tray`), `.deb`/`.rpm`/`.apk`
+(which omit `mcp-client`), or Scoop (`agentmesh-node.exe`, `agentmesh-one.exe`),
+either install `mcp-client` with
 `go install github.com/google/agentmesh/cmd/mcp-client@latest` or connect any
 MCP client (see [Connecting agents](../../guides/connecting-agents/)).
 

@@ -59,7 +59,8 @@ a PostgreSQL database (such as Cloud SQL, AlloyDB, or a serverless Postgres
 instance for testing):
 
 ```bash
-  --args="--data-dir=/data,--port=8080,--db-driver=postgres,--db-dsn=${POSTGRES_DSN}"
+  --set-secrets="AGENTMESH_DB_DSN=agentmesh-db-dsn:latest" \
+  --args="--data-dir=/data,--port=8080,--db-driver=postgres"
 ```
 
 ### Operator-owned signing keys and policy without a database

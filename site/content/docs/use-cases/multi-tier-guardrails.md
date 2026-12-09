@@ -12,7 +12,7 @@ When every developer and team starts shipping AI agents, organizations hit a gov
 
 1. **Agent Developers** want 1-command onboarding from a laptop or Cloud Run without waiting weeks for VPC peering, DNS records, or firewall tickets.
 2. **Platform & Networking Engineers** want persistent logical service names (`a2a://support.acme`) that survive replica swaps across environments without static proxy limits.
-3. **Central Security (CISO)** wants an organization-wide policy floor, automated quality gates before an agent can serve production (`env=staging` $\rightarrow$ `env=prod`), and zero raw API credentials inside agent containers.
+3. **Central Security (CISO)** wants an organization-wide policy floor, automated quality gates before an agent can serve production (`env=staging` → `env=prod`), and zero raw API credentials inside agent containers.
 4. **Department Leads & Individual End-Users** want to narrow what an agent can do on *their* infrastructure or on *their* behalf—even when the organization's baseline policy allows it.
 5. **Day-2 Operations (SRE)** needs a correlated audit trail across every hop and a 1-command kill-switch (`agentmesh-one admin ban`) if a peer misbehaves.
 
@@ -43,7 +43,7 @@ When watching Alice configure `labels:` in `node-v1.yaml` or a caller send `X-Me
 
 No. In Agent Mesh, labels operate at **three distinct points** with clear separation of authority:
 
-1. **Mesh Enforcement (Control Plane `policy.json` $\rightarrow$ `allowed_labels`):**
+1. **Mesh Enforcement (Control Plane `policy.json` → `allowed_labels`):**
    A node's YAML file (`labels:`) is only a **request** at enrollment time. The Control Plane validates every requested label against the role's `allowed_labels` in `policy.json` before cryptographically signing `label("k", "v")` facts into the node's authority Biscuit. If Alice tries to self-assert `env: prod` before passing the Quality Gate, enrollment is rejected (`Label not permitted: label "env=prod" is not permitted by this role's allowed_labels`).
 2. **Node Enforcement (Input Node `egress.require_labels` & Egress Node `attenuation.checks`):**
    - **Input Node (`node-caller.yaml`):** The Platform Admin sets `egress.require_labels: { env: prod }` on the caller's node. Even if the calling application sends **no** `X-Mesh-Required-Labels` header, the Input Node blocks calls to staging providers (`403 Forbidden`).
@@ -110,8 +110,8 @@ Effective Permission = (Layer 1: Central Security Block 0 Policy)
 #### Layer 1 — Central Security (Org Baseline & Secret Broker)
 In `policy.json`, Central Security assigns `egress://api.github.com` (`https://api.github.com`) to nodes labelled `site=office` with `credential: "github-ro"`, and restricts callers to `GET /repos/google/agentmesh/pulls*`:
 
-* `GET /repos/google/agentmesh/pulls?state=open&per_page=1` $\rightarrow$ **`200 OK`** (the hosting node injects the read-only GitHub token from `secrets/github-ro`; the caller never holds the credential).
-* `POST /repos/google/agentmesh/pulls` $\rightarrow$ **`403 Forbidden`** (blocked by the Block 0 HTTP rule before GitHub ever receives the request).
+* `GET /repos/google/agentmesh/pulls?state=open&per_page=1` → **`200 OK`** (the hosting node injects the read-only GitHub token from `secrets/github-ro`; the caller never holds the credential).
+* `POST /repos/google/agentmesh/pulls` → **`403 Forbidden`** (blocked by the Block 0 HTTP rule before GitHub ever receives the request).
 
 #### Layer 2 — Department Lead (Egress-Node Positive Label Enforcement)
 Central Security's org-wide policy allows `mesh:role:node` to reach `mcp://orders-db`. However, the Support Department Lead adds a local positive label check in `node-v1.yaml`:

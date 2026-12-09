@@ -102,17 +102,17 @@ sealed offline task attenuations (`tar_block` + `Seal()`).
 
 Local `agentmesh-node wrap` sessions enforce defense-in-depth process-tree
 isolation on `operator.sock` and `agentmesh.sock` using kernel peer credentials
-(`SO_PEERCRED` on Linux, `LOCAL_PEERCRED`/`LOCAL_PEERPID` on macOS). On Linux,
+(`SO_PEERCRED` on Linux, `LOCAL_PEERCRED`/`LOCAL_PEERPID` on macOS, and
+`SIO_AF_UNIX_GETPEERPID` + owner SID + Toolhelp snapshot ancestry on Windows). On Linux,
 both `agentmesh-node wrap` and `agentmesh-node run` enable
 `PR_SET_CHILD_SUBREAPER` and match peer PID, process group (`pgrp`), session
 (`sid`), and strict descendants of the wrapper PID so double-forked descendants
-cannot escape to `operator.sock` while the wrap session is active. On macOS, the
-kernel has no `PR_SET_CHILD_SUBREAPER` equivalent: a same-UID process that
-double-forks and starts a new session (`setsid()`) is reparented to `launchd`
-(PID 1) and falls outside same-UID ancestry tracking. When running untrusted
-code locally on macOS (or against hostile local same-UID attackers on any OS),
-pair Agent Mesh with an OS or container sandbox (OpenShell, Docker Sandbox, or
-gVisor/Kata).
+cannot escape to `operator.sock` while the wrap session is active. On macOS and
+Windows, the OS has no `PR_SET_CHILD_SUBREAPER` equivalent: a same-UID/same-user
+process that double-forks or detaches into a new session falls outside ancestry
+tracking. When running untrusted code locally on macOS or Windows (or against
+hostile local same-UID attackers on any OS), pair Agent Mesh with an OS or
+container sandbox (OpenShell, Docker Sandbox, or gVisor/Kata).
 
 ### 3.2 Replacing an existing cluster gateway
 
@@ -149,7 +149,7 @@ Where each layer enforces depends on what the destination cloud API supports:
 | Destination class | Border credential | Per-task narrowing enforced today | Residual boundary |
 | :--- | :--- | :--- | :--- |
 | **Google Cloud APIs** (BigQuery, Vertex AI, Cloud Storage) | Control-plane ES256 JWT federated via Workload or Workforce Identity Pool (`oidc_federation`), optional SA impersonation with narrowed `scopes` | Mesh PEP on host, HTTP method, and REST path (BigQuery REST paths carry project, dataset, and table; Vertex paths carry the model); OAuth scopes; CEL attribute conditions on `act.sub`; `principalSet` bindings on `google.groups` (`mesh_roles`); Credential Access Boundaries for Cloud Storage. | A body-level reference inside an allowed REST path (for example, a SQL string in BigQuery `jobs.insert` referencing a second table) is bounded by the federated principal's standing IAM ceiling until a public Google per-task token API exists. |
-| **AWS** (`aws_assume_role`) | Control-plane ES256 JWT via `AssumeRoleWithWebIdentity` | Inline AWS session policy compiled from the intersected `TaskAuthorizationRule` chain (`allowed_permissions` $\rightarrow$ `Action`, `allowed_resources` $\rightarrow$ `Resource`) intersected with the role's standing IAM policy. | AWS 1-hour role-chaining limit (sub-agent hops re-assume from the egress node rather than chaining AWS STS credentials) and packed session policy size limit. |
+| **AWS** (`aws_assume_role`) | Control-plane ES256 JWT via `AssumeRoleWithWebIdentity` | Inline AWS session policy compiled from the intersected `TaskAuthorizationRule` chain (`allowed_permissions` → `Action`, `allowed_resources` → `Resource`) intersected with the role's standing IAM policy. | AWS 1-hour role-chaining limit (sub-agent hops re-assume from the egress node rather than chaining AWS STS credentials) and packed session policy size limit. |
 | **API-key services** (Gemini Developer API, OpenAI, Anthropic, GitHub PATs) | `static_secret` from the egress node's `--secrets-dir` | Mesh PEP on service name, HTTP method, REST path (model name), MCP tool name, and task TTL. | Static API keys cannot be downscoped at the upstream provider; the egress node never exposes the key to the caller. |
 | **External agents (`a2a://`) & third-party MCP servers** | Control-plane JWT if the party federates with the Agent Mesh OIDC issuer; otherwise `static_secret` | Mesh PEP plus whatever scope/claim checks the remote authorization server enforces. | Depends on the remote party's authorization server. |
 
@@ -426,7 +426,7 @@ as a standard OIDC issuer:
 | **libp2p data path** (node-to-node, node-to-router) | Channel binding: Block 0 `client_peer_id` must equal the `connection_peer_id` authenticated by the libp2p Noise or TLS handshake. | The transport private key | None needed; the token is unusable on any other connection. |
 | **Control plane mesh protocol** (`/enroll`, `/enroll/status`, `/register`, `/refresh`, `/routers/lease`, `/token/exchange`, `/sts/token`) | Ed25519 signature over `mesh:<endpoint>:<peer_id>:<challenge_unix_ms>`, carried in protobuf fields (`challenge_unix_ms`, `challenge_signature`) or `X-Mesh-Challenge-Ts` / `X-Mesh-Challenge-Sig` on `GET /enroll/status`. | Endpoint name, peer ID, timestamp | 5-minute freshness window (`challengeMaxAge`) with one-shot `Date`-header clock-skew recovery on `401`; `/refresh` additionally redeems only the last Biscuit issued to the peer. |
 | **Control plane read & report endpoints** (`GET /policies`, `GET /egress`, `GET /revocations`, `POST /nodes/catalog`) | Bearer Member Biscuit of an admitted node (`admittedNodeWithChallenge`) plus `X-Mesh-Challenge-Ts` / `X-Mesh-Challenge-Sig` signed over `mesh:<endpoint>:<peer_id>:<ts>` (`policies`, `egress`, `revocations`, `nodes-catalog`), verified against the node's stored Ed25519 public key via `verifyFreshChallenge`. | Enrolled node credential, endpoint name, peer ID, timestamp | 5-minute freshness window (`challengeMaxAge`) with one-shot `Date`-header clock-skew recovery on `401`, bounded by Biscuit TTL and ban/revocation list. |
-| **OAuth 2.1 & external HTTP ingress surface** (`/oauth/authorize`, `/oauth/token`, node `/mcp` and router `/ingress/*` over HTTPS) | Authorization Code + PKCE (`S256`) on the code grant, or RFC 8693 token exchange (`POST /oauth/token`). External HTTPS callers have no libp2p connection, so `BaselineReplayCheck` (`client_peer_id == connection_peer_id`) is omitted on `/mcp` and `/ingress/*`; instead `/ingress/*` (`edge` mode) rejects `mesh:role:router` and unattenuated standing Member Biscuits, verifies signature, revocations, `tar_block`, and `ServiceIngress.allow` at the router before dialing any provider, and re-verifies end-to-end at the serving node over `/mesh/ingress/1.0.0`. | A claimed peer ID (the Biscuit is a bearer token on the HTTPS `/mcp` or `/ingress/*` hop unless sender-constrained with DPoP on `/mcp`; see §5.2) | Single-use authorization codes with PKCE verifier check on the code exchange; authority-block revocation (`GET /revocations`) and short TTL on the resulting bearer Biscuit. |
+| **OAuth 2.1 & external HTTP ingress surface** (`/oauth/authorize`, `/oauth/token`, node `/mcp` and router `/ingress/*` over HTTPS) | Authorization Code + PKCE (`S256`) on the code grant, or RFC 8693 token exchange (`POST /oauth/token`). External HTTPS callers have no libp2p connection, so `BaselineReplayCheck` (`client_peer_id == connection_peer_id`) is omitted on `/mcp` and `/ingress/*`; instead `/ingress/*` (`edge` mode) rejects `mesh:role:router` and unattenuated standing Member Biscuits, verifies signature, revocations, `tar_block`, and `ServiceIngress.allow` at the router before dialing any provider, and re-verifies end-to-end at the serving node over `/mesh/ingress/1.0.0`. | A claimed peer ID (the Biscuit is a bearer token over TLS on the HTTPS `/mcp` or `/ingress/*` hop; DPoP sender-constraining is deferred, see §5.2) | Single-use authorization codes with PKCE verifier check on the code exchange; authority-block revocation (`GET /revocations`) and short TTL on the resulting bearer Biscuit. |
 
 ---
 
@@ -443,14 +443,17 @@ listeners (`--bind-addr` and `--socket-path`):
    caller presents a Biscuit (`X-Mesh-Biscuit`, or a Bearer value in
    `X-Mesh-Authentication` or `Authorization`) or a platform JWT, which
    `agentmesh-node` exchanges at the control plane into a delegated Biscuit. On `OK`
-   it returns `X-Mesh-Biscuit`, `X-Mesh-Principal`, `X-Mesh-Roles`,
-   `X-Mesh-Task-Id` and, for `egress://` targets with a credential broker, the
-   brokered upstream `Authorization` header. An application on the same host
-   can send the same check, so the node returns the upstream credential only
-   when the transport authenticates the caller as the gateway: the Unix
-   socket, or TLS with a verified client certificate (`--tls-ca`). On any
-   other transport the node refuses the check with `403` and logs a warning.
-   The API token is not sufficient, because applications hold it.
+   it returns `X-Mesh-Principal`, `X-Mesh-Roles`, `X-Mesh-Task-Id`, and either
+   `X-Mesh-Biscuit` or, for `egress://` targets with a credential broker, the
+   brokered upstream `Authorization` header (omitting `X-Mesh-Biscuit` so internal
+   mesh credentials never leak to external third-party upstreams). An application on the same host
+   can send the same check, so the node blocks wrapped coding agents
+   (`agentmesh-node wrap`) from Envoy `ext_authz` / `ext_proc` routes on
+   `agentmesh.sock` and returns the upstream credential only when the transport
+   authenticates the caller as the gateway: an unwrapped Unix socket caller, or
+   TLS with a verified client certificate (`--tls-ca`). On any other transport
+   the node refuses the check with `403` and logs a warning. The API token is
+   not sufficient, because applications hold it.
 2. Envoy `ext_proc` (`/envoy.service.ext_proc.v3.ExternalProcessor/Process`)
    inspects buffered JSON-RPC request bodies so `operation.allowed_tools` on
    MCP `tools/call` is enforced before injecting the upstream credential. The
@@ -562,7 +565,7 @@ sequenceDiagram
     participant STS as Provider STS (sts.googleapis.com / sts.amazonaws.com)
     participant API as Destination API
 
-    Origin->>Egress: libp2p stream GET /egress/bigquery.googleapis.com/bigquery/v2/...<br/>AuthFrame.biscuit = <Task Biscuit (authority + tar_block 1..k)>
+    Origin->>Egress: libp2p stream GET /egress/bigquery.googleapis.com/bigquery/v2/...<br/>HTTP header X-Mesh-Biscuit: <Task Biscuit (authority + tar_block 1..k)>
     Note over Egress: 1. Authorize: CP signature, actor binding,<br/>standing policy for the subject, TAR chain on<br/>service(), host(), port(), method(), path()
     Egress->>CP: 2. POST /sts/token { biscuit, destination } (cache miss on biscuit digest)
     Note over CP: Verifies the Biscuit and TAR chain again;<br/>mints ES256 JWT: sub=principal, act=egress node,<br/>aud=destination audience, mesh_task, exp=minutes
@@ -599,7 +602,7 @@ networks) is the transport boundary, and replay within the 5-minute freshness
 window is accepted on that basis. `/refresh` additionally enforces single-use
 redemption of the last Biscuit issued to the peer.
 
-### 5.2 Optional DPoP (RFC 9449) at the OAuth 2.1 border
+### 5.2 Deferred DPoP (RFC 9449) at the OAuth 2.1 border
 
 Inside the mesh, libp2p channel binding (`client_peer_id == connection_peer_id`)
 provides per-connection proof of possession between nodes. An external HTTP
@@ -610,17 +613,12 @@ cannot bind the request to a libp2p stream; the Biscuit minted at
 that HTTPS hop (with `mesh:role:router` and unattenuated standing Member
 Biscuits explicitly refused on `/ingress/*`).
 
-DPoP (RFC 9449) is the standard mechanism to sender-constrain that external
-OAuth hop: when a client sends a `DPoP` header at `/oauth/token`, the control
-plane verifies the proof (`htm`, `htu`, `iat`, `jti`), mints the key thumbprint
-as `client_key_thumbprint("<jkt>")` in the Biscuit authority block, and returns
-`token_type: DPoP`, and the node's `/mcp` ingress verifies the `DPoP` proof with
-`ath` over the Biscuit and checks
-`client_key_thumbprint($t), connection_key_thumbprint($t)`. Because the MCP
-and A2A specifications do not require DPoP and off-the-shelf MCP and A2A clients
-(Claude Code, Gemini CLI, Cursor, VS Code, `a2aclient`) only send bearer tokens
-over TLS today, DPoP is optional (`dpop_bound_access_tokens_required: false`) on
-`/mcp` and omitted on `/ingress/*`.
+DPoP (RFC 9449) is not implemented on `/oauth/token`, `/mcp`, or `/ingress/*`
+in this release (any `DPoP` header sent to those endpoints is ignored and plain
+bearer Biscuits are always issued and verified over TLS). Because the MCP and A2A
+specifications do not require DPoP and off-the-shelf MCP and A2A clients (Claude
+Code, Gemini CLI, Cursor, VS Code, `a2aclient`) only send bearer tokens over TLS
+today, DPoP sender-constraining (`client_key_thumbprint` binding) is deferred.
 
 ### 5.3 No built-in Azure or AWS IMDS node enrollment `TokenSource`
 

@@ -178,7 +178,7 @@ kind cluster. See [Contributing](../../contributing/#a-local-mesh-in-kind).
 ## 4. Check it
 
 ```bash
-kubectl -n agentmesh-nodes logs deploy/calc-mcp -c agentmesh-node | grep -E "Online|PeerID"
+kubectl -n agentmesh-nodes logs deploy/calc-mcp-agentmesh-node -c agentmesh-node | grep -E "Online|PeerID"
 ```
 
 From a node enrolled anywhere in the mesh, with `AGENTMESH_API_TOKEN` set to

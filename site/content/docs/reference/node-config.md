@@ -174,7 +174,7 @@ catalog, usage ledger, and cooperative `HTTP_PROXY` egress filter. See the
 | `default_provider` | | Optional fallback provider name when a model prefix is omitted. |
 | `max_body_mib` | `32` | Maximum LLM request body size in MiB. |
 | `providers` | auto-detected presets | List of outbound LLM providers (see below). |
-| `usage` | enabled, 30d retention | Controls local SQLite ledger (`disabled`, `retention_days`, custom `pricing` map of `input_per_million` / `output_per_million` / `cache_read_per_million` / `cache_write_per_million`, and private-only `otlp: {endpoint, headers_path, headers}`). |
+| `usage` | enabled, 30d retention | Controls local SQLite ledger (`disabled`, `retention_days`, custom `pricing` map of `input_per_million` / `output_per_million` / `cache_read_per_million` / `cache_write_per_million`, and private-only `otlp: {endpoint, headers_path, headers, ca_cert_path}`). |
 | `egress_proxy` | disabled | Controls `--proxy-all` cooperative HTTP/HTTPS proxy in `public` / `both` modes (`enabled`, `allow_hosts`, `audit_only`). In `mesh` mode, control-plane `egress://` policy governs exclusively. |
 
 Each entry in `gateway.providers` accepts:
@@ -240,9 +240,11 @@ least one workspace directory whenever `enabled: true`. See the
 | `max_events_per_session` | `5000` | Maximum buffered SSE replay events retained per session in `acp.db` (`0` uses default). |
 | `notifications` | disabled | Strictly content-free permission wake-up push settings: `ntfy_url`, `ntfy_token_path`, `webhook_url`, `webhook_token_path` (HTTPS or loopback HTTP; tokens read from files only, never inline), and `min_interval` (default `30s`). |
 
-## OS managed policy (`/etc/agentmesh/managed-policy.yaml`)
+## OS managed policy (`managed-policy.yaml`)
 
-If `/etc/agentmesh/managed-policy.yaml` exists (root-owned, deployed via MDM),
+If `/etc/agentmesh/managed-policy.yaml` (Unix, root-owned) or
+`%ProgramData%\agentmesh\managed-policy.yaml` (Windows, owned by Administrators /
+SYSTEM / TrustedInstaller with reparse points rejected) exists via MDM,
 `agentmesh-node` loads it automatically at startup with strict YAML decoding
 and merges it with any control-plane `GatewayPolicy` using **strictest-wins**
 semantics:

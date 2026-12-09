@@ -11,7 +11,7 @@ wants to try the software without deploying anything.
 
 | | `bananas.sam-mesh.dev` | `hub.sam-mesh.dev` |
 |---|---|---|
-| Built from | every push to `main` | every `v*` tag |
+| Built from | every push to `main` | every stable `v*` tag (excluding `-rc` prereleases) |
 | Image tag | the commit SHA | the release version |
 | Purpose | continuous integration of unreleased code | the latest release, for interoperability testing |
 

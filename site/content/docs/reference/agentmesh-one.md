@@ -49,6 +49,7 @@ downloaded tunnel connector.
 | `--workload-issuer` | | Workload OIDC issuer(s), repeatable or comma-separated (`<issuer>` or `<issuer>=<email-suffix>`). Automatically added to `--issuer` and refused at `/user/*` and `/oauth/authorize`. One that does not answer at start-up is resolved in the background and its tokens refused until then (`agentmesh_control_plane_workload_issuer_ready{issuer}`); a `--issuer` that does not answer is fatal. |
 | `--oidc-client-id` | first audience | Client ID advertised on `/info`. |
 | `--allowed-audiences` | `agentmesh-audience` | Accepted OIDC audiences. |
+| `--oauth-allowed-redirect-origins` | | Comma-separated list of non-loopback `https://` origins (`https://host[:port]`) allowed for OAuth 2.1 `/oauth/authorize` `redirect_uri` values. |
 | `--enroll-qr` | when stdout is a terminal | Print a device-enrollment QR code at startup. Only for `https` URLs. |
 | `--enroll-qr-max-usages` | `1` | How many devices the startup QR admits. |
 | `--log-level` | `info` | `debug`, `info`, `warn`, `error`. |

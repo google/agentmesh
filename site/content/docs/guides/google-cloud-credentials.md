@@ -19,13 +19,13 @@ How it works:
 
 ```text
 member     POST /mesh/<serving peer>/egress/aiplatform.googleapis.com/v1/.../gemini-2.5-flash:generateContent
-           X-Mesh-Authentication: ****** member's Biscuit>
+           X-Mesh-Authentication: Bearer <member's Biscuit>
 node       authorizes: role grants egress://aiplatform.googleapis.com, POST, this path
            POST <control plane>/sts/token            -> ES256 JWT: iss=<control plane>, sub=<member>, aud=<WIF provider>
            POST https://sts.googleapis.com/v1/token  -> federated token
            POST iamcredentials ...:generateAccessToken (impersonate) -> access token
            POST https://aiplatform.googleapis.com/v1/.../gemini-2.5-flash:generateContent
-           Authorization: ****** token>
+           Authorization: Bearer <access token>
 ```
 
 You need a control plane that Google can reach over HTTPS, at
@@ -136,7 +136,7 @@ member. Address the serving node by peer ID:
 
 ```bash
 PEER=<peer id of a node that serves the destination>
-curl -sS -H "X-Mesh-Authentication: ******" -H "Content-Type: application/json" \
+curl -sS -H "X-Mesh-Authentication: Bearer $AGENTMESH_API_TOKEN" -H "Content-Type: application/json" \
   "http://127.0.0.1:8080/mesh/$PEER/egress/aiplatform.googleapis.com/v1/projects/<project>/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent" \
   -d '{"contents":[{"role":"user","parts":[{"text":"Answer with one word: what is 2+3?"}]}]}'
 ```

@@ -200,7 +200,7 @@ After Stage 1 succeeds, the verifier evaluates the decoded
   `tools/call` (when `allowed_tools` is non-empty).
 
 Because every block must match, appending a new `tar_block` at a sub-agent hop
-computes the **intersection** ($\text{Standing Policy} \cap \text{TAR}_1 \cap \dots \cap \text{TAR}_k$)
+computes the **intersection** (`Standing Policy ∩ TAR₁ ∩ … ∩ TARₖ`)
 and can never widen authority.
 
 ## Why a caller cannot forge a fact or smuggle Datalog

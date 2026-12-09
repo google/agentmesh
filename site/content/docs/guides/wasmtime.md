@@ -43,7 +43,7 @@ flowchart LR
   Guest -- "agentmesh_wasi::mesh_call(service, json)" --> Sup
   Sup -- "POST /oauth/token<br/>RFC 7523 client_credentials + ES256 JWT" --> Edge
   Edge -- "/token/exchange (JWKS verify)" --> One
-  Sup -- "POST /mesh/{service}<br/>X-Mesh-Authentication: Bearer <biscuit>" --> Edge
+  Sup -- "POST /mesh/{peer_id}/mcp/{name}<br/>X-Mesh-Authentication: Bearer <biscuit>" --> Edge
   Edge -- "libp2p stream, caller's biscuit" --> Office
 ```
 
@@ -60,10 +60,11 @@ flowchart LR
    it at `agentmesh-one`, which verifies the signature against the supervisor's
    OIDC discovery and JWKS endpoints and mints a Biscuit carrying the roles
    bound to that subject.
-4. The supervisor forwards the payload to `POST /mesh/mcp://calc` on the edge
-   node with `X-Mesh-Authentication: Bearer <biscuit>`. The office node
-   verifies the Biscuit against the standing Datalog policy before reaching the
-   upstream handler.
+4. The supervisor discovers the provider peer via `GET /mesh/service/discover?type=mcp&name=calc`
+   and forwards the payload to `POST /mesh/<peer_id>/mcp/calc` on the edge node
+   with `X-Mesh-Authentication: Bearer <biscuit>`. The office node verifies the
+   Biscuit against the standing Datalog policy before reaching the upstream
+   handler.
 
 ## Before you start
 
@@ -121,7 +122,7 @@ the initial `policy.json`:
 --allowed-audiences=agentmesh
 --policy-file=policy.json
 --admin-token-path=run/admin-token
---join-token-path=run/join-token
+--token-path=run/join-token
 ```
 
 The policy in `policy.json` binds two sandbox identities (`demo` and `ledger`)

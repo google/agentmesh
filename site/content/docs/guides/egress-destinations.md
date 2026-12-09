@@ -140,7 +140,7 @@ without reading logs:
 
 | Metric | Labels | Counts |
 |---|---|---|
-| `agentmesh_node_egress_decisions_total` | `destination`, `outcome` | requests for a destination, by outcome: `allow`, `deny`, `not_assigned` (the node does not serve that name), `credential_unavailable` (the credential file could not be read), `signing_failed`, and `transform_failed` |
+| `agentmesh_node_egress_decisions_total` | `destination`, `outcome` | requests for a destination, by outcome: `allow`, `deny`, `not_assigned` (the node does not serve that name), `credential_unavailable` (the credential file could not be read), `signing_failed`, `transform_failed`, `inspection_blocked`, and `inspection_unavailable` |
 | `agentmesh_node_egress_assignments_total` | `outcome` | assignments applied from the control plane: `registered`, `withdrawn` and `refused` |
 
 `agentmesh_node_services_registered{type="egress"}` is the number of destinations
@@ -162,7 +162,7 @@ curl -sS -H "X-Mesh-Authentication: Bearer $AGENTMESH_API_TOKEN" \
 ```
 
 The serving node evaluates the member's credential. With the policy above a
-member in `group:external` gets `204` on that request, `403` on a `POST` to
+member in `group:external` gets `200` on that request, `403` on a `POST` to
 the same path, and `403` on `GET /user`.
 
 ## Narrowing on the node

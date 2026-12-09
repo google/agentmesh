@@ -400,7 +400,8 @@
         }
         try {
           var safeUrl = core.normalizeControlPlaneUrl(item.url);
-          out.push(Object.assign({}, item, { url: safeUrl }));
+          var safeProvider = typeof item.provider === 'string' && item.provider.trim() ? item.provider.trim() : 'custom';
+          out.push(Object.assign({}, item, { url: safeUrl, provider: safeProvider }));
         } catch (_badUrl) {
           // Drop untrusted or malformed URLs (e.g. javascript: on a shared origin).
         }
@@ -600,7 +601,7 @@
           oidcProvider: hasOidc ? 'custom' : 'none',
           oidcIssuer: hasOidc ? probe.info.oidcIssuer : ''
         });
-        copyText(core.generateNodeEnrollCommands(joinCfg, mesh.url), copyJoinBtn);
+        copyText(core.generateNodeEnrollCommands(joinCfg, safeMeshUrl), copyJoinBtn);
       });
       actions.appendChild(copyJoinBtn);
 
@@ -647,10 +648,11 @@
 
     var meshes = loadMeshes();
     var existing = meshes.find(function (m) { return m.url === normalizedUrl; });
+    var cleanProvider = typeof provider === 'string' && provider.trim() ? provider.trim() : 'custom';
     var entry = {
       name: cleanName,
       url: normalizedUrl,
-      provider: provider || 'custom',
+      provider: cleanProvider,
       addedAt: new Date().toISOString()
     };
     if (existing) {

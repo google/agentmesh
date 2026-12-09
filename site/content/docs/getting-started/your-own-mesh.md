@@ -250,7 +250,8 @@ SDK at the mesh instead, give node B a TCP port with
   tokens you mint (`agentmesh-one token create`, single-use by default), or give
   the mesh an identity provider with `--issuer` and let people log in.
 - **State**: keep the data directory on durable storage, or point
-  `--db-driver postgres --db-dsn ...` at a database.
+  `--db-driver postgres` with `AGENTMESH_DB_DSN` (or `--db-dsn-path`) at a
+  database.
 - **Tokens in logs**: read the admin token from `AGENTMESH_ADMIN_TOKEN` or
   `--admin-token-path` instead of the banner, and pass `--enroll-qr=false`
   in non-interactive environments.

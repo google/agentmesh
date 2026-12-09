@@ -146,12 +146,16 @@ On the local API listeners, `agentmesh-node` serves:
   service is taken from `X-Mesh-Target-Service` or from the `/mesh/<peer>/<type>/<name>`
   request path. On `OK`, the response strips any caller-supplied `X-Mesh-*` and
   `X-Peer-Id` headers (`headers_to_remove` on gRPC) and stamps verified
-  `X-Mesh-Biscuit`, `X-Mesh-Principal`, `X-Mesh-Roles`, `X-Mesh-Claims`,
+  `X-Mesh-Principal`, `X-Mesh-Roles`, `X-Mesh-Claims`,
   `X-Mesh-Labels`, `X-Mesh-Actor-Node`, `X-Mesh-Origin: mesh-gateway`, and, when the token is
   task-attenuated, `X-Mesh-Task` (the last `TaskAuthorizationRule` as protojson)
-  and `X-Mesh-Task-Id`. For an `egress://` target with a configured credential
-  broker it also carries the brokered `Authorization` header for the upstream,
-  but only to a gateway on a trusted transport (see below).
+  and `X-Mesh-Task-Id`. For mesh-routed targets (`/mesh/...`, `inference://`,
+  and remote `mcp://`/`a2a://`/`acp://`/`egress://` services not hosted locally
+  on this node), it also stamps a sealed `X-Mesh-Biscuit`; for local
+  `mcp://`/`a2a://`/`acp://` backends and local `egress://` targets hosted on
+  this node it strips caller auth and omits `X-Mesh-Biscuit` (and for local
+  `egress://` with a configured credential broker it injects the brokered
+  `Authorization` header), only to a gateway on a trusted transport (see below).
 - **Envoy gRPC `envoy.service.ext_proc.v3.ExternalProcessor/Process`**: the
   body-aware gateway processor. It inspects JSON-RPC bodies on MCP `tools/call`
   requests to enforce `operation.allowed_tools` in `TaskAuthorizationRule`
@@ -177,9 +181,11 @@ header; the node ignores an `X-Mesh-Mcp-Tool` header. To enforce
   MCP service from a credential that has `operation.allowed_tools`. A `GET`
   or a `DELETE` carries no call and is decided for the service alone.
 
-These endpoints do not require the node's API token, so an application on the
-same host can call them too. The node returns the upstream credential only
-when the transport authenticates the caller as the gateway:
+These endpoints do not require the node's API token, so an unwrapped
+application on the same host can call them too; wrapped coding agents
+(`agentmesh-node wrap`) are explicitly blocked from Envoy `ext_authz` /
+`ext_proc` routes on `agentmesh.sock`. The node returns the upstream credential
+only when the transport authenticates the caller as the gateway:
 
 - the Unix socket (`--socket-path`), or
 - the TCP listener with TLS and a verified client certificate (`--tls-cert`,
@@ -212,7 +218,7 @@ among them.
 
 | Parameter | Meaning |
 |---|---|
-| `type` | Optional filter: `mcp`, `inference`, `a2a`. |
+| `type` | Optional filter: `mcp`, `inference`, `a2a`, `egress`, `acp`. |
 
 Services this node publishes.
 
@@ -220,7 +226,7 @@ Services this node publishes.
 
 | Parameter | Meaning |
 |---|---|
-| `type` | Required: `mcp`, `inference` or `a2a`. |
+| `type` | Required: `mcp`, `inference`, `a2a`, `egress` or `acp`. |
 | `name` | Optional service name. Omit to list every reachable service of the type. |
 | `limit`, `offset` | Pagination. Defaults are 20 and 0. |
 
@@ -486,8 +492,9 @@ material is meant for the node's owner and for auditors, not for agents.
 Mutating gateway controls are served exclusively on the operator-only Unix
 domain socket (`--operator-socket-path`, default `<data-dir>/operator.sock`,
 mode `0600`) and are never mounted on TCP. Every connection is verified against
-the daemon owner's UID and process ancestry tree (`SO_PEERCRED` on Linux,
-`LOCAL_PEERPID` on macOS) so wrapped coding agents and their child processes
+the daemon owner's UID/SID and process ancestry tree (`SO_PEERCRED` on Linux,
+`LOCAL_PEERPID` on macOS, `SIO_AF_UNIX_GETPEERPID` + Toolhelp snapshot on
+Windows) so wrapped coding agents and their child processes
 are rejected with `403`. All request and response payloads use strict protojson
 of the messages in `api/agentmesh.proto`.
 
