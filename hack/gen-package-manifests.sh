@@ -88,12 +88,19 @@ TMP_DIR="$(mktemp -d)"
 if [ -z "${CHECKSUMS_FILE}" ]; then
     CHECKSUMS_FILE="${TMP_DIR}/checksums.txt"
     echo "Downloading checksums.txt for ${TAG}..."
-    curl -fsSL "https://github.com/${REPO}/releases/download/${TAG}/checksums.txt" -o "${CHECKSUMS_FILE}"
+    curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/${REPO}/releases/download/${TAG}/checksums.txt" -o "${CHECKSUMS_FILE}"
 fi
 
 if [ -z "${SOURCE_SHA256}" ]; then
     echo "Computing SHA-256 of source tarball ${TAG}.tar.gz..."
-    SOURCE_SHA256="$(curl -fsSL "https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz" | sha256sum | awk '{print $1}')"
+    if command -v sha256sum >/dev/null 2>&1; then
+        SOURCE_SHA256="$(curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz" | sha256sum | awk '{print $1}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        SOURCE_SHA256="$(curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz" | shasum -a 256 | awk '{print $1}')"
+    else
+        echo "Error: neither sha256sum nor shasum is available" >&2
+        exit 1
+    fi
 fi
 
 if [ -z "${RELEASE_DATE}" ]; then
@@ -142,9 +149,10 @@ class Agentmesh < Formula
   depends_on "go" => :build
 
   def install
+    ver = build.head? ? "devel" : "v#{version}"
     ldflags = %W[
       -s -w
-      -X github.com/google/agentmesh/internal/version.Version=${TAG}
+      -X github.com/google/agentmesh/internal/version.Version=#{ver}
     ]
 
     %w[
@@ -162,7 +170,10 @@ class Agentmesh < Formula
       system "go", "build", *std_go_args(output: bin/"agentmesh-tray", ldflags:), "./cmd/agentmesh-tray"
     end
 
-    (pkgshare/"plugin").install Dir["agents/*"] if File.exist?("agents/plugin.json")
+    if File.exist?("agents/plugin.json")
+      (pkgshare/"plugin").install "agents/plugin.json", "agents/mcp.json"
+      (pkgshare/"plugin/skills/agentmesh").install "agents/skills/agentmesh/SKILL.md"
+    end
   end
 
   service do
@@ -173,7 +184,7 @@ ${SERVICE_RUN_LINE}
   end
 
   test do
-    assert_match "v#{version}", shell_output("#{bin}/agentmesh-node --version")
+    assert_match "v#{version}", shell_output("#{bin}/agentmesh-node --version") unless build.head?
 
     port = free_port
     pid = spawn bin/"agentmesh-one",

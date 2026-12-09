@@ -62,6 +62,7 @@ spec:
   concurrencyPolicy: Forbid
   jobTemplate:
     spec:
+      activeDeadlineSeconds: 240
       template:
         spec:
           serviceAccountName: dns-sync-sa

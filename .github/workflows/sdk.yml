@@ -22,28 +22,45 @@ name: SDK
 on:
   push:
     branches: [main]
+    tags: ['v*']
     paths:
       - 'sdk/**'
+      - 'internal/**'
+      - 'cmd/agentmesh-node/**'
+      - 'cmd/agentmesh-control-plane/**'
+      - 'cmd/agentmesh-router/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'Makefile'
       - 'development/tools/agentmesh-cop/**'
       - 'api/agentmesh.proto'
       - 'hack/gen-sdk-proto.sh'
       - 'hack/gen-sdk-docs/**'
+      - 'hack/sdk-version.sh'
       - 'hack/verify-sdk-generated.sh'
       - 'site/content/docs/guides/native-sdks.md'
-      - 'tests/integration/sdk_*_test.go'
+      - 'tests/integration/**'
       - 'Dockerfile.agentmesh-sdk-*'
       - '.github/workflows/sdk.yml'
   pull_request:
     branches: [main]
     paths:
       - 'sdk/**'
+      - 'internal/**'
+      - 'cmd/agentmesh-node/**'
+      - 'cmd/agentmesh-control-plane/**'
+      - 'cmd/agentmesh-router/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'Makefile'
       - 'development/tools/agentmesh-cop/**'
       - 'api/agentmesh.proto'
       - 'hack/gen-sdk-proto.sh'
       - 'hack/gen-sdk-docs/**'
+      - 'hack/sdk-version.sh'
       - 'hack/verify-sdk-generated.sh'
       - 'site/content/docs/guides/native-sdks.md'
-      - 'tests/integration/sdk_*_test.go'
+      - 'tests/integration/**'
       - 'Dockerfile.agentmesh-sdk-*'
       - '.github/workflows/sdk.yml'
 

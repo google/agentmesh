@@ -257,13 +257,16 @@ jobs:
           git commit -m "chore(packaging): bump Homebrew formula and Scoop bucket to ${TAG}"
           GH_TOKEN="${TOKEN}" gh auth setup-git
           if GH_TOKEN="${TOKEN}" git push --force origin "${BRANCH}"; then
-            GH_TOKEN="${TOKEN}" gh pr create \
-              --base main \
-              --head "${BRANCH}" \
-              --title "chore(packaging): bump Homebrew formula and Scoop bucket to ${TAG}" \
-              --body "Automated Homebrew formula and Scoop bucket manifest update for release ${TAG}." || true
+            if ! GH_TOKEN="${TOKEN}" gh pr view "${BRANCH}" --json number >/dev/null 2>&1; then
+              GH_TOKEN="${TOKEN}" gh pr create \
+                --base main \
+                --head "${BRANCH}" \
+                --title "chore(packaging): bump Homebrew formula and Scoop bucket to ${TAG}" \
+                --body "Automated Homebrew formula and Scoop bucket manifest update for release ${TAG}."
+            fi
           else
-            echo "Could not push packaging update branch (check FORMULA_PR_TOKEN or branch protection); skipping."
+            echo "::error::Could not push packaging update branch ${BRANCH} (check FORMULA_PR_TOKEN or branch protection)."
+            exit 1
           fi
 
   deploy-pages:
@@ -274,7 +277,6 @@ jobs:
     if: github.event_name == 'push' && !contains(github.ref_name, '-')
     needs:
       - goreleaser
-      - build-macos-tray
     runs-on: ubuntu-latest
     permissions:
       actions: write
@@ -288,4 +290,5 @@ jobs:
           gh workflow run deploy-github-pages.yml \
             --repo "${REPO}" \
             --ref main \
-            -f include_releases=true
+            -f include_releases=true \
+            -f require_repos=true

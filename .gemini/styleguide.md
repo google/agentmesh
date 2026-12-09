@@ -94,42 +94,29 @@ Test Domains:
 
 Ask for tests if they are missing.
 
-## 2. Time units must be explicit and consistent
+## 2. Instants and durations must be explicit and consistent
 
 ### Why
 
-Time values cross the wire as bare `int64`. The proto already mixes units:
-
-- **Unix milliseconds:** `MeshEvent.timestamp`, the enrollment and refresh
-  challenge `timestamp` fields, the `X-Mesh-Challenge-Ts` header.
-- **Unix seconds:** `ServiceAnnounce.timestamp`, every `expires_at`,
-  `checked_at`, `credential_expires_at`, `biscuit_expires_at`.
-- **Explicit-unit names:** `latency_ewma_ms`, `poll_interval_seconds`.
-
-A mismatch between producer and consumer is a silent off-by-1000 that
-freshness checks and TTLs will not catch in tests that use `time.Now()` on
-both sides.
+Mixing `int64` seconds and milliseconds, or treating an unset timestamp as
+the Unix epoch, causes silent off-by-1000 bugs and bypasses freshness/TTL
+checks.
 
 ### Rules
 
-1. **Every new `int64` time field in `api/agentmesh.proto` must state its unit**,
-   either in the field name (`_ms`, `_seconds`) or in a comment on the field.
-   Prefer milliseconds for new instant fields; prefer the `_ms` suffix.
-2. **Encoder and decoder must agree.** `time.Now().UnixMilli()` on the
-   producing side pairs with `time.UnixMilli(x)` on the consuming side;
-   `time.Now().Unix()` pairs with `time.Unix(x, 0)`. Flag any field written
-   with one and read with the other, including in tests.
-3. **One unit per container.** A map, cache or struct field must not receive
-   seconds on one code path and milliseconds on another. Example to flag:
-   seeding a cache with `time.Now().Unix()` in a constructor and later
-   writing `event.Timestamp` (milliseconds) into the same cache from an event
-   handler, even if the value is never read.
-4. **Comparisons across units are wrong.** `event.Timestamp < lastSeen` is
-   only valid if both were produced with the same `Unix*()` call. Check the
-   origin of both operands.
-5. **Durations stay `time.Duration`** inside Go. Convert to an integer only at
-   the serialization boundary, and name the unit there.
-6. **Freshness windows and TTLs in config** (`FreshnessThreshold`,
+1. **Instants are `google.protobuf.Timestamp`, named `*_time`**
+   (`expire_time`, `sign_time`, `event_time`), never `int64` seconds or
+   milliseconds. A receiver must treat an unset `Timestamp` as invalid, never
+   as the epoch.
+2. **Proof-of-possession exception:** `challenge_unix_ms` stays an `int64`
+   because it appears verbatim in the signed text
+   (`mesh:<endpoint>:<peer_id>:<n>`), with the unit in its name.
+3. **Explicit units on durations:** any integer duration field in
+   `api/agentmesh.proto` must name its unit (`_ms`, `_seconds`, `_hours`), e.g.
+   `latency_ewma_ms`, `poll_interval_seconds`.
+4. **Durations stay `time.Duration`** inside Go. Convert to an integer or
+   `Timestamp` only at the serialization boundary.
+5. **Freshness windows and TTLs in config** (`FreshnessThreshold`,
    `BiscuitTimeout`, `LeaseDuration`, `PolicySyncJitter`, etc.) must be
    `time.Duration`, not bare integers.
 
@@ -194,31 +181,34 @@ any new root dependency that lacks this justification.
 
 ### Why
 
-Agent Mesh has two API surfaces with different encodings (`AGENTS.md` §1, "Two API
-surfaces"): the mesh protocol between components is protobuf from
-`api/agentmesh.proto`; the operator plane (`/admin/*`, `/users/*`) is JSON whose
-shapes are Go structs in `api/`. Shapes defined ad hoc inside a handler, or
-borrowed from `internal/storage`, have no single owner: the console, the CLI
-and the tests each re-spell the field names, and a rename breaks one of them
-silently. Secrets passed as flag values leak through `ps` and shell history
-regardless of how carefully the rest of the system handles them.
+Agent Mesh follows "one schema, two encodings" (`AGENTS.md` §1): every request
+and response on any Agent Mesh-defined surface is a message in
+`api/agentmesh.proto`. The mesh protocol (node, router, SDKs) is binary
+protobuf (`application/x-protobuf`), and the operator plane (`/admin/*`,
+`/users/*`, `POST /policies`) is protojson of the same messages with
+`UseProtoNames` and unknown fields rejected. Never define a wire shape on an
+Agent Mesh-defined surface as a Go struct with `json` tags, an anonymous struct,
+or `map[string]any`. The sole exceptions are external standard protocols
+(OAuth 2.1, Envoy `ext_authz`/`ext_proc`, MCP JSON-RPC, OpenAI `/v1/*`, A2A
+`/.well-known/agent-card.json`) and `/debug/*`. Secrets passed as flag values
+leak through `ps` and shell history regardless of how carefully the rest of
+the system handles them.
 
 ### Rules
 
-1. **Flag wire shapes defined outside `api/`.** In a handler, `var req struct
-   { ... json:"..." }`, `json.NewEncoder(w).Encode(map[string]any{...})`, or a
-   client building `map[string]any{"ttl_hours": ...}` is a request for
-   change: name the `api.*Request` / `api.*Response` type that should exist
-   (or the proto message, if a mesh component consumes it).
+1. **Flag wire shapes defined outside `api/agentmesh.proto`.** In a handler,
+   `var req struct { ... json:"..." }`, `json.NewEncoder(w).Encode(map[string]any{...})`,
+   or a client building `map[string]any{"ttl_hours": ...}` is a request for
+   change: name the proto message in `api/agentmesh.proto` that should exist
+   (except on `/debug/*` or external standard protocols).
 2. **Flag internal types on the wire.** `json.NewEncoder(w).Encode(list)`
    where `list` is `[]*storage.X`, or a `cmd/` / `internal/console` package
    importing `internal/storage` to decode a response, serializes storage
-   details (hashes, timestamps, column-shaped names) as an API. Propose an
-   `api.XInfo` type and quote the fields that must not cross.
-3. **Flag the wrong encoding for the surface.** A new mesh-protocol message
-   as JSON, or a new operator endpoint that only the console will call as
-   protobuf, needs a stated reason. The tell for "mesh protocol" is a
-   consumer in `internal/node`, `internal/router` or `internal/sambox`.
+   details as an API. Propose an `api/agentmesh.proto` message instead.
+3. **Flag the wrong encoding for the surface.** A mesh-protocol endpoint
+   (`internal/node`, `internal/router`, `sdk/`) speaking JSON instead of
+   `application/x-protobuf`, or an operator endpoint (`/admin/*`, `/users/*`)
+   accepting unknown fields or non-protojson, needs a stated reason.
 4. **Flag secrets as flag values.** Any `Flags().StringVar(&x, "...token"|
    "...secret"|"...password", ...)` whose value is the credential itself,
    rather than a `--*-path` or an env var name, is a finding; so is a

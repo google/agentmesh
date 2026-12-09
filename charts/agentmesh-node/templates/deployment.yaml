@@ -95,6 +95,10 @@ spec:
         - name: {{ .Values.service.name }}
           image: {{ .Values.service.image | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.service.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- with .Values.service.command }}
           command:
             {{- toYaml . | nindent 12 }}

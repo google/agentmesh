@@ -18,6 +18,7 @@ spec:
       labels:
         app: {{ include "agentmesh.fullname" . }}-console
     spec:
+      automountServiceAccountToken: false
       {{- with .Values.console.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -42,6 +43,7 @@ spec:
           # curlimages/curl's USER is non-numeric; runAsNonRoot needs an explicit uid.
           runAsUser: 100
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -92,8 +94,12 @@ spec:
           {{- toYaml .Values.console.resources | nindent 10 }}
         args:
         - "--control-plane=http://{{ include "agentmesh.fullname" . }}-control-plane:{{ .Values.controlPlane.service.port }}"
+        - "--insecure-control-plane"
         - "--bind-addr=:8081"
         - "--static-dir=/app/public"
+        {{- if and .Values.gateway.enabled .Values.gateway.consolePath }}
+        - "--base-path={{ .Values.gateway.consolePath | trimSuffix "/" }}"
+        {{- end }}
         {{- with .Values.console.externalUrl }}
         - "--external-url={{ . }}"
         {{- end }}{{- end }}

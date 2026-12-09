@@ -139,6 +139,7 @@ router:
     fsGroupChangePolicy: "OnRootMismatch"
   securityContext:
     allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
     capabilities:
       drop: ["ALL"]
   image:
@@ -205,6 +206,7 @@ console:
       type: RuntimeDefault
   securityContext:
     allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
     capabilities:
       drop: ["ALL"]
   resources:

@@ -115,11 +115,13 @@ jobs:
       env:
         CGO_ENABLED: "0"
       run: |
+        $PSNativeCommandUseErrorActionPreference = $true
         go build -o bin/agentmesh-node.exe ./cmd/agentmesh-node
         go build -o bin/agentmesh-tray.exe ./cmd/agentmesh-tray
     - name: Run Windows operator socket, tray, service, and CLI unit tests
       shell: pwsh
       run: |
+        $PSNativeCommandUseErrorActionPreference = $true
         go test -v ./internal/tray/... ./internal/service/...
         go test -v -run 'TestSQLiteFileDSN' ./internal/usage/... ./internal/acp/...
         go test -v -run 'TestWindowsOperatorSocket|TestIsDescendantInWindowsSnapshot|TestWindowsDefaultManagedPolicyPathAndRejection|TestOperatorGuard|TestWrappedAgentBlockedOnAgentSocketBypass|TestGetDefaultDataDir' ./internal/node/...
@@ -178,3 +180,23 @@ jobs:
           }
           Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
         }
+
+  macos-test:
+    runs-on: macos-latest
+    steps:
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: ${{ env.GO_VERSION }}
+        cache: false
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Build macOS tray binaries (arm64 and amd64)
+      env:
+        CGO_ENABLED: "1"
+      run: |
+        set -euo pipefail
+        GOARCH=arm64 go build -o /tmp/agentmesh-tray-arm64 ./cmd/agentmesh-tray
+        GOARCH=amd64 go build -o /tmp/agentmesh-tray-amd64 ./cmd/agentmesh-tray
+    - name: Run tray and service unit tests
+      run: go test -v ./internal/tray/... ./internal/service/...

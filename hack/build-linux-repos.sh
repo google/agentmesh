@@ -193,7 +193,7 @@ if [ ${#RPM_FILES[@]} -gt 0 ]; then
     GPG_BIN="$(command -v gpg)"
     RPM_GPG_EXTRA_ARGS="--batch --pinentry-mode loopback"
     if [ -n "${REPO_GPG_PASSPHRASE:-}" ]; then
-        RPM_GPG_EXTRA_ARGS="${RPM_GPG_EXTRA_ARGS} --passphrase-file ${GNUPG_TMP}/passphrase"
+        RPM_GPG_EXTRA_ARGS="${RPM_GPG_EXTRA_ARGS} --passphrase-file '${GNUPG_TMP}/passphrase'"
     fi
     if ! rpmsign --define "__gpg ${GPG_BIN}" \
         --define "_gpg_name ${GPG_KEY_ID}" \

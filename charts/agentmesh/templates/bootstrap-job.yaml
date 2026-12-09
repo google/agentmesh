@@ -4,6 +4,7 @@ metadata:
   name: {{ include "agentmesh.fullname" . }}-bootstrap-sa
   labels:
     {{- include "agentmesh.labels" . | nindent 4 }}
+{{- if and .Values.router.enabled (not .Values.router.useOidcToken) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -36,6 +37,7 @@ roleRef:
   kind: Role
   name: {{ include "agentmesh.fullname" . }}-bootstrap-role
   apiGroup: rbac.authorization.k8s.io
+{{- end }}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -54,6 +56,9 @@ spec:
         app: {{ include "agentmesh.fullname" . }}-bootstrap
     spec:
       serviceAccountName: {{ include "agentmesh.fullname" . }}-bootstrap-sa
+      {{- if not (and .Values.router.enabled (not .Values.router.useOidcToken)) }}
+      automountServiceAccountToken: false
+      {{- end }}
       restartPolicy: OnFailure
       securityContext:
         runAsNonRoot: true
@@ -67,6 +72,7 @@ spec:
         imagePullPolicy: {{ .Values.global.imagePullPolicy }}
         securityContext:
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:
@@ -90,8 +96,6 @@ spec:
         args:
         - |
           set -e
-          CACERT=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
-          K8S_TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
           CP_URL="http://{{ include "agentmesh.fullname" . }}-control-plane:{{ .Values.controlPlane.service.port }}"
 
           echo "Waiting for Control Plane to be ready..."
@@ -122,13 +126,17 @@ spec:
                 "roles": [
                   {"name": "mesh-admin", "allowed_services": ["*"], "allowed_targets": ["*"]},
                   {"name": "mesh:role:router", "allowed_services": ["*"], "allowed_targets": ["*"]},
-                  {"name": "mesh:role:node", "allowed_services": {{ toJson .Values.bootstrap.nodeServices }}, "allowed_publish": {{ toJson .Values.bootstrap.nodePublish }}, "allowed_targets": ["*"], "allowed_labels": {{ toJson .Values.bootstrap.nodeLabels }}, "allowed_ingress": {{ toJson .Values.bootstrap.nodeIngress }}}
+                  {"name": "mesh:role:node", "allowed_services": {{ toJson .Values.bootstrap.nodeServices | replace "'" "'\"'\"'" }}, "allowed_publish": {{ toJson .Values.bootstrap.nodePublish | replace "'" "'\"'\"'" }}, "allowed_targets": ["*"], "allowed_labels": {{ toJson .Values.bootstrap.nodeLabels | replace "'" "'\"'\"'" }}, "allowed_ingress": {{ toJson .Values.bootstrap.nodeIngress | replace "'" "'\"'\"'" }}}
                 ],
-                "bindings": {{ toJson $bindings }}
+                "bindings": {{ toJson $bindings | replace "'" "'\"'\"'" }}
               }' \
               "${CP_URL}/policies" >/dev/null
           fi
 
+
+          {{- if and .Values.router.enabled (not .Values.router.useOidcToken) }}
+          CACERT=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+          K8S_TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
 
           echo "Generating bootstrap token for agentmesh-router..."
           # One use per router replica: a leaked token is worth nothing once
@@ -161,5 +169,6 @@ spec:
               }
             }' \
             "https://kubernetes.default.svc/api/v1/namespaces/${NAMESPACE}/secrets/${SECRET_NAME}?fieldManager=agentmesh-bootstrap&force=true" > /dev/null
+          {{- end }}
 
           echo "Bootstrap completed successfully!"

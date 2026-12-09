@@ -88,6 +88,10 @@ service:
   env: []
   ports: []
   resources: {}
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
 
 # Set create: false and name to reuse an existing ServiceAccount; annotations
 # cover IAM bindings (e.g. GKE Workload Identity).
