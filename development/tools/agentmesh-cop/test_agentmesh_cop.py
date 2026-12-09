@@ -442,3 +442,40 @@ def test_enrollment_failure_alerts_once_and_is_retried():
     assert len(attempts) == 4
     assert len(channel.messages) == 1
     assert "cannot join the mesh" in channel.messages[0]
+
+
+def test_fetch_services_and_evaluate_cycle_survive_malformed_provider_json():
+    class RawCatalogSession(FakeSession):
+        def __init__(self, raw_catalogs, **kwargs):
+            super().__init__(**kwargs)
+            self.raw_catalogs = raw_catalogs
+
+        async def call_tool(self, provider, target_service, tool, args):
+            return SimpleNamespace(is_error=False, text=[self.raw_catalogs[provider.peer_id]])
+
+    raw_catalogs = {
+        "peer-good": json.dumps([{"type": 1, "name": "github"}]),
+        "peer-not-list": json.dumps({"type": 1, "name": "bad"}),
+        "peer-null": "null",
+        "peer-unhashable-name": json.dumps([{"type": 1, "name": ["x"]}]),
+        "peer-null-name": json.dumps([{"type": 1, "name": None}, {"type": 1, "name": 42}]),
+        "peer-bad-elements": json.dumps(["not-a-dict", None, {"type": [1], "name": "a"}, {"type": True, "name": "bool"}]),
+    }
+    session = RawCatalogSession(
+        raw_catalogs,
+        sync_result=FakeSync(),
+        held=["router-a"],
+        providers={"mcp": list(raw_catalogs.keys())},
+    )
+    services = trio.run(fetch_services, session)
+    assert services == {("mcp", "github", "peer-good")}
+
+    # Even if malformed entries were injected directly into a snapshot, detect_churn
+    # must not raise TypeError and suppress critical control-plane alerts.
+    state, _ = cycle(AgentMeshCopState(), services={SERVICE_A})
+    state, alerts = cycle(
+        state,
+        banned={"peer-x"},
+        services={SERVICE_A, ("mcp", None, "peer-bad"), ("mcp", 42, "peer-bad2")},
+    )
+    assert ("critical", "peer banned", "peer-x") in titles(alerts)

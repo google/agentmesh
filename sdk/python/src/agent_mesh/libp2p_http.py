@@ -31,9 +31,11 @@ from libp2p.custom_types import TProtocol
 from libp2p.network.stream.exceptions import StreamEOF
 from libp2p.peer.id import ID
 
-from .host import open_stream
+from .host import close_stream_shielded, open_stream
 
 logger = logging.getLogger("agent_mesh")
+
+HeadersLike = Union[Mapping[str, str], Sequence[tuple[str, str]]]
 
 # go-libp2p-http's protocol: plain HTTP/1.1 on a stream, one request per stream.
 HTTP_PROTOCOL = TProtocol("/libp2p-http")
@@ -246,7 +248,7 @@ class StreamedResponse:
         return bytes(body)
 
     async def aclose(self) -> None:
-        await self._stream.close()
+        await close_stream_shielded(self._stream, context=f"HTTP stream to {self._peer_id}")
 
 
 class _BufferedResponse(StreamedResponse):
@@ -267,6 +269,14 @@ def _encode_headers(headers: Mapping[str, str]) -> tuple[tuple[bytes, bytes], ..
     return tuple((name.encode("latin-1"), value.encode("latin-1")) for name, value in headers.items())
 
 
+def _iter_headers(headers: Optional[HeadersLike]) -> Sequence[tuple[str, str]]:
+    if not headers:
+        return ()
+    if isinstance(headers, Mapping):
+        return list(headers.items())
+    return list(headers)
+
+
 async def open_http_request(
     host: IHost,
     peer_id: ID,
@@ -274,7 +284,7 @@ async def open_http_request(
     method: str,
     target: str,
     *,
-    headers: Optional[Mapping[str, str]] = None,
+    headers: Optional[HeadersLike] = None,
     body: bytes = b"",
     timeout: float = _REQUEST_TIMEOUT,
 ) -> StreamedResponse:
@@ -290,12 +300,12 @@ async def open_http_request(
     return await _serve_agent_card(host, peer_id, biscuit, headers, timeout, service)
 
 
-async def _serve_agent_card(host: IHost, peer_id: ID, biscuit: bytes, headers: Optional[Mapping[str, str]], timeout: float, service: str) -> StreamedResponse:
+async def _serve_agent_card(host: IHost, peer_id: ID, biscuit: bytes, headers: Optional[HeadersLike], timeout: float, service: str) -> StreamedResponse:
     """Impersonates the agent's card endpoint as agentmesh-node's egress proxy does:
     holds the client's request, fetches the card itself with identity encoding,
     and answers with it regenerated; the agent's own non-200 is relayed as it is."""
     base = mesh_url(str(peer_id), service)
-    identity = {k: v for k, v in (headers or {}).items() if k.lower() != "accept-encoding"}
+    identity = [(k, v) for k, v in _iter_headers(headers) if k.lower() != "accept-encoding"]
     try:
         response = await _open_http_request(host, peer_id, biscuit, "GET", mesh_http_target(service, AGENT_CARD_PATH), headers=identity, body=b"", timeout=timeout)
     except Exception as err:  # noqa: BLE001 - answered as agentmesh-node's 502
@@ -333,13 +343,13 @@ async def _open_http_request(
     method: str,
     target: str,
     *,
-    headers: Optional[Mapping[str, str]],
+    headers: Optional[HeadersLike],
     body: bytes,
     timeout: float,
 ) -> StreamedResponse:
     out = [
         (k.lower(), v)
-        for k, v in (headers or {}).items()
+        for k, v in _iter_headers(headers)
         if k.lower() not in ("host", "content-length", "transfer-encoding", HEADER_MESH_BISCUIT.lower(), HEADER_PEER_ID.lower())
     ]
     out.append(("host", str(peer_id)))
@@ -372,11 +382,7 @@ async def _open_http_request(
                     continue
                 raise ConnectionError(f"peer {peer_id} closed the stream before answering")
     except BaseException:
-        with trio.move_on_after(1, shield=True):
-            try:
-                await stream.close()
-            except Exception:
-                logger.debug("failed to close HTTP stream to %s", peer_id, exc_info=True)
+        await close_stream_shielded(stream, context=f"HTTP stream to {peer_id}")
         raise
 
 
@@ -388,7 +394,7 @@ async def http_request_over_stream(
     path: str,
     *,
     method: str = "GET",
-    headers: Optional[Mapping[str, str]] = None,
+    headers: Optional[HeadersLike] = None,
     body: Union[bytes, str, None] = None,
     timeout: float = _REQUEST_TIMEOUT,
 ) -> HTTPResponse:

@@ -219,25 +219,30 @@ def detect_router_reachability(state: AgentMeshCopState, snapshot: MeshSnapshot,
     return alerts
 
 
+def _valid_service_entry(entry: object) -> bool:
+    return isinstance(entry, tuple) and len(entry) == 3 and all(isinstance(part, str) for part in entry)
+
+
 def detect_churn(state: AgentMeshCopState, services_snapshot: Optional[set], miss_threshold: int) -> List[Alert]:
     if services_snapshot is None or state.isolation is not None:
         return []
+    valid_snapshot = {entry for entry in services_snapshot if _valid_service_entry(entry)}
     if state.first_snapshot:
-        state.baseline = set(services_snapshot)
+        state.baseline = set(valid_snapshot)
         state.miss_counts = {}
         state.first_snapshot = False
         return []
 
     alerts = []
-    for entry in sorted(services_snapshot - state.baseline):
+    for entry in sorted(valid_snapshot - state.baseline):
         service_type, service_name, peer_id = entry
         alerts.append(Alert("info", "service appeared", f"{service_type}://{service_name} advertised on the mesh",
                             peer_id=peer_id, service=f"{service_type}://{service_name}"))
         state.baseline.add(entry)
     for entry in list(state.miss_counts):
-        if entry in services_snapshot:
+        if entry in valid_snapshot:
             del state.miss_counts[entry]
-    for entry in sorted(state.baseline - services_snapshot):
+    for entry in sorted(state.baseline - valid_snapshot):
         misses = state.miss_counts.get(entry, 0) + 1
         if misses >= miss_threshold:
             service_type, service_name, peer_id = entry
@@ -271,8 +276,26 @@ async def provider_services(session, provider) -> List[Tuple[str, str]]:
     result = await session.call_tool(provider, "", "list_local_services", {})
     if result.is_error or not result.text:
         raise RuntimeError(f"list_local_services failed: {result.text}")
-    return [(SERVICE_TYPE_NAMES.get(service.get("type")), service.get("name", ""))
-            for service in json.loads(result.text[0])]
+    payload = json.loads(result.text[0])
+    if not isinstance(payload, list):
+        raise ValueError(f"list_local_services returned {type(payload).__name__}, expected list")
+    out: List[Tuple[str, str]] = []
+    for service in payload:
+        if not isinstance(service, dict):
+            logger.debug("ignoring non-object service entry from %s: %r", getattr(provider, "peer_id", provider), service)
+            continue
+        raw_type = service.get("type")
+        if isinstance(raw_type, bool) or not isinstance(raw_type, int):
+            continue
+        service_type = SERVICE_TYPE_NAMES.get(raw_type)
+        if service_type is None:
+            continue
+        raw_name = service.get("name", "")
+        if not isinstance(raw_name, str):
+            logger.debug("ignoring service entry with non-string name from %s: %r", getattr(provider, "peer_id", provider), raw_name)
+            continue
+        out.append((service_type, raw_name))
+    return out
 
 
 async def fetch_services(session) -> set:
@@ -288,14 +311,19 @@ async def fetch_services(session) -> set:
         try:
             with trio.fail_after(PROVIDER_QUERY_TIMEOUT):
                 services = await provider_services(session, provider)
+            # A node lists every service it registered, advertised in the DHT or not.
+            snapshot.update(
+                (service_type, name, peer_id)
+                for service_type, name in services
+                if isinstance(service_type, str)
+                and isinstance(name, str)
+                and service_type in advertised_types[peer_id]
+            )
         except Exception as error:
             # Left out of this poll: its services count as missed, so only a lasting silence alerts.
             # Debug only, since a dead provider's DHT record keeps it here for hours.
             logger.debug("provider %s did not list its services: %s", peer_id, error)
             continue
-        # A node lists every service it registered, advertised in the DHT or not.
-        snapshot.update((service_type, name, peer_id) for service_type, name in services
-                        if service_type in advertised_types[peer_id])
     return snapshot
 
 

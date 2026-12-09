@@ -51,3 +51,92 @@ def test_http_request_closes_stream_on_failure(monkeypatch, cancel):
         assert closed == [True]
 
     trio.run(run)
+
+
+def test_http_request_over_stream_closes_stream_on_body_timeout(monkeypatch):
+    closed = []
+
+    class SlowBodyStream:
+        def __init__(self):
+            self._sent_headers = False
+
+        async def write(self, data):
+            pass
+
+        async def read(self, size):
+            if not self._sent_headers:
+                self._sent_headers = True
+                return b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial"
+            await trio.sleep_forever()
+            return b""
+
+        async def close(self):
+            await trio.lowlevel.checkpoint()
+            closed.append(True)
+
+    async def open_stream(*args):
+        return SlowBodyStream()
+
+    monkeypatch.setattr(libp2p_http, "open_stream", open_stream)
+
+    async def run():
+        with pytest.raises(trio.TooSlowError):
+            await libp2p_http.http_request_over_stream(
+                None, "peer", b"fixture", "a2a://example", "/slow", timeout=0.05
+            )
+        assert closed == [True]
+
+    trio.run(run)
+
+
+def test_auth_and_goaway_close_stream_on_cancellation(monkeypatch):
+    from types import SimpleNamespace
+    from agent_mesh import auth
+
+    auth_closed = []
+
+    class HangingAuthStream:
+        async def write(self, data):
+            pass
+
+        async def read(self, size):
+            await trio.sleep_forever()
+            return b""
+
+        async def close(self):
+            await trio.lowlevel.checkpoint()
+            auth_closed.append(True)
+
+    async def open_auth_stream(*args):
+        return HangingAuthStream()
+
+    monkeypatch.setattr(auth, "open_stream", open_auth_stream)
+
+    goaway_closed = []
+
+    class HangingGoAwayStream:
+        muxed_conn = SimpleNamespace(peer_id="12D3KooWRouter")
+
+        async def read(self, size):
+            await trio.sleep_forever()
+            return b""
+
+        async def close(self):
+            await trio.lowlevel.checkpoint()
+            goaway_closed.append(True)
+
+    async def run():
+        with trio.CancelScope() as scope:
+            scope.cancel()
+            await auth.authenticate_with_peer(None, "peer", b"frame", [b"\x00" * 32])
+        assert scope.cancelled_caught
+        assert auth_closed == [True]
+
+        handler = auth.go_away_stream_handler(lambda _: True, lambda *_: None)
+        with trio.CancelScope() as scope2:
+            scope2.cancel()
+            await handler(HangingGoAwayStream())
+        assert scope2.cancelled_caught
+        assert goaway_closed == [True]
+
+    trio.run(run)

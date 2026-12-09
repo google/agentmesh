@@ -44,7 +44,7 @@ from agent_mesh.libp2p_http import (
 )
 from agent_mesh.session import MeshSession
 
-from .test_session import CP, libp2p_host, read_http_request
+from .test_session import CP, CP_KEY, libp2p_host, read_http_request
 
 
 def mint(peer_id: str, role: str) -> bytes:
@@ -176,13 +176,25 @@ def test_a_request_reaches_the_provider_with_this_members_biscuit():
                 assert events == ['data: {"event": 0}', 'data: {"event": 1}', 'data: {"event": 2}']
 
                 # An httpx client on the mesh transport, as the A2A SDK's client is.
+                from agent_mesh._proto import agentmesh_pb2 as pb
+                from agent_mesh.biscuit import BiscuitVerificationError, attenuate_biscuit, verify_peer_biscuit
+
                 session = FakeSession(caller, caller_biscuit)
                 url = MeshSession.mesh_url(str(pid), "a2a://agent")
                 assert url == f"http://mesh/mesh/{pid}/a2a/agent"
                 async with httpx.AsyncClient(transport=MeshTransport(session)) as client:  # type: ignore[arg-type]
                     answer = await client.post(url, json={"method": "message/send"}, headers={"x-mesh-biscuit": "spoof"})
                     assert answer.status_code == 200 and answer.json()["echo"] == '{"method":"message/send"}'
-                    assert seen[-1]["biscuits"] == [sent_biscuit]
+                    assert len(seen[-1]["biscuits"]) == 1
+                    wire_biscuit = base64.b64decode(seen[-1]["biscuits"][0])
+                    assert wire_biscuit != caller_biscuit
+                    assert verify_peer_biscuit(wire_biscuit, caller_identity.peer_id, [CP_KEY]).peer_id == caller_identity.peer_id
+                    with pytest.raises(BiscuitVerificationError):
+                        attenuate_biscuit(
+                            wire_biscuit,
+                            pb.TaskAuthorizationRule(name="tasks/forged", rules=[pb.TaskRule(allowed_services=["*"])]),
+                            [CP_KEY],
+                        )
                     async with client.stream("GET", url + "/stream") as answer:
                         lines = [line async for line in answer.aiter_lines() if line.startswith("data:")]
                     assert lines == ['data: {"event": 0}', 'data: {"event": 1}', 'data: {"event": 2}']

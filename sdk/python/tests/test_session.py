@@ -134,7 +134,7 @@ def libp2p_host(identity: Identity):
     )
 
 
-async def start_router(nursery, role=ROLE_ROUTER, trusted=(CP_KEY,), events=None, identity=None, signer=CP, refuse=None):
+async def start_router(nursery, role=ROLE_ROUTER, trusted=(CP_KEY,), events=None, identity=None, signer=CP, refuse=None, on_authenticated=None):
     """events, when given, records ("auth", peer) per handshake the router
     admits; refuse, given the count of handshakes so far and the handshake
     stream, says whether to reset this one instead of answering it."""
@@ -142,11 +142,13 @@ async def start_router(nursery, role=ROLE_ROUTER, trusted=(CP_KEY,), events=None
     router = libp2p_host(identity)
     router_biscuit = mint(identity.peer_id, role, signer=signer)
 
-    def on_authenticated(peer, _verified):
+    def handle_authenticated(peer, verified):
         if events is not None:
             events.append(("auth", peer))
+        if on_authenticated is not None:
+            on_authenticated(peer, verified)
 
-    answer = auth_stream_handler(lambda: router_biscuit, lambda: list(trusted), on_authenticated=on_authenticated)
+    answer = auth_stream_handler(lambda: router_biscuit, lambda: list(trusted), on_authenticated=handle_authenticated)
     handshakes = 0
 
     async def auth(stream):
@@ -832,9 +834,17 @@ def test_session_attenuate_and_seal_narrows_outbound_requests():
                 with pytest.raises(BiscuitVerificationError):
                     hop2.attenuate(pb.TaskAuthorizationRule(name="tasks/hop-3", rules=[pb.TaskRule(allowed_services=["a2a://agent"])]))
 
-                # Parent session remains unattenuated.
+                # Parent session remains unattenuated, and sends a sealed copy on the wire.
                 assert (await session.request(provider_addr, "a2a://agent", "/v2/anything")).status == 200
-                assert biscuits[-1] == mesh.credential.biscuit
+                assert biscuits[-1] != mesh.credential.biscuit
+                carried_parent = verify_peer_biscuit(biscuits[-1], mesh.peer_id, [CP_KEY])
+                assert carried_parent.task_rules == []
+                with pytest.raises(BiscuitVerificationError):
+                    attenuate_biscuit(
+                        biscuits[-1],
+                        pb.TaskAuthorizationRule(name="tasks/forged", rules=[pb.TaskRule(allowed_services=["*"])]),
+                        [CP_KEY],
+                    )
             nursery.cancel_scope.cancel()
 
     trio.run(with_timeout, 60, main)
@@ -857,7 +867,11 @@ def test_the_runner_http_command_attenuates_and_seals_in_order():
 
                 answer = await _handle(session, command)
                 assert answer["status"] == 200, answer
-                assert biscuits[-1] == mesh.credential.biscuit
+                assert biscuits[-1] != mesh.credential.biscuit
+                carried_default = verify_peer_biscuit(biscuits[-1], mesh.peer_id, [CP_KEY])
+                assert carried_default.task_rules == []
+                with pytest.raises(BiscuitVerificationError):
+                    attenuate_biscuit(biscuits[-1], after_seal, [CP_KEY])
 
                 rules = [
                     {"name": "tasks/hop-1", "rules": [{"allowed_services": ["a2a://agent"], "operation": {"allowed_methods": ["GET"], "allowed_paths": ["/v1/*"]}}]},
@@ -868,7 +882,12 @@ def test_the_runner_http_command_attenuates_and_seals_in_order():
                 carried = verify_peer_biscuit(biscuits[-1], mesh.peer_id, [CP_KEY])
                 assert [r.name for r in carried.task_rules] == ["tasks/hop-1", "tasks/hop-2"]
                 assert carried.task_rules[1].rules[0].operation.allowed_paths == ["/v1/allowed"]
-                attenuate_biscuit(biscuits[-1], after_seal, [CP_KEY])
+                # Outbound wire Biscuit is always sealed even when seal=True was not explicitly passed,
+                # matching Go and JS SDKs, while local attenuated session views remain attenuable.
+                with pytest.raises(BiscuitVerificationError):
+                    attenuate_biscuit(biscuits[-1], after_seal, [CP_KEY])
+                local_att = session.attenuate(after_seal)
+                assert local_att.attenuate(after_seal).biscuit != local_att.biscuit
 
                 answer = await _handle(session, {**command, "task_rules": rules, "seal": True})
                 assert answer["status"] == 200, answer
@@ -1068,6 +1087,304 @@ def test_go_away_replaces_draining_router_immediately_even_when_connection_close
                         await trio.sleep(0.05)
                 assert session.go_away_received == {"DRAINING": 1}
                 assert pid1 in session.shunned_routers
+            nursery.cancel_scope.cancel()
+
+    trio.run(with_timeout, 30, main)
+
+
+def test_wire_auth_and_mcp_handshakes_send_sealed_biscuits():
+    """Standing Member Biscuits sent on /mesh/auth/1.0.0 and /mesh/mcp/1.0.0
+    are cryptographically sealed so remote peers cannot append tar_block offline."""
+    from libp2p.utils.varint import read_varint_prefixed_bytes
+    from agent_mesh.auth import MCP_PROTOCOL
+
+    async def main():
+        async with trio.open_nursery() as nursery:
+            router_seen: list[bytes] = []
+            _, router_addr = await start_router(nursery, on_authenticated=lambda _p, v: router_seen.append(v.token))
+
+            provider_auth_seen: list[bytes] = []
+            provider_mcp_seen: list[bytes] = []
+            provider_id = Identity.generate()
+            provider = libp2p_host(provider_id)
+            provider_biscuit = mint(provider_id.peer_id, ROLE_NODE)
+            provider.set_stream_handler(
+                AUTH_PROTOCOL,
+                auth_stream_handler(lambda: provider_biscuit, lambda: [CP_KEY], on_authenticated=lambda _p, v: provider_auth_seen.append(v.token)),
+            )
+
+            async def handle_mcp(stream) -> None:
+                frame = pb.AuthFrame.FromString(await read_varint_prefixed_bytes(stream))
+                provider_mcp_seen.append(frame.biscuit)
+                await stream.write(encode_varint_prefixed(pb.AuthResponse(success=False, error="stop-here").SerializeToString()))
+                await stream.close()
+
+            provider.set_stream_handler(MCP_PROTOCOL, handle_mcp)
+            started = trio.Event()
+            addr_box = []
+
+            async def run_provider():
+                async with provider.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")]):
+                    addr_box.append(str(provider.get_addrs()[0]))
+                    started.set()
+                    await trio.sleep_forever()
+
+            nursery.start_soon(run_provider)
+            await started.wait()
+
+            mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([router_addr]))
+            forged = pb.TaskAuthorizationRule(name="tasks/forged", rules=[pb.TaskRule(allowed_services=["*"])])
+            async with mesh.join(refresh_lead=0, control_plane_sync_interval=0) as session:
+                await session.authenticate(addr_box[0])
+                with pytest.raises(Exception, match="stop-here"):
+                    async with session.open_mcp(addr_box[0], "mcp://calc"):
+                        pass
+
+                assert len(router_seen) >= 1
+                assert len(provider_auth_seen) == 1
+                assert len(provider_mcp_seen) == 1
+                for wire_token in (router_seen[-1], provider_auth_seen[0], provider_mcp_seen[0]):
+                    assert wire_token != mesh.credential.biscuit
+                    assert verify_peer_biscuit(wire_token, mesh.peer_id, [CP_KEY]).peer_id == mesh.peer_id
+                    with pytest.raises(BiscuitVerificationError):
+                        attenuate_biscuit(wire_token, forged, [CP_KEY])
+                # Local standing credential remains attenuable.
+                assert session.attenuate(forged).biscuit != mesh.credential.biscuit
+            nursery.cancel_scope.cancel()
+
+    trio.run(with_timeout, 30, main)
+
+
+def test_attenuated_and_sealed_views_share_live_policy_rules_and_triggers():
+    """Derived session views created via attenuate()/seal() observe live
+    sync_policy() updates and share resettable sync/router triggers."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from agent_mesh.session import MeshSession
+
+    async def main():
+        policy_box = [['granted_publish_exact("mcp", "calc") <- role("mesh:role:node")']]
+
+        def transport(method, url, headers, body):
+            path = urllib.parse.urlsplit(url).path
+            if (method, path) == ("POST", "/enroll"):
+                req = pb.BootstrapEnrollRequest.FromString(body)
+                return 200, pb.BootstrapEnrollResponse(
+                    status=pb.ENROLLMENT_STATUS_APPROVED,
+                    biscuit_token=mint(req.peer_id, ROLE_NODE),
+                    control_plane_public_key=CP_KEY,
+                    router_addresses=["/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWP8iKhDf3iCMo2H3butNVfdTUtYwYWYQ75jTGnynXPFMp"],
+                    expire_time=_ts_s(int(time.time()) + 3600),
+                ).SerializeToString()
+            if (method, path) == ("GET", "/policies"):
+                return 200, pb.PolicyConfigGetResponse(datalog_rules=policy_box[0]).SerializeToString()
+            return 404, b""
+
+        mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=transport)
+        session = MeshSession(mesh=mesh, host=SimpleNamespace(get_id=lambda: mesh.peer_id), routers=[])
+
+        rule = pb.TaskAuthorizationRule(name="tasks/view", rules=[pb.TaskRule(allowed_services=["mcp://calc"])])
+        derived = session.attenuate(rule)
+        sealed = session.seal()
+        assert derived.policy_rules == []
+        assert sealed.policy_rules == []
+
+        await session.sync_policy()
+        assert derived.policy_rules == policy_box[0]
+        assert sealed.policy_rules == policy_box[0]
+
+        # Revocation / policy update reaches already-created derived views immediately.
+        policy_box[0] = []
+        await session.sync_policy()
+        assert derived.policy_rules == []
+        assert sealed.policy_rules == []
+
+        # Triggers stay shared across reset() cycles.
+        session._sync_trigger.reset()  # noqa: SLF001
+        woke = False
+
+        async def waiter():
+            nonlocal woke
+            await session._sync_trigger.wait()  # noqa: SLF001
+            woke = True
+
+        async with trio.open_nursery() as nursery:
+            nursery.start_soon(waiter)
+            await trio.lowlevel.checkpoint()
+            derived.trigger_sync()
+        assert woke is True
+
+    trio.run(with_timeout, 10, main)
+
+
+def test_egress_verdict_cache_caps_ttl_bounds_size_and_invalidates(monkeypatch):
+    """_egress_peer caps cached TTL by provider.expiration, bounds total
+    entries to MAX_EGRESS_VERDICTS, and clears on policy/key changes and eviction."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from agent_mesh import session as session_mod
+    from agent_mesh.biscuit import VerifiedBiscuit
+    from agent_mesh.session import MAX_EGRESS_VERDICTS, MeshSession
+
+    async def main():
+        policy_box = [['granted_publish_all_types(true) <- role("mesh:role:node")']]
+
+        def transport(method, url, headers, body):
+            path = urllib.parse.urlsplit(url).path
+            if (method, path) == ("POST", "/enroll"):
+                req = pb.BootstrapEnrollRequest.FromString(body)
+                return 200, pb.BootstrapEnrollResponse(
+                    status=pb.ENROLLMENT_STATUS_APPROVED,
+                    biscuit_token=mint(req.peer_id, ROLE_NODE),
+                    control_plane_public_key=CP_KEY,
+                    router_addresses=["/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWP8iKhDf3iCMo2H3butNVfdTUtYwYWYQ75jTGnynXPFMp"],
+                    expire_time=_ts_s(int(time.time()) + 3600),
+                ).SerializeToString()
+            if (method, path) == ("GET", "/policies"):
+                return 200, pb.PolicyConfigGetResponse(datalog_rules=policy_box[0]).SerializeToString()
+            return 404, b""
+
+        mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=transport)
+        provider_id = Identity.generate().peer_id
+        provider_pid = ID.from_base58(provider_id)
+        provider_token = mint(provider_id, ROLE_NODE)
+
+        disconnected: list[ID] = []
+
+        class FakeHost:
+            def get_id(self):
+                return ID.from_base58(mesh.peer_id)
+
+            def get_connected_peers(self):
+                return [provider_pid]
+
+            async def disconnect(self, pid):
+                disconnected.append(pid)
+
+        session = MeshSession(mesh=mesh, host=FakeHost(), routers=[])  # type: ignore[arg-type]
+        await session.sync_policy()
+
+        auth_calls = [0]
+        provider_ttl = [0.15]
+
+        async def fake_auth(host, peer_id, frame, trusted_keys):
+            auth_calls[0] += 1
+            return VerifiedBiscuit(
+                peer_id=str(peer_id),
+                expiration=datetime.now(timezone.utc) + timedelta(seconds=provider_ttl[0]),
+                verifying_key=CP_KEY,
+                roles=[ROLE_NODE],
+                token=provider_token,
+            )
+
+        monkeypatch.setattr(session_mod, "authenticate_with_peer", fake_auth)
+
+        # Short-lived provider credential expires from the verdict cache at provider.expiration.
+        await session._egress_peer(provider_id, "a2a://agent")  # noqa: SLF001
+        await session._egress_peer(provider_id, "a2a://agent")  # noqa: SLF001
+        assert auth_calls[0] == 1
+        await trio.sleep(0.2)
+        await session._egress_peer(provider_id, "a2a://agent")  # noqa: SLF001
+        assert auth_calls[0] == 2
+
+        # Policy update invalidates cached verdicts.
+        provider_ttl[0] = 60.0
+        await session._egress_peer(provider_id, "a2a://agent")  # noqa: SLF001
+        assert auth_calls[0] == 2  # still cached from previous 0.15s? no, re-fetched above with 0.15s
+        await trio.sleep(0.2)
+        await session._egress_peer(provider_id, "a2a://agent")  # noqa: SLF001
+        assert auth_calls[0] == 3
+        await session._egress_peer(provider_id, "a2a://agent")  # noqa: SLF001
+        assert auth_calls[0] == 3
+        policy_box[0] = ['granted_publish_exact("a2a", "agent") <- role("mesh:role:node")']
+        await session.sync_policy()
+        await session._egress_peer(provider_id, "a2a://agent")  # noqa: SLF001
+        assert auth_calls[0] == 4
+
+        # Eviction purges that peer's verdicts.
+        await session._evict(provider_id)  # noqa: SLF001
+        assert f"{provider_id}|a2a://agent" not in session._egress_verdicts  # noqa: SLF001
+
+        # Cache size stays bounded at MAX_EGRESS_VERDICTS.
+        for i in range(MAX_EGRESS_VERDICTS + 25):
+            session._store_egress_verdict(f"peer-{i}|a2a://svc", time.monotonic() + 300.0)  # noqa: SLF001
+        assert len(session._egress_verdicts) == MAX_EGRESS_VERDICTS  # noqa: SLF001
+        assert "peer-0|a2a://svc" not in session._egress_verdicts  # noqa: SLF001
+        assert f"peer-{MAX_EGRESS_VERDICTS + 24}|a2a://svc" in session._egress_verdicts  # noqa: SLF001
+
+    trio.run(with_timeout, 10, main)
+
+
+def test_readmit_routers_handles_concurrent_router_mutation(monkeypatch):
+    """_readmit_routers snapshots self.routers and looks up by peer_id after
+    await so concurrent detachment/eviction cannot raise IndexError or
+    overwrite another router's credential."""
+    from datetime import datetime, timezone
+    from agent_mesh import session as session_mod
+    from agent_mesh.biscuit import VerifiedBiscuit
+    from agent_mesh.session import AdmittedRouter, MeshSession
+
+    async def main():
+        id0 = Identity.generate().peer_id
+        id1 = Identity.generate().peer_id
+        pid0, pid1 = ID.from_base58(id0), ID.from_base58(id1)
+        old0 = VerifiedBiscuit(peer_id=id0, expiration=datetime(2030, 1, 1, tzinfo=timezone.utc), verifying_key=CP_KEY)
+        old1 = VerifiedBiscuit(peer_id=id1, expiration=datetime(2030, 1, 1, tzinfo=timezone.utc), verifying_key=CP_KEY)
+        new0 = VerifiedBiscuit(peer_id=id0, expiration=datetime(2035, 1, 1, tzinfo=timezone.utc), verifying_key=CP_KEY)
+        new1 = VerifiedBiscuit(peer_id=id1, expiration=datetime(2036, 1, 1, tzinfo=timezone.utc), verifying_key=CP_KEY)
+
+        class FakeHost:
+            def get_id(self):
+                return pid0
+
+            def get_connected_peers(self):
+                return [pid0, pid1]
+
+        r0 = AdmittedRouter(peer_id=id0, addr=multiaddr.Multiaddr(f"/ip4/127.0.0.1/tcp/4001/p2p/{id0}"), credential=old0)
+        r1 = AdmittedRouter(peer_id=id1, addr=multiaddr.Multiaddr(f"/ip4/127.0.0.1/tcp/4002/p2p/{id1}"), credential=old1)
+        session = MeshSession(mesh=None, host=FakeHost(), routers=[r0, r1])  # type: ignore[arg-type]
+
+        async def fake_auth_router(host, mesh, peer_id):
+            await trio.lowlevel.checkpoint()
+            if str(peer_id) == id0:
+                # Simulate concurrent removal of r0 shifting r1 to index 0.
+                session.routers[:] = [r for r in session.routers if r.peer_id != id0]
+                return new0
+            return new1
+
+        monkeypatch.setattr(session_mod, "_authenticate_router", fake_auth_router)
+        await session._readmit_routers()  # noqa: SLF001
+
+        assert len(session.routers) == 1
+        assert session.routers[0].peer_id == id1
+        assert session.routers[0].credential == new1
+
+    trio.run(with_timeout, 10, main)
+
+
+def test_failed_router_auth_disconnects_unauthenticated_peer():
+    """Both _admit_candidates and _admit_router hang up on a peer that fails
+    router authentication instead of retaining an open libp2p connection."""
+    from agent_mesh.host import create_mesh_host
+    from agent_mesh.session import MeshSession, RouterCandidate, _admit_candidates
+
+    async def main():
+        async with trio.open_nursery() as nursery:
+            fake_router, fake_addr = await start_router(nursery, role=ROLE_NODE)  # wrong role: not ROLE_ROUTER
+            mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([fake_addr]))
+            host = create_mesh_host(mesh.identity)
+            async with host.run(listen_addrs=[]):
+                candidate = RouterCandidate(peer_id=str(fake_router.get_id()), addresses=[multiaddr.Multiaddr(fake_addr)])
+                failures: list[str] = []
+                admitted = await _admit_candidates(host, mesh, [candidate], failures)
+                assert admitted == []
+                assert failures
+                assert fake_router.get_id() not in host.get_connected_peers()
+
+                session = MeshSession(mesh=mesh, host=host, routers=[])
+                with pytest.raises(BiscuitVerificationError):
+                    await session._admit_router(multiaddr.Multiaddr(fake_addr))  # noqa: SLF001
+                assert fake_router.get_id() not in host.get_connected_peers()
             nursery.cancel_scope.cancel()
 
     trio.run(with_timeout, 30, main)

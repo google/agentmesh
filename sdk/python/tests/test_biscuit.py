@@ -20,7 +20,15 @@ from pathlib import Path
 import biscuit_auth as ba
 import pytest
 
-from agent_mesh.biscuit import ROLE_ROUTER, BiscuitVerificationError, require_role, verify_peer_biscuit
+from agent_mesh.biscuit import (
+    ROLE_ROUTER,
+    BiscuitVerificationError,
+    NotABiscuitError,
+    attenuate_biscuit,
+    require_role,
+    seal_biscuit_for_wire,
+    verify_peer_biscuit,
+)
 from agent_mesh.controlplane import ROLE_NODE
 
 FIXTURE = json.loads((Path(__file__).resolve().parents[2] / "testdata" / "biscuit_vectors.json").read_text())
@@ -130,3 +138,67 @@ def test_tar_expire_datetime_handles_max_valid_protobuf_timestamp():
     )
     got = _tar_expire_datetime(rule)
     assert got == datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+
+
+def test_seal_biscuit_for_wire_is_idempotent_and_rejects_further_attenuation():
+    from agent_mesh._proto import agentmesh_pb2
+
+    kp = ba.KeyPair()
+    peer_id = "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB"
+    pub = kp.public_key.to_bytes()
+    raw = ba.BiscuitBuilder(
+        'node("12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB");'
+        'expiration(2035-01-01T00:00:00Z); role("mesh:role:node");'
+    ).build(kp.private_key).to_bytes()
+
+    rule = agentmesh_pb2.TaskAuthorizationRule(
+        name="tasks/hop",
+        rules=[agentmesh_pb2.TaskRule(allowed_services=["mcp://calc"])],
+    )
+
+    sealed = seal_biscuit_for_wire(raw)
+    assert sealed != raw
+    assert verify_peer_biscuit(sealed, peer_id, [pub], NOW).peer_id == peer_id
+    with pytest.raises(BiscuitVerificationError):
+        attenuate_biscuit(sealed, rule, [pub])
+    # Idempotent on an already-sealed token.
+    assert seal_biscuit_for_wire(sealed) == sealed
+
+    # Preserves appended tar_block rules and seals attenuated tokens idempotently.
+    att = attenuate_biscuit(raw, rule, [pub])
+    sealed_att = seal_biscuit_for_wire(att)
+    verified_att = verify_peer_biscuit(sealed_att, peer_id, [pub], NOW)
+    assert [r.name for r in verified_att.task_rules] == ["tasks/hop"]
+    assert seal_biscuit_for_wire(sealed_att) == sealed_att
+    with pytest.raises(BiscuitVerificationError):
+        attenuate_biscuit(sealed_att, rule, [pub])
+
+    # Non-biscuit inputs fail with NotABiscuitError.
+    for invalid in (b"", b"not-a-biscuit"):
+        with pytest.raises(NotABiscuitError):
+            seal_biscuit_for_wire(invalid)
+
+
+def test_tar_validation_rejects_trailing_newlines():
+    from agent_mesh._proto import agentmesh_pb2
+    from agent_mesh.tar import parse_tar_block_source, validate_service_pattern, validate_task_rule
+
+    validate_service_pattern("mcp://foo")
+    with pytest.raises(ValueError):
+        validate_service_pattern("mcp://foo\n")
+
+    valid_rule = agentmesh_pb2.TaskRule(
+        allowed_services=["mcp://calc"],
+        operation=agentmesh_pb2.TaskOperation(allowed_methods=["GET"]),
+    )
+    validate_task_rule(valid_rule)
+
+    bad_method_rule = agentmesh_pb2.TaskRule(
+        allowed_services=["mcp://calc"],
+        operation=agentmesh_pb2.TaskOperation(allowed_methods=["GET\n"]),
+    )
+    with pytest.raises(ValueError, match="invalid HTTP method"):
+        validate_task_rule(bad_method_rule)
+
+    with pytest.raises(ValueError, match="single tar_block"):
+        parse_tar_block_source('tar_block("abc")\nextra')

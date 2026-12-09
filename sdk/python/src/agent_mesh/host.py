@@ -19,6 +19,7 @@ here is trio async."""
 
 from __future__ import annotations
 
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -43,6 +44,8 @@ from libp2p.stream_muxer.yamux.yamux import Yamux
 from multiaddr.resolvers import DNSResolver
 
 from .identity import Identity
+
+logger = logging.getLogger("agent_mesh")
 
 
 def _certificate_template() -> x509.CertificateBuilder:
@@ -126,6 +129,37 @@ async def dial(host: IHost, info: PeerInfo) -> None:
         raise ConnectionError(f"no connection to {info.peer_id} within {DIAL_TIMEOUT:g}s") from None
 
 
+async def close_stream_shielded(
+    stream: INetStream,
+    *,
+    timeout: float = HANGUP_GRACE,
+    context: str = "",
+) -> None:
+    """Closes a libp2p stream inside a shielded, time-bounded Trio cancel scope
+    so cancellation or timeouts never leak yamux stream slots."""
+    with trio.CancelScope(shield=True):
+        with trio.move_on_after(timeout):
+            try:
+                await stream.close()
+            except Exception:  # noqa: BLE001 - best-effort close on teardown
+                logger.debug("failed to close stream%s", f" ({context})" if context else "", exc_info=True)
+
+
+async def disconnect_peer_shielded(
+    host: IHost,
+    peer_id: ID,
+    *,
+    timeout: float = HANGUP_GRACE,
+) -> None:
+    """Disconnects a peer inside a shielded, time-bounded Trio cancel scope."""
+    with trio.CancelScope(shield=True):
+        with trio.move_on_after(timeout):
+            try:
+                await host.disconnect(peer_id)
+            except Exception:  # noqa: BLE001 - already gone
+                logger.debug("failed to disconnect peer %s", peer_id, exc_info=True)
+
+
 async def open_stream(host: IHost, peer_id: ID, protocol: TProtocol, timeout: float) -> INetStream:
     """host.new_stream bounded by a timeout. py-libp2p bounds the protocol
     negotiation but not the muxer, and a muxer that cannot open a stream
@@ -139,11 +173,7 @@ async def open_stream(host: IHost, peer_id: ID, protocol: TProtocol, timeout: fl
     except trio.TooSlowError:
         # Closing writes a GO_AWAY on the very connection that stalled; give
         # it a moment, then let the peer time the socket out on its own.
-        with trio.CancelScope(shield=True), trio.move_on_after(min(timeout, HANGUP_GRACE)):
-            try:
-                await host.disconnect(peer_id)
-            except Exception:  # noqa: BLE001 - already gone
-                pass
+        await disconnect_peer_shielded(host, peer_id, timeout=min(timeout, HANGUP_GRACE))
         raise ConnectionError(f"no {protocol} stream to {peer_id} within {timeout:g}s") from None
 
 

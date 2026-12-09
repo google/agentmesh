@@ -74,3 +74,33 @@ def test_a_circuit_the_far_end_never_speaks_on_ends_at_the_dial_timeout(monkeypa
             assert TARGET not in client.get_connected_peers()
 
     trio.run(main)
+
+
+def test_dial_through_relay_closes_hop_stream_when_cancelled_during_handshake(monkeypatch):
+    closed = []
+
+    class HangingHopStream:
+        async def write(self, data):
+            pass
+
+        async def read(self, size):
+            await trio.sleep_forever()
+            return b""
+
+        async def close(self):
+            await trio.lowlevel.checkpoint()
+            closed.append(True)
+
+    async def fake_open_stream(*args):
+        return HangingHopStream()
+
+    monkeypatch.setattr(relay_module, "open_stream", fake_open_stream)
+
+    async def run():
+        with trio.CancelScope() as scope:
+            scope.cancel()
+            await dial_through_relay(None, TARGET, TARGET)
+        assert scope.cancelled_caught
+        assert closed == [True]
+
+    trio.run(run)

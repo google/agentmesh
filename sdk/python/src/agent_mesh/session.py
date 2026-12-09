@@ -41,13 +41,13 @@ from .auth import (
     go_away_reason_name,
     go_away_stream_handler,
 )
-from .biscuit import ROLE_ROUTER, VerifiedBiscuit, attenuate_biscuit, require_publish, require_role, seal_biscuit
+from .biscuit import ROLE_ROUTER, NotABiscuitError, VerifiedBiscuit, attenuate_biscuit, require_publish, require_role, seal_biscuit, seal_biscuit_for_wire
 from .controlplane import ROLE_NODE
 from .credential import encode_auth_frame
 from .discovery import DiscoveredProvider, find_peer, find_providers, parse_service_target, service_key
-from .host import create_mesh_host, dial, dial_addrs, peer_info
+from .host import create_mesh_host, dial, dial_addrs, disconnect_peer_shielded, peer_info
 from .identity import canonical_peer_id
-from .libp2p_http import HTTPResponse, http_request_over_stream, mesh_url
+from .libp2p_http import HTTPResponse, HeadersLike, http_request_over_stream, mesh_url
 from .mcp_client import ToolCallResult, ToolInfo, open_mcp_session, require_egress_labels, tool_call_result
 from .relay import dial_through_relay, split_circuit_address
 from .sync import GOSSIP_EVENTS_TOPIC, BanSet, verify_mesh_event
@@ -77,6 +77,8 @@ FIRST_CONTROL_PLANE_SYNC = 2.0
 DEFAULT_CONTROL_PLANE_SYNC_JITTER = 2.0
 # How long a provider's positive egress verdict is kept; agentmesh-node's labelGateTTL.
 EGRESS_VERDICT_TTL = 5 * 60.0
+# Maximum cached egress verdicts per session; mirrors internal/node/labels_gate.go.
+MAX_EGRESS_VERDICTS = 1024
 
 # How a caller names the peer it wants to reach: a provider `discover` returned,
 # a peer id, or a multiaddr. For a provider or a peer id the SDK dials the
@@ -114,6 +116,22 @@ class _MeshsubNoise(logging.Filter):
 
 
 _MESHSUB_NOISE = _MeshsubNoise()
+
+
+class _Trigger:
+    """Resettable Trio event shared by reference across attenuated/sealed MeshSession views."""
+
+    def __init__(self) -> None:
+        self._event = trio.Event()
+
+    def set(self) -> None:
+        self._event.set()
+
+    async def wait(self) -> None:
+        await self._event.wait()
+
+    def reset(self) -> None:
+        self._event = trio.Event()
 
 
 @dataclass(frozen=True)
@@ -292,14 +310,15 @@ class MeshSession:
     router_check_interval: float = ROUTER_CHECK_INTERVAL
     _held_router_ids: set[str] = field(default_factory=set, repr=False)
     _router_lock: trio.Lock = field(default_factory=trio.Lock, repr=False)
-    _router_trigger: trio.Event = field(default_factory=trio.Event, repr=False)
+    _router_trigger: _Trigger = field(default_factory=_Trigger, repr=False)
     _nursery: Optional[trio.Nursery] = field(default=None, repr=False)
-    _policy_rules: Optional[list[str]] = field(default=None, repr=False)
+    _policy_rules: list[str] = field(default_factory=list, repr=False)
     _sync_lock: trio.Lock = field(default_factory=trio.Lock, repr=False)
-    _sync_trigger: trio.Event = field(default_factory=trio.Event, repr=False)
+    _sync_trigger: _Trigger = field(default_factory=_Trigger, repr=False)
     # Peers verified as enrolled and holding the floor, until when; misses are never kept.
     _egress_verdicts: dict[str, float] = field(default_factory=dict, repr=False)
     _task_biscuit: Optional[bytes] = field(default=None, repr=False)
+    _sealed_task_biscuit: Optional[bytes] = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not self._held_router_ids and self.routers:
@@ -311,9 +330,23 @@ class MeshSession:
         return str(self.host.get_id())
 
     @property
-    def biscuit(self) -> bytes:
-        """The Biscuit presented on outbound service calls (task-attenuated when derived via attenuate())."""
+    def _source_biscuit(self) -> bytes:
+        """The local Biscuit used as the base for attenuate()/seal()."""
         return self._task_biscuit if self._task_biscuit is not None else self.mesh.credential.biscuit
+
+    @property
+    def biscuit(self) -> bytes:
+        """The Biscuit presented on outbound service calls: a sealed copy of the
+        task-attenuated or explicitly sealed Biscuit when derived via
+        attenuate()/seal(), or a sealed copy of this member's standing Biscuit."""
+        if self._task_biscuit is not None:
+            if self._sealed_task_biscuit is None:
+                try:
+                    self._sealed_task_biscuit = seal_biscuit_for_wire(self._task_biscuit)
+                except NotABiscuitError:
+                    self._sealed_task_biscuit = self._task_biscuit
+            return self._sealed_task_biscuit
+        return self.mesh.sealed_biscuit()
 
     def is_held_router(self, peer_id: str) -> bool:
         """Whether peer_id is currently in this member's held router set."""
@@ -423,14 +456,14 @@ class MeshSession:
         """Returns a task-scoped MeshSession view sharing the underlying libp2p host
         whose outbound MCP and HTTP service calls carry a Biscuit attenuated offline
         in memory with rule."""
-        next_biscuit = attenuate_biscuit(self.biscuit, rule, self.mesh.credential.control_plane_keys)
-        return replace(self, _task_biscuit=next_biscuit)
+        next_biscuit = attenuate_biscuit(self._source_biscuit, rule, self.mesh.credential.control_plane_keys)
+        return replace(self, _task_biscuit=next_biscuit, _sealed_task_biscuit=None)
 
     def seal(self) -> "MeshSession":
         """Returns a MeshSession view whose outbound Biscuit is sealed so downstream
         holders cannot append any further blocks."""
-        sealed = seal_biscuit(self.biscuit, self.mesh.credential.control_plane_keys)
-        return replace(self, _task_biscuit=sealed)
+        sealed = seal_biscuit(self._source_biscuit, self.mesh.credential.control_plane_keys)
+        return replace(self, _task_biscuit=sealed, _sealed_task_biscuit=sealed)
 
     @staticmethod
     def mesh_url(peer_id: str, target_service: str, path: str = "") -> str:
@@ -571,8 +604,15 @@ class MeshSession:
         """Dials a router, runs the handshake and, its role verified, adds it
         to the admitted set."""
         info = await peer_info(addr)
+        self._refuse_banned(info.peer_id)
+        already_admitted = any(r.peer_id == str(info.peer_id) for r in self.routers)
         await dial(self.host, info)
-        credential = await _authenticate_router(self.host, self.mesh, info.peer_id)
+        try:
+            credential = await _authenticate_router(self.host, self.mesh, info.peer_id)
+        except BaseException:
+            if not already_admitted:
+                await disconnect_peer_shielded(self.host, info.peer_id)
+            raise
         router = AdmittedRouter(peer_id=str(info.peer_id), addr=addr, credential=credential)
         if not any(r.peer_id == router.peer_id for r in self.routers):
             self.routers.append(router)
@@ -584,6 +624,7 @@ class MeshSession:
             relay_addr, target = split_circuit_address(ma)
             self._refuse_banned(target)
             relay = info_from_p2p_addr(relay_addr)
+            self._refuse_banned(relay.peer_id)
             if relay.peer_id not in self.host.get_connected_peers():
                 await dial(self.host, await peer_info(relay_addr))
             if target not in self.host.get_connected_peers():
@@ -677,11 +718,14 @@ class MeshSession:
         (PolicyConfigGetResponse.datalog_rules); require_publish evaluates a
         provider's grant with them. Empty until the first control plane sync
         or sync_policy()."""
-        return list(self._policy_rules or [])
+        return list(self._policy_rules)
 
     async def sync_policy(self) -> None:
         """Re-reads the mesh policy from the control plane."""
-        self._policy_rules = await trio.to_thread.run_sync(self.mesh.control_plane.policy_rules, self.mesh.identity, self.mesh.credential.biscuit)
+        rules = await trio.to_thread.run_sync(self.mesh.control_plane.policy_rules, self.mesh.identity, self.mesh.credential.biscuit)
+        if rules != self._policy_rules:
+            self._policy_rules[:] = rules
+            self._egress_verdicts.clear()
 
     async def sync(self) -> "ControlPlaneSync":
         """Pulls keys, bans, router addresses and the mesh policy from the
@@ -689,6 +733,8 @@ class MeshSession:
         disconnected. Concurrent calls run one after the other. Errors of individual parts are in the result."""
         async with self._sync_lock:
             result = await trio.to_thread.run_sync(self.mesh.sync_control_plane)
+            if result.keys_changed:
+                self._egress_verdicts.clear()
             if result.refreshed:
                 await self._readmit_routers()
             if result.banned_peer_ids is not None:
@@ -724,8 +770,8 @@ class MeshSession:
         router; the router records the expiry of the credential it is shown.
         A router without a connection is left to the router upkeep, which
         dials and authenticates it again."""
-        connected = self.host.get_connected_peers()
-        for i, r in enumerate(self.routers):
+        connected = set(self.host.get_connected_peers())
+        for r in list(self.routers):
             peer_id = ID.from_base58(r.peer_id)
             if peer_id not in connected:
                 continue
@@ -734,7 +780,9 @@ class MeshSession:
             except Exception as err:  # noqa: BLE001 - the router keeps the admission it has until the old credential lapses
                 logger.warning("router %s did not accept the refreshed credential: %s", r.peer_id, err)
                 continue
-            self.routers[i] = replace(self.routers[i], credential=credential)
+            idx = next((i for i, cur in enumerate(self.routers) if cur.peer_id == r.peer_id), None)
+            if idx is not None:
+                self.routers[idx] = replace(self.routers[idx], credential=credential)
 
     async def _refresh_loop(self, lead: float, retry: float) -> None:
         while True:
@@ -747,15 +795,20 @@ class MeshSession:
                 await trio.sleep(retry)
 
     async def _evict(self, banned_peer: str) -> None:
-        """Drops a banned peer: its router admission and its connections."""
-        if banned_peer in self._held_router_ids:
-            self._held_router_ids.discard(banned_peer)
-            self.routers[:] = [r for r in self.routers if r.peer_id != banned_peer]
+        """Drops a banned peer: its router admission, cached egress verdicts, and its connections."""
+        was_held = banned_peer in self._held_router_ids
+        self._held_router_ids.discard(banned_peer)
+        self.routers[:] = [r for r in self.routers if r.peer_id != banned_peer]
+        if was_held:
             self._router_trigger.set()
+        prefix = f"{banned_peer}|"
+        for key in [k for k in self._egress_verdicts if k.startswith(prefix)]:
+            self._egress_verdicts.pop(key, None)
         try:
-            await self.host.disconnect(ID.from_base58(banned_peer))
-        except Exception:  # noqa: BLE001 - not connected, or already gone
-            pass
+            peer_id = ID.from_base58(banned_peer)
+        except Exception:  # noqa: BLE001 - not a valid peer ID
+            return
+        await disconnect_peer_shielded(self.host, peer_id)
 
     async def _sync_loop(self) -> None:
         """Pulls once shortly after join, then every interval and whenever
@@ -767,7 +820,7 @@ class MeshSession:
             with trio.move_on_after(delay) if delay is not None else trio.CancelScope():
                 await self._sync_trigger.wait()
                 triggered = True
-            self._sync_trigger = trio.Event()
+            self._sync_trigger.reset()
             if triggered and self.control_plane_sync_jitter > 0:
                 await trio.sleep(random.uniform(0, self.control_plane_sync_jitter))  # noqa: S311 - jitter, not security
             try:
@@ -787,7 +840,7 @@ class MeshSession:
         while True:
             with trio.move_on_after(self.router_check_interval):
                 await self._router_trigger.wait()
-            self._router_trigger = trio.Event()
+            self._router_trigger.reset()
 
             held_snapshot = [r for r in self.routers if r.peer_id in self._held_router_ids]
             for r in held_snapshot:
@@ -855,7 +908,8 @@ class MeshSession:
                     await self._evict(event.peer_id)
             elif event.type == pb.MeshEvent.KEY_ROTATION:
                 if len(event.new_public_key) == 32:
-                    self.mesh.add_trusted_key(bytes(event.new_public_key))
+                    if self.mesh.add_trusted_key(bytes(event.new_public_key)):
+                        self._egress_verdicts.clear()
                 self.trigger_sync()
             elif event.type == pb.MeshEvent.POLICY_UPDATE:
                 self.trigger_sync()
@@ -867,7 +921,7 @@ class MeshSession:
         path: str,
         *,
         method: str = "GET",
-        headers: Optional[Mapping[str, str]] = None,
+        headers: Optional[HeadersLike] = None,
         body: bytes | str | None = None,
     ) -> HTTPResponse:
         """Calls an inference or A2A service on a provider over /libp2p-http,
@@ -877,20 +931,38 @@ class MeshSession:
             self.host, peer_id, self.biscuit, target_service, path, method=method, headers=headers, body=body
         )
 
+    def _store_egress_verdict(self, key: str, expires_at: float) -> None:
+        now_mono = time.monotonic()
+        if len(self._egress_verdicts) >= MAX_EGRESS_VERDICTS:
+            for k in [k for k, exp in self._egress_verdicts.items() if exp <= now_mono]:
+                self._egress_verdicts.pop(k, None)
+        self._egress_verdicts.pop(key, None)
+        while len(self._egress_verdicts) >= MAX_EGRESS_VERDICTS:
+            self._egress_verdicts.pop(next(iter(self._egress_verdicts)), None)
+        self._egress_verdicts[key] = expires_at
+
     async def _egress_peer(self, peer: Peer, target_service: str) -> ID:
         """The peer an HTTP call goes out to, verified as an enrolled node
         holding the floor and granted the service before anything is sent
         (agentmesh-node's VerifyProvider)."""
         peer_id = await self.connect(peer)
         verdict = f"{peer_id}|{target_service}"
-        if self._egress_verdicts.get(verdict, 0.0) > time.monotonic():
+        now_mono = time.monotonic()
+        cached_exp = self._egress_verdicts.get(verdict)
+        if cached_exp is not None and cached_exp > now_mono:
+            # Move to tail so capacity eviction drops least-recently-used entries first.
+            del self._egress_verdicts[verdict]
+            self._egress_verdicts[verdict] = cached_exp
             return peer_id
+        self._egress_verdicts.pop(verdict, None)
         provider = await authenticate_with_peer(self.host, peer_id, self.mesh.auth_frame(), self.mesh.credential.control_plane_keys)
         # Only nodes host services; a router's or an admin's credential is a member, not a provider.
         require_role(provider, ROLE_NODE)
         require_publish(provider, target_service, self.policy_rules)
         require_egress_labels(provider, self.egress_require_labels)
-        self._egress_verdicts[verdict] = time.monotonic() + EGRESS_VERDICT_TTL
+        ttl = min(EGRESS_VERDICT_TTL, provider.expiration.timestamp() - time.time())
+        if ttl > 0:
+            self._store_egress_verdict(verdict, time.monotonic() + ttl)
         return peer_id
 
 
@@ -929,8 +1001,11 @@ async def join_mesh(
     # persisted, and the sync that would have brought the new key runs only
     # once joined. Best effort; the stored credential serves when the control
     # plane cannot be reached.
+    banned = BanSet()
     try:
         result = await trio.to_thread.run_sync(mesh.sync_control_plane)
+        if result.banned_peer_ids is not None:
+            banned.reconcile(canonical_peer_ids(result.banned_peer_ids), result.fetched_at)
         if result.errors:
             logger.warning("control plane sync before join: %s", "; ".join(result.errors))
     except Exception as err:  # noqa: BLE001 - joining goes on with what the credential holds
@@ -951,12 +1026,14 @@ async def join_mesh(
             else "router_addresses names no router"
         )
     target_count = max(1, routers)
-    ordered = select_routers(catalog, len(catalog), selector=router_selector, prefer=router_prefer)
+    banned_peers = set(banned.peers())
+    ordered = select_routers(catalog, len(catalog), selector=router_selector, prefer=router_prefer, attached=banned_peers)
     if not ordered:
+        if banned_peers and select_routers(catalog, len(catalog), selector=router_selector, prefer=router_prefer):
+            raise RuntimeError("no router admitted this member: every matching router in catalog is banned")
         raise RuntimeError("no router admitted this member: no router in catalog matched router_selector")
 
     host = create_mesh_host(mesh.identity)
-    banned = BanSet()
     session_ref: list[MeshSession] = []
     def _dispatch_go_away(peer_id: str, msg: pb.RouterGoAway, retry_after: float) -> None:
         # Run failover on the session's own nursery rather than the inbound
@@ -1045,14 +1122,22 @@ async def _admit_candidates(
     async def admit_one(index: int, candidate: RouterCandidate) -> None:
         last_err: Optional[Exception] = None
         for addr in candidate.addresses:
+            dialed_peer: Optional[ID] = None
             try:
                 info = await peer_info(addr)
                 await dial(host, info)
+                dialed_peer = info.peer_id
                 credential = await _authenticate_router(host, mesh, info.peer_id)
                 admitted[index] = AdmittedRouter(peer_id=str(info.peer_id), addr=addr, credential=credential)
                 return
             except Exception as err:  # noqa: BLE001
                 last_err = err
+                if dialed_peer is not None:
+                    await disconnect_peer_shielded(host, dialed_peer)
+            except BaseException:
+                if dialed_peer is not None:
+                    await disconnect_peer_shielded(host, dialed_peer)
+                raise
         if last_err is not None:
             failures.append(f"{candidate.addresses[0] if candidate.addresses else candidate.peer_id}: {last_err}")
 
@@ -1122,13 +1207,10 @@ async def _redial_router(host: IHost, mesh: "AgentMesh", router: AdmittedRouter)
             addr, info = await _current_router_info(mesh, router)
             await dial(host, info)
             credential = await _authenticate_router(host, mesh, peer_id)
-    except Exception:
+    except BaseException:
         # A connection that failed us is not kept: it may be half-open, or up
         # but unauthenticated. The retry then dials and authenticates again.
-        try:
-            await host.disconnect(peer_id)
-        except Exception:  # noqa: BLE001 - already gone
-            pass
+        await disconnect_peer_shielded(host, peer_id)
         raise
     return replace(router, addr=addr, credential=credential)
 

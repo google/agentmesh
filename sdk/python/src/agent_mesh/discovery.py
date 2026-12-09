@@ -35,7 +35,7 @@ from libp2p.utils.varint import encode_varint_prefixed
 
 from ._proto import agentmesh_pb2 as pb
 from .auth import read_bounded_varint_prefixed_bytes
-from .host import open_stream
+from .host import close_stream_shielded, open_stream
 
 logger = logging.getLogger("agent_mesh")
 
@@ -93,11 +93,7 @@ async def _ask(host: IHost, router: ID, req: pb.DirectoryRequest) -> pb.Director
             await stream.write(encode_varint_prefixed(req.SerializeToString()))
             resp = pb.DirectoryResponse.FromString(await read_bounded_varint_prefixed_bytes(stream, MAX_DIRECTORY_MESSAGE_BYTES))
     finally:
-        with trio.move_on_after(1, shield=True):
-            try:
-                await stream.close()
-            except Exception:
-                logger.debug("directory: failed to close stream to router %s", router, exc_info=True)
+        await close_stream_shielded(stream, context=f"directory stream to router {router}")
     if resp.error:
         raise DirectoryError(resp.error)
     return resp
@@ -132,7 +128,7 @@ async def request(host: IHost, routers: Iterable[ID], req: pb.DirectoryRequest) 
 
 async def find_providers(host: IHost, routers: Iterable[ID], key: bytes, limit: int = DEFAULT_LIMIT) -> list[DiscoveredProvider]:
     """Who provides key, up to limit, with their addresses; empty when nobody does."""
-    if not isinstance(limit, int) or not 0 <= limit <= 0xFFFFFFFF:
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 0 <= limit <= 0xFFFFFFFF:
         raise ValueError("directory provider limit must be an unsigned 32-bit integer")
     if limit == 0:
         return []

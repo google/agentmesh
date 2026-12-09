@@ -329,3 +329,113 @@ def test_auth_frame_is_the_protobuf_with_this_members_biscuit():
     resp = decode_auth_response(pb.AuthResponse(success=False, error="denied").SerializeToString())
     assert resp.success is False
     assert resp.error == "denied"
+
+
+def test_auth_frame_seals_real_biscuit_and_keeps_credential_unsealed():
+    import biscuit_auth as ba
+    from agent_mesh.biscuit import BiscuitVerificationError, attenuate_biscuit, verify_peer_biscuit
+
+    cp_kp = ba.KeyPair()
+    cp_pub = cp_kp.public_key.to_bytes()
+    issued = [0]
+
+    def mint_real(peer_id: str) -> bytes:
+        issued[0] += 1
+        return (
+            ba.BiscuitBuilder(
+                'node({p}); expiration(2035-01-01T00:00:00Z); role("mesh:role:node"); label("seq", {s});',
+                {"p": peer_id, "s": str(issued[0])},
+            )
+            .build(cp_kp.private_key)
+            .to_bytes()
+        )
+
+    def transport(method, url, headers, body):
+        path = urllib.parse.urlsplit(url).path
+        if (method, path) == ("POST", "/enroll"):
+            req = pb.BootstrapEnrollRequest.FromString(body)
+            return 200, pb.BootstrapEnrollResponse(
+                status=pb.ENROLLMENT_STATUS_APPROVED,
+                biscuit_token=mint_real(req.peer_id),
+                control_plane_public_key=cp_pub,
+                router_addresses=["/dns4/router.example/tcp/4001/p2p/12D3KooWP8iKhDf3iCMo2H3butNVfdTUtYwYWYQ75jTGnynXPFMp"],
+                expire_time=_ts_s(int(time.time()) + 3600),
+            ).SerializeToString()
+        if (method, path) == ("POST", "/refresh"):
+            req = pb.TokenRefreshRequest.FromString(body)
+            return 200, pb.TokenRefreshResponse(
+                biscuit_token=mint_real(req.peer_id),
+                expire_time=_ts_s(int(time.time()) + 7200),
+            ).SerializeToString()
+        return 500, b"unused"
+
+    mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=transport)
+    rule = pb.TaskAuthorizationRule(name="tasks/test", rules=[pb.TaskRule(allowed_services=["mcp://calc"])])
+
+    frame1 = pb.AuthFrame.FromString(mesh.auth_frame("mcp://calc"))
+    frame2 = pb.AuthFrame.FromString(mesh.auth_frame("mcp://calc"))
+    assert frame1.biscuit == frame2.biscuit  # cached sealed copy
+    assert frame1.biscuit != mesh.credential.biscuit
+    verified1 = verify_peer_biscuit(frame1.biscuit, mesh.peer_id, [cp_pub])
+    assert verified1.labels == {"seq": "1"}
+    with pytest.raises(BiscuitVerificationError):
+        attenuate_biscuit(frame1.biscuit, rule, [cp_pub])
+
+    # Standing credential remains unsealed in memory for local attenuate() and /refresh.
+    assert mesh.attenuate(rule).biscuit != mesh.credential.biscuit
+
+    # Refresh rotates the cached sealed wire copy.
+    mesh.refresh()
+    frame3 = pb.AuthFrame.FromString(mesh.auth_frame("mcp://calc"))
+    assert frame3.biscuit != frame1.biscuit
+    assert frame3.biscuit != mesh.credential.biscuit
+    verified3 = verify_peer_biscuit(frame3.biscuit, mesh.peer_id, [cp_pub])
+    assert verified3.labels == {"seq": "2"}
+    with pytest.raises(BiscuitVerificationError):
+        attenuate_biscuit(frame3.biscuit, rule, [cp_pub])
+
+
+def test_write_atomic_refuses_symlink_enforces_0600_and_cleans_up(tmp_path, monkeypatch):
+    import os
+    from agent_mesh.mesh import _write_atomic
+
+    target = tmp_path / "identity.key"
+    victim = tmp_path / "victim.txt"
+    victim.write_bytes(b"untouched")
+    victim.chmod(0o644)
+    (tmp_path / "identity.key.tmp").symlink_to(victim)
+
+    _write_atomic(target, b"secret-key-material")
+    assert victim.read_bytes() == b"untouched"
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o644
+    assert not target.is_symlink()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert target.read_bytes() == b"secret-key-material"
+
+    # Concurrent atomic writes do not collide on a fixed .tmp name.
+    errors = []
+
+    def worker(i: int) -> None:
+        try:
+            for j in range(15):
+                _write_atomic(target, f"worker-{i}-{j}".encode())
+        except Exception as err:  # noqa: BLE001
+            errors.append(err)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert [p.name for p in tmp_path.glob(".*.tmp")] == []
+
+    # Errors during replace clean up the temporary file.
+    def fail_replace(src, dst):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        _write_atomic(target, b"should-not-stick")
+    assert [p.name for p in tmp_path.glob(".*.tmp")] == []

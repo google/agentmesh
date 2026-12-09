@@ -55,9 +55,14 @@ def canonical_peer_id(text: str) -> str:
     on this form, as peer.ID.String() in Go; a string read off the wire or from
     a caller goes through here before it is used as one. Raises ValueError when
     the text is not a peer ID at all."""
+    if not isinstance(text, str) or not text or "/" in text:
+        raise ValueError(f"{text!r} is not a peer ID")
     # py-multiaddr's p2p codec decodes both encodings and prints base58btc.
     try:
-        return multiaddr.Multiaddr("/p2p/" + text).value_for_protocol("p2p")
+        ma = multiaddr.Multiaddr("/p2p/" + text)
+        if len(ma.protocols()) != 1:
+            raise ValueError("expected single p2p protocol component")
+        return ma.value_for_protocol("p2p")
     except Exception as err:  # noqa: BLE001 - the library raises its own parse error types
         raise ValueError(f"{text!r} is not a peer ID: {err}") from err
 

@@ -315,3 +315,73 @@ def test_banned_peer_is_disconnected_and_refused():
             await main()
 
     trio.run(with_timeout)
+
+
+def test_prejoin_ban_list_enforced_immediately_and_banned_relays_refused_and_evicted():
+    """join_mesh reconciles banned_peer_ids from the pre-join /info pull before
+    selecting routers or returning the session; _connect_addr refuses banned
+    relays, and _evict removes unheld relay routers from session.routers."""
+    from datetime import datetime, timezone
+    from agent_mesh.biscuit import VerifiedBiscuit
+    from agent_mesh.session import AdmittedRouter
+
+    async def main():
+        async with trio.open_nursery() as nursery:
+            key = SigningKey()
+            good_router, cp = await start_router(nursery, key)
+            banned_router, _ = await start_router(nursery, key)
+            banned_router_addr = str(banned_router.get_addrs()[0])
+            banned_target = Identity.generate().peer_id
+
+            # Control plane lists both routers, with banned_router and banned_target already banned.
+            cp.banned = [str(banned_router.get_id()), banned_target]
+            orig_transport = cp.transport
+
+            def transport(method, url, headers, body):
+                path = urllib.parse.urlsplit(url).path
+                if (method, path) == ("GET", "/info"):
+                    return 200, pb.ControlPlaneInfoResponse(
+                        router_addresses=[banned_router_addr, cp.router_addr],
+                        banned_peer_ids=cp.banned,
+                    ).SerializeToString()
+                return orig_transport(method, url, headers, body)
+
+            mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=transport)
+            # control_plane_sync_interval=0: no background sync loop runs at all.
+            async with mesh.join(refresh_lead=0, control_plane_sync_interval=0) as session:
+                assert banned_target in session.banned
+                assert str(banned_router.get_id()) in session.banned
+                # Pre-join ban list prevented attaching to banned_router.
+                assert [r.peer_id for r in session.routers] == [str(good_router.get_id())]
+
+                # Banned target is refused immediately, before any sync().
+                with pytest.raises(PermissionError, match="banned"):
+                    await session.connect(banned_target)
+
+                # A circuit address through a banned relay is refused even for an unbanned target.
+                unbanned_target = Identity.generate().peer_id
+                with pytest.raises(PermissionError, match="banned"):
+                    await session.connect(f"{banned_router_addr}/p2p-circuit/p2p/{unbanned_target}")
+
+                # _evict removes an unheld relay router from session.routers too.
+                unheld_relay_id = Identity.generate().peer_id
+                unheld_router = AdmittedRouter(
+                    peer_id=unheld_relay_id,
+                    addr=multiaddr.Multiaddr(f"/ip4/127.0.0.1/tcp/4099/p2p/{unheld_relay_id}"),
+                    credential=VerifiedBiscuit(
+                        peer_id=unheld_relay_id,
+                        expiration=datetime(2035, 1, 1, tzinfo=timezone.utc),
+                        verifying_key=key.pub,
+                    ),
+                )
+                session.routers.append(unheld_router)
+                assert unheld_relay_id not in session._held_router_ids  # noqa: SLF001
+                await session._evict(unheld_relay_id)  # noqa: SLF001
+                assert all(r.peer_id != unheld_relay_id for r in session.routers)
+            nursery.cancel_scope.cancel()
+
+    async def with_timeout():
+        with trio.fail_after(30):
+            await main()
+
+    trio.run(with_timeout)

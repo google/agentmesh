@@ -32,7 +32,7 @@ from libp2p.utils.varint import encode_varint_prefixed
 
 from ._proto import circuit_pb2 as circuit
 from .auth import read_bounded_varint_prefixed_bytes
-from .host import DIAL_TIMEOUT, HANGUP_GRACE, open_stream
+from .host import DIAL_TIMEOUT, HANGUP_GRACE, close_stream_shielded, open_stream
 from .identity import canonical_peer_id
 
 HOP_PROTOCOL = TProtocol("/libp2p/circuit/relay/0.2.0/hop")
@@ -71,7 +71,7 @@ async def dial_through_relay(host: IHost, relay_peer_id: ID, target: ID) -> INet
                 f"relay {relay_peer_id} refused to connect to {target}: {circuit.Status.Name(resp.status) if resp.status else resp.type}"
             )
     except BaseException:
-        await stream.close()
+        await close_stream_shielded(stream, context=f"relay hop stream to {relay_peer_id}")
         raise
     # From here the stream is the wire; the usual TLS + yamux upgrade runs on it.
     circuit_addr = multiaddr.Multiaddr(f"/p2p/{relay_peer_id}/p2p-circuit/p2p/{target}")

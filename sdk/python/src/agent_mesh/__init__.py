@@ -28,7 +28,17 @@ from .auth import (
     go_away_reason_name,
     go_away_stream_handler,
 )
-from .biscuit import ROLE_ROUTER, BiscuitVerificationError, VerifiedBiscuit, attenuate_biscuit, require_role, seal_biscuit, verify_peer_biscuit
+from .biscuit import (
+    ROLE_ROUTER,
+    BiscuitVerificationError,
+    NotABiscuitError,
+    VerifiedBiscuit,
+    attenuate_biscuit,
+    require_role,
+    seal_biscuit,
+    seal_biscuit_for_wire,
+    verify_peer_biscuit,
+)
 from .challenges import (
     egress_challenge,
     enroll_challenge,
@@ -128,6 +138,7 @@ __all__ = [
     "MeshCredential",
     "MeshSession",
     "MeshTransport",
+    "NotABiscuitError",
     "Peer",
     "ROLE_NODE",
     "ROLE_ROUTER",
@@ -174,6 +185,7 @@ __all__ = [
     "require_role",
     "revocations_challenge",
     "seal_biscuit",
+    "seal_biscuit_for_wire",
     "select_routers",
     "service_key",
     "rewrite_agent_card",

@@ -338,3 +338,88 @@ def test_the_egress_floor_is_met_only_by_every_one_of_its_pairs():
     # no floor is no floor
     require_egress_labels(attesting({}), {})
     require_egress_labels(attesting({}), None)
+
+
+def test_open_mcp_session_times_out_when_initialize_stalls(monkeypatch):
+    from agent_mesh import mcp_client
+
+    monkeypatch.setattr(mcp_client, "AUTH_HANDSHAKE_TIMEOUT", 0.2)
+    stream_closed = trio.Event()
+
+    async def stall_after_auth(provider_biscuit: bytes, stream) -> None:
+        await read_varint_prefixed_bytes(stream)
+        await stream.write(encode_varint_prefixed(pb.AuthResponse(success=True, biscuit=provider_biscuit).SerializeToString()))
+        try:
+            # Read the JSON-RPC initialize request and never answer; wait until caller closes.
+            while await stream.read(4096):
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+        stream_closed.set()
+
+    async def main():
+        async with trio.open_nursery() as nursery:
+            provider_identity = Identity.generate()
+            provider = libp2p_host(provider_identity)
+            provider_biscuit = mint(provider_identity.peer_id, ROLE_NODE)
+            provider.set_stream_handler(MCP_PROTOCOL, lambda s: stall_after_auth(provider_biscuit, s))
+            started = trio.Event()
+            addr_box = []
+
+            async def run_provider():
+                async with provider.run(listen_addrs=[multiaddr.Multiaddr("/ip4/127.0.0.1/tcp/0")]):
+                    addr_box.append(multiaddr.Multiaddr(f"{provider.get_addrs()[0]}"))
+                    started.set()
+                    await trio.sleep_forever()
+
+            nursery.start_soon(run_provider)
+            await started.wait()
+
+            caller_identity = Identity.generate()
+            caller = libp2p_host(caller_identity)
+            caller_biscuit = mint(caller_identity.peer_id, ROLE_NODE)
+            async with caller.run(listen_addrs=[]):
+                await caller.connect(info_from_p2p_addr(addr_box[0]))
+                started_at = trio.current_time()
+                with pytest.raises(TimeoutError, match="MCP initialize"):
+                    async with open_mcp_session(caller, provider.get_id(), frame(caller_biscuit, "mcp://calc"), [CP_KEY]):
+                        pass
+                assert trio.current_time() - started_at < 3.0
+                with trio.fail_after(3):
+                    await stream_closed.wait()
+            nursery.cancel_scope.cancel()
+
+    trio.run(main)
+
+
+def test_open_mcp_session_closes_stream_on_handshake_cancellation(monkeypatch):
+    from agent_mesh import mcp_client
+
+    closed = []
+
+    class HangingStream:
+        async def write(self, data):
+            pass
+
+        async def read(self, size):
+            await trio.sleep_forever()
+            return b""
+
+        async def close(self):
+            await trio.lowlevel.checkpoint()
+            closed.append(True)
+
+    async def fake_open_stream(*args):
+        return HangingStream()
+
+    monkeypatch.setattr(mcp_client, "open_stream", fake_open_stream)
+
+    async def run():
+        with trio.CancelScope() as scope:
+            scope.cancel()
+            async with open_mcp_session(None, "peer", frame(b"tok", "mcp://calc"), [CP_KEY]):
+                pass
+        assert scope.cancelled_caught
+        assert closed == [True]
+
+    trio.run(run)
