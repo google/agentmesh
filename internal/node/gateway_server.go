@@ -179,12 +179,12 @@ func StartGatewaySidecarServer(
 
 	// Read-only session-scoped telemetry on the agent plane so wrapped agent
 	// helpers (e.g. Claude Code statusLine) work without accessing operator.sock.
-	mux.Handle("GET /gateway/session-status", withGatewayAuth(rt, token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("GET /gateway/session-status", withGatewayAuthMode(rt, token, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		meta := llmgateway.RequestMetaFromContext(r.Context())
 		effMode := rt.EffectiveModeForCaller(meta.SessionMode)
 		writeProtoJSONResponse(w, rt.ScopedStatus(r.Context(), effMode, meta.SessionID, meta.PinnedProvider, meta.PinnedModel))
 	})))
-	mux.Handle("GET /gateway/session-stats", withGatewayAuth(rt, token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("GET /gateway/session-stats", withGatewayAuthMode(rt, token, false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		meta := llmgateway.RequestMetaFromContext(r.Context())
 		effMode := rt.EffectiveModeForCaller(meta.SessionMode)
 		stats, err := rt.queryScopedStatsFromHTTP(r, effMode, meta.SessionID)
@@ -754,6 +754,10 @@ func handleGatewayReadyz(rt *GatewayRuntime) http.HandlerFunc {
 // verified mesh Biscuit claims into RequestMeta, and scrubs ALL inbound auth
 // headers before the request reaches the LLM gateway or MCP server.
 func withGatewayAuth(rt *GatewayRuntime, staticToken string, next http.Handler) http.Handler {
+	return withGatewayAuthMode(rt, staticToken, true, next)
+}
+
+func withGatewayAuthMode(rt *GatewayRuntime, staticToken string, allowMeshOnly bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		type candidate struct {
 			header      string
@@ -820,6 +824,8 @@ func withGatewayAuth(rt *GatewayRuntime, staticToken string, next http.Handler) 
 
 		authenticated := false
 		usedLocalToken := false
+		usedMeshCred := false
+		usedTrustedTransport := false
 		var matchedHeader string
 
 		// 1. Check for a wrap session LLM token (amw_llm_).
@@ -896,7 +902,10 @@ func withGatewayAuth(rt *GatewayRuntime, staticToken string, next http.Handler) 
 							meta.MeshTask = claims.TaskRules[len(claims.TaskRules)-1].GetName()
 						}
 					}
-					authenticated = true
+					if allowMeshOnly || authenticated {
+						authenticated = true
+					}
+					usedMeshCred = true
 					if matchedHeader == "" {
 						matchedHeader = c.header
 					}
@@ -933,10 +942,35 @@ func withGatewayAuth(rt *GatewayRuntime, staticToken string, next http.Handler) 
 			if fromLocalSocket(r) {
 				if !rt.isWrappedAgentRequest(r) {
 					authenticated = true
+					usedTrustedTransport = true
 				}
 			} else if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 {
 				authenticated = true
+				usedTrustedTransport = true
 			}
+		}
+
+		if authenticated && !usedLocalToken && !usedTrustedTransport && usedMeshCred {
+			if rt.gateway == nil || !api.ModeAllowsTrustZone(rt.gateway.Mode(), api.TrustZonePrivate) {
+				gatewayAuthRejectionsTotal.WithLabelValues("gateway", "mesh_cred_mode_blocked").Inc()
+				logger.Warnw("Gateway Rejected Mesh-Only Credential Under Daemon Mode", "path", r.URL.Path)
+				http.Error(w, "Forbidden: mesh mode is not permitted by gateway mode", http.StatusForbidden)
+				return
+			}
+			meta.SessionMode = api.GatewayMode_GATEWAY_MODE_MESH
+			effMode := rt.EffectiveModeForCaller(meta.SessionMode)
+			var allowedModes []string
+			if mp := rt.getManagedPolicy(); mp != nil {
+				allowedModes = mp.AllowedModes
+			}
+			if !api.ModeAllowsTrustZone(effMode, api.TrustZonePrivate) ||
+				(len(allowedModes) > 0 && !api.ModeAllowedByManagedModes(api.GatewayMode_GATEWAY_MODE_MESH, allowedModes)) {
+				gatewayAuthRejectionsTotal.WithLabelValues("gateway", "mesh_cred_mode_blocked").Inc()
+				logger.Warnw("Gateway Rejected Mesh-Only Credential Under Policy Mode", "path", r.URL.Path, "effective_mode", api.GatewayModeString(effMode))
+				http.Error(w, "Forbidden: mesh mode is not permitted by gateway policy", http.StatusForbidden)
+				return
+			}
+			r = r.WithContext(withGatewayMeshOnlyAuth(r.Context()))
 		}
 
 		if !authenticated {
@@ -972,6 +1006,17 @@ func withGatewayAuth(rt *GatewayRuntime, staticToken string, next http.Handler) 
 		r = r.WithContext(llmgateway.WithRequestMeta(r.Context(), meta))
 		next.ServeHTTP(w, r)
 	})
+}
+
+type gatewayMeshOnlyAuthKey struct{}
+
+func withGatewayMeshOnlyAuth(ctx context.Context) context.Context {
+	return context.WithValue(ctx, gatewayMeshOnlyAuthKey{}, true)
+}
+
+func isGatewayMeshOnlyAuth(ctx context.Context) bool {
+	v, _ := ctx.Value(gatewayMeshOnlyAuthKey{}).(bool)
+	return v
 }
 
 func withDynamicMeshAuth(

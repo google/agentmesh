@@ -109,6 +109,9 @@ func EnableChildSubreaper() error { return nil }
 // the same Windows user SID as the current process (or LocalSystem). Fails
 // closed if peer PID or SID verification fails.
 func peerCredsFromConn(c net.Conn) (uid int, pid int, ok bool) {
+	if _, isUnix := c.(*net.UnixConn); !isUnix {
+		return 0, 0, false
+	}
 	peerPID, err := windowsPeerPIDFromConn(c)
 	if err != nil {
 		logger.Warnw("Windows operator socket peer PID lookup failed", "error", err.Error())

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/node"
 	"github.com/spf13/cobra"
 )
@@ -147,5 +148,35 @@ func TestDecideJoinAction(t *testing.T) {
 					tt.identityExists, tt.hasPubKey, tt.interactive, tt.controlPlaneAddr, tt.stored, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestPersistAttachOIDCSession(t *testing.T) {
+	store, err := node.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	persistAttachOIDCSession(store, &api.OIDCSession{
+		Issuer:       "https://accounts.example.com",
+		ClientId:     "client-123",
+		Audience:     "aud-456",
+		RefreshToken: "refresh-secret-xyz",
+	})
+
+	iss, cid, aud, err := store.LoadOIDCConfig()
+	if err != nil {
+		t.Fatalf("LoadOIDCConfig: %v", err)
+	}
+	if iss != "https://accounts.example.com" || cid != "client-123" || aud != "aud-456" {
+		t.Fatalf("LoadOIDCConfig = (%q, %q, %q)", iss, cid, aud)
+	}
+	rt, err := store.LoadRefreshToken()
+	if err != nil {
+		t.Fatalf("LoadRefreshToken: %v", err)
+	}
+	if rt != "refresh-secret-xyz" {
+		t.Fatalf("LoadRefreshToken = %q, want refresh-secret-xyz", rt)
 	}
 }

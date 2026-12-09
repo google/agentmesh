@@ -68,14 +68,17 @@ func buildWrapEnvWithCase(baseEnv []string, client, gwURL, sessionID, llmTok, pr
 	providerRemove := map[string]bool{}
 	if gwURL != "" && llmTok != "" {
 		providerRemove = map[string]bool{
-			"OPENAI_API_KEY":          true,
-			"CODEX_API_KEY":           true,
-			"ANTHROPIC_API_KEY":       true,
-			"ANTHROPIC_AUTH_TOKEN":    true,
-			"CLAUDE_CODE_OAUTH_TOKEN": true,
-			"GEMINI_API_KEY":          true,
-			"GOOGLE_API_KEY":          true,
-			"AZURE_OPENAI_API_KEY":    true,
+			"OPENAI_API_KEY":       true,
+			"CODEX_API_KEY":        true,
+			"ANTHROPIC_API_KEY":    true,
+			"ANTHROPIC_AUTH_TOKEN": true,
+			"GEMINI_API_KEY":       true,
+			"GOOGLE_API_KEY":       true,
+			"AZURE_OPENAI_API_KEY": true,
+			"OPENROUTER_API_KEY":   true,
+		}
+		if client != "claude" || !oauthPassthrough {
+			providerRemove["CLAUDE_CODE_OAUTH_TOKEN"] = true
 		}
 	}
 
@@ -120,8 +123,15 @@ func buildWrapEnvWithCase(baseEnv []string, client, gwURL, sessionID, llmTok, pr
 	}
 
 	if proxyTok != "" && gwURL != "" {
-		hostPort := strings.TrimPrefix(strings.TrimPrefix(gwURL, "http://"), "https://")
-		proxyURL := fmt.Sprintf("http://agentmesh:%s@%s", proxyTok, hostPort)
+		proxyScheme := "http"
+		var hostPort string
+		if strings.HasPrefix(gwURL, "https://") {
+			proxyScheme = "https"
+			hostPort = strings.TrimPrefix(gwURL, "https://")
+		} else {
+			hostPort = strings.TrimPrefix(gwURL, "http://")
+		}
+		proxyURL := fmt.Sprintf("%s://agentmesh:%s@%s", proxyScheme, proxyTok, hostPort)
 		set["HTTP_PROXY"] = proxyURL
 		set["HTTPS_PROXY"] = proxyURL
 		set["http_proxy"] = proxyURL
