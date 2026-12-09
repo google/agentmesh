@@ -160,6 +160,25 @@ func TestDoWithChallengeRetry(t *testing.T) {
 			t.Fatalf("err = %v, want context deadline", err)
 		}
 	})
+
+	t.Run("retry-after zero respects initial floor", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Retry-After", "0")
+			http.Error(w, "busy", http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+		bounded := Backoff{Initial: 50 * time.Millisecond, Max: 200 * time.Millisecond, Budget: 200 * time.Millisecond}
+		resp, err := DoWithChallengeRetry(context.Background(), srv.Client(), nil, bounded, build(srv.URL))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if got := calls.Load(); got > 5 {
+			t.Fatalf("Retry-After: 0 triggered %d requests in 200ms with 50ms floor, want <= 5", got)
+		}
+	})
 }
 
 func TestRetryAfter(t *testing.T) {

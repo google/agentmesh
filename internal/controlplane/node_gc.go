@@ -94,7 +94,7 @@ func (s *Server) runNodeGCLoop() {
 	defer s.wg.Done()
 	s.gcStorage(time.Now())
 
-	ticker := time.NewTicker(nodeGCInterval(s.config.NodeRetention))
+	ticker := time.NewTicker(nodeGCInterval(min(s.config.NodeRetention, s.config.EphemeralNodeRetention)))
 	defer ticker.Stop()
 	for {
 		select {

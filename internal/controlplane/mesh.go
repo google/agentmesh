@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"fmt"
 	"sync"
 	"time"
@@ -28,6 +29,11 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	libp2pwebrtc "github.com/libp2p/go-libp2p/p2p/transport/webrtc"
+	ws "github.com/libp2p/go-libp2p/p2p/transport/websocket"
+	libp2pwebtransport "github.com/libp2p/go-libp2p/p2p/transport/webtransport"
 	"github.com/libp2p/go-msgio"
 	"github.com/multiformats/go-multiaddr"
 	"google.golang.org/protobuf/proto"
@@ -143,19 +149,60 @@ const publisherCredentialTTL = time.Hour
 // is one query and at most a few dials per tick, so it is kept short.
 const DefaultMeshReconnectInterval = 30 * time.Second
 
+// MeshPublisherOption configures optional parameters of NewMeshPublisher.
+type MeshPublisherOption func(*meshPublisherConfig)
+
+type meshPublisherConfig struct {
+	tlsClientConfig *tls.Config
+}
+
+// WithMeshPublisherTLSClientConfig configures the TLS client configuration used
+// by the publisher's libp2p WebSocket transport when dialing WSS routers signed
+// by a private CA.
+func WithMeshPublisherTLSClientConfig(cfg *tls.Config) MeshPublisherOption {
+	return func(c *meshPublisherConfig) {
+		if cfg != nil {
+			c.tlsClientConfig = cfg.Clone()
+		}
+	}
+}
+
+func meshPublisherTransportOptions(tlsCfg *tls.Config) libp2p.Option {
+	if tlsCfg == nil {
+		return libp2p.DefaultTransports
+	}
+	return libp2p.ChainOptions(
+		libp2p.Transport(tcp.NewTCPTransport),
+		libp2p.Transport(libp2pquic.NewTransport),
+		libp2p.Transport(ws.New, ws.WithTLSClientConfig(tlsCfg.Clone())),
+		libp2p.Transport(libp2pwebtransport.New),
+		libp2p.Transport(libp2pwebrtc.New),
+	)
+}
+
 // NewMeshPublisher builds the control plane's own publish-only peer and
 // keeps it connected to every router holding a lease, re-checking the lease
 // table every reconnect. The lease table is all the control plane needs to
 // know about the mesh's shape, and it already has it. Close stops the loop
 // and the host.
-func NewMeshPublisher(ctx context.Context, store storage.Store, reconnect time.Duration) (*P2PMeshAdapter, error) {
+func NewMeshPublisher(ctx context.Context, store storage.Store, reconnect time.Duration, opts ...MeshPublisherOption) (*P2PMeshAdapter, error) {
 	if store == nil {
 		return nil, fmt.Errorf("store cannot be nil")
 	}
 	if reconnect <= 0 {
 		return nil, fmt.Errorf("reconnect interval must be positive, got %s", reconnect)
 	}
-	h, err := libp2p.New(libp2p.NoListenAddrs, libp2p.DisableRelay())
+	var cfg meshPublisherConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	h, err := libp2p.New(
+		libp2p.NoListenAddrs,
+		libp2p.DisableRelay(),
+		meshPublisherTransportOptions(cfg.tlsClientConfig),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("mesh publisher host: %w", err)
 	}
@@ -279,6 +326,10 @@ func (p *P2PMeshAdapter) authenticate(ctx context.Context, router peer.ID) error
 	if err != nil {
 		return fmt.Errorf("mint credential: %w", err)
 	}
+	wireBiscuit, err := identity.SealBiscuitForWire(biscuit)
+	if err != nil {
+		return fmt.Errorf("seal credential: %w", err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, RouterDialTimeout)
 	defer cancel()
 	s, err := p.host.NewStream(ctx, router, api.AuthProtocolID)
@@ -287,7 +338,7 @@ func (p *P2PMeshAdapter) authenticate(ctx context.Context, router peer.ID) error
 	}
 	defer func() { _ = s.Close() }()
 	_ = s.SetDeadline(time.Now().Add(RouterDialTimeout))
-	frame, err := proto.Marshal(&api.AuthFrame{Biscuit: biscuit})
+	frame, err := proto.Marshal(&api.AuthFrame{Biscuit: wireBiscuit})
 	if err != nil {
 		return err
 	}
@@ -355,12 +406,14 @@ func (p *P2PMeshAdapter) PublishEvent(ctx context.Context, eventType api.MeshEve
 	}
 
 	var canonical string
+	var targetPID peer.ID
 	// Events can have an empty peer ID.
 	if peerID != "" {
 		pID, err := peer.Decode(peerID)
 		if err != nil {
 			return fmt.Errorf("invalid peer ID %q: %w", peerID, err)
 		}
+		targetPID = pID
 		canonical = pID.String()
 	}
 
@@ -386,6 +439,17 @@ func (p *P2PMeshAdapter) PublishEvent(ctx context.Context, eventType api.MeshEve
 
 	if err := p.topic.Publish(ctx, data); err != nil {
 		return fmt.Errorf("failed to publish mesh event to topic %s: %w", api.GossipEvents, err)
+	}
+
+	// If a router we were connected to was banned, sever its publisher
+	// connection immediately so no subsequent events or credentials go to it.
+	if eventType == api.MeshEvent_BANNED && targetPID != "" && p.host != nil {
+		p.admittedMu.Lock()
+		delete(p.admittedUntil, targetPID)
+		p.admittedMu.Unlock()
+		if p.host.Network().Connectedness(targetPID) == network.Connected {
+			_ = p.host.Network().ClosePeer(targetPID)
+		}
 	}
 
 	logger.Infow("[P2PMeshAdapter] Published MeshEvent", "event", eventType.String(), "topic", api.GossipEvents, "peer_id", peerID)

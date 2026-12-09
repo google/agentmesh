@@ -162,7 +162,10 @@ func (c *adminClient) resolveTokenID(idOrPrefix string) (string, error) {
 	}
 }
 
-func newAdminHTTPClient(server, caCertPath string) (*http.Client, error) {
+func newAdminHTTPClient(server, caCertPath string, allowInsecure bool) (*http.Client, error) {
+	if err := api.ValidateControlPlaneTransport(server, allowInsecure); err != nil {
+		return nil, err
+	}
 	if err := tlsconfig.ValidateCACertURL(caCertPath, server); err != nil {
 		return nil, err
 	}
@@ -170,7 +173,14 @@ func newAdminHTTPClient(server, caCertPath string) (*http.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		// Refuse HTTP redirects so the root admin bearer token is never
+		// forwarded across an unexpected hop or HTTPS->HTTP scheme downgrade.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	if tlsCfg != nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.TLSClientConfig = tlsCfg
@@ -182,22 +192,24 @@ func newAdminHTTPClient(server, caCertPath string) (*http.Client, error) {
 // newAdminSubcommands wires the token and admin command trees onto root.
 func newAdminSubcommands() []*cobra.Command {
 	var (
-		server         string
-		caCertPath     string
-		adminTokenPath string
-		dataDir        string
-		clientFactory  = func() (*adminClient, error) {
+		server               string
+		caCertPath           string
+		insecureControlPlane bool
+		adminTokenPath       string
+		dataDir              string
+		clientFactory        = func() (*adminClient, error) {
 			tok, err := resolveAdminToken(adminTokenPath, dataDir)
 			if err != nil {
 				return nil, err
 			}
-			httpClient, err := newAdminHTTPClient(server, caCertPath)
+			cleanServer := strings.TrimRight(strings.TrimSpace(server), "/")
+			httpClient, err := newAdminHTTPClient(cleanServer, caCertPath, insecureControlPlane)
 			if err != nil {
 				return nil, err
 			}
 			return &adminClient{
 				client: httpClient,
-				server: server,
+				server: cleanServer,
 				token:  tok,
 			}, nil
 		}
@@ -210,6 +222,7 @@ func newAdminSubcommands() []*cobra.Command {
 		cmd.SetErr(os.Stderr)
 		cmd.PersistentFlags().StringVar(&server, "server", "http://127.0.0.1:8080", "Base URL of the running agentmesh-one server")
 		cmd.PersistentFlags().StringVar(&caCertPath, "ca-cert", "", "Path to PEM CA certificate bundle used to verify --server over HTTPS")
+		cmd.PersistentFlags().BoolVar(&insecureControlPlane, "insecure-control-plane", false, "Allow plaintext http:// --server URLs to non-loopback hosts (transmits the admin bearer token in cleartext; for private cluster networks only)")
 		cmd.PersistentFlags().StringVar(&adminTokenPath, "admin-token-path", "", "File containing the admin API bearer token (or env AGENTMESH_ADMIN_TOKEN, or read from --data-dir)")
 		cmd.PersistentFlags().StringVar(&dataDir, "data-dir", ".", "agentmesh-one data directory holding the persisted admin token")
 	}
@@ -238,7 +251,11 @@ func newAdminSubcommands() []*cobra.Command {
 			}
 			cmd.Printf("Token:    %s\n", created.GetToken())
 			cmd.Printf("Role:     %s\n", created.GetRole())
-			cmd.Printf("Expires:  %s\n", created.GetExpireTime().AsTime().Format(time.RFC3339))
+			expires := "-"
+			if created.GetExpireTime() != nil {
+				expires = created.GetExpireTime().AsTime().Format(time.RFC3339)
+			}
+			cmd.Printf("Expires:  %s\n", expires)
 			cmd.PrintErrln("The plain token is shown only once; store it now.")
 			return nil
 		},
@@ -269,9 +286,13 @@ func newAdminSubcommands() []*cobra.Command {
 				if len(id) > 12 {
 					id = id[:12]
 				}
+				expires := "-"
+				if tok.GetExpireTime() != nil {
+					expires = tok.GetExpireTime().AsTime().Format(time.RFC3339)
+				}
 				_, _ = fmt.Fprintf(tw, "%s\t%s\t%d/%d\t%s\t%s\t%s\n",
 					id, tok.GetRole(), tok.GetUsagesCount(), tok.GetMaxUsages(), tokenStatus(tok, now),
-					tok.GetExpireTime().AsTime().Format(time.RFC3339), tok.GetDescription())
+					expires, tok.GetDescription())
 			}
 			return tw.Flush()
 		},
@@ -293,7 +314,7 @@ func newAdminSubcommands() []*cobra.Command {
 			if err != nil {
 				return err
 			}
-			cmd.Printf("Token %s revoked\n", id[:12])
+			cmd.Printf("Token %s revoked\n", id[:min(len(id), 12)])
 			return nil
 		},
 	}

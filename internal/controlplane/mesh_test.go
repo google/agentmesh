@@ -279,6 +279,17 @@ func TestMeshPublisherReachesLeasedRouter(t *testing.T) {
 			admitted <- fmt.Errorf("role: %w", err)
 			return
 		}
+		// R3-S03-03: the control-plane credential sent on /mesh/auth must be
+		// sealed so a router cannot append tar_block offline.
+		if _, attErr := identity.AttenuateBiscuit(frame.Biscuit, &api.TaskAuthorizationRule{
+			Name: "forged",
+			Rules: []*api.TaskRule{
+				{AllowedServices: []string{"mcp://*"}},
+			},
+		}); attErr == nil {
+			admitted <- fmt.Errorf("control-plane /mesh/auth biscuit was not sealed")
+			return
+		}
 		out, _ := proto.Marshal(&api.AuthResponse{Success: true})
 		admitted <- msgio.NewVarintWriter(s).WriteMsg(out)
 	})

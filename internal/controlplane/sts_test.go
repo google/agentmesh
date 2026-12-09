@@ -516,39 +516,79 @@ func TestOAuth21AuthorizationCodePKCEAndTokenExchange(t *testing.T) {
 		"email_verified": true,
 	})
 
-	// 1. Perform OAuth 2.1 Authorization Code + PKCE S256
+	// 1. Perform OAuth 2.1 Authorization Code + PKCE S256 via interactive consent GET -> POST
 	codeVerifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 	verifierHash := sha256.Sum256([]byte(codeVerifier))
 	codeChallenge := base64.RawURLEncoding.EncodeToString(verifierHash[:])
 
-	authForm := url.Values{
-		"response_type":         {"code"},
-		"client_id":             {"planner-ui"},
-		"code_challenge":        {codeChallenge},
-		"code_challenge_method": {"S256"},
-		"resource":              {"mcp://weather"},
-		"scope":                 {"tool:get_forecast"},
-		"actor_peer_id":         {nodePeerID.String()},
-		"state":                 {"xyz-123"},
-		"approve":               {"true"},
+	issueConsentCode := func(t *testing.T) map[string]string {
+		t.Helper()
+		q := url.Values{
+			"response_type":         {"code"},
+			"client_id":             {"planner-ui"},
+			"code_challenge":        {codeChallenge},
+			"code_challenge_method": {"S256"},
+			"resource":              {"mcp://weather"},
+			"scope":                 {"tool:get_forecast"},
+			"actor_peer_id":         {nodePeerID.String()},
+			"state":                 {"xyz-123"},
+		}
+		getReq, _ := http.NewRequest(http.MethodGet, baseURL+"/oauth/authorize?"+q.Encode(), nil)
+		getReq.Header.Set("Authorization", "Bearer "+aliceJWT)
+		getResp, err := http.DefaultClient.Do(getReq)
+		if err != nil {
+			t.Fatalf("GET /oauth/authorize: %v", err)
+		}
+		htmlBytes, _ := io.ReadAll(getResp.Body)
+		_ = getResp.Body.Close()
+		if getResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /oauth/authorize returned %d: %s", getResp.StatusCode, string(htmlBytes))
+		}
+		if got := getResp.Header.Get("Cache-Control"); !strings.Contains(got, "no-store") {
+			t.Fatalf("Cache-Control = %q, want no-store", got)
+		}
+		if got := getResp.Header.Get("X-Frame-Options"); got != "DENY" {
+			t.Fatalf("X-Frame-Options = %q, want DENY", got)
+		}
+		if got := getResp.Header.Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'none'") {
+			t.Fatalf("Content-Security-Policy = %q, want frame-ancestors 'none'", got)
+		}
+		if got := getResp.Header.Get("Content-Security-Policy"); strings.Contains(got, "form-action") {
+			t.Fatalf("Content-Security-Policy = %q, must not restrict form-action (breaks Chrome 302 callback redirect)", got)
+		}
+		htmlStr := string(htmlBytes)
+		if strings.Contains(htmlStr, aliceJWT) {
+			t.Fatal("GET /oauth/authorize consent HTML must not expose raw JWT")
+		}
+		consentTok := extractHiddenInput(t, htmlStr, "consent_token")
+		csrfTok := extractHiddenInput(t, htmlStr, "csrf_token")
+		postForm := url.Values{
+			"consent_token": {consentTok},
+			"csrf_token":    {csrfTok},
+			"approve":       {"true"},
+		}
+		postReq, _ := http.NewRequest(http.MethodPost, baseURL+"/oauth/authorize", strings.NewReader(postForm.Encode()))
+		postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		for _, c := range getResp.Cookies() {
+			postReq.AddCookie(c)
+		}
+		postResp, err := http.DefaultClient.Do(postReq)
+		if err != nil {
+			t.Fatalf("POST /oauth/authorize: %v", err)
+		}
+		defer func() { _ = postResp.Body.Close() }()
+		if postResp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(postResp.Body)
+			t.Fatalf("POST /oauth/authorize returned %d: %s", postResp.StatusCode, string(body))
+		}
+		var payload map[string]string
+		if err := json.NewDecoder(postResp.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode code payload: %v", err)
+		}
+		return payload
 	}
-	authReq, _ := http.NewRequest(http.MethodPost, baseURL+"/oauth/authorize", strings.NewReader(authForm.Encode()))
-	authReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	authReq.Header.Set("Authorization", "Bearer "+aliceJWT)
 
-	authResp, err := http.DefaultClient.Do(authReq)
-	if err != nil {
-		t.Fatalf("POST /oauth/authorize: %v", err)
-	}
-	defer func() { _ = authResp.Body.Close() }()
-	if authResp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(authResp.Body)
-		t.Fatalf("POST /oauth/authorize returned %d: %s", authResp.StatusCode, string(body))
-	}
-	var codePayload map[string]string
-	if err := json.NewDecoder(authResp.Body).Decode(&codePayload); err != nil {
-		t.Fatalf("decode code payload: %v", err)
-	}
+	codePayload := issueConsentCode(t)
 	authCode := codePayload["code"]
 	if authCode == "" || codePayload["state"] != "xyz-123" {
 		t.Fatalf("unexpected authorize response: %v", codePayload)
@@ -571,12 +611,7 @@ func TestOAuth21AuthorizationCodePKCEAndTokenExchange(t *testing.T) {
 	}
 
 	// Issue a fresh code and redeem with the valid PKCE code_verifier.
-	authReq2, _ := http.NewRequest(http.MethodPost, baseURL+"/oauth/authorize", strings.NewReader(authForm.Encode()))
-	authReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	authReq2.Header.Set("Authorization", "Bearer "+aliceJWT)
-	authResp2, _ := http.DefaultClient.Do(authReq2)
-	_ = json.NewDecoder(authResp2.Body).Decode(&codePayload)
-	_ = authResp2.Body.Close()
+	codePayload = issueConsentCode(t)
 
 	tokForm := url.Values{
 		"grant_type":    {api.GrantTypeAuthorizationCode},
@@ -1919,5 +1954,73 @@ func TestSTSRevocationAndOIDCKeyringFailClosedOnStoreErrors(t *testing.T) {
 	store.failSaveRevoked.Store(true)
 	if _, err := srv.RevokeBiscuitToken(nodeBiscuit, time.Now().Add(time.Hour)); err == nil {
 		t.Fatal("RevokeBiscuitToken succeeded despite SaveRevokedBiscuit DB error, want error")
+	}
+}
+
+func extractHiddenInput(t *testing.T, htmlStr, name string) string {
+	t.Helper()
+	needle := `name="` + name + `" value="`
+	idx := strings.Index(htmlStr, needle)
+	if idx < 0 {
+		t.Fatalf("hidden input %q not found in consent HTML:\n%s", name, htmlStr)
+	}
+	rest := htmlStr[idx+len(needle):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		t.Fatalf("unterminated value for input %q in consent HTML", name)
+	}
+	return rest[:end]
+}
+
+func TestOAuthAllowedRedirectOriginsValidationAndPortNormalization(t *testing.T) {
+	srv := &Server{
+		config: Options{
+			OAuthAllowedRedirectOrigins: []string{
+				"https://App.Example.com",
+				"https://custom.example.com:8443/",
+			},
+		},
+	}
+	allowed := []string{
+		"http://127.0.0.1:8080/cb",
+		"https://localhost:3000/cb",
+		"https://app.example.com/callback",
+		"https://app.example.com:443/callback",
+		"https://custom.example.com:8443/oauth/done",
+	}
+	for _, u := range allowed {
+		if !srv.isValidOAuthRedirectURI(u) {
+			t.Errorf("isValidOAuthRedirectURI(%q) = false, want true", u)
+		}
+	}
+	denied := []string{
+		"http://app.example.com/callback",
+		"https://app.example.com:8443/callback",
+		"https://custom.example.com/oauth/done",
+		"https://evil.example.com/cb",
+	}
+	for _, u := range denied {
+		if srv.isValidOAuthRedirectURI(u) {
+			t.Errorf("isValidOAuthRedirectURI(%q) = true, want false", u)
+		}
+	}
+
+	// Startup Options.Validate must reject invalid OAuthAllowedRedirectOrigins.
+	for _, bad := range []string{
+		"http://app.example.com",
+		"https://app.example.com/only-this-path",
+		"https://user:pass@app.example.com",
+		"https://app.example.com?q=1",
+		"not-a-url",
+	} {
+		opts := Options{
+			DriverName:                  "sqlite",
+			DataSourceName:              ":memory:",
+			OAuthAllowedRedirectOrigins: []string{bad},
+		}
+		opts.Default()
+		if err := opts.Validate(); err == nil {
+			t.Errorf("Options.Validate(%q) = nil, want error", bad)
+		}
 	}
 }

@@ -146,6 +146,9 @@ type ControlPlaneTunables struct {
 	// parameters; see controlplane.Options.
 	DHTReplication       int
 	DHTReprovideInterval time.Duration
+	// OAuthAllowedRedirectOrigins lists non-loopback https:// origins
+	// permitted for OAuth 2.1 /oauth/authorize redirect_uri values.
+	OAuthAllowedRedirectOrigins []string
 	// BiscuitTTL is the lifespan minted into issued biscuits.
 	BiscuitTTL time.Duration
 	// WorkloadSessionTTL is how long a workload-issuer enrollment stays
@@ -345,27 +348,28 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 	// exists. Public traffic reaches the same handlers via the router's
 	// HTTP fallback mux.
 	cp, err := controlplane.NewServer(controlplane.Options{
-		ListenAddr:             "127.0.0.1:0",
-		DriverName:             s.opts.DBDriver,
-		DataSourceName:         s.opts.DBDSN,
-		OIDCIssuer:             s.opts.OIDCIssuer,
-		WorkloadIssuer:         s.opts.WorkloadIssuer,
-		OIDCClientID:           s.opts.OIDCClientID,
-		AllowedAudiences:       s.opts.AllowedAudiences,
-		LeaseDuration:          s.opts.ControlPlane.LeaseDuration,
-		KeyRotationInterval:    s.opts.ControlPlane.KeyRotationInterval,
-		DHTReplication:         s.opts.ControlPlane.DHTReplication,
-		DHTReprovideInterval:   s.opts.ControlPlane.DHTReprovideInterval,
-		KeyGracePeriod:         s.opts.ControlPlane.KeyGracePeriod,
-		SigningKeyPath:         s.opts.ControlPlane.SigningKeyPath,
-		BiscuitTTL:             s.opts.ControlPlane.BiscuitTTL,
-		WorkloadSessionTTL:     s.opts.ControlPlane.WorkloadSessionTTL,
-		NodeRetention:          s.opts.ControlPlane.NodeRetention,
-		EphemeralNodeRetention: s.opts.ControlPlane.EphemeralNodeRetention,
-		BiscuitTimeout:         10 * time.Second,
-		AdminToken:             s.adminToken,
-		AutoApproveEnrollment:  !s.opts.ControlPlane.ManualEnrollment,
-		STSIssuerURL:           s.opts.ExternalURL,
+		ListenAddr:                  "127.0.0.1:0",
+		DriverName:                  s.opts.DBDriver,
+		DataSourceName:              s.opts.DBDSN,
+		OIDCIssuer:                  s.opts.OIDCIssuer,
+		WorkloadIssuer:              s.opts.WorkloadIssuer,
+		OIDCClientID:                s.opts.OIDCClientID,
+		AllowedAudiences:            s.opts.AllowedAudiences,
+		OAuthAllowedRedirectOrigins: s.opts.ControlPlane.OAuthAllowedRedirectOrigins,
+		LeaseDuration:               s.opts.ControlPlane.LeaseDuration,
+		KeyRotationInterval:         s.opts.ControlPlane.KeyRotationInterval,
+		DHTReplication:              s.opts.ControlPlane.DHTReplication,
+		DHTReprovideInterval:        s.opts.ControlPlane.DHTReprovideInterval,
+		KeyGracePeriod:              s.opts.ControlPlane.KeyGracePeriod,
+		SigningKeyPath:              s.opts.ControlPlane.SigningKeyPath,
+		BiscuitTTL:                  s.opts.ControlPlane.BiscuitTTL,
+		WorkloadSessionTTL:          s.opts.ControlPlane.WorkloadSessionTTL,
+		NodeRetention:               s.opts.ControlPlane.NodeRetention,
+		EphemeralNodeRetention:      s.opts.ControlPlane.EphemeralNodeRetention,
+		BiscuitTimeout:              10 * time.Second,
+		AdminToken:                  s.adminToken,
+		AutoApproveEnrollment:       !s.opts.ControlPlane.ManualEnrollment,
+		STSIssuerURL:                s.opts.ExternalURL,
 	}, store)
 	if err != nil {
 		return fmt.Errorf("failed to create control plane: %w", err)
@@ -408,11 +412,12 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 	// serves the embedded frontend; it queries /info at construction, which is
 	// already live on the loopback listener.
 	consoleSrv, err := console.NewServer(console.Config{
-		ControlPlaneURL: "http://" + cp.Addr(),
-		AdminToken:      s.adminToken,
-		StaticFS:        console.EmbeddedAssets(),
-		BasePath:        consoleBasePath,
-		ExternalURL:     s.opts.ExternalURL,
+		ControlPlaneURL:           "http://" + cp.Addr(),
+		AllowInsecureControlPlane: strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.opts.OIDCIssuer)), "http://"),
+		AdminToken:                s.adminToken,
+		StaticFS:                  console.EmbeddedAssets(),
+		BasePath:                  consoleBasePath,
+		ExternalURL:               s.opts.ExternalURL,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create console: %w", err)
@@ -454,7 +459,7 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 		externalAddrs = []string{ext}
 		publicControlPlaneURL = strings.TrimRight(s.opts.ExternalURL, "/")
 		ingressURL = publicControlPlaneURL + "/ingress"
-		allowInsecureIngress = strings.HasPrefix(s.opts.ExternalURL, "http://")
+		allowInsecureIngress = strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.opts.ExternalURL)), "http://")
 	}
 
 	routerKeyPath := filepath.Join(s.opts.DataDir, routerKeyFile)
@@ -556,7 +561,9 @@ func (s *Server) Addr() string { return s.publicAddr }
 
 // PublicURL is the base URL clients should reach this server on: the
 // configured external URL, else the bound listener over https (when TLS is
-// enabled) or plain http.
+// enabled) or plain http. When bound to an unspecified wildcard address
+// (0.0.0.0 or ::), loopback (127.0.0.1 or ::1) is substituted so the printed
+// URL and join command are dialable and accepted by agentmesh-node join.
 func (s *Server) PublicURL() string {
 	if s.opts.ExternalURL != "" {
 		return strings.TrimRight(s.opts.ExternalURL, "/")
@@ -565,7 +572,17 @@ func (s *Server) PublicURL() string {
 	if s.tlsReloader != nil {
 		scheme = "https"
 	}
-	return scheme + "://" + s.publicAddr
+	addr := s.publicAddr
+	if host, port, err := net.SplitHostPort(addr); err == nil {
+		if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+			if ip.To4() != nil {
+				addr = net.JoinHostPort("127.0.0.1", port)
+			} else {
+				addr = net.JoinHostPort("::1", port)
+			}
+		}
+	}
+	return scheme + "://" + addr
 }
 
 // ReloadTLSCertificate performs one synchronous reload pass of the server TLS
@@ -623,14 +640,41 @@ func (s *Server) MintDeviceEnrollmentToken(ctx context.Context, ttl time.Duratio
 	return tok, nil
 }
 
-// seedPolicyOnFirstBoot installs the mesh policy only when none exists; the
-// database stays authoritative afterwards.
+// seedPolicyOnFirstBoot installs the mesh policy only when none has ever been
+// seeded; the database policy_seeded marker in mesh_metadata stays
+// authoritative afterwards, even if an operator later saves a zero-role
+// deny-all or gateway_policy-only document or restarts with an ephemeral data
+// directory.
 func (s *Server) seedPolicyOnFirstBoot(ctx context.Context) error {
-	roles, _, err := s.store.GetMeshPolicy(ctx)
+	if seeded, err := s.store.IsPolicySeeded(ctx); err != nil {
+		return fmt.Errorf("failed to inspect policy-seeded marker in database: %w", err)
+	} else if seeded {
+		if s.opts.PolicyFile != "" {
+			logger.Warnw("Mesh policy already seeded; ignoring --policy-file (edit via POST /policies)", "path", s.opts.PolicyFile)
+		}
+		return nil
+	}
+
+	roles, bindings, err := s.store.GetMeshPolicy(ctx)
 	if err != nil && err != storage.ErrNotFound {
 		return fmt.Errorf("failed to inspect mesh policy: %w", err)
 	}
-	if len(roles) > 0 {
+	egress, err := s.store.GetEgressDestinations(ctx)
+	if err != nil && err != storage.ErrNotFound {
+		return fmt.Errorf("failed to inspect egress destinations: %w", err)
+	}
+	attested, err := s.store.GetAttestedClaims(ctx)
+	if err != nil && err != storage.ErrNotFound {
+		return fmt.Errorf("failed to inspect attested claims: %w", err)
+	}
+	gwPolicy, err := s.store.GetGatewayPolicy(ctx)
+	if err != nil && err != storage.ErrNotFound {
+		return fmt.Errorf("failed to inspect gateway policy: %w", err)
+	}
+	if len(roles) > 0 || len(bindings) > 0 || len(egress) > 0 || len(attested) > 0 || gwPolicy != nil {
+		if err := s.store.MarkPolicySeeded(ctx); err != nil {
+			logger.Warnw("Failed to backfill policy-seeded marker in database", "error", err)
+		}
 		if s.opts.PolicyFile != "" {
 			logger.Warnw("Mesh policy already present; ignoring --policy-file (edit via POST /policies)", "path", s.opts.PolicyFile)
 		}

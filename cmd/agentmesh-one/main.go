@@ -20,7 +20,9 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -228,6 +230,7 @@ func main() {
 	issuerFlags.Register(rootCmd.Flags(), "Optional ")
 	rootCmd.Flags().StringVar(&oidcClientID, "oidc-client-id", "", "OAuth client id advertised via /info (defaults to the first allowed audience)")
 	rootCmd.Flags().StringVar(&allowedAudiencesFlag, "allowed-audiences", api.DefaultAudience, "Comma-separated list of allowed OIDC audiences")
+	rootCmd.Flags().StringSliceVar(&cpTunables.OAuthAllowedRedirectOrigins, "oauth-allowed-redirect-origins", nil, "Comma-separated list of allowed non-loopback https:// origins for OAuth 2.1 redirect_uri")
 	rootCmd.Flags().StringVar(&logLevel, "log-level", "info", "Log level (debug, info, warn, error)")
 	rootCmd.Flags().StringVar(&logFormat, "log-format", "text", "Log format (text, json)")
 	rootCmd.Flags().StringVar(&tunnelProvider, "tunnel", "", "Publish the listener on a public URL through a tunnel provider ("+strings.Join(tunnel.Names(), ", ")+"); sets the external URL")
@@ -316,13 +319,37 @@ func printBanner(srv *standalone.Server, tun tunnel.Tunnel, secrets bannerSecret
 	fmt.Println("══════════════════════════════════════════════════════════════════")
 }
 
+// isExternallyReachableHTTPS reports whether rawURL is a non-loopback https://
+// URL that a remote phone can actually dial and trust.
+func isExternallyReachableHTTPS(rawURL string) bool {
+	if err := api.ValidateControlPlaneTransport(rawURL, false); err != nil {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsUnspecified()) {
+		return false
+	}
+	return true
+}
+
 // printBootEnrollQR mints the per-boot device token and draws it under the
 // banner; `agentmesh-one token qr` produces further ones on demand. Without a
-// public https URL there is nothing a device could trust, so no token is
-// spent and a hint is printed instead.
+// public https URL there is nothing a remote phone could dial and trust, so no
+// token is spent and a hint is printed instead.
 func printBootEnrollQR(ctx context.Context, srv *standalone.Server, maxUsages int) error {
-	if err := api.ValidateControlPlaneTransport(srv.PublicURL(), false); err != nil {
-		fmt.Printf("\nDevice enrollment QR skipped: devices only trust an https control plane.\n"+
+	return printBootEnrollQRTo(ctx, os.Stdout, srv, maxUsages)
+}
+
+func printBootEnrollQRTo(ctx context.Context, w io.Writer, srv *standalone.Server, maxUsages int) error {
+	if !isExternallyReachableHTTPS(srv.PublicURL()) {
+		_, _ = fmt.Fprintf(w, "\nDevice enrollment QR skipped: devices only trust an externally reachable https control plane.\n"+
 			"Run with --tunnel %s or --external-url https://... to enroll phones.\n", strings.Join(tunnel.Names(), "|"))
 		return nil
 	}
@@ -330,8 +357,8 @@ func printBootEnrollQR(ctx context.Context, srv *standalone.Server, maxUsages in
 	if err != nil {
 		return err
 	}
-	fmt.Println()
-	return printEnrollQR(os.Stdout, srv.PublicURL(), tok, standalone.DeviceTokenTTL, maxUsages)
+	_, _ = fmt.Fprintln(w)
+	return printEnrollQR(w, srv.PublicURL(), tok, standalone.DeviceTokenTTL, maxUsages)
 }
 
 // tunnelOptions collects what openTunnel needs from the flags.

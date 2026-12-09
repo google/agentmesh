@@ -193,6 +193,22 @@ func NewHTTPClientWithTransport(timeout time.Duration, base http.RoundTripper, a
 			allowInsecure: allowInsecure,
 			userAgent:     component + "/" + version.String(),
 		},
+		// Refuse cross-origin (different scheme or host) redirects so request
+		// bodies (bootstrap tokens, OIDC JWTs, caller Biscuits) and signed
+		// challenge headers are never replayed to a host the operator did not
+		// configure as the control plane.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if len(via) > 0 {
+				orig := via[0].URL
+				if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
+					return fmt.Errorf("control plane client refused cross-origin redirect from %s://%s to %s://%s", orig.Scheme, orig.Host, req.URL.Scheme, req.URL.Host)
+				}
+			}
+			return nil
+		},
 	}
 }
 

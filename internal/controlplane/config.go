@@ -89,6 +89,11 @@ type Options struct {
 	// STSRateBurst is the per-node burst size for /token/exchange and
 	// /sts/token (defaults to STSRateBurstDefault).
 	STSRateBurst int
+	// OAuthAllowedRedirectOrigins optionally lists non-loopback https://
+	// origins (scheme + host[:port], e.g. "https://app.example.com") allowed
+	// as redirect_uri targets on /oauth/authorize. When empty, only loopback
+	// http:// and https:// redirect URIs are accepted.
+	OAuthAllowedRedirectOrigins []string
 }
 
 const (
@@ -175,6 +180,11 @@ func (o *Options) Validate() error {
 	}
 	if o.EphemeralNodeRetention <= 0 {
 		return fmt.Errorf("EphemeralNodeRetention must be positive, got %s", o.EphemeralNodeRetention)
+	}
+	for _, origin := range o.OAuthAllowedRedirectOrigins {
+		if _, err := normalizeHTTPSOrigin(origin); err != nil {
+			return fmt.Errorf("invalid OAuthAllowedRedirectOrigins entry: %w", err)
+		}
 	}
 	return nil
 }

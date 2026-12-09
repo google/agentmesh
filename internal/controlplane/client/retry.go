@@ -69,6 +69,10 @@ func DoWithChallengeRetry(ctx context.Context, httpClient *http.Client, now func
 		if !named {
 			wait = delay
 			delay = min(2*delay, b.Max)
+		} else if wait < b.Initial {
+			// Enforce a minimum wait floor so Retry-After: 0 (or a past HTTP
+			// date from a proxy/LB) cannot trigger a tight spin loop.
+			wait = b.Initial
 		}
 		// Up to half the wait again, at random.
 		wait += time.Duration(rand.Int64N(int64(wait)/2 + 1))

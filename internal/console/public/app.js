@@ -152,6 +152,33 @@ function showLandingPage() {
     stopAutoRefresh();
     resetExpiredNodes();
     session = null;
+    // Clear sensitive generated bootstrap token display, policy editor state,
+    // and admin-only tables so a subsequent login on the same tab cannot
+    // observe data from the prior session (R3-S05-09).
+    const tokenPanel = document.getElementById('token-result');
+    if (tokenPanel) {
+        tokenPanel.hidden = true;
+    }
+    const tokenVal = document.getElementById('token-result-value');
+    if (tokenVal) {
+        tokenVal.value = '';
+    }
+    const tokenOwner = document.getElementById('token-result-owner');
+    if (tokenOwner) {
+        tokenOwner.textContent = '';
+    }
+    const tokenCmd = document.getElementById('token-result-cmd');
+    if (tokenCmd) {
+        tokenCmd.textContent = '';
+    }
+    const policyArea = document.getElementById('policy-yaml');
+    if (policyArea) {
+        policyArea.value = '';
+    }
+    policyBaseline = '';
+    setTableMessage('table-users', 4, 'Not signed in.');
+    setTableMessage('table-enrollments', 4, 'Not signed in.');
+    renderRevokedNodesTable([]);
     document.getElementById('landing-page').classList.add('active');
     document.getElementById('app-container').style.display = 'none';
 }
@@ -264,7 +291,7 @@ async function loadData() {
         renderServicesTable(data.node_catalog || {}, buildLabelsByPeer(enrolledNodes));
         renderRoutersTable(data.active_routers || []);
         renderRouterTopography(data.active_routers || []);
-        renderBootstrapTokensTable(data.bootstrap_tokens || []);
+        renderBootstrapTokensTable(data.bootstrap_tokens || [], role);
 
         const policyArea = document.getElementById('policy-yaml');
         if (policyArea && role === 'admin' && !policyIsDirty()) {
@@ -283,7 +310,7 @@ async function loadData() {
         setTableMessage('table-nodes', 5, errMsg, true);
         setTableMessage('table-enrollments', 4, errMsg, true);
         setTableMessage('table-routers', 3, errMsg, true);
-        setTableMessage('table-bootstrap', 5, errMsg, true);
+        setTableMessage('table-bootstrap', 9, errMsg, true);
         announce(errMsg);
         throw error;
     }
@@ -549,9 +576,13 @@ async function actionRequest(url, method = 'POST', body = null) {
         }
         
         const response = await fetch(url, options);
-        if (response.status === 401 || response.status === 403) {
+        if (response.status === 401) {
             showLandingPage();
             throw new Error('Unauthorized. Please login again.');
+        }
+        if (response.status === 403) {
+            const msg = (await response.text()).trim();
+            throw new Error(msg || 'Forbidden');
         }
         if (!response.ok) {
             throw new Error(`HTTP error! status: ${response.status}`);
@@ -622,7 +653,18 @@ function updateUIForRole(role, userId) {
         }
     });
 
-    // 3. Hide/Show Form Owner ID input
+    // 3. Hide/Show Form Owner ID input and admin-only token options
+    const tokenRoleSelect = document.getElementById('token-role');
+    if (tokenRoleSelect) {
+        const routerOption = tokenRoleSelect.querySelector('option[value="mesh:role:router"]');
+        if (routerOption) {
+            routerOption.hidden = role !== 'admin';
+            routerOption.disabled = role !== 'admin';
+        }
+        if (role !== 'admin' && tokenRoleSelect.value === 'mesh:role:router') {
+            tokenRoleSelect.value = 'mesh:role:node';
+        }
+    }
     const ownerInput = document.getElementById('token-owner');
     if (ownerInput) {
         const group = ownerInput.closest('.input-group');
@@ -765,30 +807,43 @@ function renderRouterTopography(routers) {
     }).join('');
 }
 
-function renderBootstrapTokensTable(tokens) {
+function renderBootstrapTokensTable(tokens, role = 'user') {
     const tbody = document.getElementById('table-bootstrap');
     if (tokens.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="8" class="text-center">No active bootstrap tokens found</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="9" class="text-center">No active bootstrap tokens found</td></tr>`;
         return;
     }
 
+    const nowMs = Date.now();
     tbody.innerHTML = tokens.map(token => {
+        const expireMs = token.expire_time ? new Date(token.expire_time).getTime() : NaN;
         const expiresAt = token.expire_time ? new Date(token.expire_time).toLocaleString() : 'Never';
         const revoked = !!token.revoke_time;
-        const status = revoked
-            ? `<span class="badge badge-rejected">Revoked</span>`
-            : `<span class="badge badge-approved">Active</span>`;
+        const expired = !revoked && Number.isFinite(expireMs) && nowMs > expireMs;
+        const usages = token.usages_count || 0;
+        const maxUsages = token.max_usages || 0;
+        const exhausted = !revoked && !expired && maxUsages > 0 && usages >= maxUsages;
+        let status;
+        if (revoked) {
+            status = `<span class="badge badge-rejected">Revoked</span>`;
+        } else if (expired) {
+            status = `<span class="badge badge-rejected">Expired</span>`;
+        } else if (exhausted) {
+            status = `<span class="badge badge-pending">Exhausted</span>`;
+        } else {
+            status = `<span class="badge badge-approved">Active</span>`;
+        }
         const recovery = token.autonomous_recovery ? 'Autonomous' : 'Manual';
         const members = token.ephemeral ? 'Ephemeral' : 'Regular';
-        const action = revoked
-            ? '-'
-            : `<button class="btn btn-sm btn-danger" onclick="revokeBootstrapToken('${escapeHTML(token.id)}')">Revoke</button>`;
+        const action = (role === 'admin' && !revoked)
+            ? `<button class="btn btn-sm btn-danger" onclick="revokeBootstrapToken('${escapeHTML(token.id)}')">Revoke</button>`
+            : '-';
         return `
             <tr>
                 <td><code>${escapeHTML(String(token.id || '').substring(0, 8))}...</code></td>
                 <td>${escapeHTML(token.role)}</td>
                 <td><code>${escapeHTML(token.owner_id || '-')}</code></td>
-                <td>${escapeHTML(String(token.usages_count || 0))} / ${escapeHTML(String(token.max_usages || 0))}</td>
+                <td>${escapeHTML(String(usages))} / ${escapeHTML(String(maxUsages))}</td>
                 <td>${escapeHTML(expiresAt)}</td>
                 <td>${members}</td>
                 <td>${recovery}</td>
