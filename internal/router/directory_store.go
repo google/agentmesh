@@ -361,7 +361,7 @@ func (s *recordStore) runSweep(ctx context.Context, interval time.Duration) {
 		case now := <-ticker.C:
 			if expired := s.sweep(now); expired > 0 {
 				directoryRecordsExpiredTotal.Add(float64(expired))
-				logger.Infof("[Directory] %d record(s) expired; %d held", expired, s.size())
+				logger.Infow("[Directory] Records expired", "expired", expired, "held", s.size())
 			}
 		}
 	}

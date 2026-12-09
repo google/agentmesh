@@ -66,16 +66,16 @@ func (r *Router) isAuthenticatedPeerRouter(p peer.ID) bool {
 // DHT itself only adds a peer when it first hears of it.
 func (r *Router) admitPeerRouter(p peer.ID) {
 	if _, known := r.peerRouters.LoadOrStore(p, true); !known {
-		logger.Infof("[Federation] Peer router %s authenticated with us", p)
+		logger.Infow("[Federation] Peer router authenticated with us", "router_peer_id", p.String())
 		r.Host.ConnManager().Protect(p, federationTag)
 	}
 	if r.DHT == nil {
 		return
 	}
 	if added, err := r.DHT.RoutingTable().TryAddPeer(p, true, false); err != nil {
-		logger.Warnf("[DHT] Peer router %s not added to the routing table: %v", p, err)
+		logger.Warnw("[DHT] Peer router not added to the routing table", "router_peer_id", p.String(), "error", err)
 	} else if added {
-		logger.Infof("[DHT] Peer router %s added to the routing table (%d routers)", p, r.DHT.RoutingTable().Size())
+		logger.Infow("[DHT] Peer router added to the routing table", "router_peer_id", p.String(), "routers", r.DHT.RoutingTable().Size())
 	}
 }
 
@@ -89,6 +89,6 @@ func (r *Router) syncDirectory() error {
 		return fmt.Errorf("directory parameters: %w", err)
 	}
 	r.directory = api.DirectorySettingsFrom(info.GetDirectory())
-	logger.Infof("[DHT] Directory parameters from the control plane: replication %d, reprovide every %s, records kept %s", r.directory.Replication, r.directory.Reprovide, r.directory.RecordTTL)
+	logger.Infow("[DHT] Directory parameters from the control plane", "replication", r.directory.Replication, "reprovide", r.directory.Reprovide.String(), "record_ttl", r.directory.RecordTTL.String())
 	return nil
 }
