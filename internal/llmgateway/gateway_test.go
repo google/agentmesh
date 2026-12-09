@@ -1069,6 +1069,89 @@ func TestCrossProtocolOpenAIContentFilterSurfacesAsAnthropicRefusal(t *testing.T
 	}
 }
 
+func TestCrossProtocolGeminiContinuationSurfacesAsTruncated(t *testing.T) {
+	// CONTINUATION means Gemini stopped at the per-request token limit with
+	// more to say, offering a continuation_token the gateway does not carry.
+	// The client has to be told the turn was cut short, not that it ended.
+	gemServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := `{
+			"modelVersion": "gemini-2.5-pro",
+			"candidates": [{
+				"content": {"role": "model", "parts": [{"text": "The first half of the ans"}]},
+				"finishReason": "CONTINUATION"
+			}],
+			"usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 6}
+		}`
+		if strings.Contains(r.URL.Path, "streamGenerateContent") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", strings.Join(strings.Fields(body), " "))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(gemServer.Close)
+
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "gemini",
+				Protocol:  api.GatewayProtocolGemini,
+				BaseURL:   gemServer.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gemini-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+		want string
+	}{
+		{
+			name: "openai_non_streaming",
+			path: "/v1/chat/completions",
+			body: `{"model":"gemini:gemini-2.5-pro","messages":[{"role":"user","content":"hi"}]}`,
+			want: `"finish_reason":"length"`,
+		},
+		{
+			name: "openai_streaming",
+			path: "/v1/chat/completions",
+			body: `{"model":"gemini:gemini-2.5-pro","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			want: `"finish_reason":"length"`,
+		},
+		{
+			name: "anthropic_non_streaming",
+			path: "/v1/messages",
+			body: `{"model":"gemini:gemini-2.5-pro","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+			want: `"stop_reason":"max_tokens"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			if tc.path == "/v1/messages" {
+				gw.HandleAnthropicMessages(rec, req)
+			} else {
+				gw.HandleOpenAIChat(rec, req)
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			if got := rec.Body.String(); !strings.Contains(got, tc.want) {
+				t.Fatalf("Gemini finishReason=CONTINUATION: want %s, got:\n%s", tc.want, got)
+			}
+		})
+	}
+}
+
 func TestCrossProtocolGeminiBlockedFinishReasonsSurfaceAsOpenAIContentFilter(t *testing.T) {
 	// Every Gemini finish reason that means "the content was blocked" has to
 	// reach a cross-protocol client as a filtered answer, not as a completed
