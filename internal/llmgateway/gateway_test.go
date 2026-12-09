@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/auth"
 	"github.com/google/agentmesh/api"
@@ -1303,3 +1304,361 @@ func TestCrossProtocolGeminiToolCallDoesNotMaskBlockedOrTruncatedStop(t *testing
 		})
 	}
 }
+
+func TestCorrelationCachePartsBudgetAndDeepCopyRace(t *testing.T) {
+	cache := NewCorrelationCache(128, time.Hour)
+
+	// 1. Oversized image nested in Parts must be omitted and not blow the 4 MiB entry cap.
+	bigImg := bytes.Repeat([]byte{'A'}, 10*1024*1024)
+	cache.PutResponseHistory("sess-1", api.TrustZonePublic, "resp-big", []Message{{
+		Role: "user",
+		Content: []ContentBlock{{
+			Type:  ContentToolResult,
+			Parts: []ContentBlock{{Type: ContentImage, ImageData: bigImg}},
+		}},
+	}})
+	gotBig, ok := cache.GetResponseHistory("sess-1", api.TrustZonePublic, "resp-big")
+	if !ok {
+		t.Fatal("expected resp-big to be cached after omitting oversized nested image")
+	}
+	if gotPart := gotBig[0].Content[0].Parts[0]; gotPart.Type != ContentText || len(gotPart.ImageData) != 0 {
+		t.Fatalf("oversized nested image in Parts was not omitted: %+v", gotPart)
+	}
+
+	// 2. Concurrent readers + caller mutation of nested Parts must not race or corrupt cached bytes.
+	smallImg := []byte("original-secret-bytes")
+	msgs := []Message{{
+		Role: "user",
+		Content: []ContentBlock{{
+			Type:  ContentToolResult,
+			Parts: []ContentBlock{{Type: ContentImage, ImageData: smallImg}},
+		}},
+	}}
+	cache.PutResponseHistory("sess-1", api.TrustZonePublic, "resp-small", msgs)
+	smallImg[0] = 'X' // mutate caller slice after Put
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h, ok := cache.GetResponseHistory("sess-1", api.TrustZonePublic, "resp-small")
+			if !ok {
+				t.Error("expected resp-small in cache")
+				return
+			}
+			got := string(h[0].Content[0].Parts[0].ImageData)
+			if got != "original-secret-bytes" {
+				t.Errorf("cached nested ImageData mutated = %q, want original-secret-bytes", got)
+			}
+			h[0].Content[0].Parts[0].ImageData[0] = 'Z'
+		}()
+	}
+	wg.Wait()
+}
+
+func TestOpenAIResponsesStreamFailedEmitsError(t *testing.T) {
+	oaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_fail_1\",\"model\":\"gpt-5\"}}\n\n")
+		_, _ = io.WriteString(w, "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_fail_1\",\"error\":{\"code\":\"server_error\",\"message\":\"upstream boom Bearer sk-secret123456789\"}}}\n\n")
+	}))
+	t.Cleanup(oaServer.Close)
+
+	var gotRec usage.Record
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "openai",
+				Protocol:  api.GatewayProtocolOpenAIResponses,
+				BaseURL:   oaServer.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gpt-*"},
+			}},
+		},
+		Sink: funcSink(func(r usage.Record) { gotRec = r }),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"openai:gpt-5","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	gw.HandleAnthropicMessages(rec, req)
+
+	body := rec.Body.String()
+	if !strings.Contains(body, "event: error") {
+		t.Fatalf("expected event: error in SSE body, got:\n%s", body)
+	}
+	if strings.Contains(body, "sk-secret123456789") {
+		t.Fatalf("expected secret scrubbed from error event, got:\n%s", body)
+	}
+	if gotRec.Decision != "error" || gotRec.ErrorCode != "server_error" {
+		t.Fatalf("usage record = %+v, want decision=error error_code=server_error", gotRec)
+	}
+}
+
+func TestBuildAnthropicParamsThinkingBudgetAndTemperature(t *testing.T) {
+	temp := 0.2
+	topP := 0.9
+	max8192 := 8192
+
+	cases := []struct {
+		name         string
+		req          *CanonicalRequest
+		wantMinMax   int64
+		wantThinking bool
+	}{
+		{
+			name: "medium_no_max_tokens",
+			req: &CanonicalRequest{
+				Model:       "claude-sonnet-4",
+				Temperature: &temp,
+				TopP:        &topP,
+				Reasoning:   &ReasoningConfig{Effort: "medium"},
+			},
+			wantMinMax:   4097,
+			wantThinking: true,
+		},
+		{
+			name: "high_no_max_tokens",
+			req: &CanonicalRequest{
+				Model:     "claude-sonnet-4",
+				Reasoning: &ReasoningConfig{Effort: "high"},
+			},
+			wantMinMax:   16385,
+			wantThinking: true,
+		},
+		{
+			name: "high_with_explicit_8192",
+			req: &CanonicalRequest{
+				Model:       "claude-sonnet-4",
+				MaxTokens:   &max8192,
+				Temperature: &temp,
+				Reasoning:   &ReasoningConfig{Effort: "high"},
+			},
+			wantMinMax:   8192,
+			wantThinking: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := buildAnthropicParams(tc.req)
+			if p.MaxTokens < tc.wantMinMax {
+				t.Fatalf("MaxTokens = %d, want >= %d", p.MaxTokens, tc.wantMinMax)
+			}
+			if tc.wantThinking {
+				if p.Thinking.OfEnabled == nil {
+					t.Fatal("expected Thinking.OfEnabled != nil")
+				}
+				if p.Thinking.OfEnabled.BudgetTokens >= p.MaxTokens {
+					t.Fatalf("BudgetTokens (%d) >= MaxTokens (%d)", p.Thinking.OfEnabled.BudgetTokens, p.MaxTokens)
+				}
+				if p.Temperature.Valid() || p.TopP.Valid() {
+					t.Fatalf("expected Temperature/TopP omitted when thinking enabled, got temp=%v topP=%v", p.Temperature.Valid(), p.TopP.Valid())
+				}
+			}
+		})
+	}
+}
+
+func TestPassthroughLastAttemptPreservesRetryableHeadersAndBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "17")
+		w.Header().Set("anthropic-ratelimit-requests-remaining", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"vendor rate limit detail"}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "anthropic",
+				Protocol:  api.GatewayProtocolAnthropic,
+				BaseURL:   srv.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"claude-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	gw.HandleAnthropicMessages(rec, req)
+
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", rec.Code)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "17" {
+		t.Fatalf("Retry-After = %q, want 17", got)
+	}
+	if !strings.Contains(rec.Body.String(), "vendor rate limit detail") {
+		t.Fatalf("expected vendor body preserved, got: %s", rec.Body.String())
+	}
+}
+
+func TestStreamEncoderAnthropicBlockIndexAndResponsesIncomplete(t *testing.T) {
+	// 1. Anthropic block index collision avoidance: thinking(0) -> text(0->1) -> tool BlockStart(1->2).
+	rec := httptest.NewRecorder()
+	enc := NewStreamEncoder(rec, api.GatewayProtocolAnthropic, "claude-sonnet-4")
+	_ = enc.WriteEvent(StreamEvent{Type: EventMessageStart})
+	_ = enc.WriteEvent(StreamEvent{Type: EventDelta, BlockIndex: 0, ThinkingDelta: "hmm"})
+	_ = enc.WriteEvent(StreamEvent{Type: EventDelta, BlockIndex: 0, TextDelta: "ans"})
+	_ = enc.WriteEvent(StreamEvent{Type: EventBlockStart, BlockIndex: 1, BlockType: ContentToolUse, ToolID: "call_1", ToolName: "fn"})
+	_ = enc.WriteEvent(StreamEvent{Type: EventDelta, BlockIndex: 1, ToolArgDelta: `{"a":1}`})
+	_ = enc.Finish()
+
+	body := rec.Body.String()
+	if !strings.Contains(body, `"content_block":{"thinking":"","type":"thinking"},"index":0`) ||
+		!strings.Contains(body, `"content_block":{"text":"","type":"text"},"index":1`) ||
+		!strings.Contains(body, `"content_block":{"id":"call_1","input":{},"name":"fn","type":"tool_use"},"index":2`) {
+		t.Fatalf("unexpected Anthropic content_block_start indices:\n%s", body)
+	}
+	if strings.Count(body, `"type":"content_block_start"`) != 3 {
+		t.Fatalf("expected exactly 3 content_block_start events, got:\n%s", body)
+	}
+
+	// 2. OpenAI Responses StopMaxTokens -> status=incomplete + response.incomplete.
+	rec2 := httptest.NewRecorder()
+	enc2 := NewStreamEncoder(rec2, api.GatewayProtocolOpenAIResponses, "gpt-5")
+	_ = enc2.WriteEvent(StreamEvent{Type: EventMessageStart})
+	_ = enc2.WriteEvent(StreamEvent{Type: EventDelta, TextDelta: "partial"})
+	_ = enc2.WriteEvent(StreamEvent{Type: EventUsage, StopReason: StopMaxTokens})
+	_ = enc2.Finish()
+
+	if !strings.Contains(rec2.Body.String(), "event: response.incomplete") || !strings.Contains(rec2.Body.String(), `"status":"incomplete"`) {
+		t.Fatalf("expected response.incomplete with status=incomplete, got:\n%s", rec2.Body.String())
+	}
+
+	nonStream := encodeOpenAIResponsesResponse(&CanonicalResponse{
+		Model:      "gpt-5",
+		StopReason: StopContentFilter,
+		Content:    []ContentBlock{{Type: ContentText, Text: "filtered"}},
+	})
+	if nonStream["status"] != "incomplete" {
+		t.Fatalf("non-stream status = %v, want incomplete", nonStream["status"])
+	}
+}
+
+func TestSetRouteAtomicityAndMeshCaseInsensitive(t *testing.T) {
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{Mode: "public"},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := gw.SetRoute(&api.SetGatewayRouteRequest{
+		Mode:           api.GatewayMode_GATEWAY_MODE_OFFLINE,
+		ActiveProvider: "nonexistent",
+	}); err == nil {
+		t.Fatal("expected error for unknown provider")
+	}
+	mode, _, _, _, _, _, _ := gw.StatusSnapshot(t.Context())
+	if mode != api.GatewayMode_GATEWAY_MODE_PUBLIC {
+		t.Fatalf("mode changed to %v after failed SetRoute, want PUBLIC", mode)
+	}
+
+	if err := gw.SetRoute(&api.SetGatewayRouteRequest{
+		Mode:           api.GatewayMode_GATEWAY_MODE_BOTH,
+		ActiveProvider: "Mesh",
+	}); err != nil {
+		t.Fatalf("SetRoute(Mesh) err = %v, want nil", err)
+	}
+	_, _, _, activeProv, _, _, _ := gw.StatusSnapshot(t.Context())
+	if activeProv != "mesh" {
+		t.Fatalf("activeProvider = %q, want mesh", activeProv)
+	}
+}
+
+func TestOpenAIResponsesStoreFalseSkipsHistoryCache(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl_1","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"secret"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "openai",
+				Protocol:  api.GatewayProtocolOpenAIChat,
+				BaseURL:   srv.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gpt-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"openai:gpt-4o","input":"hi","store":false}`))
+	rec := httptest.NewRecorder()
+	gw.HandleOpenAIResponses(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var respMap map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &respMap); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	respID, _ := respMap["id"].(string)
+	if _, ok := gw.cache.GetResponseHistory("", api.TrustZonePublic, respID); ok {
+		t.Fatalf("expected response %q not to be cached when store=false", respID)
+	}
+}
+
+func TestVertexBorderDestinationAndAnthropicErrorMessage(t *testing.T) {
+	if got := vertexBorderDestination(api.GatewayProviderConfig{
+		Backend:  api.GatewayBackendVertex,
+		Protocol: api.GatewayProtocolGemini,
+	}); got != "us-central1-aiplatform.googleapis.com" {
+		t.Fatalf("vertexBorderDestination(gemini, empty location) = %q, want us-central1-aiplatform.googleapis.com", got)
+	}
+	if got := vertexBorderDestination(api.GatewayProviderConfig{
+		Backend:  api.GatewayBackendVertex,
+		Protocol: api.GatewayProtocolAnthropic,
+	}); got != "aiplatform.googleapis.com" {
+		t.Fatalf("vertexBorderDestination(anthropic, empty location) = %q, want aiplatform.googleapis.com", got)
+	}
+
+	oaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"budget_tokens must be less than max_tokens"}}`))
+	}))
+	t.Cleanup(oaServer.Close)
+	client, err := buildAnthropicClient(t.Context(), api.GatewayProviderConfig{
+		Name:     "anthropic",
+		Protocol: api.GatewayProtocolAnthropic,
+		BaseURL:  oaServer.URL,
+		Auth:     api.GatewayAuthNone,
+	}, "", oaServer.Client(), nil)
+	if err != nil {
+		t.Fatalf("buildAnthropicClient: %v", err)
+	}
+	_, _, err = invokeAnthropic(t.Context(), client, &CanonicalRequest{
+		Model:    "claude-sonnet-4",
+		Messages: []Message{{Role: "user", Content: []ContentBlock{{Type: ContentText, Text: "hi"}}}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "budget_tokens must be less than max_tokens") {
+		t.Fatalf("classifyAnthropicError lost vendor message: %v", err)
+	}
+}
+
+type funcSink func(usage.Record)
+
+func (f funcSink) Record(r usage.Record)       { f(r) }
+func (f funcSink) Close(context.Context) error { return nil }

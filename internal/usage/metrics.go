@@ -17,6 +17,7 @@ package usage
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/google/agentmesh/api"
@@ -198,8 +199,16 @@ func (p *PrometheusSink) prometheusModelLabel(rec Record) string {
 }
 
 func (p *PrometheusSink) boundModelLabel(model string) string {
+	model = strings.ToValidUTF8(model, "\uFFFD")
 	if len(model) > maxGatewayModelLabelLen {
-		model = model[:maxGatewayModelLabelLen]
+		cut := 0
+		for i := range model {
+			if i > maxGatewayModelLabelLen {
+				break
+			}
+			cut = i
+		}
+		model = model[:cut]
 	}
 	limit := p.modelLimit
 	if limit <= 0 {

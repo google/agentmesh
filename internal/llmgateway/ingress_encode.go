@@ -218,14 +218,30 @@ func encodeOpenAIResponsesResponse(resp *CanonicalResponse) map[string]any {
 			"content": textBlocks,
 		})
 	}
-	return map[string]any{
+	status, incompleteDetails := openAIResponsesStatus(resp.StopReason)
+	out := map[string]any{
 		"id":         id,
 		"object":     "response",
 		"created_at": time.Now().Unix(),
-		"status":     "completed",
+		"status":     status,
 		"model":      resp.Model,
 		"output":     output,
 		"usage":      encodeOpenAIResponsesUsage(resp.Usage),
+	}
+	if incompleteDetails != nil {
+		out["incomplete_details"] = incompleteDetails
+	}
+	return out
+}
+
+func openAIResponsesStatus(stop StopReason) (string, map[string]any) {
+	switch stop {
+	case StopMaxTokens:
+		return "incomplete", map[string]any{"reason": "max_output_tokens"}
+	case StopContentFilter:
+		return "incomplete", map[string]any{"reason": "content_filter"}
+	default:
+		return "completed", nil
 	}
 }
 
@@ -318,14 +334,16 @@ type StreamEncoder struct {
 	respID   string
 	model    string
 
-	started          bool
-	finished         bool
-	seq              int64
-	activeBlockOpen  bool
-	activeBlockIndex int
-	activeBlockType  ContentType
-	lastUsage        usage.TokenUsage
-	lastStopReason   StopReason
+	started                  bool
+	finished                 bool
+	seq                      int64
+	hasOpenedBlock           bool
+	activeBlockOpen          bool
+	activeBlockIndex         int
+	activeUpstreamBlockIndex int
+	activeBlockType          ContentType
+	lastUsage                usage.TokenUsage
+	lastStopReason           StopReason
 
 	// For OpenAI Responses completion item tracking and Gemini tool flushing.
 	accumText        strings.Builder
@@ -661,8 +679,14 @@ func (e *StreamEncoder) writeAnthropicEvent(ev StreamEvent) error {
 		if e.activeBlockOpen {
 			_ = e.writeSSE("content_block_stop", map[string]any{"type": "content_block_stop", "index": e.activeBlockIndex})
 		}
+		idx := ev.BlockIndex
+		if e.hasOpenedBlock && idx <= e.activeBlockIndex {
+			idx = e.activeBlockIndex + 1
+		}
+		e.hasOpenedBlock = true
 		e.activeBlockOpen = true
-		e.activeBlockIndex = ev.BlockIndex
+		e.activeBlockIndex = idx
+		e.activeUpstreamBlockIndex = ev.BlockIndex
 		e.activeBlockType = ev.BlockType
 		var cb map[string]any
 		switch ev.BlockType {
@@ -675,7 +699,7 @@ func (e *StreamEncoder) writeAnthropicEvent(ev StreamEvent) error {
 		}
 		return e.writeSSE("content_block_start", map[string]any{
 			"type":          "content_block_start",
-			"index":         ev.BlockIndex,
+			"index":         idx,
 			"content_block": cb,
 		})
 	case EventDelta:
@@ -688,12 +712,8 @@ func (e *StreamEncoder) writeAnthropicEvent(ev StreamEvent) error {
 		} else if ev.ToolArgDelta != "" {
 			wantType = ContentToolUse
 		}
-		if !e.activeBlockOpen || e.activeBlockType != wantType || (ev.BlockIndex != e.activeBlockIndex && wantType == ContentToolUse) {
-			idx := ev.BlockIndex
-			if e.activeBlockOpen && idx <= e.activeBlockIndex {
-				idx = e.activeBlockIndex + 1
-			}
-			_ = e.writeAnthropicEvent(StreamEvent{Type: EventBlockStart, BlockIndex: idx, BlockType: wantType, ToolID: ev.ToolID, ToolName: ev.ToolName})
+		if !e.activeBlockOpen || e.activeBlockType != wantType || (ev.BlockIndex != e.activeUpstreamBlockIndex && wantType == ContentToolUse) {
+			_ = e.writeAnthropicEvent(StreamEvent{Type: EventBlockStart, BlockIndex: ev.BlockIndex, BlockType: wantType, ToolID: ev.ToolID, ToolName: ev.ToolName})
 		}
 		switch wantType {
 		case ContentThinking:
@@ -928,18 +948,27 @@ func (e *StreamEncoder) finishOpenAIResponses() error {
 		e.seq++
 		output = append(output, item)
 	}
-	return e.writeSSE("response.completed", map[string]any{
-		"type":            "response.completed",
+	status, incompleteDetails := openAIResponsesStatus(e.lastStopReason)
+	eventName := "response.completed"
+	if status == "incomplete" {
+		eventName = "response.incomplete"
+	}
+	respObj := map[string]any{
+		"id":         e.respID,
+		"object":     "response",
+		"created_at": time.Now().Unix(),
+		"status":     status,
+		"model":      e.model,
+		"output":     output,
+		"usage":      encodeOpenAIResponsesUsage(e.lastUsage),
+	}
+	if incompleteDetails != nil {
+		respObj["incomplete_details"] = incompleteDetails
+	}
+	return e.writeSSE(eventName, map[string]any{
+		"type":            eventName,
 		"sequence_number": e.seq,
-		"response": map[string]any{
-			"id":         e.respID,
-			"object":     "response",
-			"created_at": time.Now().Unix(),
-			"status":     "completed",
-			"model":      e.model,
-			"output":     output,
-			"usage":      encodeOpenAIResponsesUsage(e.lastUsage),
-		},
+		"response":        respObj,
 	})
 }
 

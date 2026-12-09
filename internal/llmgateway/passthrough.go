@@ -66,6 +66,7 @@ func serveNativePassthrough(
 	httpClient *http.Client,
 	gcpCreds *auth.Credentials,
 	start time.Time,
+	lastAttempt bool,
 ) passthroughResult {
 	mutatedBody := rewritePassthroughBody(ingressProtocol, rawBody, target.model, target.trustZone == api.TrustZonePrivate)
 
@@ -73,7 +74,7 @@ func serveNativePassthrough(
 	// via official anthropic-sdk-go request middleware (preserves cache_control, thinking signatures, beta flags).
 	if ingressProtocol == api.GatewayProtocolAnthropic &&
 		(target.cfg.Backend == api.GatewayBackendVertex || target.cfg.Backend == api.GatewayBackendBedrock) {
-		return serveAnthropicCloudPassthrough(ctx, w, r, target, mutatedBody, httpClient, gcpCreds, start)
+		return serveAnthropicCloudPassthrough(ctx, w, r, target, mutatedBody, httpClient, gcpCreds, start, lastAttempt)
 	}
 
 	upstreamURL, err := buildPassthroughURL(r, ingressProtocol, target)
@@ -113,7 +114,7 @@ func serveNativePassthrough(
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if IsRetryableStatus(resp.StatusCode) || resp.StatusCode == 529 {
+	if !lastAttempt && (IsRetryableStatus(resp.StatusCode) || resp.StatusCode == 529) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return passthroughResult{
 			status:    resp.StatusCode,
@@ -134,6 +135,7 @@ func serveAnthropicCloudPassthrough(
 	httpClient *http.Client,
 	gcpCreds *auth.Credentials,
 	start time.Time,
+	lastAttempt bool,
 ) passthroughResult {
 	client, err := buildAnthropicClient(ctx, target.cfg, target.apiKey, httpClient, gcpCreds)
 	if err != nil {
@@ -161,7 +163,7 @@ func serveAnthropicCloudPassthrough(
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if IsRetryableStatus(resp.StatusCode) || resp.StatusCode == 529 {
+	if !lastAttempt && (IsRetryableStatus(resp.StatusCode) || resp.StatusCode == 529) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return passthroughResult{status: resp.StatusCode, retryable: ctx.Err() == nil, err: err}
 	}

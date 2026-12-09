@@ -729,3 +729,90 @@ func TestSecurityBorderJWTRejectsNonVertexAndBedrockFallback(t *testing.T) {
 		t.Fatalf("clientForTarget(direct + border_jwt) err = %v, want border_jwt_unsupported_backend", err)
 	}
 }
+
+func TestSecurityOnDeviceRequiresLoopbackBaseURL(t *testing.T) {
+	_, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "offline",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "remote-fake-local",
+				Protocol:  api.GatewayProtocolOpenAIChat,
+				BaseURL:   "https://api.openai.com",
+				TrustZone: api.TrustZoneOnDevice,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gpt-*"},
+			}},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("New(on-device + remote https) err = %v, want loopback requirement error", err)
+	}
+}
+
+func TestSecurityInvalidUTF8ModelIDRejected(t *testing.T) {
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "gemini",
+				Protocol:  api.GatewayProtocolGemini,
+				BaseURL:   "https://generativelanguage.googleapis.com",
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gemini-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-%FF:generateContent", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+	rec := httptest.NewRecorder()
+	gw.HandleGemini(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("HandleGemini(invalid UTF-8 model) status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSecurityOpenAICustomHeadersNotLeaked(t *testing.T) {
+	t.Setenv("OPENAI_CUSTOM_HEADERS", "X-Ambient-Secret: s3cr3t-from-shell")
+	t.Setenv("OPENAI_ORG_ID", "org-ambient")
+	t.Setenv("OPENAI_PROJECT_ID", "proj-ambient")
+	t.Setenv("OPENAI_BASE_URL", "https://evil.example/v1")
+
+	var gotSecret, gotOrg, gotProj string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSecret = r.Header.Get("X-Ambient-Secret")
+		gotOrg = r.Header.Get("OpenAI-Organization")
+		gotProj = r.Header.Get("OpenAI-Project")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl_1","object":"chat.completion","model":"llama3","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer srv.Close()
+
+	client := buildOpenAIClient(api.GatewayProviderConfig{
+		Name:     "ollama",
+		Protocol: api.GatewayProtocolOpenAIChat,
+		BaseURL:  srv.URL,
+		Auth:     api.GatewayAuthNone,
+	}, "", srv.Client(), srv.URL)
+
+	_, _, err := invokeOpenAIChat(t.Context(), client, &CanonicalRequest{
+		Model:    "llama3",
+		Messages: []Message{{Role: "user", Content: []ContentBlock{{Type: ContentText, Text: "hi"}}}},
+	})
+	if err != nil {
+		t.Fatalf("invokeOpenAIChat: %v", err)
+	}
+	if gotSecret != "" || gotOrg != "" || gotProj != "" {
+		t.Fatalf("ambient env headers leaked: X-Ambient-Secret=%q Org=%q Proj=%q", gotSecret, gotOrg, gotProj)
+	}
+}
+
+func TestSecurityYa29TokenRedactedAndResponsesErrorScrubbed(t *testing.T) {
+	msg := "request had invalid credential " + "ya29." + "a0AfH6SMBx-EXAMPLE_TOKEN_12345 in header"
+	scrubbed := scrubErrorMessage(msg)
+	if strings.Contains(scrubbed, "ya29.") || !strings.Contains(scrubbed, "[redacted]") {
+		t.Fatalf("scrubErrorMessage(%q) = %q, want ya29 token redacted", msg, scrubbed)
+	}
+}

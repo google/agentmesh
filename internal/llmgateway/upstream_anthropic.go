@@ -126,15 +126,10 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 			}
 		}
 	}
-	if req.Temperature != nil {
-		params.Temperature = anthropic.Float(*req.Temperature)
-	}
-	if req.TopP != nil {
-		params.TopP = anthropic.Float(*req.TopP)
-	}
 	if len(req.StopSequences) > 0 {
 		params.StopSequences = req.StopSequences
 	}
+	thinkingEnabled := false
 	if req.Reasoning != nil {
 		budget := req.Reasoning.BudgetToken
 		if budget <= 0 {
@@ -148,7 +143,27 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 			}
 		}
 		if budget > 0 {
-			params.Thinking = anthropic.ThinkingConfigParamOfEnabled(int64(budget))
+			if int64(budget) >= maxTok {
+				if req.MaxTokens == nil || *req.MaxTokens <= 0 {
+					maxTok = int64(budget) + max(4096, maxTok)
+					params.MaxTokens = maxTok
+				} else {
+					budget = int(maxTok) - 1
+				}
+			}
+			if budget >= 1024 {
+				params.Thinking = anthropic.ThinkingConfigParamOfEnabled(int64(budget))
+				thinkingEnabled = true
+			}
+		}
+	}
+	// Anthropic rejects temperature and top_p when extended thinking is enabled.
+	if !thinkingEnabled {
+		if req.Temperature != nil {
+			params.Temperature = anthropic.Float(*req.Temperature)
+		}
+		if req.TopP != nil {
+			params.TopP = anthropic.Float(*req.TopP)
 		}
 	}
 
@@ -408,10 +423,18 @@ func mapAnthropicStopReason(r string) StopReason {
 func classifyAnthropicError(err error) error {
 	var apiErr *anthropic.Error
 	if errors.As(err, &apiErr) {
+		var parsed struct {
+			Error struct {
+				Type    string `json:"type"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal([]byte(apiErr.RawJSON()), &parsed)
+		msg := firstNonEmptyStr(parsed.Error.Message, fmt.Sprintf("upstream anthropic error (%d)", apiErr.StatusCode))
 		return &CanonicalError{
 			StatusCode: apiErr.StatusCode,
-			Code:       anthropicErrorType(apiErr.StatusCode, ""),
-			Message:    scrubErrorMessage(fmt.Sprintf("upstream anthropic error (%d)", apiErr.StatusCode)),
+			Code:       anthropicErrorType(apiErr.StatusCode, parsed.Error.Type),
+			Message:    scrubErrorMessage(msg),
 			Retryable:  IsRetryableStatus(apiErr.StatusCode) || apiErr.StatusCode == 529,
 		}
 	}

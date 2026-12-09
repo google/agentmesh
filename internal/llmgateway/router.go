@@ -28,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"cloud.google.com/go/auth"
 	"github.com/google/agentmesh/api"
@@ -254,6 +255,9 @@ func (g *Gateway) addProvider(cfg api.GatewayProviderConfig) error {
 			allowLocal = isLoc
 		}
 	}
+	if tz == api.TrustZoneOnDevice && !allowLocal {
+		return fmt.Errorf("provider %q: trust_zone on-device requires a loopback base_url", cfg.Name)
+	}
 	if len(cfg.Labels) > 0 {
 		cfg.Labels = maps.Clone(cfg.Labels)
 	}
@@ -317,7 +321,7 @@ func (g *Gateway) clearIncompatiblePinLocked() {
 	if g.activeProvider == "" {
 		return
 	}
-	if g.activeProvider == "mesh" {
+	if strings.EqualFold(g.activeProvider, "mesh") {
 		if !api.ModeAllowsTrustZone(g.mode, api.TrustZonePrivate) {
 			logger.Warnw("Clearing incompatible pinned provider after mode change", "provider", g.activeProvider, "mode", api.GatewayModeString(g.mode))
 			g.activeProvider = ""
@@ -350,6 +354,7 @@ func (g *Gateway) SetRoute(req *api.SetGatewayRouteRequest) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	targetMode := g.mode
 	if req.GetMode() != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
 		if locked := g.effectivePolicy.GetLockedMode(); !api.ModeAllowedByLock(req.GetMode(), locked) {
 			return fmt.Errorf("mode %q is forbidden by mesh policy (locked to %s)",
@@ -359,6 +364,30 @@ func (g *Gateway) SetRoute(req *api.SetGatewayRouteRequest) error {
 			return fmt.Errorf("mode %q is forbidden by OS managed policy allowed_modes",
 				api.GatewayModeString(req.GetMode()))
 		}
+		targetMode = req.GetMode()
+	}
+
+	prov := strings.TrimSpace(req.GetActiveProvider())
+	if !req.GetClearOverride() && prov != "" {
+		if strings.EqualFold(prov, "mesh") {
+			if !api.ModeAllowsTrustZone(targetMode, api.TrustZonePrivate) {
+				return fmt.Errorf("provider %q (trust_zone=private) is not permitted in %s mode",
+					prov, api.GatewayModeString(targetMode))
+			}
+			prov = "mesh"
+		} else {
+			p, ok := g.providersByName[prov]
+			if !ok {
+				return fmt.Errorf("unknown provider %q", prov)
+			}
+			if !api.ModeAllowsTrustZone(targetMode, p.trustZone) {
+				return fmt.Errorf("provider %q (trust_zone=%s) is not permitted in %s mode",
+					prov, p.trustZone, api.GatewayModeString(targetMode))
+			}
+		}
+	}
+
+	if req.GetMode() != api.GatewayMode_GATEWAY_MODE_UNSPECIFIED {
 		g.mode = req.GetMode()
 		usage.SetGatewayModeMetric(g.mode)
 		g.clearIncompatiblePinLocked()
@@ -372,22 +401,7 @@ func (g *Gateway) SetRoute(req *api.SetGatewayRouteRequest) error {
 		g.activeModel = ""
 		return nil
 	}
-	if prov := strings.TrimSpace(req.GetActiveProvider()); prov != "" {
-		if prov == "mesh" {
-			if !api.ModeAllowsTrustZone(g.mode, api.TrustZonePrivate) {
-				return fmt.Errorf("provider %q (trust_zone=private) is not permitted in %s mode",
-					prov, api.GatewayModeString(g.mode))
-			}
-		} else {
-			p, ok := g.providersByName[prov]
-			if !ok {
-				return fmt.Errorf("unknown provider %q", prov)
-			}
-			if !api.ModeAllowsTrustZone(g.mode, p.trustZone) {
-				return fmt.Errorf("provider %q (trust_zone=%s) is not permitted in %s mode",
-					prov, p.trustZone, api.GatewayModeString(g.mode))
-			}
-		}
+	if prov != "" {
 		g.activeProvider = prov
 		g.activeModel = strings.TrimSpace(req.GetActiveModel())
 	} else if req.GetActiveModel() != "" {
@@ -810,7 +824,7 @@ func (g *Gateway) resolveCandidates(ctx context.Context, rawModel string, meta R
 		if pinModel != "" {
 			chosenModel = pinModel
 		}
-		if pinProv == "mesh" {
+		if strings.EqualFold(pinProv, "mesh") {
 			mt, err := buildMesh(chosenModel)
 			return mt, effMode, err
 		}
@@ -1108,6 +1122,9 @@ func resolveProviderModel(cfg api.GatewayProviderConfig, requested string) (stri
 func validateModelID(model, backend, protocol string, fromAlias bool) error {
 	if model == "" {
 		return &CanonicalError{StatusCode: http.StatusBadRequest, Code: "invalid_model", Message: "model name must not be empty"}
+	}
+	if !utf8.ValidString(model) {
+		return &CanonicalError{StatusCode: http.StatusBadRequest, Code: "invalid_model", Message: "model name must be valid UTF-8"}
 	}
 	if len(model) > 256 {
 		return &CanonicalError{StatusCode: http.StatusBadRequest, Code: "invalid_model", Message: "model name exceeds maximum length"}
