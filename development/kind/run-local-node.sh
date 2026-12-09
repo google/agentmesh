@@ -51,12 +51,15 @@ trap cleanup EXIT INT TERM
 
 export AGENTMESH_API_TOKEN=devtoken
 
+BOOTSTRAP_TOKEN_FILE="${DATA_DIR}/bootstrap-token"
+(umask 077 && printf '%s' "${BOOTSTRAP_TOKEN}" > "${BOOTSTRAP_TOKEN_FILE}")
+
 # Plaintext to the kind LoadBalancer IP: the docker bridge on this machine is
 # the trust boundary here, and the admin token above travelled the same hop.
 ./bin/agentmesh-node run \
   --control-plane "${CONTROL_PLANE_URL}" \
   --insecure-control-plane \
-  --bootstrap-token "${BOOTSTRAP_TOKEN}" \
+  --bootstrap-token-path "${BOOTSTRAP_TOKEN_FILE}" \
   --listen /ip4/0.0.0.0/tcp/0 \
   --bind-addr 127.0.0.1:9099 \
   --discovery-interval 200ms \

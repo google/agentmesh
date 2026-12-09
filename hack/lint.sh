@@ -20,15 +20,16 @@ set -o pipefail
 
 REPO_ROOT=$(dirname "${BASH_SOURCE[0]}")/..
 
-cd $REPO_ROOT
-docker run --rm -v $(pwd):/app -w /app golangci/golangci-lint:v2.14.0 golangci-lint run -v
+cd "${REPO_ROOT}"
+docker run --rm -v "$(pwd):/app" -w /app golangci/golangci-lint:v2.14.0 golangci-lint run -v
 
 # golangci-lint has no deadcode linter (removed upstream in v1.49) and its
 # replacement, "unused", ignores exported identifiers. This catches exported
 # code that is unreachable from every binary and test.
 # development/examples/ is sample code, and third_party/ holds vendored protos.
 DEADCODE_EXCLUDES='^(development/examples/|third_party/)'
-deadcode_report=$(go run golang.org/x/tools/cmd/deadcode@v0.50.0 -test ./... | grep -Ev "${DEADCODE_EXCLUDES}" || true)
+raw_deadcode=$(go run golang.org/x/tools/cmd/deadcode@v0.50.0 -test ./...)
+deadcode_report=$(printf '%s\n' "${raw_deadcode}" | grep -Ev "${DEADCODE_EXCLUDES}" || true)
 if [[ -n "${deadcode_report}" ]]; then
   echo "Dead code detected (unreachable from any binary or test):"
   echo "${deadcode_report}"

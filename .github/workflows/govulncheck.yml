@@ -20,12 +20,16 @@ env:
 jobs:
   govulncheck:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go_version: ["1.26", "1.27"]
     steps:
     - id: govulncheck
       continue-on-error: true
       uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
       with:
-        go-version-input: ${{ env.GO_VERSION }}
+        go-version-input: ${{ matrix.go_version }}
         go-package: ./...
         output-file: govulncheck.txt
     - name: Fail only on vulnerabilities we haven't explicitly accepted

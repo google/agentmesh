@@ -18,6 +18,11 @@ on:
         required: false
         default: true
         type: boolean
+      require_repos:
+        description: "Fail closed if GPG signing key or release .deb/.rpm packages are missing"
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       package_ref:
@@ -34,6 +39,11 @@ on:
         description: "Also include .deb/.rpm packages from recent stable GitHub Releases"
         required: false
         default: true
+        type: boolean
+      require_repos:
+        description: "Fail closed if GPG signing key or release .deb/.rpm packages are missing"
+        required: false
+        default: false
         type: boolean
       deploy:
         description: "Deploy built Pages artifact when called as a reusable workflow"
@@ -225,11 +235,12 @@ jobs:
           REPO_GPG_PASSPHRASE: ${{ secrets.REPO_GPG_PASSPHRASE }}
           PACKAGE_REF: ${{ inputs.package_ref }}
           INCLUDE_RELEASES: ${{ inputs.include_releases == false && 'false' || 'true' }}
+          REQUIRE_REPOS: ${{ inputs.require_repos == true && 'true' || 'false' }}
         run: |
           set -euo pipefail
           if [ -z "${REPO_GPG_PRIVATE_KEY}" ]; then
-            if [ -n "${PACKAGE_REF}" ]; then
-              echo "Error: REPO_GPG_PRIVATE_KEY secret is required for on-demand APT/RPM package publishing." >&2
+            if [ -n "${PACKAGE_REF}" ] || [ "${REQUIRE_REPOS}" = "true" ]; then
+              echo "Error: REPO_GPG_PRIVATE_KEY secret is required for APT/RPM package publishing." >&2
               exit 1
             fi
             echo "REPO_GPG_PRIVATE_KEY secret not configured; skipping GitHub Pages APT/RPM repository publishing."
@@ -249,10 +260,12 @@ jobs:
           fi
 
           if [ "${INCLUDE_RELEASES}" = "true" ]; then
-            # Include up to the latest 3 stable releases so users can install or pin recent versions.
-            mapfile -t TAGS < <(gh release list --repo "${REPO_OWNER}/${REPO_NAME}" --exclude-drafts --exclude-pre-releases --limit 3 --json tagName --jq '.[].tagName')
+            # Include up to the latest 2 stable releases (with xz compression, keeps Pages well under 1 GB).
+            TAGS_RAW="$(gh release list --repo "${REPO_OWNER}/${REPO_NAME}" --exclude-drafts --exclude-pre-releases --limit 2 --json tagName --jq '.[].tagName')"
+            mapfile -t TAGS <<<"${TAGS_RAW}"
             for tag in "${TAGS[@]}"; do
               [ -z "${tag}" ] && continue
+              [[ "${tag}" == *-* ]] && continue
               ASSET_COUNT="$(gh release view "${tag}" --repo "${REPO_OWNER}/${REPO_NAME}" --json assets --jq '[.assets[].name | select(endswith(".deb") or endswith(".rpm"))] | length')"
               if [ "${ASSET_COUNT}" -gt 0 ]; then
                 # Fail closed if downloading expected release packages fails, so transient
@@ -266,6 +279,11 @@ jobs:
                 REQUIRE_FLAGS=(--require-packages)
               fi
             done
+          fi
+
+          if [ "${REQUIRE_REPOS}" = "true" ] && [ "${#REQUIRE_FLAGS[@]}" -eq 0 ]; then
+            echo "Error: require_repos=true but no .deb/.rpm release packages were found." >&2
+            exit 1
           fi
 
           ./hack/build-linux-repos.sh \

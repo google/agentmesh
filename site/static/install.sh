@@ -31,7 +31,7 @@ if [ -z "$VERSION" ]; then
     VERSION=$(curl "${CURL_OPTS[@]}" -o /dev/null -w "%{url_effective}" "https://github.com/${REPO}/releases/latest" | sed 's|.*/||' || true)
 fi
 if [ -z "$VERSION" ] || [ "$VERSION" = "releases" ]; then
-    VERSION=$(curl "${CURL_OPTS[@]}" "https://api.github.com/repos/${REPO}/releases?per_page=1" | grep '"tag_name":' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+    VERSION=$(curl "${CURL_OPTS[@]}" "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name":' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
 fi
 
 if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
@@ -42,6 +42,12 @@ fi
 echo "Found latest version: ${VERSION}"
 
 CHECKSUMS_URL="https://github.com/${REPO}/releases/download/${VERSION}/checksums.txt"
+
+# Resolve relative INSTALL_DIR before changing into TMP_DIR.
+case "$INSTALL_DIR" in
+    /*) ;;
+    *) INSTALL_DIR="$(pwd)/${INSTALL_DIR}" ;;
+esac
 
 # Create a temporary directory
 TMP_DIR=$(mktemp -d)

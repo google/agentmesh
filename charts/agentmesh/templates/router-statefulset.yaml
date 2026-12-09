@@ -25,6 +25,7 @@ spec:
         app: {{ include "agentmesh.fullname" . }}-router
     spec:
       serviceAccountName: {{ include "agentmesh.fullname" . }}-router-sa
+      automountServiceAccountToken: false
       {{- with .Values.router.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -49,6 +50,7 @@ spec:
           # curlimages/curl's USER is non-numeric; runAsNonRoot needs an explicit uid.
           runAsUser: 100
           allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
         resources:

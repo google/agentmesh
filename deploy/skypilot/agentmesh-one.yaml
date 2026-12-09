@@ -39,15 +39,32 @@ setup: |
       aarch64*|arm64*) ARCH_NAME="arm64" ;;
       *) echo "Unsupported architecture: ${ARCH}" >&2; exit 1 ;;
     esac
-    VERSION=$(curl -fsSL -o /dev/null -w "%{url_effective}" "https://github.com/google/agentmesh/releases/latest" | sed 's|.*/||')
+    CURL_OPTS=(--proto '=https' --tlsv1.2 -fsSL)
+    VERSION=$(curl "${CURL_OPTS[@]}" -o /dev/null -w "%{url_effective}" "https://github.com/google/agentmesh/releases/latest" | sed 's|.*/||' || true)
     if [[ -z "${VERSION}" || "${VERSION}" == "releases" ]]; then
-      VERSION=$(curl -fsSL "https://api.github.com/repos/google/agentmesh/releases?per_page=1" | grep '"tag_name":' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+      VERSION=$(curl "${CURL_OPTS[@]}" "https://api.github.com/repos/google/agentmesh/releases/latest" | grep '"tag_name":' | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+    fi
+    if ! [[ "${VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+      echo "Invalid or unavailable release version: '${VERSION}'" >&2
+      exit 1
     fi
     TMP_DIR=$(mktemp -d)
-    curl -fsSL -o "${TMP_DIR}/agentmesh.tar.gz" "https://github.com/google/agentmesh/releases/download/${VERSION}/agentmesh_Linux_${ARCH_NAME}.tar.gz"
-    tar -xzf "${TMP_DIR}/agentmesh.tar.gz" -C "${TMP_DIR}"
+    trap 'rm -rf "${TMP_DIR}"' EXIT
+    TAR_NAME="agentmesh_Linux_${ARCH_NAME}.tar.gz"
+    curl "${CURL_OPTS[@]}" -o "${TMP_DIR}/checksums.txt" "https://github.com/google/agentmesh/releases/download/${VERSION}/checksums.txt"
+    EXPECTED_SUM=$(awk -v f="${TAR_NAME}" '$2 == f {print $1}' "${TMP_DIR}/checksums.txt")
+    if [[ -z "${EXPECTED_SUM}" ]]; then
+      echo "Archive ${TAR_NAME} not found in checksums.txt" >&2
+      exit 1
+    fi
+    curl "${CURL_OPTS[@]}" -o "${TMP_DIR}/${TAR_NAME}" "https://github.com/google/agentmesh/releases/download/${VERSION}/${TAR_NAME}"
+    ACTUAL_SUM=$(sha256sum "${TMP_DIR}/${TAR_NAME}" | awk '{print $1}')
+    if [[ "${EXPECTED_SUM}" != "${ACTUAL_SUM}" ]]; then
+      echo "SHA-256 checksum mismatch for ${TAR_NAME} (expected ${EXPECTED_SUM}, got ${ACTUAL_SUM})" >&2
+      exit 1
+    fi
+    tar -xzf "${TMP_DIR}/${TAR_NAME}" -C "${TMP_DIR}"
     sudo mv "${TMP_DIR}/agentmesh-one" "${TMP_DIR}/agentmesh-node" /usr/local/bin/
-    rm -rf "${TMP_DIR}"
   fi
 
 run: |

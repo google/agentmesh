@@ -158,7 +158,7 @@ data:
           PROVIDER=$(printf '%s' "$out" | grep -o 'is served by [^ ]*' | tail -1 | cut -d' ' -f4)
           return 0
         fi
-        [ $rc -eq 124 ] && out="$out (hung for 120s)"
+        [ $rc -eq 124 ] || [ $rc -eq 137 ] && out="$out (hung for 120s)"
         [ $(( $(date +%s) - stage_start )) -ge 120 ] && fail "$stage" "no answer with '$want' in 120s ($attempts attempts; last: $(printf '%s' "$out" | tail -c 200))"
         sleep 5
       done

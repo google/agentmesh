@@ -9,7 +9,6 @@ NAMESPACE="agentmesh-kind"
 SESSION="agentmesh-kind"
 KCTX="kind-${CLUSTER}"
 IMAGE_TAG="local"
-CONTROL_PLANE_URL="http://agentmesh-control-plane:8080"
 HELM="helm"
 # Serves the gateway LoadBalancer IPs. It installs the Gateway API CRDs and the
 # cloud-provider-kind GatewayClass itself, so the cluster needs no CRD step.
@@ -113,20 +112,20 @@ deploy_chart() {
     --set gateway.adminRoute=true \
     --set router.hostPort=4501 \
     --set router.nodeSelector.agentmesh-role=control-plane \
-    --set router.useOidcToken=true \
-    "$@"
+    --set router.useOidcToken=true
 }
 
 # apply_dex <issuer> <console redirect URI>: Dex is an independent component, deployed
 # from dex.yaml rather than the chart, with the URLs of the moment substituted in.
 apply_dex() {
+  # shellcheck disable=SC2016 # envsubst requires literal variable names
   DEX_ISSUER="$1" CONSOLE_REDIRECT_URI="$2" \
     envsubst '${DEX_ISSUER} ${CONSOLE_REDIRECT_URI}' < "${SCRIPT_DIR}/dex.yaml" \
     | kubectl --context "${KCTX}" -n "${NAMESPACE}" apply -f -
 }
 
 # logs: $1 = pane name (printed in-pane and set as the pane title); $2 = logs target.
-logs() { echo "printf '\\033[1;36m==== %s ====\\033[0m\\n' '$1'; kubectl --context ${KCTX} -n ${NAMESPACE} logs -f $2; echo; echo '[$1 pane exited; press enter]'; read"; }
+logs() { printf '%s\n' "printf '\\033[1;36m==== %s ====\\033[0m\\n' '$1'; kubectl --context ${KCTX} -n ${NAMESPACE} logs -f $2; echo; echo '[$1 pane exited; press enter]'; read"; }
 
 # tmuxs: tmux wrapper to ensure that bypass any tmux config the user might be using
 tmuxs() { tmux -L samsocket -f /dev/null "$@"; }
@@ -209,6 +208,7 @@ ALLOWED_AUDIENCES="agentmesh-console,agentmesh-audience,agentmesh-control-plane-
 export NAMESPACE
 
 echo "== Applying namespace and RBAC cluster rules =="
+# shellcheck disable=SC2016 # envsubst requires literal variable names
 envsubst '${NAMESPACE}' < "${SCRIPT_DIR}/00-namespace-rbac.yaml" | kubectl --context "${KCTX}" apply -f -
 
 echo "== Deploying Agent Mesh via Helm =="

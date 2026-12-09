@@ -33,3 +33,19 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
+
+  - it: passes --base-path when gateway.enabled is true and --insecure-control-plane
+    template: templates/console-deployment.yaml
+    set:
+      gateway.enabled: true
+      gateway.className: cilium
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--base-path=/console"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--insecure-control-plane"
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false

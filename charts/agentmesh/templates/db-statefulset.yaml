@@ -1,4 +1,4 @@
-{{- if .Values.database.postgres.deployInternal -}}
+{{- if and (eq .Values.database.type "postgres") .Values.database.postgres.deployInternal -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:

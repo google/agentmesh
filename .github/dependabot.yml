@@ -21,6 +21,7 @@ updates:
   - package-ecosystem: "gomod"
     directories:
       - "/"
+      - "/site"
     schedule:
       interval: "weekly"
     cooldown:
@@ -80,6 +81,7 @@ updates:
     directories:
       - "/tests/ui"
       - "/sdk/js"
+      - "/site"
     schedule:
       interval: "weekly"
     cooldown:

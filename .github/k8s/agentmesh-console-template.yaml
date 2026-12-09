@@ -33,9 +33,11 @@ spec:
         imagePullPolicy: IfNotPresent
         args:
         - "--control-plane=http://agentmesh-control-plane-${ENV_NAME}:8080"
+        - "--insecure-control-plane"
         - "--bind-addr=:8081"
         - "--static-dir=/app/public"
         - "--base-path=/console"
+        - "--external-url=https://${ENV_NAME}.sam-mesh.dev"
         env:
         - name: AGENTMESH_ADMIN_TOKEN
           valueFrom:
@@ -44,6 +46,17 @@ spec:
               key: admin-token
         ports:
         - containerPort: 8081
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /info
+            port: http
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /info
+            port: http
+          periodSeconds: 15
         resources:
           requests:
             cpu: 10m

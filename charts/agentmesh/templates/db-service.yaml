@@ -1,4 +1,4 @@
-{{- if .Values.database.postgres.deployInternal -}}
+{{- if and (eq .Values.database.type "postgres") .Values.database.postgres.deployInternal -}}
 apiVersion: v1
 kind: Service
 metadata:
