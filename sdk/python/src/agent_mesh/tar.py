@@ -31,7 +31,7 @@ _DATALOG: dict = json.loads(resources.files("agent_mesh._gen").joinpath("datalog
 _TAR_BLOCK_SOURCE_RE = re.compile(_DATALOG["tar_block_source_pattern"])
 _HTTP_METHOD_RE = re.compile(_DATALOG["http_method_syntax"])
 _DNS_NAME_RE = re.compile(
-    r"^(?:(?:\*\.)?[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?(?:\.[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?)*(?:\.\*)?|\*)$"
+    r"\A(?:(?:\*\.)?[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?(?:\.[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?)*(?:\.\*)?|\*)\Z"
 )
 _VALID_SERVICE_TYPES = frozenset({"mcp", "a2a", "inference", "http", "egress", "acp", "system"})
 
@@ -84,7 +84,7 @@ def validate_service_pattern(s: str) -> None:
         raise ValueError(f'invalid service type "{scheme}" in {s}')
     if not target or "/" in target or "?" in target or "#" in target or "@" in target or target.count("*") > 1:
         raise ValueError(f'invalid service target "{target}" in {s}')
-    if target != "*" and not _DNS_NAME_RE.match(target):
+    if target != "*" and not _DNS_NAME_RE.fullmatch(target):
         raise ValueError(f'invalid service format {s!r}: "{target}" is not a valid DNS name')
     if scheme == "egress" and target != target.lower():
         raise ValueError(f"invalid egress service {s!r}: hostname must be lowercase")
@@ -160,7 +160,7 @@ def validate_task_rule(r: agentmesh_pb2.TaskRule) -> None:
                 raise ValueError(f"invalid tool name {tool!r} in allowed_tools")
 
         def _check_method(m: str) -> None:
-            if not _HTTP_METHOD_RE.match(m):
+            if not _HTTP_METHOD_RE.fullmatch(m):
                 raise ValueError(f"invalid HTTP method {m!r}")
 
         def _check_perm(perm: str) -> None:
@@ -242,7 +242,7 @@ def decode_tar_block_payload(b64_payload: str) -> agentmesh_pb2.TaskAuthorizatio
 
 
 def parse_tar_block_source(block_source: str) -> agentmesh_pb2.TaskAuthorizationRule:
-    m = _TAR_BLOCK_SOURCE_RE.match(block_source.strip())
+    m = _TAR_BLOCK_SOURCE_RE.fullmatch(block_source.strip())
     if not m:
         raise ValueError('non-authority block does not match single tar_block("<base64url>") grammar')
     return decode_tar_block_payload(m.group(1))

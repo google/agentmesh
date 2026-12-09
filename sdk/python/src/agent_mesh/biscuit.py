@@ -18,12 +18,14 @@ chain, unexpired, and bound to the peer at the other end of the connection."""
 
 from __future__ import annotations
 
+import base64
 import struct
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Sequence
 
 import biscuit_auth as ba
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from ._proto import agentmesh_pb2
@@ -41,6 +43,10 @@ _EXPIRATION_CHECK = "check if time($t), expiration($e), $t <= $e"
 
 class BiscuitVerificationError(Exception):
     pass
+
+
+class NotABiscuitError(BiscuitVerificationError):
+    """Bytes passed to wire sealing are not a serialized Biscuit."""
 
 
 @dataclass(frozen=True)
@@ -221,69 +227,113 @@ def _parse_proto_fields(buf: bytes) -> list[tuple[int, int, int | bytes]]:
     return fields
 
 
+def _seal_biscuit_container(biscuit: bytes, *, allow_already_sealed: bool) -> bytes:
+    top_fields = _parse_proto_fields(biscuit)
+    authority_bytes: bytes | None = None
+    last_block_bytes: bytes | None = None
+    proof_bytes: bytes | None = None
+    out_prefix = bytearray()
+    for fnum, wtype, val in top_fields:
+        if fnum == 2 and wtype == 2 and isinstance(val, bytes):
+            authority_bytes = val
+        elif fnum == 3 and wtype == 2 and isinstance(val, bytes):
+            last_block_bytes = val
+        if fnum == 4 and wtype == 2 and isinstance(val, bytes):
+            proof_bytes = val
+        else:
+            out_prefix.extend(_encode_varint((fnum << 3) | wtype))
+            if wtype == 0 and isinstance(val, int):
+                out_prefix.extend(_encode_varint(val))
+            elif isinstance(val, bytes):
+                out_prefix.extend(_encode_varint(len(val)))
+                out_prefix.extend(val)
+    signing_block = last_block_bytes if last_block_bytes is not None else authority_bytes
+    if signing_block is None or proof_bytes is None:
+        raise ValueError("malformed biscuit container")
+    proof_fields = dict((f, v) for f, _, v in _parse_proto_fields(proof_bytes))
+    if 1 not in proof_fields and 2 in proof_fields:
+        final_sig_existing = proof_fields[2]
+        if not isinstance(final_sig_existing, bytes) or not final_sig_existing:
+            raise ValueError("malformed sealed Proof")
+        if allow_already_sealed:
+            return bytes(biscuit)
+        raise ValueError("biscuit is already sealed")
+    if 1 in proof_fields and 2 in proof_fields:
+        raise ValueError("malformed Proof")
+    next_secret = proof_fields.get(1)
+    if not isinstance(next_secret, bytes) or len(next_secret) != 32:
+        raise ValueError("malformed Proof")
+
+    sb_fields = dict((f, v) for f, _, v in _parse_proto_fields(signing_block))
+    block_data = sb_fields.get(1)
+    next_key_raw = sb_fields.get(2)
+    sig_bytes = sb_fields.get(3)
+    if not isinstance(block_data, bytes) or not isinstance(next_key_raw, bytes) or not isinstance(sig_bytes, bytes):
+        raise ValueError("malformed SignedBlock")
+    next_key_fields = dict((f, v) for f, _, v in _parse_proto_fields(next_key_raw))
+    alg = int(next_key_fields.get(1, 0))  # type: ignore[arg-type]
+    key_bytes = next_key_fields.get(2)
+    if not isinstance(key_bytes, bytes):
+        raise ValueError("malformed NextKey")
+    priv = Ed25519PrivateKey.from_private_bytes(next_secret)
+    if alg == 0:
+        derived_pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        if derived_pub != key_bytes:
+            raise ValueError("next_secret does not match last block next_key")
+    version = sb_fields.get(5)
+    if isinstance(version, int) and version >= 1:
+        to_sign = (
+            b"\0BLOCK\0"
+            + block_data
+            + b"\0VERSION\0"
+            + struct.pack("<I", version)
+            + b"\0ALG\0"
+            + struct.pack("<I", alg)
+            + b"\0KEY\0"
+            + key_bytes
+            + b"\0PREVSIG\0"
+            + sig_bytes
+        )
+    else:
+        to_sign = block_data + struct.pack("<I", alg) + key_bytes + sig_bytes
+    final_sig = priv.sign(to_sign)
+    proof_msg = b"\x12" + _encode_varint(len(final_sig)) + final_sig
+    out_prefix.extend(b"\x22" + _encode_varint(len(proof_msg)) + proof_msg)
+    return bytes(out_prefix)
+
+
 def seal_biscuit(biscuit: bytes, trusted_keys: Sequence[bytes]) -> bytes:
     """Seals a Biscuit token so no further blocks can be appended by downstream holders."""
     token, _ = _parse_with_trusted_keys(biscuit, trusted_keys)
     _extract_tar_chain(token)
     try:
-        top_fields = _parse_proto_fields(biscuit)
-        last_block_bytes: bytes | None = None
-        proof_bytes: bytes | None = None
-        out_prefix = bytearray()
-        for fnum, wtype, val in top_fields:
-            if fnum in (2, 3) and wtype == 2 and isinstance(val, bytes):
-                last_block_bytes = val
-            if fnum == 4 and wtype == 2 and isinstance(val, bytes):
-                proof_bytes = val
-            else:
-                out_prefix.extend(_encode_varint((fnum << 3) | wtype))
-                if wtype == 0 and isinstance(val, int):
-                    out_prefix.extend(_encode_varint(val))
-                elif isinstance(val, bytes):
-                    out_prefix.extend(_encode_varint(len(val)))
-                    out_prefix.extend(val)
-        if last_block_bytes is None or proof_bytes is None:
-            raise ValueError("malformed biscuit container")
-        proof_fields = dict((f, v) for f, _, v in _parse_proto_fields(proof_bytes))
-        next_secret = proof_fields.get(1)
-        if not isinstance(next_secret, bytes) or len(next_secret) != 32:
-            raise ValueError("biscuit is already sealed")
-
-        sb_fields = dict((f, v) for f, _, v in _parse_proto_fields(last_block_bytes))
-        block_data = sb_fields.get(1)
-        next_key_raw = sb_fields.get(2)
-        sig_bytes = sb_fields.get(3)
-        if not isinstance(block_data, bytes) or not isinstance(next_key_raw, bytes) or not isinstance(sig_bytes, bytes):
-            raise ValueError("malformed SignedBlock")
-        next_key_fields = dict((f, v) for f, _, v in _parse_proto_fields(next_key_raw))
-        alg = int(next_key_fields.get(1, 0))  # type: ignore[arg-type]
-        key_bytes = next_key_fields.get(2)
-        if not isinstance(key_bytes, bytes):
-            raise ValueError("malformed NextKey")
-        version = sb_fields.get(5)
-        if isinstance(version, int) and version >= 1:
-            to_sign = (
-                b"\0BLOCK\0"
-                + block_data
-                + b"\0VERSION\0"
-                + struct.pack("<I", version)
-                + b"\0ALG\0"
-                + struct.pack("<I", alg)
-                + b"\0KEY\0"
-                + key_bytes
-                + b"\0PREVSIG\0"
-                + sig_bytes
-            )
-        else:
-            to_sign = block_data + struct.pack("<I", alg) + key_bytes + sig_bytes
-        final_sig = Ed25519PrivateKey.from_private_bytes(next_secret).sign(to_sign)
-        proof_msg = b"\x12" + _encode_varint(len(final_sig)) + final_sig
-        out_prefix.extend(b"\x22" + _encode_varint(len(proof_msg)) + proof_msg)
-        sealed = bytes(out_prefix)
+        sealed = _seal_biscuit_container(biscuit, allow_already_sealed=False)
         _parse_with_trusted_keys(sealed, trusted_keys)
         return sealed
     except Exception as err:  # noqa: BLE001
         raise BiscuitVerificationError(f"failed to seal biscuit: {err}") from err
+
+
+def seal_biscuit_for_wire(biscuit_bytes: bytes) -> bytes:
+    """Seals a serialized Biscuit idempotently before sending it over a P2P wire
+    surface so a remote peer cannot append tar_block attenuations offline,
+    mirroring internal/identity.SealBiscuitForWire. Already-sealed Biscuits are
+    returned unchanged. Raises NotABiscuitError when biscuit_bytes is not a
+    serialized Biscuit, or BiscuitVerificationError if sealing fails."""
+    if not biscuit_bytes:
+        raise NotABiscuitError("empty biscuit")
+    try:
+        ba.UnverifiedBiscuit.from_base64(base64.urlsafe_b64encode(biscuit_bytes).decode("ascii"))
+    except Exception as err:  # noqa: BLE001 - biscuit-python raises several error types on non-biscuits
+        raise NotABiscuitError(f"not a serialized biscuit: {err}") from err
+    try:
+        sealed = _seal_biscuit_container(biscuit_bytes, allow_already_sealed=True)
+        ba.UnverifiedBiscuit.from_base64(base64.urlsafe_b64encode(sealed).decode("ascii"))
+        return sealed
+    except BiscuitVerificationError:
+        raise
+    except Exception as err:  # noqa: BLE001
+        raise BiscuitVerificationError(f"failed to seal biscuit for wire: {err}") from err
 
 
 def require_role(verified: VerifiedBiscuit, role: str) -> None:

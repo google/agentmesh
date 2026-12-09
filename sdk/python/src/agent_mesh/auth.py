@@ -33,7 +33,7 @@ from libp2p.utils.varint import (
 
 from ._proto import agentmesh_pb2 as pb
 from .biscuit import VerifiedBiscuit, verify_peer_biscuit
-from .host import open_stream
+from .host import close_stream_shielded, open_stream
 
 logger = logging.getLogger("agent_mesh")
 
@@ -90,7 +90,7 @@ async def authenticate_with_peer(host: IHost, peer_id: ID, frame: bytes, trusted
     except trio.TooSlowError as err:
         raise AuthRejectedError(str(peer_id), "handshake timed out") from err
     finally:
-        await stream.close()
+        await close_stream_shielded(stream, context=f"auth stream to {peer_id}")
 
 
 def go_away_reason_name(reason: int) -> str:
@@ -129,7 +129,7 @@ def go_away_stream_handler(
         peer_id = str(stream.muxed_conn.peer_id)
         if not is_held_router(peer_id):
             logger.debug("ignoring go-away from unattached peer %s", peer_id)
-            await stream.close()
+            await close_stream_shielded(stream, context=f"go-away stream from {peer_id}")
             return
         try:
             with trio.fail_after(GOAWAY_STREAM_TIMEOUT):
@@ -137,9 +137,9 @@ def go_away_stream_handler(
                 msg = pb.RouterGoAway.FromString(raw)
         except Exception as err:  # noqa: BLE001
             logger.warning("go-away read from %s failed: %s", peer_id, err)
-            await stream.close()
             return
-        await stream.close()
+        finally:
+            await close_stream_shielded(stream, context=f"go-away stream from {peer_id}")
         retry_after = clamp_go_away_retry_after(msg)
         res = on_go_away(peer_id, msg, retry_after)
         if res is not None:

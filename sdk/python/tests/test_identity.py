@@ -70,7 +70,14 @@ def test_canonical_peer_id_is_the_base58_form_for_every_encoding():
     cidv1 = "bafzaajaiaejcaa5ba677htqqxyoxbxiy45f4bglh4tldbg5fbvpr3xegmqjfkmny"
     assert canonical_peer_id(b58) == b58
     assert canonical_peer_id(cidv1) == b58
-    for bad in ("not-a-peer", ""):
+    for bad in (
+        "not-a-peer",
+        "",
+        "/",
+        f"{b58}/ip4/1.2.3.4/tcp/4001",
+        f"{b58}/p2p/{b58}",
+        f"/p2p/{b58}",
+    ):
         with pytest.raises(ValueError, match="is not a peer ID"):
             canonical_peer_id(bad)
 

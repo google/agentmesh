@@ -53,3 +53,53 @@ def test_mesh_transport_keeps_multiple_set_cookie_fields(monkeypatch):
             assert client.cookies.get("two") == "2"
 
     trio.run(run)
+
+
+def test_mesh_transport_preserves_repeated_request_headers(monkeypatch):
+    import h11
+
+    written = bytearray()
+
+    class Stream:
+        async def write(self, data):
+            written.extend(data)
+
+        async def read(self, size):
+            return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+        async def close(self):
+            pass
+
+    async def open_stream(*args):
+        return Stream()
+
+    async def egress_peer(peer, service):
+        return peer
+
+    monkeypatch.setattr(libp2p_http, "open_stream", open_stream)
+    session = SimpleNamespace(host=None, biscuit=b"fixture", _egress_peer=egress_peer)
+
+    async def run():
+        async with httpx.AsyncClient(transport=MeshTransport(session)) as client:
+            response = await client.get(
+                "http://mesh/mesh/peer/a2a/example/message",
+                headers=[
+                    ("x-custom", "first"),
+                    ("x-custom", "second"),
+                    ("cookie", "a=1"),
+                    ("cookie", "b=2"),
+                ],
+            )
+            assert response.status_code == 200
+            assert response.text == "ok"
+
+    trio.run(run)
+
+    conn = h11.Connection(h11.SERVER)
+    conn.receive_data(bytes(written))
+    req = conn.next_event()
+    assert isinstance(req, h11.Request)
+    custom = [v.decode("latin-1") for k, v in req.headers if k.lower() == b"x-custom"]
+    cookies = [v.decode("latin-1") for k, v in req.headers if k.lower() == b"cookie"]
+    assert custom == ["first", "second"]
+    assert cookies == ["a=1", "b=2"]

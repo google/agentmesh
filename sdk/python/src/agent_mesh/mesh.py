@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Optional
 
 from ._proto import agentmesh_pb2 as pb
+from .biscuit import NotABiscuitError, seal_biscuit_for_wire
 from .controlplane import ROLE_NODE, ControlPlaneClient, Enrollment, KeysNotTrustedError, Transport
 from .credential import MeshCredential, encode_auth_frame
 from .identity import Identity
@@ -97,6 +99,8 @@ class AgentMesh:
         self.identity = identity
         self.control_plane = control_plane
         self._credential = credential
+        self._sealed_raw: Optional[bytes] = None
+        self._sealed_biscuit: Optional[bytes] = None
         self._routers: list[pb.RouterInfo] = []
         self._state_dir = state_dir
         self._jwt_source = jwt_source
@@ -104,6 +108,7 @@ class AgentMesh:
         # session's loops; the control plane redeems only the last biscuit it
         # issued, and both write the same state files.
         self._lock = threading.RLock()
+        self._seal_lock = threading.Lock()
 
     @property
     def peer_id(self) -> str:
@@ -334,10 +339,29 @@ class AgentMesh:
             routers=routers,
         )
 
+    def sealed_biscuit(self) -> bytes:
+        """Returns a cryptographically sealed copy of this member's standing
+        Biscuit for P2P wire handshakes and outbound mesh requests, cached
+        until the credential rotates. Keeps the unsealed Biscuit in
+        self._credential for local attenuate() and control-plane /refresh."""
+        with self._seal_lock:
+            raw = self._credential.biscuit
+            if not raw:
+                return b""
+            if self._sealed_raw == raw and self._sealed_biscuit is not None:
+                return self._sealed_biscuit
+            try:
+                sealed = seal_biscuit_for_wire(raw)
+            except NotABiscuitError:
+                return raw
+            self._sealed_raw = raw
+            self._sealed_biscuit = sealed
+            return sealed
+
     def auth_frame(self, target_service: str = "") -> bytes:
-        """The frame that opens every stream to a peer: this member's biscuit plus
-        the service it wants (e.g. "mcp://calculator")."""
-        return encode_auth_frame(self._credential.biscuit, target_service)
+        """The frame that opens every stream to a peer: a sealed copy of this
+        member's standing biscuit plus the service it wants (e.g. "mcp://calculator")."""
+        return encode_auth_frame(self.sealed_biscuit(), target_service)
 
     def join(self, **options):  # type: ignore[no-untyped-def]
         """Joins the mesh: connects to the routers in the credential, passes the
@@ -377,11 +401,27 @@ def _load_credential(state: Path) -> Optional[MeshCredential]:
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        os.chmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _resolve_jwt_source(

@@ -42,7 +42,7 @@ from .auth import (
 )
 from .biscuit import BiscuitVerificationError, VerifiedBiscuit, require_publish, require_role, verify_peer_biscuit
 from .controlplane import ROLE_NODE
-from .host import open_stream
+from .host import close_stream_shielded, open_stream
 
 logger = logging.getLogger("agent_mesh")
 
@@ -141,10 +141,10 @@ async def open_mcp_session(
         require_labels(provider, required_labels)
         require_egress_labels(provider, egress_require_labels)
     except trio.TooSlowError as err:
-        await stream.close()
+        await close_stream_shielded(stream, context=f"MCP auth stream to {peer_id}")
         raise AuthRejectedError(str(peer_id), "handshake timed out") from err
     except BaseException:
-        await stream.close()
+        await close_stream_shielded(stream, context=f"MCP auth stream to {peer_id}")
         raise
 
     # The mcp client speaks over a pair of memory streams; two tasks move
@@ -176,17 +176,31 @@ async def open_mcp_session(
                     await stream.write(encode_varint_prefixed(data))
         except (anyio.ClosedResourceError, anyio.BrokenResourceError):
             pass
+        except Exception as err:  # noqa: BLE001 - the stream ended while draining an outbound message
+            logger.debug("mcp stream to %s ended: %s", peer_id, err)
 
+    init_timed_out = False
     async with trio.open_nursery() as nursery:
         nursery.start_soon(pump_in)
         nursery.start_soon(pump_out)
         try:
             async with ClientSession(read_stream, write_stream, client_info=MCP_CLIENT_INFO) as session:
-                await session.initialize()
-                yield session, provider
+                with trio.move_on_after(AUTH_HANDSHAKE_TIMEOUT) as init_scope:
+                    await session.initialize()
+                if init_scope.cancelled_caught:
+                    init_timed_out = True
+                else:
+                    yield session, provider
         finally:
-            await stream.close()
-            nursery.cancel_scope.cancel()
+            # Close the stream (shielded and bounded) before cancelling the nursery so
+            # pump_out is not interrupted mid-yamux-frame-write; the inner finally
+            # guarantees nursery cancellation even on unexpected errors.
+            try:
+                await close_stream_shielded(stream, context=f"MCP stream to {peer_id}")
+            finally:
+                nursery.cancel_scope.cancel()
+    if init_timed_out:
+        raise TimeoutError(f"MCP initialize with {peer_id} timed out after {AUTH_HANDSHAKE_TIMEOUT:g}s")
 
 
 def tool_call_result(result: mcp_types.CallToolResult) -> ToolCallResult:
