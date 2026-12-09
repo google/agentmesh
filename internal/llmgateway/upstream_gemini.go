@@ -301,6 +301,7 @@ func convertGeminiResponse(resp *genai.GenerateContentResponse, reqModel string,
 		out.Usage = convertGeminiUsage(resp.UsageMetadata)
 	}
 	callIdx := 0
+	sawToolCall := false
 	if len(resp.Candidates) > 0 && resp.Candidates[0] != nil {
 		cand := resp.Candidates[0]
 		out.StopReason = mapGeminiFinishReason(cand.FinishReason)
@@ -338,9 +339,18 @@ func convertGeminiResponse(resp *genai.GenerateContentResponse, reqModel string,
 						ToolInput:        args,
 						ThoughtSignature: p.ThoughtSignature,
 					})
-					out.StopReason = StopToolUse
+					sawToolCall = true
 				}
 			}
+		}
+		// A function call means the turn ended so a tool could run, which
+		// Gemini itself reports as a plain STOP. Only say so when the finish
+		// reason was that ordinary end of turn: when the model was cut off
+		// (MAX_TOKENS) or blocked (SAFETY and the rest), that outcome is what
+		// the caller has to see. Overwriting it would hand a client a
+		// tool_use stop for a call whose arguments were never finished.
+		if sawToolCall && out.StopReason == StopEndTurn {
+			out.StopReason = StopToolUse
 		}
 	}
 	return out
@@ -481,7 +491,9 @@ func (s *geminiStream) Next() bool {
 			}
 			if cand.FinishReason != "" && cand.FinishReason != genai.FinishReasonUnspecified {
 				stop := mapGeminiFinishReason(cand.FinishReason)
-				if s.callIdx > 0 {
+				// Same rule as the unary path: a tool call only renames an
+				// ordinary end of turn, never a cut-off or blocked one.
+				if s.callIdx > 0 && stop == StopEndTurn {
 					stop = StopToolUse
 				}
 				s.pending = append(s.pending, StreamEvent{

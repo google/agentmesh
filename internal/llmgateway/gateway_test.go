@@ -1141,3 +1141,82 @@ func TestCrossProtocolGeminiBlockedFinishReasonsSurfaceAsOpenAIContentFilter(t *
 		})
 	}
 }
+
+func TestCrossProtocolGeminiToolCallDoesNotMaskBlockedOrTruncatedStop(t *testing.T) {
+	// Gemini reports an ordinary STOP alongside a function call, so the
+	// gateway renames that stop to tool_use. It must only rename an ordinary
+	// end of turn: a candidate that carries a function call AND a cut-off or
+	// blocked finish reason has to keep the finish reason, or a client is told
+	// to run a call whose arguments were never finished.
+	for _, tc := range []struct {
+		finishReason string
+		want         string
+	}{
+		{finishReason: "STOP", want: `"finish_reason":"tool_calls"`},
+		{finishReason: "MAX_TOKENS", want: `"finish_reason":"length"`},
+		{finishReason: "SAFETY", want: `"finish_reason":"content_filter"`},
+		{finishReason: "BLOCKLIST", want: `"finish_reason":"content_filter"`},
+		{finishReason: "PROHIBITED_CONTENT", want: `"finish_reason":"content_filter"`},
+	} {
+		t.Run(tc.finishReason, func(t *testing.T) {
+			gemServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body := fmt.Sprintf(`{
+					"modelVersion": "gemini-2.5-pro",
+					"candidates": [{
+						"content": {"role": "model", "parts": [
+							{"functionCall": {"id": "call_g1", "name": "lookup", "args": {"k": "v"}}}
+						]},
+						"finishReason": %q
+					}],
+					"usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 4}
+				}`, tc.finishReason)
+				if strings.Contains(r.URL.Path, "streamGenerateContent") {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", strings.Join(strings.Fields(body), " "))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(body))
+			}))
+			t.Cleanup(gemServer.Close)
+
+			gw, err := New(t.Context(), Options{
+				Config: api.GatewayConfig{
+					Mode: "public",
+					Providers: []api.GatewayProviderConfig{{
+						Name:      "gemini",
+						Protocol:  api.GatewayProtocolGemini,
+						BaseURL:   gemServer.URL,
+						TrustZone: api.TrustZonePublic,
+						Auth:      api.GatewayAuthNone,
+						Models:    []string{"gemini-*"},
+					}},
+				},
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			const tools = `"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"k":{"type":"string"}}}}}]`
+			for _, call := range []struct {
+				name string
+				body string
+			}{
+				{name: "non_streaming", body: `{"model":"gemini:gemini-2.5-pro",` + tools + `,"messages":[{"role":"user","content":"hi"}]}`},
+				{name: "streaming", body: `{"model":"gemini:gemini-2.5-pro","stream":true,` + tools + `,"messages":[{"role":"user","content":"hi"}]}`},
+			} {
+				t.Run(call.name, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(call.body))
+					rec := httptest.NewRecorder()
+					gw.HandleOpenAIChat(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+					}
+					if got := rec.Body.String(); !strings.Contains(got, tc.want) {
+						t.Fatalf("Gemini finishReason=%s with a function call: want %s, got:\n%s", tc.finishReason, tc.want, got)
+					}
+				})
+			}
+		})
+	}
+}
