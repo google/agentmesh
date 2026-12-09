@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -111,5 +112,66 @@ func TestStateDirRejectsUnknownFieldsAndForeignKeys(t *testing.T) {
 	}
 	if err := WriteStateDir(dir, []byte("not a key"), &api.MemberCredential{}); err == nil {
 		t.Fatal("WriteStateDir accepted a private key that is not a libp2p key")
+	}
+}
+
+func TestWriteStateDirIsolatesTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	priv, _, err := crypto.GenerateKeyPair(crypto.Ed25519, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privKey, _ := crypto.MarshalPrivateKey(priv)
+	cred := &api.MemberCredential{
+		ControlPlaneUrl: "https://cp.example",
+		Biscuit:         []byte("biscuit"),
+		ExpireTime:      timestamppb.New(time.Unix(1790000000, 0)),
+	}
+
+	// Pre-existing world-readable .tmp and symlink .tmp must not affect mode or target.
+	victim := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, StateDirIdentityFile+".tmp"), []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(dir, StateDirCredentialFile+".tmp")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := WriteStateDir(dir, privKey, cred); err != nil {
+		t.Fatalf("WriteStateDir: %v", err)
+	}
+	for _, f := range []string{StateDirIdentityFile, StateDirCredentialFile} {
+		info, err := os.Stat(filepath.Join(dir, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("%s mode = %o, want 0600", f, info.Mode().Perm())
+		}
+	}
+	gotVictim, err := os.ReadFile(victim)
+	if err != nil || string(gotVictim) != "keep" {
+		t.Fatalf("victim file modified: %q, err=%v", gotVictim, err)
+	}
+
+	// Concurrent WriteStateDir calls must not collide on temp files.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := WriteStateDir(dir, privKey, cred); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent WriteStateDir: %v", err)
 	}
 }

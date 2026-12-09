@@ -103,6 +103,9 @@ func (n *AgentMeshNode) syncRevocations(ctx context.Context, controlPlaneURL str
 		return err
 	}
 	expiry := fetchedAt.Add(24 * time.Hour)
+	if len(resp.GetRevocationIds()) > 0 {
+		n.ensureRevokedTokensCapacity(2 * len(resp.GetRevocationIds()))
+	}
 	for _, revID := range resp.GetRevocationIds() {
 		n.RevokeBiscuitID(revID, expiry)
 	}
@@ -280,16 +283,22 @@ func (n *AgentMeshNode) reconcileBannedPeers(peerIDs []string, fetchedAt time.Ti
 		banned[p.String()] = p
 	}
 	fetchedAtMs := fetchedAt.UnixMilli()
+	retained := 0
 	for _, key := range n.revokedPeers.Keys() {
 		if _, still := banned[key]; still {
 			continue
 		}
 		if bannedAt, ok := n.revokedPeers.Peek(key); ok && bannedAt >= fetchedAtMs {
+			retained++
 			continue
 		}
 		logger.Infof("Peer %s is no longer banned by the control plane; lifting the local ban", key)
 		n.revokedPeers.Remove(key)
 	}
+	// Ensure the LRU cache can hold every authoritative control-plane ban plus
+	// locally retained newer bans without silently evicting older entries
+	// (R3-S08-02).
+	n.ensureRevokedPeersCapacity(len(banned) + retained)
 	for key, p := range banned {
 		if n.revokedPeers.Contains(key) {
 			continue
@@ -332,7 +341,7 @@ func (n *AgentMeshNode) startControlPlaneSyncLoop(ctx context.Context, interval 
 	if interval <= 0 || n.Store == nil {
 		return
 	}
-	go func() {
+	n.startBackground(func() {
 		timer := time.NewTimer(2 * time.Second)
 		defer timer.Stop()
 		failures := 0
@@ -373,7 +382,7 @@ func (n *AgentMeshNode) startControlPlaneSyncLoop(ctx context.Context, interval 
 				failures = 0
 			}
 		}
-	}()
+	})
 }
 
 // reenrollmentsTotal counts the times this node enrolled again on its own

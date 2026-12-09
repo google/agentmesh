@@ -416,10 +416,16 @@ func (r *Router) directoryProvide(ctx context.Context, remote peer.ID, q *api.Di
 		if errors.Is(err, errDocRollback) {
 			return nil, invalidDirectoryRequest("stale ingress document sign_time for %s", provider)
 		}
+		if errors.Is(err, errProviderRecordLimit) {
+			return nil, &directoryDeniedError{service: q.GetService(), err: err}
+		}
 		return nil, fmt.Errorf("store directory record for %s: %w", provider, err)
 	}
 	if q.GetDocuments() != nil {
 		r.clearDocMissCache(provider)
+	}
+	if q.GetIngress() != nil {
+		r.clearServiceMissCache(provider, q.GetKey())
 	}
 	if !placed {
 		r.placeRecord(ctx, provider, &api.DirectoryRequest{Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
@@ -653,7 +659,8 @@ func (r *Router) findProviders(ctx context.Context, key []byte, limit int) []pro
 	wg.Wait()
 	close(answers)
 
-	merged := r.records.providerEntries(key, time.Now())
+	now := time.Now()
+	merged := r.records.providerEntries(key, now)
 	index := map[peer.ID]int{}
 	for i, entry := range merged {
 		index[entry.info.ID] = i
@@ -662,6 +669,21 @@ func (r *Router) findProviders(ctx context.Context, key []byte, limit int) []pro
 		for _, entry := range entries {
 			if _, banned := r.bannedPeers.Load(entry.info.ID); banned {
 				continue
+			}
+			if entry.documents != nil {
+				if !r.records.docsCurrent(entry.info.ID, entry.documents, entry.docSignTime, now) {
+					logger.Debugf("[Directory] Dropping stale remote ingress documents for %s during lookup merge", entry.info.ID)
+					entry.documents = nil
+					entry.docSignTime = time.Time{}
+					entry.docExpireTime = time.Time{}
+				} else if _, hasCred := r.credentials.Load(entry.info.ID); hasCred {
+					if err := r.requireIngressDocuments(entry.info.ID); err != nil {
+						logger.Debugf("[Directory] Dropping remote ingress documents for %s: current policy denies ingress documents (%v)", entry.info.ID, err)
+						entry.documents = nil
+						entry.docSignTime = time.Time{}
+						entry.docExpireTime = time.Time{}
+					}
+				}
 			}
 			i, seen := index[entry.info.ID]
 			if !seen {
@@ -853,13 +875,16 @@ func (r *Router) directoryFindPeer(ctx context.Context, remote peer.ID, q *api.D
 		if addrs := r.Host.Peerstore().Addrs(p); len(addrs) > 0 {
 			rec := peerRecord(peer.AddrInfo{ID: p, Addrs: addrs})
 			if r.records != nil {
-				bestDocs, bestSignTime := r.records.peerDocumentsWithMeta(p, time.Now())
+				now := time.Now()
+				bestDocs, bestSignTime := r.records.peerDocumentsWithMeta(p, now)
 				// In multi-router meshes, the member may have announced or rotated
 				// documents on another router that is closer to PeerKey(p). Merge
 				// with K closest routers so we return the newest signed bundle.
 				if !r.isAuthenticatedPeerRouter(remote) && len(r.closestRouters(api.PeerKey(p))) > 0 {
 					for _, entry := range r.findProviders(ctx, api.PeerKey(p), directoryMaxLimit) {
-						if entry.info.ID == p && entry.documents != nil && (bestDocs == nil || entry.docSignTime.After(bestSignTime)) {
+						if entry.info.ID == p && entry.documents != nil &&
+							r.records.docsCurrent(p, entry.documents, entry.docSignTime, now) &&
+							(bestDocs == nil || entry.docSignTime.After(bestSignTime)) {
 							bestDocs = api.CloneSignedIngressDocuments(entry.documents)
 							bestSignTime = entry.docSignTime
 						}

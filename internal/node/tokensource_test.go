@@ -147,6 +147,7 @@ func (s *staticOrErrTokenSource) FetchToken(_ context.Context) (string, error) {
 
 func TestRefreshEnrollmentSendsPlatformJWT(t *testing.T) {
 	SetAllowInsecureControlPlane(true)
+	t.Cleanup(func() { SetAllowInsecureControlPlane(false) })
 	ctx := context.Background()
 
 	cpPub, cpPriv, err := ed25519.GenerateKey(rand.Reader)

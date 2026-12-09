@@ -68,19 +68,23 @@ func refuse(w http.ResponseWriter, status int, text, errorType string) {
 // its own about it. Every request reaches the handler only after Authorize
 // ran with the caller's credential and the method, path, host and port facts.
 type EgressService struct {
-	node              *AgentMeshNode
-	destination       *api.EgressDestination
-	info              *api.ServiceInfo
-	target            *url.URL
-	secretsDir        string
-	exchanger         CloudTokenExchanger
-	isStaticSecret    bool
-	signer            *egressSigner
-	modelArmorBaseURL string
-	modelArmorClient  *http.Client
-	extProcMu         sync.Mutex
-	extProcClients    map[string]*envoy.CalloutClient
-	handler           http.Handler
+	node                    *AgentMeshNode
+	destination             *api.EgressDestination
+	info                    *api.ServiceInfo
+	target                  *url.URL
+	secretsDir              string
+	exchanger               CloudTokenExchanger
+	isStaticSecret          bool
+	signer                  *egressSigner
+	proxyTransport          *http.Transport
+	modelArmorBaseURL       string
+	modelArmorClient        *http.Client
+	modelArmorMu            sync.Mutex
+	defaultModelArmorClient *http.Client
+	modelArmorTransport     *http.Transport
+	extProcMu               sync.Mutex
+	extProcClients          map[string]*envoy.CalloutClient
+	handler                 http.Handler
 }
 
 type egressCallerContext struct {
@@ -184,11 +188,21 @@ func (s *EgressService) Info() *api.ServiceInfo { return s.info }
 func (s *EgressService) Handler() http.Handler  { return s.handler }
 func (s *EgressService) Teardown() error {
 	s.extProcMu.Lock()
-	defer s.extProcMu.Unlock()
 	for _, c := range s.extProcClients {
 		_ = c.Close()
 	}
 	s.extProcClients = nil
+	s.extProcMu.Unlock()
+
+	s.modelArmorMu.Lock()
+	if s.modelArmorTransport != nil {
+		s.modelArmorTransport.CloseIdleConnections()
+	}
+	s.modelArmorMu.Unlock()
+
+	if s.proxyTransport != nil {
+		s.proxyTransport.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -215,20 +229,22 @@ func (s *EgressService) Init(ctx context.Context) error {
 		s.signer = signer
 	}
 	allowLocal := s.allowsLocalTarget()
-	var proxyTransport http.RoundTripper
+	var baseTransport *http.Transport
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 		cloned := dt.Clone()
 		cloned.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
 			return dialSafeEgressTCP(ctx, addr, allowLocal)
 		}
-		proxyTransport = cloned
+		baseTransport = cloned
 	} else {
-		proxyTransport = &http.Transport{
+		baseTransport = &http.Transport{
 			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 				return dialSafeEgressTCP(ctx, addr, allowLocal)
 			},
 		}
 	}
+	s.proxyTransport = baseTransport
+	var proxyTransport http.RoundTripper = baseTransport
 	if s.signer != nil {
 		proxyTransport = &egressSigningRoundTripper{base: proxyTransport, svc: s}
 	}
@@ -251,10 +267,33 @@ func (s *EgressService) Init(ctx context.Context) error {
 			} else {
 				pr.Out.Host = s.target.Host
 			}
+			// Preserve only HTTP/1.1 WebSocket protocol upgrades on plain
+			// uninspected/unsigned HTTP egress destinations (blocks h2c and
+			// Upgrade: mesh-tcp-tunnel; R1-H14 / R3-S09-13).
+			// Inspected/transform/signed destinations already stripped Connection
+			// and Upgrade from pr.In.Header in serveInspectedEgress.
+			var upgradeProto string
+			if isSingleWebSocketUpgrade(pr.In.Header.Values("Upgrade")) {
+				for _, connVal := range pr.In.Header.Values("Connection") {
+					for _, tok := range strings.Split(connVal, ",") {
+						if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+							upgradeProto = "websocket"
+							break
+						}
+					}
+					if upgradeProto != "" {
+						break
+					}
+				}
+			}
 			// What the caller sent authenticated it to the node, and what the
 			// node knows about the caller is for policy; none of it is for the
 			// destination, which sees the node's own credential only.
 			stripHopByHopAndCallerHeaders(pr.Out.Header, s.signer != nil)
+			if upgradeProto != "" {
+				pr.Out.Header.Set("Connection", "Upgrade")
+				pr.Out.Header.Set("Upgrade", upgradeProto)
+			}
 			if auth, ok := pr.In.Context().Value(egressAuthKey{}).(string); ok && auth != "" {
 				pr.Out.Header.Set("Authorization", auth)
 			}
@@ -287,7 +326,7 @@ func (s *EgressService) Init(ctx context.Context) error {
 			s.ServeTunnel(r.Context(), w, r, reqPort)
 			return
 		}
-		if r.Method == http.MethodConnect || strings.EqualFold(r.Header.Get("Upgrade"), HeaderMeshTunnelUpgrade) {
+		if r.Method == http.MethodConnect || hasUpgradeToken(r.Header.Values("Upgrade"), HeaderMeshTunnelUpgrade) {
 			recordEgressDecision(s.info.Name, egressOutcomeDeny)
 			refuse(w, http.StatusForbidden, "tunnel upgrade requires an authorized CONNECT context", proxyStatusDenied)
 			return
@@ -303,6 +342,34 @@ func (s *EgressService) Init(ctx context.Context) error {
 }
 
 type egressAuthKey struct{}
+
+func hasUpgradeToken(values []string, target string) bool {
+	for _, v := range values {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSingleWebSocketUpgrade(values []string) bool {
+	found := false
+	for _, v := range values {
+		for _, tok := range strings.Split(v, ",") {
+			t := strings.TrimSpace(tok)
+			if t == "" {
+				continue
+			}
+			if !strings.EqualFold(t, "websocket") || found {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
 
 func stripHopByHopAndCallerHeaders(h http.Header, hasSigner bool) {
 	// Strip caller-nominated Connection hop-by-hop headers BEFORE transforms run
@@ -471,6 +538,16 @@ func (n *AgentMeshNode) applyEgressAssignments(ctx context.Context, assigned []*
 	var errs []error
 	var registered, withdrawn, unchanged int
 	wanted := make(map[string]bool, len(assigned))
+	withdrawStale := func(name string, cause error) {
+		if _, hasOld := n.services.GetTyped(api.ServiceType_SERVICE_TYPE_EGRESS, name); hasOld {
+			if uErr := n.services.Unregister(ctx, name); uErr != nil {
+				errs = append(errs, fmt.Errorf("withdraw stale egress %s: %w", name, uErr))
+			} else {
+				withdrawn++
+				logger.Warnf("[Egress] Withdrawn egress://%s (updated assignment could not be served: %v)", name, cause)
+			}
+		}
+	}
 	for _, d := range assigned {
 		if d == nil {
 			continue
@@ -485,10 +562,13 @@ func (n *AgentMeshNode) applyEgressAssignments(ctx context.Context, assigned []*
 		svc, err := newEgressServiceForNode(n, d, n.config.SecretsDir)
 		if err != nil {
 			errs = append(errs, err)
+			withdrawStale(d.GetName(), err)
 			continue
 		}
 		if err := n.services.Register(ctx, svc); err != nil {
-			errs = append(errs, fmt.Errorf("egress %s: %w", d.GetName(), err))
+			regErr := fmt.Errorf("egress %s: %w", d.GetName(), err)
+			errs = append(errs, regErr)
+			withdrawStale(d.GetName(), regErr)
 			continue
 		}
 		registered++
@@ -542,7 +622,7 @@ func (n *AgentMeshNode) applyPendingEgress(ctx context.Context) {
 // path and the destination's host and port, as on the mesh datapath. The
 // client's Authorization was for the node and does not travel further.
 func handleLocalEgress(node *AgentMeshNode, w http.ResponseWriter, r *http.Request) {
-	if api.HasDotSegment(r.URL.Path) {
+	if api.HasDotSegment(r.URL.Path) || strings.Contains(r.URL.Path, "//") || strings.Contains(r.URL.Path, "\\") {
 		http.Error(w, "Invalid path", http.StatusBadRequest)
 		return
 	}
@@ -569,13 +649,14 @@ func handleLocalEgress(node *AgentMeshNode, w http.ResponseWriter, r *http.Reque
 		refuse(w, http.StatusNotFound, fmt.Sprintf("no egress destination %q is assigned to this node", host), proxyStatusDestinationNotFound)
 		return
 	}
-	if outsideLabels(requiredLabels, node.labels(), true) {
+	attested := node.attestedLabels()
+	if outsideLabels(requiredLabels, attested, true) {
 		recordEgressDecision(host, egressOutcomeDeny)
 		refuse(w, http.StatusForbidden, "Required labels not attested by provider", proxyStatusDenied)
 		return
 	}
 	floor, floorErr := node.effectiveEgressFloor()
-	if floorErr != nil || outsideLabels(floor, node.labels(), true) {
+	if floorErr != nil || outsideLabels(floor, attested, true) {
 		recordEgressDecision(host, egressOutcomeDeny)
 		refuse(w, http.StatusForbidden, "Forbidden: provider does not attest the egress floor", proxyStatusDenied)
 		return

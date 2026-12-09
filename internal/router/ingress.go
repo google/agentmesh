@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -198,6 +199,9 @@ func (r *Router) IngressHandler() http.Handler {
 		IdleConnTimeout:       60 * time.Second,
 		ResponseHeaderTimeout: 5 * time.Minute,
 	}
+	r.ingressTransportsMu.Lock()
+	r.ingressTransports = append(r.ingressTransports, transport)
+	r.ingressTransportsMu.Unlock()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -316,7 +320,53 @@ func (r *Router) effectiveIngressAuthority() string {
 const (
 	docMissCacheTTL        = 5 * time.Second
 	docMissCacheMaxEntries = 4096
+	svcMissCacheTTL        = 5 * time.Second
+	svcMissCacheMaxEntries = 4096
 )
+
+type svcMissKey struct {
+	peer peer.ID
+	key  string
+}
+
+func (r *Router) isServiceMissCached(p peer.ID, key []byte, now time.Time) bool {
+	k := svcMissKey{peer: p, key: string(key)}
+	r.svcMissMu.Lock()
+	defer r.svcMissMu.Unlock()
+	if exp, ok := r.svcMissCache[k]; ok {
+		if now.Before(exp) {
+			return true
+		}
+		delete(r.svcMissCache, k)
+	}
+	return false
+}
+
+func (r *Router) recordServiceMiss(p peer.ID, key []byte, now time.Time) {
+	k := svcMissKey{peer: p, key: string(key)}
+	r.svcMissMu.Lock()
+	defer r.svcMissMu.Unlock()
+	if r.svcMissCache == nil {
+		r.svcMissCache = make(map[svcMissKey]time.Time)
+	}
+	if len(r.svcMissCache) >= svcMissCacheMaxEntries {
+		for existingKey, exp := range r.svcMissCache {
+			if !now.Before(exp) {
+				delete(r.svcMissCache, existingKey)
+			}
+		}
+		if len(r.svcMissCache) >= svcMissCacheMaxEntries {
+			clear(r.svcMissCache)
+		}
+	}
+	r.svcMissCache[k] = now.Add(svcMissCacheTTL)
+}
+
+func (r *Router) clearServiceMissCache(p peer.ID, key []byte) {
+	r.svcMissMu.Lock()
+	delete(r.svcMissCache, svcMissKey{peer: p, key: string(key)})
+	r.svcMissMu.Unlock()
+}
 
 func (r *Router) isDocMissCached(p peer.ID, now time.Time) bool {
 	r.docMissMu.Lock()
@@ -633,7 +683,56 @@ func (r *Router) handleIngressRequest(w http.ResponseWriter, req *http.Request, 
 		http.Error(w, "Invalid service key", http.StatusBadRequest)
 		return
 	}
-	providers, err := r.lookupProviders(req.Context(), "", key, directoryMaxLimit)
+
+	// Rate-limit BEFORE any directory lookup, peer-router fanout, or control
+	// plane read. Valid Mesh Biscuits are bucketed by Biscuit revocation ID so
+	// callers behind a shared gateway IP do not starve one another; every other
+	// caller (missing bearer, compact JWT, malformed/unverified token, anonymous
+	// agent-card GET, or passthrough backend credential) is bucketed by client IP.
+	bearerToken, hasBearer := extractBearerToken(req.Header.Get("Authorization"))
+	var (
+		preCompactJWT bool
+		preDecodeErr  error
+		preVerifyErr  error
+		preRawCaller  []byte
+		preVerified   *identity.VerifiedBiscuitClaims
+	)
+	if hasBearer {
+		if isCompactJWT(bearerToken) {
+			preCompactJWT = true
+		} else if rawCaller, decErr := identity.DecodeBase64Biscuit(bearerToken); decErr != nil {
+			preDecodeErr = decErr
+		} else if verified, verErr := identity.InspectVerifiedBiscuit(rawCaller, r.getTrustedPublicKeys(), r.config.BiscuitTimeout); verErr != nil {
+			preVerifyErr = verErr
+		} else {
+			preRawCaller = rawCaller
+			preVerified = verified
+		}
+	}
+	if r.ingressLimiter != nil {
+		var limitKey string
+		if preVerified != nil {
+			limitKey = biscuitRateLimitKey(preVerified.Biscuit, preRawCaller)
+		} else {
+			limitKey = "unauth:" + clientIP
+		}
+		if !r.ingressLimiter.Allow(limitKey) {
+			routerIngressRequestsTotal.WithLabelValues(ingressModeUnknown, ingressOutcomeRateLimited).Inc()
+			logger.Warnf("[Ingress] Rate limit exceeded for %s (%s://%s) from %s", targetPeer, serviceTypeStr, serviceName, clientIP)
+			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+			return
+		}
+	}
+
+	now := time.Now()
+	if r.isServiceMissCached(targetPeer, key, now) {
+		routerIngressRequestsTotal.WithLabelValues(ingressModeUnknown, ingressOutcomeNotFound).Inc()
+		logger.Debugf("[Ingress] Negative-cached service miss for %s (%s://%s)", targetPeer, serviceTypeStr, serviceName)
+		http.Error(w, "Service not found", http.StatusNotFound)
+		return
+	}
+
+	providers, err := r.lookupProvidersWithOpts(req.Context(), "", key, directoryMaxLimit, false)
 	if err != nil {
 		routerIngressRequestsTotal.WithLabelValues(ingressModeUnknown, ingressOutcomeBadGateway).Inc()
 		logger.Warnf("[Ingress] Directory lookup failed for %s://%s: %v", serviceTypeStr, serviceName, err)
@@ -653,6 +752,7 @@ func (r *Router) handleIngressRequest(w http.ResponseWriter, req *http.Request, 
 		}
 	}
 	if providerRec == nil || providerRec.GetIngress() == nil {
+		r.recordServiceMiss(targetPeer, key, now)
 		routerIngressRequestsTotal.WithLabelValues(ingressModeUnknown, ingressOutcomeNotFound).Inc()
 		logger.Debugf("[Ingress] No ingress record found for %s (%s://%s)", targetPeer, serviceTypeStr, serviceName)
 		http.Error(w, "Service not found", http.StatusNotFound)
@@ -691,60 +791,29 @@ func (r *Router) handleIngressRequest(w http.ResponseWriter, req *http.Request, 
 	)
 
 	// On EDGE ingress (except unauthenticated A2A AgentCard GET), verify the
-	// caller's Biscuit, revocation state, actor bans, rate limit, TAR rules, and
+	// caller's Biscuit, revocation state, actor bans, TAR rules, and
 	// ServiceIngress.allow locally BEFORE dialing or authenticating the provider.
 	if effectiveMode == api.IngressAuthMode_INGRESS_AUTH_MODE_EDGE && !isAgentCardGet {
-		bearerToken, ok := extractBearerToken(req.Header.Get("Authorization"))
-		if !ok {
-			if r.ingressLimiter != nil && !r.ingressLimiter.Allow("unauth:"+clientIP) {
-				routerIngressRequestsTotal.WithLabelValues(modeStr, ingressOutcomeRateLimited).Inc()
-				logger.Warnf("[Ingress] Rate limit exceeded for unauthenticated client %s", clientIP)
-				http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
-				return
-			}
+		if !hasBearer {
 			r.writeIngressUnauthorized(w, modeStr, "Missing or invalid Authorization: Bearer header")
 			return
 		}
-		if isCompactJWT(bearerToken) {
-			if r.ingressLimiter != nil && !r.ingressLimiter.Allow("unauth:"+clientIP) {
-				routerIngressRequestsTotal.WithLabelValues(modeStr, ingressOutcomeRateLimited).Inc()
-				logger.Warnf("[Ingress] Rate limit exceeded for JWT client %s", clientIP)
-				http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
-				return
-			}
+		if preCompactJWT {
 			logger.Debugf("[Ingress] Rejecting raw JWT on edge ingress from %s for %s; exchange at /oauth/token required", clientIP, targetURI)
 			r.writeIngressUnauthorized(w, modeStr, "Mesh Biscuit required; exchange platform JWT at /oauth/token")
 			return
 		}
-		rawCaller, err := identity.DecodeBase64Biscuit(bearerToken)
-		if err != nil {
-			if r.ingressLimiter != nil && !r.ingressLimiter.Allow("unauth:"+clientIP) {
-				routerIngressRequestsTotal.WithLabelValues(modeStr, ingressOutcomeRateLimited).Inc()
-				logger.Warnf("[Ingress] Rate limit exceeded for invalid token encoding from %s", clientIP)
-				http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
-				return
-			}
+		if preDecodeErr != nil {
 			r.writeIngressUnauthorized(w, modeStr, "Invalid Bearer token encoding")
 			return
 		}
-		verified, err := identity.InspectVerifiedBiscuit(rawCaller, r.getTrustedPublicKeys(), r.config.BiscuitTimeout)
-		if err != nil {
-			if r.ingressLimiter != nil && !r.ingressLimiter.Allow("unauth:"+clientIP) {
-				routerIngressRequestsTotal.WithLabelValues(modeStr, ingressOutcomeRateLimited).Inc()
-				logger.Warnf("[Ingress] Rate limit exceeded for failed biscuit verification from %s", clientIP)
-				http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
-				return
-			}
-			logger.Warnf("[Ingress] Biscuit verification failed from %s for %s: %v", clientIP, targetURI, err)
+		if preVerifyErr != nil || preVerified == nil {
+			logger.Warnf("[Ingress] Biscuit verification failed from %s for %s: %v", clientIP, targetURI, preVerifyErr)
 			r.writeIngressUnauthorized(w, modeStr, "Invalid Bearer token")
 			return
 		}
-		if r.ingressLimiter != nil && !r.ingressLimiter.Allow(biscuitRateLimitKey(verified.Biscuit, rawCaller)) {
-			routerIngressRequestsTotal.WithLabelValues(modeStr, ingressOutcomeRateLimited).Inc()
-			logger.Warnf("[Ingress] Rate limit exceeded for caller %s from %s", verified.Principal(), clientIP)
-			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
-			return
-		}
+		verified := preVerified
+		rawCaller := preRawCaller
 		if r.isBiscuitRevoked(verified.Biscuit) {
 			logger.Warnf("[Ingress] Refusing revoked Biscuit from %s for %s", clientIP, targetURI)
 			r.writeIngressUnauthorized(w, modeStr, "Token has been revoked")
@@ -790,16 +859,15 @@ func (r *Router) handleIngressRequest(w http.ResponseWriter, req *http.Request, 
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
-		verifiedCaller = verified
-		callerBiscuitHdr = base64.StdEncoding.EncodeToString(rawCaller)
-	} else if r.ingressLimiter != nil {
-		anonKey := "anon:" + clientIP + ":" + targetPeer.String()
-		if !r.ingressLimiter.Allow(anonKey) {
-			routerIngressRequestsTotal.WithLabelValues(modeStr, ingressOutcomeRateLimited).Inc()
-			logger.Warnf("[Ingress] Rate limit exceeded for client %s to target %s", clientIP, targetPeer)
-			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+		sealedCaller, sealErr := identity.SealBiscuitForWire(rawCaller)
+		if sealErr != nil {
+			routerIngressRequestsTotal.WithLabelValues(modeStr, ingressOutcomeBadGateway).Inc()
+			logger.Errorf("[Ingress] Failed to seal external caller Biscuit for forwarding to %s (%s): %v", targetPeer, targetURI, sealErr)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			return
 		}
+		verifiedCaller = verified
+		callerBiscuitHdr = base64.StdEncoding.EncodeToString(sealedCaller)
 	}
 
 	cred, err := r.ensureProviderAuthenticated(req.Context(), targetPeer, providerRec.GetAddrs())
@@ -910,6 +978,14 @@ func (r *Router) forwardIngressHTTP(
 				pr.Out.Header.Set(api.HeaderMeshIngressCallerBiscuit, callerBiscuitHdr)
 			}
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			// Sandbox member-served ingress HTTP responses so untrusted member
+			// content cannot execute active JS on the router/console origin.
+			resp.Header.Set("X-Content-Type-Options", "nosniff")
+			resp.Header.Set("Content-Security-Policy", "sandbox")
+			resp.Header.Del("Set-Cookie")
+			return nil
+		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, err error) {
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
@@ -952,31 +1028,56 @@ func (r *Router) serveIngressAgentCard(
 		}
 	}
 
-	resp, err := (&http.Client{Transport: transport, Timeout: 15 * time.Second}).Do(outReq)
+	client := &http.Client{
+		Transport: pinnedPeerRoundTripper{base: transport, targetPeer: targetPeer},
+		Timeout:   15 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(outReq)
 	if err != nil {
 		routerIngressRequestsTotal.WithLabelValues(modeStr, ingressOutcomeBadGateway).Inc()
 		logger.Warnf("[Ingress] Failed to fetch A2A agent card from %s/%s: %v", targetPeer, serviceName, err)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox")
 		http.Error(w, "Bad Gateway: agent card fetch failed", http.StatusBadGateway)
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body := io.LimitReader(resp.Body, maxIngressCardBodyBytes)
 	if resp.StatusCode != http.StatusOK {
 		routerIngressRequestsTotal.WithLabelValues(modeStr, ingressOutcomeBadGateway).Inc()
 		logger.Warnf("[Ingress] Backend returned status %d for A2A agent card %s/%s", resp.StatusCode, targetPeer, serviceName)
-		if ct := resp.Header.Get("Content-Type"); ct != "" {
-			w.Header().Set("Content-Type", ct)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		status := resp.StatusCode
+		if status < http.StatusBadRequest || status > 599 {
+			status = http.StatusBadGateway
 		}
-		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, body)
+		http.Error(w, http.StatusText(status), status)
 		return
 	}
+
+	ct := resp.Header.Get("Content-Type")
+	mediaType, _, parseErr := mime.ParseMediaType(ct)
+	if parseErr != nil || !isJSONMediaType(mediaType) {
+		routerIngressRequestsTotal.WithLabelValues(modeStr, ingressOutcomeBadGateway).Inc()
+		logger.Warnf("[Ingress] Refusing non-JSON Content-Type %q for A2A agent card %s/%s", ct, targetPeer, serviceName)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox")
+		http.Error(w, "Bad Gateway: agent card must be JSON", http.StatusBadGateway)
+		return
+	}
+
+	body := io.LimitReader(resp.Body, maxIngressCardBodyBytes)
 
 	var card a2a.AgentCard
 	if err := json.NewDecoder(body).Decode(&card); err != nil {
 		routerIngressRequestsTotal.WithLabelValues(modeStr, ingressOutcomeBadGateway).Inc()
 		logger.Warnf("[Ingress] Invalid A2A agent card JSON from %s/%s: %v", targetPeer, serviceName, err)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "sandbox")
 		http.Error(w, "Bad Gateway: invalid agent card JSON", http.StatusBadGateway)
 		return
 	}
@@ -1012,8 +1113,27 @@ func (r *Router) serveIngressAgentCard(
 	}
 	routerIngressRequestsTotal.WithLabelValues(modeStr, ingressOutcomeAllow).Inc()
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("Content-Length", strconv.Itoa(len(out)))
 	_, _ = w.Write(out)
+}
+
+type pinnedPeerRoundTripper struct {
+	base       http.RoundTripper
+	targetPeer peer.ID
+}
+
+func (p pinnedPeerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL == nil || req.URL.Host != p.targetPeer.String() {
+		return nil, fmt.Errorf("agent card request host %q does not match target peer %s", req.URL.Host, p.targetPeer)
+	}
+	return p.base.RoundTrip(req)
+}
+
+func isJSONMediaType(mediaType string) bool {
+	mt := strings.ToLower(strings.TrimSpace(mediaType))
+	return mt == "application/json" || (strings.HasPrefix(mt, "application/") && strings.HasSuffix(mt, "+json"))
 }
 
 func (r *Router) rewriteAgentCardForIngress(card *a2a.AgentCard, serviceBase, publicControlPlaneURL string, effectiveMode api.IngressAuthMode) error {

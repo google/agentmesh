@@ -28,6 +28,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"go.etcd.io/bbolt"
+	bbolterrors "go.etcd.io/bbolt/errors"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -586,5 +587,18 @@ func TestGetDefaultDataDir(t *testing.T) {
 	}
 	if got != custom {
 		t.Fatalf("GetDefaultDataDir = %q, want %q", got, custom)
+	}
+}
+
+func TestStore_LoadKeyPropagatesClosedDBError(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := store.LoadKey(); !errors.Is(err, bbolterrors.ErrDatabaseNotOpen) {
+		t.Fatalf("LoadKey on closed store = %v, want ErrDatabaseNotOpen", err)
 	}
 }

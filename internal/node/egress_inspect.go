@@ -70,12 +70,32 @@ func (r *boundedResponseRecorder) Header() http.Header {
 }
 
 func (r *boundedResponseRecorder) WriteHeader(statusCode int) {
+	// Ignore interim 1xx status codes (e.g. 100 Continue, 103 Early Hints)
+	// forwarded by ReverseProxy's Got1xxResponse hook so the final upstream
+	// status is preserved for buffered inspection (R3-S09-03).
+	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+		return
+	}
 	if r.wroteHeader {
 		return
 	}
 	r.code = statusCode
 	r.wroteHeader = true
 }
+
+func serveProxyCapturingOverflow(proxy http.Handler, rec *boundedResponseRecorder, r *http.Request) {
+	defer func() {
+		if p := recover(); p != nil {
+			if p == http.ErrAbortHandler && rec.overflowed {
+				return
+			}
+			panic(p)
+		}
+	}()
+	proxy.ServeHTTP(rec, r)
+}
+
+var errModelArmorBadRequest = errors.New("malformed JSON request body for Model Armor inspection")
 
 func (r *boundedResponseRecorder) Write(p []byte) (int, error) {
 	if !r.wroteHeader {
@@ -304,6 +324,19 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 			var err error
 			reqBody, blocked, err = s.inspectModelArmorRequest(r.Context(), kind.ModelArmor, reqBody, callerCtx)
 			if err != nil {
+				if errors.Is(err, errModelArmorBadRequest) {
+					logger.Warnw("Egress Inspection Verdict",
+						"destination", s.info.Name,
+						"mesh_task", callerCtx.task,
+						"tier", "model_armor",
+						"verdict", "block",
+						"phase", "request",
+						"reason", err.Error(),
+					)
+					recordEgressDecision(s.info.Name, egressOutcomeInspectionBlocked)
+					refuse(w, http.StatusBadRequest, "invalid JSON request body", proxyStatusDenied)
+					return
+				}
 				if !kind.ModelArmor.GetFailOpen() {
 					logger.Warnw("Egress Inspection Verdict",
 						"destination", s.info.Name,
@@ -462,7 +495,19 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 	r.Header.Del("Accept-Encoding")
 
 	rec := newBoundedResponseRecorder(maxBytes)
-	proxy.ServeHTTP(rec, r)
+	serveProxyCapturingOverflow(proxy, rec, r)
+	if rec.overflowed {
+		logger.Warnw("Egress Inspection Verdict",
+			"destination", s.info.Name,
+			"mesh_task", callerCtx.task,
+			"tier", "inspection_chain",
+			"verdict", "response_too_large",
+			"max_buffered_bytes", maxBytes,
+		)
+		recordEgressDecision(s.info.Name, egressOutcomeInspectionUnavailable)
+		refuse(w, http.StatusBadGateway, "upstream response exceeds max_buffered_bytes", proxyStatusDenied)
+		return
+	}
 	respStatus := rec.code
 	respHeader := rec.Header().Clone()
 	respBody := rec.body.Bytes()
@@ -491,10 +536,6 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		respBody = mutatedBody
-	}
-	if rec.overflowed {
-		refuse(w, http.StatusBadGateway, "upstream response exceeds max_buffered_bytes", proxyStatusDenied)
-		return
 	}
 
 	for _, ins := range inspectors {
@@ -621,7 +662,13 @@ func (s *EgressService) inspectModelArmorRequest(ctx context.Context, cfg *api.M
 	if len(body) == 0 {
 		return body, false, nil
 	}
-	promptText := extractInspectableText(body)
+	// Reject exact and case-insensitive duplicate JSON keys on request bodies
+	// so parser differentials cannot smuggle uninspected prompt content past
+	// Model Armor (R3-S09-01 / R3-S09-02). Disable SSE parsing for requests.
+	promptText, err := extractRequestInspectableText(body)
+	if err != nil {
+		return body, false, err
+	}
 	if promptText == "" {
 		return body, false, nil
 	}
@@ -691,13 +738,7 @@ func (s *EgressService) callModelArmorAPI(ctx context.Context, cfg *api.ModelArm
 		req.Header.Set("Authorization", authHdr)
 	}
 
-	client := s.modelArmorClient
-	if client == nil {
-		client = &http.Client{
-			Timeout:   timeout,
-			Transport: s.newSafeModelArmorTransport(),
-		}
-	}
+	client := s.getModelArmorClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return false, "", err
@@ -719,26 +760,69 @@ func (s *EgressService) callModelArmorAPI(ctx context.Context, cfg *api.ModelArm
 	return blocked, replacement, nil
 }
 
+// getModelArmorClient returns a reusable HTTP client for Model Armor calls
+// with a shared connection-pooling transport and redirects disabled so prompt
+// and response payloads are never replayed on 307/308 redirects (R3-S09-06 /
+// R3-C01-11).
+func (s *EgressService) getModelArmorClient() *http.Client {
+	if s.modelArmorClient != nil {
+		return s.modelArmorClient
+	}
+	s.modelArmorMu.Lock()
+	defer s.modelArmorMu.Unlock()
+	if s.defaultModelArmorClient == nil {
+		rt := s.newSafeModelArmorTransport()
+		if tr, ok := rt.(*http.Transport); ok {
+			s.modelArmorTransport = tr
+		}
+		s.defaultModelArmorClient = &http.Client{
+			Transport: rt,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	return s.defaultModelArmorClient
+}
+
 // evaluateModelArmorResponse parses a Model Armor SanitizationResult JSON body
 // and decides whether the request/response must be blocked or rewritten with an
-// SDP de-identification replacement. It fails closed whenever MATCH_FOUND is
-// returned and any non-SDP filter did not explicitly report NO_MATCH_FOUND.
+// SDP de-identification replacement. It fails closed on missing/unexpected
+// verdicts, non-SUCCESS invocationResult, skipped/failed filters, and whenever
+// MATCH_FOUND is returned and any non-SDP filter did not explicitly report
+// NO_MATCH_FOUND (R3-S09-07).
 func evaluateModelArmorResponse(respBytes []byte) (blocked bool, replacement string, err error) {
 	var result struct {
-		SanitizationResult struct {
+		SanitizationResult *struct {
 			FilterMatchState string                     `json:"filterMatchState"`
+			InvocationResult string                     `json:"invocationResult"`
 			FilterResults    map[string]json.RawMessage `json:"filterResults"`
 		} `json:"sanitizationResult"`
 	}
 	if err := json.Unmarshal(respBytes, &result); err != nil {
 		return false, "", fmt.Errorf("invalid Model Armor response JSON: %w", err)
 	}
+	if result.SanitizationResult == nil {
+		return false, "", errors.New("model armor response missing sanitizationResult")
+	}
+	sr := result.SanitizationResult
+	if sr.InvocationResult != "" && !strings.EqualFold(sr.InvocationResult, "SUCCESS") {
+		return false, "", fmt.Errorf("model armor invocationResult=%q (expected SUCCESS)", sr.InvocationResult)
+	}
+	isMatchFound := strings.EqualFold(sr.FilterMatchState, "MATCH_FOUND")
+	isNoMatchFound := strings.EqualFold(sr.FilterMatchState, "NO_MATCH_FOUND")
+	if !isMatchFound && !isNoMatchFound {
+		return false, "", fmt.Errorf("model armor unexpected filterMatchState=%q", sr.FilterMatchState)
+	}
 
-	nonDeidentifyMatch := len(result.SanitizationResult.FilterResults) == 0
-	for filterName, rawEntry := range result.SanitizationResult.FilterResults {
+	nonDeidentifyMatch := len(sr.FilterResults) == 0
+	for filterName, rawEntry := range sr.FilterResults {
 		var entry map[string]json.RawMessage
 		if err := json.Unmarshal(rawEntry, &entry); err != nil || len(entry) == 0 {
 			logger.Warnw("Model Armor filter result malformed; failing closed", "filter", filterName, "error", err)
+			if isNoMatchFound {
+				return false, "", fmt.Errorf("model armor filter %q result malformed", filterName)
+			}
 			nonDeidentifyMatch = true
 			continue
 		}
@@ -746,30 +830,52 @@ func evaluateModelArmorResponse(respBytes []byte) (blocked bool, replacement str
 			if subKey == "sdpFilterResult" {
 				var sdp struct {
 					DeidentifyResult *struct {
-						MatchState string `json:"matchState"`
-						Data       struct {
+						ExecutionState string `json:"executionState"`
+						MatchState     string `json:"matchState"`
+						Data           struct {
 							Text string `json:"text"`
 						} `json:"data"`
 					} `json:"deidentifyResult"`
 					InspectResult *struct {
-						MatchState string `json:"matchState"`
+						ExecutionState string `json:"executionState"`
+						MatchState     string `json:"matchState"`
 					} `json:"inspectResult"`
 				}
 				if err := json.Unmarshal(subRaw, &sdp); err != nil {
 					logger.Warnw("Model Armor SDP filter result malformed; failing closed", "filter", filterName, "error", err)
+					if isNoMatchFound {
+						return false, "", fmt.Errorf("model armor SDP filter %q result malformed", filterName)
+					}
 					nonDeidentifyMatch = true
 					continue
 				}
-				if sdp.InspectResult != nil && !strings.EqualFold(sdp.InspectResult.MatchState, "NO_MATCH_FOUND") && sdp.InspectResult.MatchState != "" {
-					nonDeidentifyMatch = true
+				if sdp.InspectResult != nil {
+					if sdp.InspectResult.ExecutionState != "" && !strings.EqualFold(sdp.InspectResult.ExecutionState, "EXECUTION_SUCCESS") {
+						if isNoMatchFound {
+							return false, "", fmt.Errorf("model armor SDP inspect filter %q did not succeed: executionState=%q", filterName, sdp.InspectResult.ExecutionState)
+						}
+						nonDeidentifyMatch = true
+					}
+					if !strings.EqualFold(sdp.InspectResult.MatchState, "NO_MATCH_FOUND") && sdp.InspectResult.MatchState != "" {
+						nonDeidentifyMatch = true
+					}
 				}
 				if sdp.DeidentifyResult != nil {
+					if sdp.DeidentifyResult.ExecutionState != "" && !strings.EqualFold(sdp.DeidentifyResult.ExecutionState, "EXECUTION_SUCCESS") {
+						if isNoMatchFound {
+							return false, "", fmt.Errorf("model armor SDP deidentify filter %q did not succeed: executionState=%q", filterName, sdp.DeidentifyResult.ExecutionState)
+						}
+						nonDeidentifyMatch = true
+					}
 					if deid := sdp.DeidentifyResult.Data.Text; deid != "" {
 						replacement = deid
 					} else if strings.EqualFold(sdp.DeidentifyResult.MatchState, "MATCH_FOUND") {
 						nonDeidentifyMatch = true
 					}
 				} else if sdp.InspectResult == nil {
+					if isNoMatchFound {
+						return false, "", fmt.Errorf("model armor SDP filter %q missing inspect/deidentify result", filterName)
+					}
 					nonDeidentifyMatch = true
 				}
 				continue
@@ -779,12 +885,22 @@ func evaluateModelArmorResponse(respBytes []byte) (blocked bool, replacement str
 			// or future filter types) must explicitly report NO_MATCH_FOUND to
 			// permit an SDP-only de-identification pass-through.
 			var filterState struct {
-				MatchState string `json:"matchState"`
+				ExecutionState string `json:"executionState"`
+				MatchState     string `json:"matchState"`
 			}
 			if err := json.Unmarshal(subRaw, &filterState); err != nil {
 				logger.Warnw("Model Armor non-SDP filter result malformed; failing closed", "filter", filterName, "sub_filter", subKey, "error", err)
+				if isNoMatchFound {
+					return false, "", fmt.Errorf("model armor filter %q (%s) result malformed", filterName, subKey)
+				}
 				nonDeidentifyMatch = true
 				continue
+			}
+			if filterState.ExecutionState != "" && !strings.EqualFold(filterState.ExecutionState, "EXECUTION_SUCCESS") {
+				if isNoMatchFound {
+					return false, "", fmt.Errorf("model armor filter %q (%s) did not succeed: executionState=%q", filterName, subKey, filterState.ExecutionState)
+				}
+				nonDeidentifyMatch = true
 			}
 			if !strings.EqualFold(filterState.MatchState, "NO_MATCH_FOUND") {
 				nonDeidentifyMatch = true
@@ -792,7 +908,7 @@ func evaluateModelArmorResponse(respBytes []byte) (blocked bool, replacement str
 		}
 	}
 
-	if strings.EqualFold(result.SanitizationResult.FilterMatchState, "MATCH_FOUND") {
+	if isMatchFound {
 		if replacement != "" && !nonDeidentifyMatch {
 			return false, replacement, nil
 		}
@@ -839,6 +955,11 @@ func (s *EgressService) resolveModelArmorEndpoint(ctx context.Context, template 
 		}
 		return tmpl, "", nil
 	}
+	// Validate strict GCP Model Armor template syntax as defense in depth
+	// against host-hijack characters in locations/<L> (R3-C01-13).
+	if err := api.ValidateModelArmorTemplate(tmpl); err != nil {
+		return "", "", err
+	}
 	// Parse location from projects/P/locations/L/templates/T
 	location := "us-central1"
 	parts := strings.Split(tmpl, "/")
@@ -872,12 +993,27 @@ type inspectableSlot struct {
 	write func(string)
 }
 
+func findKeyFold(m map[string]any, canonical string) (string, any, bool) {
+	if v, ok := m[canonical]; ok {
+		return canonical, v, true
+	}
+	for k, v := range m {
+		if strings.EqualFold(k, canonical) {
+			return k, v, true
+		}
+	}
+	return "", nil, false
+}
+
 func appendMapStringSlot(slots *[]inspectableSlot, m map[string]any, key string) {
-	if s, ok := m[key].(string); ok && s != "" {
-		*slots = append(*slots, inspectableSlot{
-			text:  s,
-			write: func(next string) { m[key] = next },
-		})
+	if actualKey, v, ok := findKeyFold(m, key); ok {
+		if s, ok := v.(string); ok && s != "" {
+			k := actualKey
+			*slots = append(*slots, inspectableSlot{
+				text:  s,
+				write: func(next string) { m[k] = next },
+			})
+		}
 	}
 }
 
@@ -955,53 +1091,74 @@ func collectPartObject(slots *[]inspectableSlot, pm map[string]any, depth int) {
 	appendMapStringSlot(slots, pm, "thinking")
 	appendMapStringSlot(slots, pm, "refusal")
 	appendMapStringSlot(slots, pm, "arguments")
-	if c, ok := pm["content"]; ok {
-		collectContentParts(slots, c, func(next string) { pm["content"] = next }, depth+1)
+	if ck, c, ok := findKeyFold(pm, "content"); ok {
+		key := ck
+		collectContentParts(slots, c, func(next string) { pm[key] = next }, depth+1)
 	}
-	if in, ok := pm["input"]; ok {
-		collectJSONStringLeaves(slots, in, func(next string) { pm["input"] = next }, depth+1)
+	if ik, in, ok := findKeyFold(pm, "input"); ok {
+		key := ik
+		collectJSONStringLeaves(slots, in, func(next string) { pm[key] = next }, depth+1)
 	}
-	if out, ok := pm["output"]; ok {
-		collectContentParts(slots, out, func(next string) { pm["output"] = next }, depth+1)
+	if okKey, out, ok := findKeyFold(pm, "output"); ok {
+		key := okKey
+		collectContentParts(slots, out, func(next string) { pm[key] = next }, depth+1)
 	}
-	if sum, ok := pm["summary"]; ok {
-		collectContentParts(slots, sum, func(next string) { pm["summary"] = next }, depth+1)
+	if sk, sum, ok := findKeyFold(pm, "summary"); ok {
+		key := sk
+		collectContentParts(slots, sum, func(next string) { pm[key] = next }, depth+1)
 	}
-	if src, ok := pm["source"].(map[string]any); ok {
-		if t, _ := src["type"].(string); t == "text" {
-			appendMapStringSlot(slots, src, "data")
+	if _, rawSrc, ok := findKeyFold(pm, "source"); ok {
+		if src, ok := rawSrc.(map[string]any); ok {
+			if _, rawType, ok := findKeyFold(src, "type"); ok {
+				if t, _ := rawType.(string); strings.EqualFold(t, "text") {
+					appendMapStringSlot(slots, src, "data")
+				}
+			}
 		}
 	}
 }
 
 func collectToolCalls(slots *[]inspectableSlot, mm map[string]any) {
-	if calls, ok := mm["tool_calls"].([]any); ok {
-		for _, tc := range calls {
-			if tcm, ok := tc.(map[string]any); ok {
-				if fn, ok := tcm["function"].(map[string]any); ok {
-					appendMapStringSlot(slots, fn, "arguments")
+	if _, rawCalls, ok := findKeyFold(mm, "tool_calls"); ok {
+		if calls, ok := rawCalls.([]any); ok {
+			for _, tc := range calls {
+				if tcm, ok := tc.(map[string]any); ok {
+					if _, rawFn, ok := findKeyFold(tcm, "function"); ok {
+						if fn, ok := rawFn.(map[string]any); ok {
+							appendMapStringSlot(slots, fn, "arguments")
+						}
+					}
 				}
 			}
 		}
 	}
-	if fc, ok := mm["function_call"].(map[string]any); ok {
-		appendMapStringSlot(slots, fc, "arguments")
+	if _, rawFC, ok := findKeyFold(mm, "function_call"); ok {
+		if fc, ok := rawFC.(map[string]any); ok {
+			appendMapStringSlot(slots, fc, "arguments")
+		}
 	}
 }
 
 func collectMessageObject(slots *[]inspectableSlot, mm map[string]any) {
-	if c, ok := mm["content"]; ok {
-		collectContentParts(slots, c, func(next string) { mm["content"] = next }, 0)
+	if ck, c, ok := findKeyFold(mm, "content"); ok {
+		key := ck
+		collectContentParts(slots, c, func(next string) { mm[key] = next }, 0)
 	}
 	appendMapStringSlot(slots, mm, "refusal")
 	collectToolCalls(slots, mm)
 }
 
 func collectGeminiContent(slots *[]inspectableSlot, container map[string]any) {
-	if contentObj, ok := container["content"].(map[string]any); ok {
-		container = contentObj
+	if _, rawContent, ok := findKeyFold(container, "content"); ok {
+		if contentObj, ok := rawContent.(map[string]any); ok {
+			container = contentObj
+		}
 	}
-	parts, ok := container["parts"].([]any)
+	_, rawParts, ok := findKeyFold(container, "parts")
+	if !ok {
+		return
+	}
+	parts, ok := rawParts.([]any)
 	if !ok {
 		return
 	}
@@ -1012,16 +1169,22 @@ func collectGeminiContent(slots *[]inspectableSlot, container map[string]any) {
 		}
 		appendMapStringSlot(slots, pm, "text")
 		for _, fcKey := range []string{"functionCall", "function_call"} {
-			if fc, ok := pm[fcKey].(map[string]any); ok {
-				if args, ok := fc["args"]; ok {
-					collectJSONStringLeaves(slots, args, func(next string) { fc["args"] = next }, 0)
+			if _, rawFC, ok := findKeyFold(pm, fcKey); ok {
+				if fc, ok := rawFC.(map[string]any); ok {
+					if ak, args, ok := findKeyFold(fc, "args"); ok {
+						key := ak
+						collectJSONStringLeaves(slots, args, func(next string) { fc[key] = next }, 0)
+					}
 				}
 			}
 		}
 		for _, frKey := range []string{"functionResponse", "function_response"} {
-			if fr, ok := pm[frKey].(map[string]any); ok {
-				if resp, ok := fr["response"]; ok {
-					collectJSONStringLeaves(slots, resp, func(next string) { fr["response"] = next }, 0)
+			if _, rawFR, ok := findKeyFold(pm, frKey); ok {
+				if fr, ok := rawFR.(map[string]any); ok {
+					if rk, resp, ok := findKeyFold(fr, "response"); ok {
+						key := rk
+						collectJSONStringLeaves(slots, resp, func(next string) { fr[key] = next }, 0)
+					}
 				}
 			}
 		}
@@ -1032,66 +1195,83 @@ func collectInspectableSlots(doc map[string]any) []inspectableSlot {
 	var slots []inspectableSlot
 
 	// 1. Top-level system / instruction fields (Anthropic, OpenAI Responses, Gemini).
-	if sys, ok := doc["system"]; ok {
-		collectContentParts(&slots, sys, func(next string) { doc["system"] = next }, 0)
+	if sk, sys, ok := findKeyFold(doc, "system"); ok {
+		key := sk
+		collectContentParts(&slots, sys, func(next string) { doc[key] = next }, 0)
 	}
 	appendMapStringSlot(&slots, doc, "instructions")
 	for _, sysKey := range []string{"systemInstruction", "system_instruction"} {
-		switch sysVal := doc[sysKey].(type) {
-		case string:
-			appendMapStringSlot(&slots, doc, sysKey)
-		case map[string]any:
-			collectGeminiContent(&slots, sysVal)
+		if actualKey, rawSys, ok := findKeyFold(doc, sysKey); ok {
+			switch sysVal := rawSys.(type) {
+			case string:
+				appendMapStringSlot(&slots, doc, actualKey)
+			case map[string]any:
+				collectGeminiContent(&slots, sysVal)
+			}
 		}
 	}
 
 	// 2. OpenAI / Anthropic messages[].
-	if msgs, ok := doc["messages"].([]any); ok {
-		for _, m := range msgs {
-			if mm, ok := m.(map[string]any); ok {
-				collectMessageObject(&slots, mm)
+	if _, rawMsgs, ok := findKeyFold(doc, "messages"); ok {
+		if msgs, ok := rawMsgs.([]any); ok {
+			for _, m := range msgs {
+				if mm, ok := m.(map[string]any); ok {
+					collectMessageObject(&slots, mm)
+				}
 			}
 		}
 	}
 
 	// 3. OpenAI Responses API input/output and legacy prompt.
-	if in, ok := doc["input"]; ok {
-		collectContentParts(&slots, in, func(next string) { doc["input"] = next }, 0)
+	if ik, in, ok := findKeyFold(doc, "input"); ok {
+		key := ik
+		collectContentParts(&slots, in, func(next string) { doc[key] = next }, 0)
 	}
-	if prompt, ok := doc["prompt"]; ok {
-		collectContentParts(&slots, prompt, func(next string) { doc["prompt"] = next }, 0)
+	if pk, prompt, ok := findKeyFold(doc, "prompt"); ok {
+		key := pk
+		collectContentParts(&slots, prompt, func(next string) { doc[key] = next }, 0)
 	}
-	if out, ok := doc["output"]; ok {
-		collectContentParts(&slots, out, func(next string) { doc["output"] = next }, 0)
+	if okKey, out, ok := findKeyFold(doc, "output"); ok {
+		key := okKey
+		collectContentParts(&slots, out, func(next string) { doc[key] = next }, 0)
 	}
 	appendMapStringSlot(&slots, doc, "output_text")
 
 	// 4. OpenAI chat/completion choices[].
-	if choices, ok := doc["choices"].([]any); ok {
-		for _, ch := range choices {
-			if cm, ok := ch.(map[string]any); ok {
-				if msg, ok := cm["message"].(map[string]any); ok {
-					collectMessageObject(&slots, msg)
+	if _, rawChoices, ok := findKeyFold(doc, "choices"); ok {
+		if choices, ok := rawChoices.([]any); ok {
+			for _, ch := range choices {
+				if cm, ok := ch.(map[string]any); ok {
+					if _, rawMsg, ok := findKeyFold(cm, "message"); ok {
+						if msg, ok := rawMsg.(map[string]any); ok {
+							collectMessageObject(&slots, msg)
+						}
+					}
+					if _, rawDelta, ok := findKeyFold(cm, "delta"); ok {
+						if delta, ok := rawDelta.(map[string]any); ok {
+							collectMessageObject(&slots, delta)
+						}
+					}
+					appendMapStringSlot(&slots, cm, "text")
 				}
-				if delta, ok := cm["delta"].(map[string]any); ok {
-					collectMessageObject(&slots, delta)
-				}
-				appendMapStringSlot(&slots, cm, "text")
 			}
 		}
 	}
 
 	// 5. Anthropic top-level response content blocks.
-	if content, ok := doc["content"]; ok {
-		collectContentParts(&slots, content, func(next string) { doc["content"] = next }, 0)
+	if ck, content, ok := findKeyFold(doc, "content"); ok {
+		key := ck
+		collectContentParts(&slots, content, func(next string) { doc[key] = next }, 0)
 	}
 
 	// 6. Gemini contents[] and candidates[].
 	for _, topKey := range []string{"contents", "candidates"} {
-		if items, ok := doc[topKey].([]any); ok {
-			for _, it := range items {
-				if im, ok := it.(map[string]any); ok {
-					collectGeminiContent(&slots, im)
+		if _, rawItems, ok := findKeyFold(doc, topKey); ok {
+			if items, ok := rawItems.([]any); ok {
+				for _, it := range items {
+					if im, ok := it.(map[string]any); ok {
+						collectGeminiContent(&slots, im)
+					}
 				}
 			}
 		}
@@ -1159,17 +1339,123 @@ func decodeInspectableObject(body []byte) (map[string]any, bool) {
 	return doc, err == io.EOF
 }
 
-func extractInspectableText(body []byte) string {
-	doc, ok := decodeInspectableObject(body)
-	if !ok {
-		if sseText, isSSE := extractSSEInspectableText(body); isSSE {
-			if sseText != "" {
-				return sseText
-			}
-			return strings.TrimSpace(string(body))
-		}
-		return strings.TrimSpace(string(body))
+// decodeStrictInspectableObject parses body as a single JSON object while
+// rejecting exact or case-insensitive duplicate keys at any nesting level
+// (R3-S09-01 / R3-S09-02). Duplicate key errors are returned via dupErr so
+// request inspection fails closed with 400 Bad Request; other non-object or
+// trailing-data payloads return (nil, nil, false) so the caller falls back to
+// inspecting the full raw body.
+func decodeStrictInspectableObject(body []byte) (doc map[string]any, dupErr error, ok bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, nil, false
 	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, nil, false
+	}
+	delim, isDelim := tok.(json.Delim)
+	if !isDelim || delim != '{' {
+		return nil, nil, false
+	}
+	obj, err := decodeInspectableStrictMap(dec, 0)
+	if err != nil {
+		if errors.Is(err, errModelArmorBadRequest) {
+			return nil, err, false
+		}
+		return nil, nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, nil, false
+	}
+	return obj, nil, true
+}
+
+func decodeInspectableStrictMap(dec *json.Decoder, depth int) (map[string]any, error) {
+	if depth > maxStrictJSONDepth {
+		return nil, errors.New("JSON nesting depth exceeded")
+	}
+	m := make(map[string]any)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("expected string object key")
+		}
+		for prev := range m {
+			if strings.EqualFold(prev, key) {
+				return nil, fmt.Errorf("%w: duplicate JSON key %q (conflicts with %q)", errModelArmorBadRequest, key, prev)
+			}
+		}
+		val, err := decodeInspectableStrictValue(dec, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		m[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return nil, errors.New("expected closing '}'")
+	}
+	return m, nil
+}
+
+func decodeInspectableStrictValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > maxStrictJSONDepth {
+		return nil, errors.New("JSON nesting depth exceeded")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := tok.(json.Delim); ok {
+		switch d {
+		case '{':
+			return decodeInspectableStrictMap(dec, depth)
+		case '[':
+			arr := make([]any, 0)
+			for dec.More() {
+				elem, err := decodeInspectableStrictValue(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, elem)
+			}
+			endTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			if endD, ok := endTok.(json.Delim); !ok || endD != ']' {
+				return nil, errors.New("expected closing ']'")
+			}
+			return arr, nil
+		}
+	}
+	return tok, nil
+}
+
+func extractRequestInspectableText(body []byte) (string, error) {
+	doc, dupErr, ok := decodeStrictInspectableObject(body)
+	if dupErr != nil {
+		return "", dupErr
+	}
+	if !ok {
+		// Never run SSE extraction on HTTP request bodies: a JSON document with
+		// trailing "data: ..." lines must be inspected in full (R3-S09-01).
+		return strings.TrimSpace(string(body)), nil
+	}
+	return joinInspectableSlots(doc, body), nil
+}
+
+func joinInspectableSlots(doc map[string]any, rawBody []byte) string {
 	slots := collectInspectableSlots(doc)
 	if len(slots) > 0 {
 		var sb strings.Builder
@@ -1181,7 +1467,21 @@ func extractInspectableText(body []byte) string {
 		}
 		return sb.String()
 	}
-	return strings.TrimSpace(string(body))
+	return strings.TrimSpace(string(rawBody))
+}
+
+func extractInspectableText(body []byte) string {
+	doc, ok := decodeInspectableObject(body)
+	if !ok {
+		if sseText, isSSE := extractSSEInspectableText(body); isSSE {
+			if sseText != "" {
+				return sseText
+			}
+			return strings.TrimSpace(string(body))
+		}
+		return strings.TrimSpace(string(body))
+	}
+	return joinInspectableSlots(doc, body)
 }
 
 func replaceInspectableText(body []byte, original, replacement string) ([]byte, error) {

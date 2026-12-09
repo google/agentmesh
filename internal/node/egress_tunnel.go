@@ -419,7 +419,8 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 				refuse(w, http.StatusNotFound, "invalid egress service", proxyStatusDestinationNotFound)
 				return
 			}
-			if outsideLabels(requiredLabels, node.labels(), true) || outsideLabels(floor, node.labels(), true) {
+			attested := node.attestedLabels()
+			if outsideLabels(requiredLabels, attested, true) || outsideLabels(floor, attested, true) {
 				localLabelFailed = true
 			} else {
 				var localPID peer.ID

@@ -32,13 +32,15 @@ import (
 )
 
 const (
-	maxDirectoryRecords = 100000
-	maxDocWatermarks    = 100000
+	maxDirectoryRecords   = 100000
+	maxRecordsPerProvider = 1024
+	maxDocWatermarks      = 100000
 )
 
 var (
-	errDocRollback     = errors.New("stale ingress document sign_time")
-	errRecordStoreFull = errors.New("directory record store at capacity")
+	errDocRollback         = errors.New("stale ingress document sign_time")
+	errRecordStoreFull     = errors.New("directory record store at capacity")
+	errProviderRecordLimit = errors.New("provider directory record limit reached")
 )
 
 var directoryRecordsExpiredTotal = promauto.NewCounter(prometheus.CounterOpts{
@@ -51,6 +53,12 @@ var directoryRecordsRejectedTotal = promauto.NewCounterVec(prometheus.CounterOpt
 	Help: "Directory records refused by the local record store, by reason",
 }, []string{"reason"})
 
+func init() {
+	for _, reason := range []string{"doc_rollback", "store_full", "provider_quota"} {
+		directoryRecordsRejectedTotal.WithLabelValues(reason)
+	}
+}
+
 // docWatermark persists monotonic anti-rollback state for a peer's signed
 // ingress documents across null-overwrites, withdrawals, bans, and shorter
 // directory record TTLs until the newest accepted bundle itself expires.
@@ -58,6 +66,7 @@ type docWatermark struct {
 	signTime   time.Time
 	expireTime time.Time
 	payloadSHA [32]byte
+	cleared    bool
 }
 
 // recordStore is the directory records this router holds: its own members'
@@ -66,12 +75,14 @@ type docWatermark struct {
 // announcement replaces, and lives for the mesh's record TTL after it;
 // a withdrawal removes it at once.
 type recordStore struct {
-	ttl time.Duration
+	ttl                   time.Duration
+	maxRecordsPerProvider int
 
-	mu            sync.Mutex
-	keys          map[string]map[peer.ID]*directoryRecord
-	count         int
-	docWatermarks map[peer.ID]docWatermark
+	mu             sync.Mutex
+	keys           map[string]map[peer.ID]*directoryRecord
+	providerCounts map[peer.ID]int
+	count          int
+	docWatermarks  map[peer.ID]docWatermark
 }
 
 type directoryRecord struct {
@@ -100,9 +111,11 @@ func cloneServiceIngress(ing *api.ServiceIngress) *api.ServiceIngress {
 
 func newRecordStore(ttl time.Duration) *recordStore {
 	return &recordStore{
-		ttl:           ttl,
-		keys:          map[string]map[peer.ID]*directoryRecord{},
-		docWatermarks: map[peer.ID]docWatermark{},
+		ttl:                   ttl,
+		maxRecordsPerProvider: maxRecordsPerProvider,
+		keys:                  map[string]map[peer.ID]*directoryRecord{},
+		providerCounts:        map[peer.ID]int{},
+		docWatermarks:         map[peer.ID]docWatermark{},
 	}
 }
 
@@ -129,7 +142,7 @@ func (s *recordStore) putRecord(key []byte, p peer.ID, addrs []multiaddr.Multiad
 	if docs != nil {
 		payloadSHA = sha256.Sum256(docs.GetPayload())
 		if wm, ok := s.docWatermarks[p]; ok && now.Before(wm.expireTime) {
-			if docSignTime.Before(wm.signTime) || (docSignTime.Equal(wm.signTime) && payloadSHA != wm.payloadSHA) {
+			if docSignTime.Before(wm.signTime) || (docSignTime.Equal(wm.signTime) && (wm.cleared || payloadSHA != wm.payloadSHA)) {
 				directoryRecordsRejectedTotal.WithLabelValues("doc_rollback").Inc()
 				return errDocRollback
 			}
@@ -138,9 +151,19 @@ func (s *recordStore) putRecord(key []byte, p peer.ID, addrs []multiaddr.Multiad
 
 	providers := s.keys[string(key)]
 	_, exists := providers[p]
-	if !exists && s.count >= maxDirectoryRecords {
-		directoryRecordsRejectedTotal.WithLabelValues("store_full").Inc()
-		return errRecordStoreFull
+	if !exists {
+		limit := s.maxRecordsPerProvider
+		if limit <= 0 {
+			limit = maxRecordsPerProvider
+		}
+		if s.providerCounts[p] >= limit {
+			directoryRecordsRejectedTotal.WithLabelValues("provider_quota").Inc()
+			return errProviderRecordLimit
+		}
+		if s.count >= maxDirectoryRecords {
+			directoryRecordsRejectedTotal.WithLabelValues("store_full").Inc()
+			return errRecordStoreFull
+		}
 	}
 	if providers == nil {
 		providers = map[peer.ID]*directoryRecord{}
@@ -148,6 +171,10 @@ func (s *recordStore) putRecord(key []byte, p peer.ID, addrs []multiaddr.Multiad
 	}
 	if !exists {
 		s.count++
+		if s.providerCounts == nil {
+			s.providerCounts = map[peer.ID]int{}
+		}
+		s.providerCounts[p]++
 	}
 	providers[p] = &directoryRecord{
 		addrs:         slices.Clone(addrs),
@@ -168,7 +195,14 @@ func (s *recordStore) putRecord(key []byte, p peer.ID, addrs []multiaddr.Multiad
 }
 
 func (s *recordStore) recordWatermarkLocked(p peer.ID, wm docWatermark, now time.Time) {
-	if _, exists := s.docWatermarks[p]; !exists && len(s.docWatermarks) >= maxDocWatermarks {
+	if existing, exists := s.docWatermarks[p]; exists {
+		// Never let a shorter-lifetime rotation shorten an unexpired watermark,
+		// otherwise an earlier longer-lived bundle could be replayed once the
+		// shorter bundle expires.
+		if now.Before(existing.expireTime) && existing.expireTime.After(wm.expireTime) {
+			wm.expireTime = existing.expireTime
+		}
+	} else if len(s.docWatermarks) >= maxDocWatermarks {
 		// Sweep expired watermarks first.
 		for k, existing := range s.docWatermarks {
 			if !now.Before(existing.expireTime) {
@@ -191,6 +225,40 @@ func (s *recordStore) recordWatermarkLocked(p peer.ID, wm docWatermark, now time
 		}
 	}
 	s.docWatermarks[p] = wm
+}
+
+// docsCurrent reports whether a candidate signed document bundle for p is at
+// least as new as any unexpired anti-rollback watermark held locally.
+func (s *recordStore) docsCurrent(p peer.ID, docs *api.SignedIngressDocuments, docSignTime, now time.Time) bool {
+	if s == nil || docs == nil {
+		return true
+	}
+	payloadSHA := sha256.Sum256(docs.GetPayload())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if wm, ok := s.docWatermarks[p]; ok && now.Before(wm.expireTime) {
+		if docSignTime.Before(wm.signTime) || (docSignTime.Equal(wm.signTime) && (wm.cleared || payloadSHA != wm.payloadSHA)) {
+			return false
+		}
+	}
+	return true
+}
+
+// keysOf returns a copy of every directory key under which p currently has a
+// stored record.
+func (s *recordStore) keysOf(p peer.ID) [][]byte {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var keys [][]byte
+	for k, providers := range s.keys {
+		if _, ok := providers[p]; ok {
+			keys = append(keys, []byte(k))
+		}
+	}
+	return keys
 }
 
 // peerDocuments returns the unexpired signed ingress documents stored under
@@ -217,20 +285,26 @@ func (s *recordStore) peerDocumentsWithMeta(p peer.ID, now time.Time) (*api.Sign
 
 // clearPeerDocuments clears published documents for p without deleting its
 // anti-rollback watermark (used when mesh policy revokes document publication).
-func (s *recordStore) clearPeerDocuments(p peer.ID) bool {
+// It returns a copy of the peer's stored addresses and whether documents were
+// cleared.
+func (s *recordStore) clearPeerDocuments(p peer.ID) ([]multiaddr.Multiaddr, bool) {
 	if s == nil {
-		return false
+		return nil, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec := s.keys[string(api.PeerKey(p))][p]
 	if rec == nil || rec.documents == nil {
-		return false
+		return nil, false
 	}
 	rec.documents = nil
 	rec.docSignTime = time.Time{}
 	rec.docExpireTime = time.Time{}
-	return true
+	if wm, ok := s.docWatermarks[p]; ok {
+		wm.cleared = true
+		s.docWatermarks[p] = wm
+	}
+	return slices.Clone(rec.addrs), true
 }
 
 // remove drops the provider's record under key and reports whether there
@@ -244,6 +318,7 @@ func (s *recordStore) remove(key []byte, p peer.ID) bool {
 	}
 	delete(providers, p)
 	s.count--
+	s.decProviderCountLocked(p)
 	if len(providers) == 0 {
 		delete(s.keys, string(key))
 	}
@@ -268,6 +343,15 @@ func (s *recordStore) removePeer(p peer.ID) {
 			delete(s.keys, k)
 		}
 	}
+	delete(s.providerCounts, p)
+}
+
+func (s *recordStore) decProviderCountLocked(p peer.ID) {
+	if s.providerCounts[p] <= 1 {
+		delete(s.providerCounts, p)
+		return
+	}
+	s.providerCounts[p]--
 }
 
 // providerEntries is the unexpired records under key, in peer ID order so that
@@ -321,6 +405,7 @@ func (s *recordStore) sweep(now time.Time) int {
 			if !now.Before(rec.expires) {
 				delete(providers, p)
 				s.count--
+				s.decProviderCountLocked(p)
 				expired++
 			}
 		}

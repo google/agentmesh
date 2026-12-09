@@ -21,6 +21,7 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/p2plimits"
 	"github.com/libp2p/go-libp2p"
+	libp2phttp "github.com/libp2p/go-libp2p-http"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/protocol"
@@ -115,6 +116,7 @@ func nodeLimits(conns int) rcmgr.ConcreteLimitConfig {
 	overrides.Protocol[api.MCPProtocolID] = p2plimits.Streams(streamsPerConn * conns)
 	overrides.Protocol[api.ACPProtocolID] = p2plimits.Streams(streamsPerConn * conns)
 	overrides.Protocol[api.IngressProtocolID] = p2plimits.Streams(streamsPerConn * conns)
+	overrides.Protocol[libp2phttp.DefaultP2PProtocol] = p2plimits.Streams(streamsPerConn * conns)
 
 	// A caller that arrives through a router is one relay stop stream, and
 	// every caller through the same router is a stream from that one peer.
@@ -125,8 +127,9 @@ func nodeLimits(conns int) rcmgr.ConcreteLimitConfig {
 	stop.Memory = rcmgr.LimitVal64(int64(conns) * 64 << 10)
 	overrides.Protocol[circuit.ProtoIDv2Stop] = stop
 	overrides.ProtocolPeer = map[protocol.ID]rcmgr.ResourceLimits{
-		circuit.ProtoIDv2Stop: stop,
-		api.IngressProtocolID: p2plimits.Streams(conns),
+		circuit.ProtoIDv2Stop:         stop,
+		api.IngressProtocolID:         p2plimits.Streams(conns),
+		libp2phttp.DefaultP2PProtocol: p2plimits.Streams(conns),
 	}
 	return overrides.Build(scaled)
 }

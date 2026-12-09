@@ -84,6 +84,13 @@ var (
 			Help: "Inbound connections closed because the peer did not pass the handshake within --auth-deadline",
 		},
 	)
+
+	admissionsLapsedTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "agentmesh_router_admissions_lapsed_total",
+			Help: "Peer admissions dropped because the peer's mesh credential expired",
+		},
+	)
 )
 
 // Every outcome exists from the first scrape, so a rate() over one that has
@@ -217,7 +224,7 @@ func (c *routerStateCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	ch <- prometheus.MustNewConstMetric(c.readyDesc, prometheus.GaugeValue, 1)
 	ch <- prometheus.MustNewConstMetric(c.infoDesc, prometheus.GaugeValue, 1, r.Host.ID().String())
-	ch <- prometheus.MustNewConstMetric(c.authenticatedDesc, prometheus.GaugeValue, float64(syncMapLen(&r.authenticatedPeers)))
+	ch <- prometheus.MustNewConstMetric(c.authenticatedDesc, prometheus.GaugeValue, float64(r.activeAuthenticatedPeerCount(time.Now())))
 	listed, federated := r.peerRouterCounts()
 	ch <- prometheus.MustNewConstMetric(c.peerRoutersDesc, prometheus.GaugeValue, float64(listed), "listed")
 	ch <- prometheus.MustNewConstMetric(c.peerRoutersDesc, prometheus.GaugeValue, float64(federated), "authenticated")

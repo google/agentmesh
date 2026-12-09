@@ -164,14 +164,14 @@ func (n *AgentMeshNode) StartExternalIngressServer(ctx context.Context) error {
 		Handler:           n.externalIngressHandler(),
 	}
 
-	go func() {
+	n.startBackground(func() {
 		logger.Infof("[Ingress] Starting external ingress HTTP server on protocol %s", api.IngressProtocolID)
 		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			logger.Errorf("[Ingress] External ingress server error: %v", err)
 		}
-	}()
+	})
 
-	go func() {
+	n.startBackground(func() {
 		<-ctx.Done()
 		if err := server.Close(); err != nil {
 			logger.Errorf("[Ingress] Failed to close external ingress server: %v", err)
@@ -179,7 +179,7 @@ func (n *AgentMeshNode) StartExternalIngressServer(ctx context.Context) error {
 		if err := listener.Close(); err != nil {
 			logger.Errorf("[Ingress] Failed to close external ingress listener: %v", err)
 		}
-	}()
+	})
 
 	return nil
 }
@@ -216,7 +216,7 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 		}()
 
 		path := r.URL.Path
-		if api.HasDotSegment(path) {
+		if api.HasDotSegment(path) || strings.Contains(path, "//") || strings.Contains(path, "\\") {
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeInvalid).Inc()
 			http.Error(w, "Invalid path", http.StatusBadRequest)
 			return
@@ -364,9 +364,11 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 		}
 
 		if effectiveMode == api.IngressAuthMode_INGRESS_AUTH_MODE_PASSTHROUGH {
+			sanitizeInboundConnectionHeaders(r.Header)
 			api.SanitizeExternalIngressHeaders(r.Header, false)
 			r.Header.Set(api.HeaderPeerID, remotePeer.String())
 			r.Header.Set(api.HeaderMeshIngress, api.IngressAuthModeStringPassthrough)
+			r.Header.Set(api.HeaderMeshOrigin, api.MeshOriginExternalIngress)
 
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeAllow).Inc()
 			logger.Infow("Border Crossing",
@@ -391,9 +393,11 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 			r.Method == http.MethodGet &&
 			upstreamPath == a2aAgentCardPath &&
 			callerBiscuitHeader == "" {
+			sanitizeInboundConnectionHeaders(r.Header)
 			api.SanitizeExternalIngressHeaders(r.Header, true)
 			r.Header.Set(api.HeaderPeerID, remotePeer.String())
 			r.Header.Set(api.HeaderMeshIngress, api.IngressAuthModeStringEdge)
+			r.Header.Set(api.HeaderMeshOrigin, api.MeshOriginExternalIngress)
 
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeAllow).Inc()
 			logger.Infow("Border Crossing",
@@ -469,6 +473,7 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 			return
 		}
 
+		sanitizeInboundConnectionHeaders(r.Header)
 		api.SanitizeExternalIngressHeaders(r.Header, true)
 		r.Header.Set(api.HeaderPeerID, remotePeer.String())
 		r.Header.Set(api.HeaderMeshIngress, api.IngressAuthModeStringEdge)

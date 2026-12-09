@@ -546,3 +546,84 @@ func TestServiceRegistry_UnregisterWithdrawsRecords(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveMCPByHostPath_RejectsNonCanonicalPaths(t *testing.T) {
+	r := newServiceRegistryForTest(&fakeDHT{})
+	insertMCP := func(name, rawURL string) {
+		t.Helper()
+		r.insertService(&MCPService{
+			baseService: baseService{
+				info:    &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_MCP, Name: name},
+				backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: rawURL},
+			},
+		})
+	}
+	insertMCP("root-mcp", "https://tools.example.com")
+	insertMCP("admin-mcp", "https://tools.example.com/v2/mcp")
+
+	for _, path := range []string{
+		"//v2/mcp/call",
+		"/./v2/mcp/call",
+		"/a/../v2/mcp/call",
+		"/%762/mcp/call",
+		"/%2e%2e/v2/mcp/call",
+		`/v2\mcp/call`,
+	} {
+		got, ambig := r.ResolveMCPByHostPath("tools.example.com", path)
+		if path == "/%762/mcp/call" {
+			if got != "admin-mcp" || ambig {
+				t.Fatalf("ResolveMCPByHostPath(%q) = (%q, %v), want (\"admin-mcp\", false)", path, got, ambig)
+			}
+			continue
+		}
+		if got != "" || !ambig {
+			t.Fatalf("ResolveMCPByHostPath(%q) = (%q, %v), want (\"\", true) fail-closed", path, got, ambig)
+		}
+	}
+}
+
+type ingressObsProbingSvc struct {
+	*probingService
+	mu            sync.Mutex
+	ingressActive bool
+}
+
+func (s *ingressObsProbingSvc) SetIngressActive(active bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ingressActive = active
+}
+
+func (s *ingressObsProbingSvc) isIngressActive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ingressActive
+}
+
+type ingressFakeDHT struct {
+	*fakeDHT
+}
+
+func (d *ingressFakeDHT) ProvideWithIngress(ctx context.Context, key []byte, service string, _ *api.ServiceIngress) error {
+	return d.Provide(ctx, key, service)
+}
+
+func TestServiceRegistry_ReprovideAllClearsIngressActiveOnProbeError(t *testing.T) {
+	r := newServiceRegistryForTest(&ingressFakeDHT{fakeDHT: &fakeDHT{}})
+	ps := newProbingSvc("mcp-ing", nil)
+	ps.info.Ingress = &api.ServiceIngress{AuthMode: api.IngressAuthMode_INGRESS_AUTH_MODE_EDGE}
+	svc := &ingressObsProbingSvc{
+		probingService: ps,
+	}
+	if err := r.Register(context.Background(), svc); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if !svc.isIngressActive() {
+		t.Fatal("expected ingressActive=true after healthy Register")
+	}
+	svc.setProbeErr(errors.New("backend down"))
+	r.ReprovideAll(context.Background())
+	if svc.isIngressActive() {
+		t.Fatal("expected ingressActive=false after ReprovideAll probe failure")
+	}
+}

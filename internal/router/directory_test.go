@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -762,5 +763,53 @@ func TestDirectoryDeniesWhatTheCredentialDoesNotGrant(t *testing.T) {
 	}
 	if resp := ask(t, member, a.Host.ID(), provide(calc, "mcp://calculator")); resp.GetError() == "" {
 		t.Fatal("stored mcp://calculator under a policy granting the role mcp://weather only; want a refusal")
+	}
+}
+
+// TestRecordStoreBoundsRecordsPerProvider covers R3-S06-09: one provider
+// cannot exhaust the 100,000-record directory store; hitting the per-provider
+// cap rejects further records with errProviderRecordLimit and provider_quota
+// while other providers remain accepted, and removePeer restores quota.
+func TestRecordStoreBoundsRecordsPerProvider(t *testing.T) {
+	store := newRecordStore(time.Minute)
+	store.maxRecordsPerProvider = 4
+	now := time.Now()
+	p1 := newPeerID(t)
+	p2 := newPeerID(t)
+
+	quotaMetric := func() float64 {
+		var m dto.Metric
+		if err := directoryRecordsRejectedTotal.WithLabelValues("provider_quota").Write(&m); err != nil {
+			t.Fatal(err)
+		}
+		return m.GetCounter().GetValue()
+	}
+	before := quotaMetric()
+
+	for i := range 4 {
+		key := []byte(fmt.Sprintf("svc-%d", i))
+		if err := store.putRecord(key, p1, nil, nil, nil, time.Time{}, time.Time{}, now); err != nil {
+			t.Fatalf("putRecord(%d): %v", i, err)
+		}
+	}
+	// Updating an existing key for p1 must still succeed at the cap.
+	if err := store.putRecord([]byte("svc-0"), p1, nil, nil, nil, time.Time{}, time.Time{}, now); err != nil {
+		t.Fatalf("updating existing record at cap failed: %v", err)
+	}
+	// A 5th distinct key for p1 must be rejected.
+	if err := store.putRecord([]byte("svc-over"), p1, nil, nil, nil, time.Time{}, time.Time{}, now); !errors.Is(err, errProviderRecordLimit) {
+		t.Fatalf("putRecord over provider cap = %v, want errProviderRecordLimit", err)
+	}
+	if got := quotaMetric(); got != before+1 {
+		t.Fatalf("provider_quota metric = %v, want %v", got, before+1)
+	}
+	// Another provider must still be accepted.
+	if err := store.putRecord([]byte("svc-other"), p2, nil, nil, nil, time.Time{}, time.Time{}, now); err != nil {
+		t.Fatalf("other provider refused when p1 at cap: %v", err)
+	}
+	// Removing p1's records restores p1's quota.
+	store.removePeer(p1)
+	if err := store.putRecord([]byte("svc-fresh"), p1, nil, nil, nil, time.Time{}, time.Time{}, now); err != nil {
+		t.Fatalf("putRecord after removePeer(p1): %v", err)
 	}
 }

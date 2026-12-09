@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/libp2p/go-libp2p/core/crypto"
@@ -644,5 +645,58 @@ func TestHandleMCPStream_TAREnforcesAllowedTools(t *testing.T) {
 	}
 	if got := dropTableRuns.Load(); got != 0 {
 		t.Fatalf("the backend ran drop_table %d times, want 0", got)
+	}
+}
+
+func TestHandleMCPStream_CatalogRequiresSystemNamespace(t *testing.T) {
+	ctx, cancel := contextWithShortTimeout()
+	defer cancel()
+
+	nodeA, cleanupA := startBareNode(t, ctx)
+	defer cleanupA()
+	nodeB, cleanupB := startBareNode(t, ctx)
+	defer cleanupB()
+
+	_, rootPriv := enrollUnderRoot(t, nodeA, nodeB)
+	if err := nodeA.Host.Connect(ctx, peer.AddrInfo{ID: nodeB.Host.ID(), Addrs: nodeB.Host.Addrs()}); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	// Mint a Biscuit for nodeA granting only mcp://* (NOT system://mesh.catalog).
+	builder := biscuit.NewBuilder(rootPriv)
+	_ = builder.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{
+		Name: "node",
+		IDs:  []biscuit.Term{biscuit.String(nodeA.Host.ID().String())},
+	}})
+	_ = builder.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{
+		Name: "client_peer_id",
+		IDs:  []biscuit.Term{biscuit.String(nodeA.Host.ID().String())},
+	}})
+	_ = builder.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{
+		Name: api.FactGrantedServiceAll,
+		IDs:  []biscuit.Term{biscuit.String("mcp")},
+	}})
+	_ = builder.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{
+		Name: api.FactExpiration,
+		IDs:  []biscuit.Term{biscuit.Date(time.Now().Add(time.Hour))},
+	}})
+	b, err := builder.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := b.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nodeA.Store.SaveIdentity(tok); err != nil {
+		t.Fatal(err)
+	}
+
+	// Opening /mesh/mcp/1.0.0 with target mcp://mesh.catalog must NOT serve the
+	// built-in catalog; HandleMCPStream must reset the stream.
+	_, cleanup, err := nodeA.ConnectMCPSession(ctx, nodeB.Host.ID(), "mcp://"+api.CatalogTarget, nil)
+	if err == nil {
+		cleanup()
+		t.Fatal("ConnectMCPSession(mcp://mesh.catalog) succeeded, want stream reset/error")
 	}
 }

@@ -1327,3 +1327,13 @@ func TestVerifyBiscuitPreservesPolicyDenialAcrossMultipleTrustedKeys(t *testing.
 		t.Fatalf("verifyBiscuitTokenWithRules overwrote policy denial with signature error from second key: %v", err)
 	}
 }
+
+func TestWireAuthError_RedactsDatalogDetails(t *testing.T) {
+	datalogErr := errors.New(`authorization failed: check if email("secret-vip@corp.example")`)
+	if got := wireAuthError(datalogErr); got != "authorization denied" {
+		t.Fatalf("wireAuthError(datalogErr) = %q, want %q", got, "authorization denied")
+	}
+	if got := wireAuthError(errPeerRevoked); got != "peer is revoked" {
+		t.Fatalf("wireAuthError(errPeerRevoked) = %q, want %q", got, "peer is revoked")
+	}
+}

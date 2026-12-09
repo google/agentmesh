@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"slices"
@@ -151,7 +152,56 @@ func (a *nodeRelayACL) AllowConnect(src peer.ID, srcAddr multiaddr.Multiaddr, de
 // has not lapsed since. The handshake only proves the token was valid at that
 // instant, so without this the relay ACL would honour an admission forever.
 func (n *AgentMeshNode) isAdmitted(p peer.ID) bool {
-	return admissionHolds(&n.authPeers, p)
+	if admissionHolds(&n.authPeers, p) {
+		return true
+	}
+	n.authRouters.Delete(p)
+	n.authPeerRevIDs.Delete(p)
+	return false
+}
+
+// sweepAdmissions drops lapsed entries from authPeers, authRouters, and
+// authPeerRevIDs so long-lived providers keep bounded memory and accurate
+// authenticated_peers gauges (R3-S07-04).
+func (n *AgentMeshNode) sweepAdmissions(now time.Time) {
+	n.authPeers.Range(func(k, v any) bool {
+		pid, ok := k.(peer.ID)
+		if !ok {
+			return true
+		}
+		exp, isTime := v.(time.Time)
+		if !isTime || !now.Before(exp) {
+			n.forgetAdmission(pid)
+		}
+		return true
+	})
+	n.authRouters.Range(func(k, v any) bool {
+		pid, ok := k.(peer.ID)
+		if !ok {
+			return true
+		}
+		exp, isTime := v.(time.Time)
+		if !isTime || !now.Before(exp) {
+			n.authRouters.Delete(pid)
+		}
+		return true
+	})
+	n.authPeerRevIDs.Range(func(k, _ any) bool {
+		pid, ok := k.(peer.ID)
+		if !ok {
+			return true
+		}
+		if _, admitted := n.authPeers.Load(pid); admitted {
+			return true
+		}
+		n.mu.Lock()
+		isAuthRouter := n.authenticatedRouters[pid]
+		n.mu.Unlock()
+		if !isAuthRouter {
+			n.authPeerRevIDs.Delete(pid)
+		}
+		return true
+	})
 }
 
 // isAdmittedRouter reports whether a peer completed the auth handshake with a
@@ -217,6 +267,7 @@ type AgentMeshNode struct {
 	Store                *Store
 	RouterPeerID         peer.ID
 	authenticatedRouters map[peer.ID]bool
+	routerSessionEpoch   map[peer.ID]uint64
 	// redialing holds the routers a redialRouter goroutine is working on.
 	redialing map[peer.ID]bool
 	// dialing holds the routers a dialAndAttach goroutine is attaching to.
@@ -243,6 +294,9 @@ type AgentMeshNode struct {
 	nodeConfig            *NodeConfigComplete
 	revokedPeers          *lru.Cache[string, int64]
 	revokedTokens         *lru.Cache[string, time.Time]
+	revocationResizeMu    sync.Mutex
+	revokedPeersCap       int
+	revokedTokensCap      int
 	delegatedBiscuitCache *lru.Cache[string, *api.TokenExchangeResponse]
 	stsTokenCache         *lru.Cache[string, *api.STSTokenResponse]
 	peerLabelGate         *lru.Cache[string, time.Time]
@@ -302,7 +356,25 @@ type AgentMeshNode struct {
 	BiscuitTimeout       time.Duration
 	cachedIdentity       atomic.Value
 	cachedSealedIdentity atomic.Value
+	cachedAttestedLabels atomic.Value
 	logger               *golog.ZapEventLogger
+
+	// Lifecycle coordination for Start/Teardown so Teardown cancels and waits
+	// for all background loops and prevents post-store-close redialRouter races
+	// (R3-C02-09).
+	tearingDown atomic.Bool
+	bgMu        sync.Mutex
+	bgStopped   bool
+	runCancel   context.CancelFunc
+	bgWG        sync.WaitGroup
+
+	// State for announceAll to preserve live published ingress documents across
+	// transient build/RPC errors while ensuring persistent failures do not
+	// starve peer-record refresh (R3-S07-03).
+	ingressDocsMu           sync.Mutex
+	lastPublishedDocs       *api.SignedIngressDocuments
+	lastPublishedDocsExpiry time.Time
+	docPublishFailSince     time.Time
 
 	// metricsRegistry holds this node's state collector; see metricsHandler.
 	metricsOnce     sync.Once
@@ -393,11 +465,73 @@ func (n *AgentMeshNode) GetSealedIdentity() []byte {
 	return sealed
 }
 
+type attestedLabelsCache struct {
+	raw    []byte
+	labels map[string]string
+}
+
+// attestedLabels returns the control-plane-attested label(k, v) facts from
+// this node's own verified identity Biscuit rather than user-editable
+// nodeConfig.Labels (R3-C01-05). Returns nil when unverified or absent.
+func (n *AgentMeshNode) attestedLabels() map[string]string {
+	if n == nil {
+		return nil
+	}
+	raw := n.GetIdentity()
+	if len(raw) == 0 {
+		return nil
+	}
+	if val := n.cachedAttestedLabels.Load(); val != nil {
+		if entry, ok := val.(attestedLabelsCache); ok && bytes.Equal(entry.raw, raw) {
+			return entry.labels
+		}
+	}
+	claims, err := n.VerifyLocalBiscuit(raw)
+	if err != nil || claims == nil {
+		return nil
+	}
+	if localPID, pErr := n.localPeerID(); pErr == nil && localPID != "" {
+		if err := identity.RequireAuthorityBinding(claims.Biscuit, localPID); err != nil {
+			return nil
+		}
+	}
+	labels := maps.Clone(claims.Labels)
+	n.cachedAttestedLabels.Store(attestedLabelsCache{
+		raw:    append([]byte(nil), raw...),
+		labels: labels,
+	})
+	return labels
+}
+
+// routerPeerID returns n.RouterPeerID safely under n.mu (R3-S08-06 / R3-C02-12).
+func (n *AgentMeshNode) routerPeerID() peer.ID {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.RouterPeerID
+}
+
+// startBackground launches fn under bgWG unless teardown has started.
+func (n *AgentMeshNode) startBackground(fn func()) bool {
+	n.bgMu.Lock()
+	if n.bgStopped || n.tearingDown.Load() {
+		n.bgMu.Unlock()
+		return false
+	}
+	n.bgWG.Add(1)
+	n.bgMu.Unlock()
+	go func() {
+		defer n.bgWG.Done()
+		fn()
+	}()
+	return true
+}
+
 // SetIdentityCache explicitly updates the cached identity.
 func (n *AgentMeshNode) SetIdentityCache(b []byte) {
 	if len(b) > 0 {
 		n.cachedIdentity.Store(b)
 		n.cachedSealedIdentity.Store(sealedIdentityCache{})
+		n.cachedAttestedLabels.Store(attestedLabelsCache{})
 	}
 }
 
@@ -436,6 +570,7 @@ func (n *AgentMeshNode) RevokeBiscuitID(revocationID string, expiry time.Time) {
 	now := time.Now()
 	newlyRevoked := false
 	if n.revokedTokens != nil {
+		n.ensureRevokedTokensCapacity(2)
 		addKey := func(k string) {
 			if prev, exists := n.revokedTokens.Get(k); !exists || !now.Before(prev) {
 				newlyRevoked = true
@@ -453,6 +588,62 @@ func (n *AgentMeshNode) RevokeBiscuitID(revocationID string, expiry time.Time) {
 		}
 		n.evictPeersWithRevokedBiscuits()
 	}
+}
+
+func (n *AgentMeshNode) ensureRevokedPeersCapacity(minSize int) {
+	if n == nil || n.revokedPeers == nil || minSize <= 0 {
+		return
+	}
+	n.revocationResizeMu.Lock()
+	defer n.revocationResizeMu.Unlock()
+	if n.revokedPeersCap == 0 {
+		n.revokedPeersCap = RevocationCacheSize
+	}
+	if minSize <= n.revokedPeersCap {
+		return
+	}
+	prevCap := n.revokedPeersCap
+	newCap := minSize + RevocationCacheSize
+	n.revokedPeers.Resize(newCap)
+	n.revokedPeersCap = newCap
+	logger.Warnw("[Revocations] Growing banned peer cache to avoid evicting authoritative bans",
+		"previous_capacity", prevCap,
+		"new_capacity", newCap,
+		"required", minSize,
+	)
+}
+
+func (n *AgentMeshNode) ensureRevokedTokensCapacity(additional int) {
+	if n == nil || n.revokedTokens == nil || additional <= 0 {
+		return
+	}
+	n.revocationResizeMu.Lock()
+	defer n.revocationResizeMu.Unlock()
+	if n.revokedTokensCap == 0 {
+		n.revokedTokensCap = RevocationCacheSize
+	}
+	if n.revokedTokens.Len()+additional <= n.revokedTokensCap {
+		return
+	}
+	now := time.Now()
+	for _, k := range n.revokedTokens.Keys() {
+		if exp, ok := n.revokedTokens.Peek(k); ok && !now.Before(exp) {
+			n.revokedTokens.Remove(k)
+		}
+	}
+	needed := n.revokedTokens.Len() + additional
+	if needed <= n.revokedTokensCap {
+		return
+	}
+	prevCap := n.revokedTokensCap
+	newCap := needed + RevocationCacheSize
+	n.revokedTokens.Resize(newCap)
+	n.revokedTokensCap = newCap
+	logger.Warnw("[Revocations] Growing revoked token cache to avoid evicting live revocations",
+		"previous_capacity", prevCap,
+		"new_capacity", newCap,
+		"required", needed,
+	)
 }
 
 func (n *AgentMeshNode) evictPeersWithRevokedBiscuits() {
@@ -474,11 +665,18 @@ func (n *AgentMeshNode) evictPeersWithRevokedBiscuits() {
 	if len(toEvict) == 0 {
 		return
 	}
+	var attachedEvicted []peer.ID
 	n.mu.Lock()
 	for _, pid := range toEvict {
 		delete(n.authenticatedRouters, pid)
+		if n.attached[pid] {
+			attachedEvicted = append(attachedEvicted, pid)
+		}
 	}
 	n.mu.Unlock()
+	for _, pid := range attachedEvicted {
+		n.detach(pid)
+	}
 	for _, pid := range toEvict {
 		logger.Warnw("[Revocations] Evicting peer with revoked biscuit", "peer_id", pid.String())
 		n.forgetAdmission(pid)
@@ -690,7 +888,25 @@ func (n *AgentMeshNode) labels() map[string]string {
 }
 
 // Start initializes the libp2p host, DHT, connects to the routers, and starts runtime components.
-func (n *AgentMeshNode) Start(ctx context.Context) error {
+func (n *AgentMeshNode) Start(ctx context.Context) (startErr error) {
+	nodeCtx, nodeCancel := context.WithCancel(ctx)
+	n.bgMu.Lock()
+	n.bgStopped = false
+	n.tearingDown.Store(false)
+	n.runCancel = nodeCancel
+	n.bgMu.Unlock()
+	defer func() {
+		if startErr != nil {
+			n.bgMu.Lock()
+			if n.runCancel != nil {
+				n.runCancel()
+				n.runCancel = nil
+			}
+			n.bgStopped = true
+			n.bgMu.Unlock()
+			n.bgWG.Wait()
+		}
+	}()
 	if biscuitBytes := n.GetIdentity(); len(biscuitBytes) > 0 {
 		// The identity may be signed by any currently valid control plane
 		// key, not only the newest: after a rotation the biscuit's key can
@@ -725,7 +941,7 @@ func (n *AgentMeshNode) Start(ctx context.Context) error {
 					logger.Info("Identity recovered via autonomous refresh.")
 				} else {
 					logger.Warnf("Autonomous refresh refused (%v); attempting recovery via stored refresh token", refreshErr)
-					if recErr := n.ReEnrollWithRefreshToken(ctx); recErr != nil {
+					if recErr := n.reEnrollWithRefreshToken(nodeCtx, false); recErr != nil {
 						return fmt.Errorf("loaded identity fails role requirement %q (autonomous refresh: %v; refresh-token recovery: %v): %w", n.config.RequiredRole, refreshErr, recErr, roleErr)
 					}
 					logger.Info("Identity recovered via refresh-token re-enrollment.")
@@ -757,9 +973,11 @@ func (n *AgentMeshNode) Start(ctx context.Context) error {
 		n.setRouterCatalog(candidatesFromAddrs(ctx, n.config.RouterAddrs))
 	}
 	staticRelays := n.routerCandidates()
+	n.mu.Lock()
 	if n.RouterPeerID == "" && len(staticRelays) > 0 {
 		n.RouterPeerID = staticRelays[0].ID
 	}
+	n.mu.Unlock()
 	logger.Infof("Configured %d routers, attaching to %d: %v", len(staticRelays), n.wantRouters(), staticRelays)
 
 	cm, err := connmgr.NewConnManager(ConnLowWaterMark, ConnHighWaterMark, connmgr.WithGracePeriod(time.Minute))
@@ -868,6 +1086,9 @@ func (n *AgentMeshNode) Start(ctx context.Context) error {
 		// connection to it closes, so a stale entry here would report a
 		// session that no longer exists and skip the re-handshake.
 		DisconnectedF: func(_ network.Network, c network.Conn) {
+			if n.tearingDown.Load() || nodeCtx.Err() != nil {
+				return
+			}
 			remotePeer := c.RemotePeer()
 			// A router advertises several addresses: only the last connection closing ends the session.
 			if len(h.Network().ConnsToPeer(remotePeer)) > 0 {
@@ -881,7 +1102,7 @@ func (n *AgentMeshNode) Start(ctx context.Context) error {
 			if wasAuthenticated {
 				logger.Warnf("[AuthN] Router %s disconnected; clearing authenticated session so the next check re-handshakes", remotePeer)
 				if attached {
-					n.redialRouter(ctx, remotePeer)
+					n.redialRouter(nodeCtx, remotePeer)
 				}
 			}
 		},
@@ -923,7 +1144,7 @@ func (n *AgentMeshNode) Start(ctx context.Context) error {
 	// A member is a leaf of the gossip: it speaks floodsub, so a router
 	// delivers every event to it outright and it takes no part in the
 	// routers' gossipsub mesh, its heartbeats, grafts and peer exchange.
-	ps, err := pubsub.NewFloodSub(ctx, gated, pubsub.WithMessageSignaturePolicy(pubsub.StrictSign))
+	ps, err := pubsub.NewFloodSub(nodeCtx, gated, pubsub.WithMessageSignaturePolicy(pubsub.StrictSign))
 	if err != nil {
 		return err
 	}
@@ -941,11 +1162,11 @@ func (n *AgentMeshNode) Start(ctx context.Context) error {
 	// Subscribe to local address updates to reprovide services and log
 	sub, err := h.EventBus().Subscribe(new(event.EvtLocalAddressesUpdated))
 	if err == nil {
-		go func() {
+		n.startBackground(func() {
 			defer sub.Close() //nolint:errcheck
 			for {
 				select {
-				case <-ctx.Done():
+				case <-nodeCtx.Done():
 					return
 				case e, ok := <-sub.Out():
 					if !ok {
@@ -963,52 +1184,61 @@ func (n *AgentMeshNode) Start(ctx context.Context) error {
 					}
 					logger.Infof("[Network] Local addresses updated: %v", addrs)
 
-					// Debounce and trigger unified reprovide loop
-					go func() {
-						time.Sleep(2 * time.Second) // Small debounce
-						n.triggerReprovide()
-					}()
+					// Debounce and trigger unified reprovide loop without
+					// ignoring nodeCtx cancellation during teardown.
+					n.startBackground(func() {
+						timer := time.NewTimer(2 * time.Second)
+						defer timer.Stop()
+						select {
+						case <-nodeCtx.Done():
+							return
+						case <-timer.C:
+							n.triggerReprovide()
+						}
+					})
 				}
 			}
-		}()
+		})
 	}
 
 	// Listen for Network Evictions/Revocations from the control plane
-	go n.listenForControlPlaneEvents(ctx)
+	n.startBackground(func() { n.listenForControlPlaneEvents(nodeCtx) })
 
 	// Layer 3: Open the Lobby Door (Auth Protocol is bypassed by Layer 4)
 	n.Host.SetStreamHandler(api.AuthProtocolID, recoverStreamHandler("AuthHandshake", n.HandleAuthHandshake))
-	n.Host.SetStreamHandler(api.GoAwayProtocolID, recoverStreamHandler("GoAway", func(s network.Stream) { n.HandleGoAway(ctx, s) }))
+	n.Host.SetStreamHandler(api.GoAwayProtocolID, recoverStreamHandler("GoAway", func(s network.Stream) { n.HandleGoAway(nodeCtx, s) }))
 
 	// Layer 3: Wire up MCP and ACP handlers wrapped in Biscuit auth middleware
 	n.Host.SetStreamHandler(api.MCPProtocolID, recoverStreamHandler("MCP", n.WithBiscuitAuth(n.HandleMCPStream)))
 	n.Host.SetStreamHandler(api.ACPProtocolID, recoverStreamHandler("ACP", n.WithBiscuitAuth(n.HandleACPStream)))
 
 	// Start key pruning
-	n.startKeyPruning(ctx, n.config.KeyGracePeriod)
+	n.startKeyPruning(nodeCtx, n.config.KeyGracePeriod)
 
 	// Start Ingress HTTP Server
-	if err := n.StartIngressServer(ctx); err != nil {
+	if err := n.StartIngressServer(nodeCtx); err != nil {
 		return fmt.Errorf("failed to start ingress server: %w", err)
 	}
-	if err := n.StartExternalIngressServer(ctx); err != nil {
+	if err := n.StartExternalIngressServer(nodeCtx); err != nil {
 		return fmt.Errorf("failed to start external ingress server: %w", err)
 	}
 
 	// Start connection monitor
-	n.startConnectionMonitor(ctx, n.config.MonitorBootstrap, n.config.MonitorInterval, 3)
-	go p2plimits.ObserveStreamPressure(n.Host.Network().Conns, busiestConnStreams, logger.Warnf).Run(ctx, streamPressureInterval)
+	n.startConnectionMonitor(nodeCtx, n.config.MonitorBootstrap, n.config.MonitorInterval, 3)
+	n.startBackground(func() {
+		p2plimits.ObserveStreamPressure(n.Host.Network().Conns, busiestConnStreams, logger.Warnf).Run(nodeCtx, streamPressureInterval)
+	})
 
 	// Periodically and on-demand reprovide registered services to the DHT
-	n.startReprovideLoop(ctx)
+	n.startReprovideLoop(nodeCtx)
 
 	// Everything read from the control plane (keys, bans, router addresses,
 	// policy) in one loop; gossip events only bring the next pull forward.
-	n.startControlPlaneSyncLoop(ctx, n.config.ControlPlaneSyncInterval)
+	n.startControlPlaneSyncLoop(nodeCtx, n.config.ControlPlaneSyncInterval)
 
 	// Periodically self-report local services to the control plane, so an
 	// admin can see mesh-wide service topology.
-	n.startCatalogReportLoop(ctx, n.config.CatalogReportInitialDelay, n.config.CatalogReportInterval)
+	n.startCatalogReportLoop(nodeCtx, n.config.CatalogReportInitialDelay, n.config.CatalogReportInterval)
 
 	return nil
 }
@@ -1022,6 +1252,17 @@ func (n *AgentMeshNode) triggerReprovide() {
 	}
 }
 
+func signedIngressDocsExpireTime(signed *api.SignedIngressDocuments) time.Time {
+	if signed == nil || len(signed.GetPayload()) == 0 {
+		return time.Time{}
+	}
+	var bundle api.IngressDocumentBundle
+	if err := proto.Unmarshal(signed.GetPayload(), &bundle); err != nil || bundle.GetExpireTime() == nil {
+		return time.Time{}
+	}
+	return bundle.GetExpireTime().AsTime()
+}
+
 // announceAll is one announcement pass: the node's services, then the
 // node itself under its peer key, so a lookup of the node through a router
 // that does not hold it finds it at the addresses its records carry. The
@@ -1031,9 +1272,17 @@ func (n *AgentMeshNode) triggerReprovide() {
 func (n *AgentMeshNode) announceAll(ctx context.Context) int {
 	withheld := n.services.ReprovideAll(ctx)
 	peerID := n.Host.ID()
-	signedDocs, docErr := n.buildSignedIngressDocuments(time.Now())
+	now := time.Now()
+	signedDocs, docErr := n.buildSignedIngressDocuments(now)
 	if docErr != nil {
 		logger.Warnf("[Directory] %s: building signed ingress documents failed: %v", peerID, docErr)
+		// Preserve live published ingress documents instead of overwriting them
+		// with nil on a transient build failure (R3-S07-03).
+		n.ingressDocsMu.Lock()
+		if n.lastPublishedDocs != nil && now.Before(n.lastPublishedDocsExpiry) {
+			signedDocs = api.CloneSignedIngressDocuments(n.lastPublishedDocs)
+		}
+		n.ingressDocsMu.Unlock()
 	}
 	if signedDocs != nil {
 		if dp, ok := n.Directory.(documentDirectoryProvider); ok {
@@ -1041,24 +1290,61 @@ func (n *AgentMeshNode) announceAll(ctx context.Context) int {
 			err := dp.ProvideWithDocuments(docCtx, api.PeerKey(peerID), signedDocs)
 			docCancel()
 			if err == nil {
+				exp := signedIngressDocsExpireTime(signedDocs)
+				n.ingressDocsMu.Lock()
+				n.lastPublishedDocs = api.CloneSignedIngressDocuments(signedDocs)
+				n.lastPublishedDocsExpiry = exp
+				n.docPublishFailSince = time.Time{}
+				n.ingressDocsMu.Unlock()
 				return withheld
 			}
-			// Only fall back to a plain peer record (Documents: nil) when the
-			// router explicitly denied document publication — never on transient
-			// RPC/network timeouts, which would wipe published documents on a
-			// healthy router!
+			// Only fall back to a plain peer record (Documents: nil) immediately
+			// when the router explicitly denied document publication, or when no
+			// live published bundle exists to protect. On persistent non-denied
+			// failures past half the record TTL, withdraw documents so the peer
+			// record itself stays reachable (R3-S07-03).
 			isDenied := strings.Contains(strings.ToLower(err.Error()), "denied") || strings.Contains(strings.ToLower(err.Error()), "does not grant")
-			if ctx.Err() == nil && !errors.Is(err, errNoDirectoryRouter) {
-				if isDenied {
+			if isDenied {
+				n.ingressDocsMu.Lock()
+				n.lastPublishedDocs = nil
+				n.lastPublishedDocsExpiry = time.Time{}
+				n.docPublishFailSince = time.Time{}
+				n.ingressDocsMu.Unlock()
+				if ctx.Err() == nil && !errors.Is(err, errNoDirectoryRouter) {
 					logger.Warnf("[Directory] %s: announcing signed ingress documents denied (falling back to plain peer record): %v", peerID, err)
-				} else {
-					logger.Warnf("[Directory] %s: announcing signed ingress documents failed (will retry without clearing published documents): %v", peerID, err)
 				}
-			}
-			if !isDenied {
-				return withheld
+			} else {
+				if ctx.Err() != nil || errors.Is(err, errNoDirectoryRouter) {
+					return withheld
+				}
+				recordTTL := n.directorySettings().RecordTTL
+				if recordTTL <= 0 {
+					recordTTL = api.RecordTTL(api.DefaultReprovideInterval)
+				}
+				n.ingressDocsMu.Lock()
+				hasLiveDocs := n.lastPublishedDocs != nil && now.Before(n.lastPublishedDocsExpiry)
+				if n.docPublishFailSince.IsZero() {
+					n.docPublishFailSince = now
+				}
+				persistentlyFailing := !hasLiveDocs || now.Sub(n.docPublishFailSince) >= recordTTL/2
+				if persistentlyFailing {
+					n.lastPublishedDocs = nil
+					n.lastPublishedDocsExpiry = time.Time{}
+				}
+				n.ingressDocsMu.Unlock()
+				if !persistentlyFailing {
+					logger.Warnf("[Directory] %s: announcing signed ingress documents failed (will retry without clearing published documents): %v", peerID, err)
+					return withheld
+				}
+				logger.Warnf("[Directory] %s: announcing signed ingress documents persistently failed (falling back to plain peer record to keep peer reachable): %v", peerID, err)
 			}
 		}
+	} else if docErr == nil {
+		n.ingressDocsMu.Lock()
+		n.lastPublishedDocs = nil
+		n.lastPublishedDocsExpiry = time.Time{}
+		n.docPublishFailSince = time.Time{}
+		n.ingressDocsMu.Unlock()
 	}
 	provideCtx, cancel := context.WithTimeout(ctx, directoryRequestTimeout)
 	defer cancel()
@@ -1086,7 +1372,7 @@ func (n *AgentMeshNode) LookupPeerDocuments(ctx context.Context, targetPeer peer
 // every reprovide interval of the mesh, read at each cycle so a control
 // plane that changed it is followed at the next one.
 func (n *AgentMeshNode) startReprovideLoop(ctx context.Context) {
-	go func() {
+	n.startBackground(func() {
 		initialDelay := 5 * time.Second
 		if n.config.DiscoveryInterval != "" {
 			if d, err := time.ParseDuration(n.config.DiscoveryInterval); err == nil && d > 0 && d < initialDelay {
@@ -1125,7 +1411,7 @@ func (n *AgentMeshNode) startReprovideLoop(ctx context.Context) {
 			}
 			timer.Reset(next)
 		}
-	}()
+	})
 }
 
 // directorySettings is how the mesh keeps its DHT, as last read from the
@@ -1201,7 +1487,7 @@ func (n *AgentMeshNode) SaveMeshConfig(pubKey []byte, addrs []string) error {
 }
 
 func (n *AgentMeshNode) startConnectionMonitor(ctx context.Context, bootstrapDuration, checkInterval time.Duration, maxFailures int) {
-	go func() {
+	n.startBackground(func() {
 		// Wait for initial bootstrap to complete
 		select {
 		case <-ctx.Done():
@@ -1218,6 +1504,7 @@ func (n *AgentMeshNode) startConnectionMonitor(ctx context.Context, bootstrapDur
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				n.sweepAdmissions(time.Now())
 				stable, reconnected := checkRouterConnection(ctx, n)
 
 				if stable {
@@ -1245,7 +1532,7 @@ func (n *AgentMeshNode) startConnectionMonitor(ctx context.Context, bootstrapDur
 				}
 			}
 		}
-	}()
+	})
 }
 
 func (n *AgentMeshNode) RegisterStaticServices(ctx context.Context, services []api.ServiceConfig) error {
@@ -1377,7 +1664,7 @@ func (n *AgentMeshNode) dialRouters(ctx context.Context, routers []peer.AddrInfo
 // member keeping one router fewer after each rollout. One redial per router
 // runs at a time, and a router that stays away is left to the monitor.
 func (n *AgentMeshNode) redialRouter(ctx context.Context, router peer.ID) {
-	if n.config.RouterRedialDelay < 0 {
+	if n.config.RouterRedialDelay < 0 || n.tearingDown.Load() || ctx.Err() != nil {
 		return
 	}
 	n.mu.Lock()
@@ -1392,14 +1679,18 @@ func (n *AgentMeshNode) redialRouter(ctx context.Context, router peer.ID) {
 	n.redialing[router] = true
 	n.mu.Unlock()
 
-	go func() {
+	if !n.startBackground(func() {
 		if n.redialUntilUp(ctx, router) {
 			return
 		}
 		n.mu.Lock()
 		delete(n.redialing, router)
 		n.mu.Unlock()
-	}()
+	}) {
+		n.mu.Lock()
+		delete(n.redialing, router)
+		n.mu.Unlock()
+	}
 }
 
 // redialUntilUp runs the redial attempts of redialRouter and reports whether
@@ -1407,8 +1698,14 @@ func (n *AgentMeshNode) redialRouter(ctx context.Context, router peer.ID) {
 // session, through releaseRedialIfUp; on every other exit the mark is left
 // to the caller.
 func (n *AgentMeshNode) redialUntilUp(ctx context.Context, router peer.ID) bool {
+	if n.tearingDown.Load() || ctx.Err() != nil {
+		return false
+	}
 	biscuitBytes, err := n.loadIdentityForAuth()
 	if err != nil {
+		if n.tearingDown.Load() || ctx.Err() != nil {
+			return false
+		}
 		logger.Errorf("[AuthN] Cannot redial router %s without an identity: %v", router, err)
 		return false
 	}
@@ -1621,7 +1918,14 @@ func (n *AgentMeshNode) authenticateRouterSession(ctx context.Context, router pe
 		n.mu.Unlock()
 		return fmt.Errorf("router %s closed the connection as it admitted this node", router)
 	}
+	if n.authenticatedRouters == nil {
+		n.authenticatedRouters = map[peer.ID]bool{}
+	}
+	if n.routerSessionEpoch == nil {
+		n.routerSessionEpoch = map[peer.ID]uint64{}
+	}
 	n.authenticatedRouters[router] = true
+	n.routerSessionEpoch[router]++
 	n.RouterPeerID = router
 	n.mu.Unlock()
 	logger.Infof("[AuthN] Successfully authenticated with router via libp2p: %s", router)
@@ -1639,8 +1943,8 @@ var readmitRetryDelays = []time.Duration{500 * time.Millisecond, time.Second, 2 
 // biscuit it was shown expires, whatever the connection does, so a refreshed
 // credential must be shown on the live session or relay circuits to this
 // node are refused once the old one lapses. A router that still refuses
-// after the retries is dropped from the authenticated set; the connection
-// monitor then dials and handshakes afresh.
+// after the retries is dropped from the authenticated and attached sets so
+// the connection monitor can dial and handshake it afresh.
 func (n *AgentMeshNode) readmitRouters(ctx context.Context) {
 	if n.Host == nil {
 		return
@@ -1655,6 +1959,10 @@ func (n *AgentMeshNode) readmitRouters(ctx context.Context) {
 }
 
 func (n *AgentMeshNode) readmitRouter(ctx context.Context, router peer.ID, biscuitBytes []byte) {
+	n.mu.Lock()
+	startEpoch := n.routerSessionEpoch[router]
+	n.mu.Unlock()
+
 	var err error
 	for attempt := 0; ; attempt++ {
 		routerCtx, cancel := context.WithTimeout(ctx, n.config.RouterConnectTimeout)
@@ -1676,10 +1984,23 @@ func (n *AgentMeshNode) readmitRouter(ctx context.Context, router peer.ID, biscu
 		case <-time.After(readmitRetryDelays[attempt]):
 		}
 	}
-	logger.Warnw("[AuthN] Router did not accept the refreshed credential; the connection monitor will re-handshake", "router", router, "attempts", len(readmitRetryDelays)+1, "error", err)
 	n.mu.Lock()
+	// Do not erase a newer session recorded by a concurrent redialRouter or
+	// authenticateRouterSession while this readmit was retrying (R3-C02-11).
+	if n.routerSessionEpoch[router] != startEpoch && n.authenticatedRouters[router] {
+		n.mu.Unlock()
+		logger.Debugw("[AuthN] Ignoring stale readmit failure because a newer session is already active", "router", router)
+		return
+	}
 	delete(n.authenticatedRouters, router)
+	wasAttached := n.attached[router]
 	n.mu.Unlock()
+	logger.Warnw("[AuthN] Router did not accept the refreshed credential; detaching so the connection monitor will re-handshake", "router", router, "attempts", len(readmitRetryDelays)+1, "error", err)
+	if wasAttached {
+		// Remove from attached so reserveRoutersToAttach / TopUp can select
+		// and re-handshake this router cleanly instead of orphaning it (R3-S07-02).
+		n.detach(router)
+	}
 }
 
 func (n *AgentMeshNode) performRouterAuthHandshake(s network.Stream, biscuitBytes []byte, expectedRouter peer.ID) (bool, error) {
@@ -1815,7 +2136,7 @@ func (n *AgentMeshNode) StartRenewalLoopWithSource(ctx context.Context, src Toke
 					if loadErr != nil {
 						fetchErr = fmt.Errorf("failed to load control plane URL for renewal: %w", loadErr)
 					} else {
-						fetchErr = n.Enroll(ctx, controlPlaneURL, newJWT)
+						fetchErr = n.enroll(ctx, controlPlaneURL, newJWT, true)
 					}
 				}
 
@@ -2209,12 +2530,13 @@ func (n *AgentMeshNode) startKeyPruning(ctx context.Context, gracePeriod time.Du
 	if gracePeriod <= 0 {
 		return
 	}
-	go func() {
+	n.startBackground(func() {
 		ticker := time.NewTicker(KeyPruningInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
+				n.sweepAdmissions(time.Now())
 				logger.Info("[KeyPruning] Pruning expired keys...")
 				n.keysMu.Lock()
 				before := n.trustedKeys
@@ -2235,7 +2557,7 @@ func (n *AgentMeshNode) startKeyPruning(ctx context.Context, gracePeriod time.Du
 				return
 			}
 		}
-	}()
+	})
 }
 
 func (n *AgentMeshNode) verifyEvent(event *api.MeshEvent) bool {
@@ -2415,10 +2737,13 @@ func (n *AgentMeshNode) UnregisterService(ctx context.Context, serviceName strin
 // records to be withdrawn: a few round trips to the routers it holds.
 const withdrawTimeout = 5 * time.Second
 
-// Teardown withdraws the node's records from the directory, detaches all
-// registered services and closes the libp2p host. Store is owned by the
-// caller and is not closed here.
+// Teardown withdraws the node's records from the directory, cancels internal
+// background loops, detaches all registered services, closes the libp2p host,
+// and waits for background goroutines to exit cleanly so post-Teardown store
+// closes never race (R3-C02-09). Store is owned by the caller and is not
+// closed here.
 func (n *AgentMeshNode) Teardown() error {
+	n.tearingDown.Store(true)
 	if n.services != nil && n.Directory != nil && n.Host != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), withdrawTimeout)
 		n.services.WithdrawAll(ctx)
@@ -2431,6 +2756,14 @@ func (n *AgentMeshNode) Teardown() error {
 		}
 		cancel()
 	}
+	n.bgMu.Lock()
+	n.bgStopped = true
+	cancel := n.runCancel
+	n.runCancel = nil
+	n.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if n.services != nil {
 		n.services.TeardownAll()
 	}
@@ -2440,6 +2773,7 @@ func (n *AgentMeshNode) Teardown() error {
 			errs = append(errs, err)
 		}
 	}
+	n.bgWG.Wait()
 	if n.cpTransport != nil {
 		n.cpTransport.CloseIdleConnections()
 	}
@@ -2964,8 +3298,12 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 				recordEgressDecision(egressMetricDest, egressOutcomeAllow)
 			}
 
-			// Strip the biscuit header and any caller-supplied X-Mesh-* headers so
-			// only transport-verified identity attributes reach the backend service.
+			// Strip any caller-nominated Connection hop-by-hop headers (preserving a
+			// legitimate Upgrade handshake token) and caller-supplied Cookie /
+			// X-Mesh-* headers BEFORE stamping transport-verified identity
+			// attribution headers so ReverseProxy cannot strip them (R3-S07-01 /
+			// R3-C01-15).
+			sanitizeInboundConnectionHeaders(r.Header)
 			for name := range r.Header {
 				lower := strings.ToLower(name)
 				if lower == "cookie" || strings.HasPrefix(lower, "x-mesh-") {
@@ -3056,14 +3394,14 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 		}),
 	}
 
-	go func() {
+	n.startBackground(func() {
 		logger.Infof("[Ingress] Starting P2P HTTP server on protocol /libp2p-http")
 		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			logger.Errorf("[Ingress] Server error: %v", err)
 		}
-	}()
+	})
 
-	go func() {
+	n.startBackground(func() {
 		<-ctx.Done()
 		if err := server.Close(); err != nil {
 			logger.Errorf("[Ingress] Failed to close server: %v", err)
@@ -3071,9 +3409,35 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 		if err := listener.Close(); err != nil {
 			logger.Errorf("[Ingress] Failed to close listener: %v", err)
 		}
-	}()
+	})
 
 	return nil
+}
+
+// sanitizeInboundConnectionHeaders removes every header nominated in the
+// caller's Connection header and cleans Connection itself (retaining only
+// "Upgrade" when a valid Upgrade header is present) so downstream
+// httputil.ReverseProxy instances cannot delete verified attribution headers
+// stamped by the node (R3-S07-01 / R3-C01-15).
+func sanitizeInboundConnectionHeaders(h http.Header) {
+	hasUpgradeToken := false
+	for _, connVal := range h.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			name := strings.TrimSpace(tok)
+			if name == "" {
+				continue
+			}
+			if strings.EqualFold(name, "upgrade") {
+				hasUpgradeToken = true
+				continue
+			}
+			h.Del(name)
+		}
+	}
+	h.Del("Connection")
+	if hasUpgradeToken && strings.TrimSpace(h.Get("Upgrade")) != "" {
+		h.Set("Connection", "Upgrade")
+	}
 }
 
 // announceFilter selects which of the host's addresses are published to the
@@ -3329,7 +3693,7 @@ func (n *AgentMeshNode) startCatalogReportLoop(ctx context.Context, initialDelay
 		initialDelay = 5 * time.Second
 	}
 
-	go func() {
+	n.startBackground(func() {
 		wait := initialDelay
 		failures := 0
 		for {
@@ -3357,7 +3721,7 @@ func (n *AgentMeshNode) startCatalogReportLoop(ctx context.Context, initialDelay
 				failures = 0
 			}
 		}
-	}()
+	})
 }
 
 // Services returns the node's local service registry (available after Start).

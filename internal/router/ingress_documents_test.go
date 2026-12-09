@@ -15,7 +15,10 @@
 package router
 
 import (
+	"context"
 	"crypto/ed25519"
+	"encoding/base64"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -485,7 +488,130 @@ func TestRouterSignedIngressDocumentsAntiRollbackAndSecurity(t *testing.T) {
 		if got := a.records.peerDocuments(member.ID(), time.Now()); got != nil {
 			t.Fatal("expected sweepRevokedIngressDocuments to clear cached documents")
 		}
+		// R3-S06-03: placed peer-router copy on router B must also be cleared
+		// and find_peer on router A must return no stale documents.
+		if got := b.records.peerDocuments(member.ID(), time.Now()); got != nil {
+			t.Fatal("expected sweepRevokedIngressDocuments to purge placed copy on peer router B")
+		}
+		asker := attach(t, a)
+		found := ask(t, asker, a.Host.ID(), &api.DirectoryRequest{
+			Request: &api.DirectoryRequest_FindPeer{FindPeer: &api.DirectoryFindPeer{PeerId: member.ID().String()}},
+		})
+		if found.GetPeer().GetDocuments() != nil {
+			t.Fatal("find_peer on A returned stale documents after policy revocation")
+		}
 	})
+}
+
+// TestDocWatermarkKeepsLongestExpiryAndAppliesToLookupMerge covers R3-S06-04:
+// a shorter-lifetime rotation cannot shorten an unexpired watermark, and
+// findProviders lookup merges drop remote document bundles older than the
+// local anti-rollback watermark.
+func TestDocWatermarkKeepsLongestExpiryAndAppliesToLookupMerge(t *testing.T) {
+	a, b := newDirectoryRouter(t), newDirectoryRouter(t)
+	federate(t, a, b)
+
+	member := attachWithDocumentGrant(t, a, true)
+	priv := member.Peerstore().PrivKey(member.ID())
+	peerKey := api.PeerKey(member.ID())
+
+	t1 := time.Now().Add(-2 * time.Minute)
+	t2 := time.Now().Add(-1 * time.Minute)
+	d1, err := api.SignIngressDocuments(priv, member.ID(), []*api.IngressDocument{
+		{Path: ".well-known/jwks.json", ContentType: "application/json", Body: []byte(`{"v":1}`)},
+	}, t1, 24*time.Hour)
+	if err != nil {
+		t.Fatalf("SignIngressDocuments(d1): %v", err)
+	}
+	d2, err := api.SignIngressDocuments(priv, member.ID(), []*api.IngressDocument{
+		{Path: ".well-known/jwks.json", ContentType: "application/json", Body: []byte(`{"v":2}`)},
+	}, t2, 2*time.Minute)
+	if err != nil {
+		t.Fatalf("SignIngressDocuments(d2): %v", err)
+	}
+
+	// Store D1 (24h expiry), then D2 (2m expiry) in an isolated store.
+	store := newRecordStore(time.Hour)
+	if err := store.putRecord(peerKey, member.ID(), member.Addrs(), nil, d1, t1, t1.Add(24*time.Hour), t2); err != nil {
+		t.Fatalf("putRecord(d1): %v", err)
+	}
+	if err := store.putRecord(peerKey, member.ID(), member.Addrs(), nil, d2, t2, t2.Add(2*time.Minute), t2); err != nil {
+		t.Fatalf("putRecord(d2): %v", err)
+	}
+	// Advance clock well past D2 expiry + clock skew while D1 is still unexpired:
+	// D1 must STILL be rejected as a rollback.
+	afterD2 := t2.Add(30 * time.Minute)
+	if err := store.putRecord(peerKey, member.ID(), member.Addrs(), nil, d1, t1, t1.Add(24*time.Hour), afterD2); !errors.Is(err, errDocRollback) {
+		t.Fatalf("putRecord(d1 after shorter d2 expired) = %v, want errDocRollback", err)
+	}
+
+	// Lookup merge: router A has watermark T2 (and withdrew documents locally);
+	// lagging peer router B still holds D1 (T1). Lookup on A must drop D1.
+	now := time.Now()
+	if err := a.records.putRecord(peerKey, member.ID(), member.Addrs(), nil, d2, t2, t2.Add(time.Hour), now); err != nil {
+		t.Fatalf("A putRecord(d2): %v", err)
+	}
+	if err := a.records.putRecord(peerKey, member.ID(), member.Addrs(), nil, nil, time.Time{}, time.Time{}, now); err != nil {
+		t.Fatalf("A putRecord(nil docs): %v", err)
+	}
+	if err := b.records.putRecord(peerKey, member.ID(), member.Addrs(), nil, d1, t1, t1.Add(24*time.Hour), now); err != nil {
+		t.Fatalf("B putRecord(d1): %v", err)
+	}
+
+	entries := a.findProviders(context.Background(), peerKey, directoryMaxLimit)
+	for _, entry := range entries {
+		if entry.info.ID == member.ID() && entry.documents != nil {
+			t.Fatal("findProviders merged stale D1 bundle from lagging router B despite newer local watermark T2")
+		}
+	}
+}
+
+// TestRevocationPurgesPeerRouterReplicas covers R3-S06-03: revoking a member's
+// Biscuit evicts the member locally AND withdraws placed service/peer replicas
+// from peer routers.
+func TestRevocationPurgesPeerRouterReplicas(t *testing.T) {
+	a, b := newDirectoryRouter(t), newDirectoryRouter(t)
+	federate(t, a, b)
+
+	cpPub, cpPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	member := attachWithRole(t, a, cpPub, cpPriv, &api.PolicyRole{
+		Name:           "svc-pub",
+		AllowedPublish: []string{"mcp://*"},
+	})
+	svcKey, err := api.ServiceKey(api.ServiceType_SERVICE_TYPE_MCP, "revoked-svc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberAddr := member.Addrs()[0].String() + "/p2p/" + member.ID().String()
+	if resp := ask(t, member, a.Host.ID(), &api.DirectoryRequest{
+		Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
+			Key:     svcKey,
+			Service: "mcp://revoked-svc",
+			Addrs:   []string{memberAddr},
+		}},
+	}); resp.GetError() != "" {
+		t.Fatalf("provide failed: %s", resp.GetError())
+	}
+	if len(b.records.providers(svcKey, time.Now())) != 1 {
+		t.Fatalf("expected replica placed on router B before revocation")
+	}
+
+	rawCred, ok := a.credentials.Load(member.ID())
+	if !ok {
+		t.Fatal("member credential not found on router A")
+	}
+	cred := rawCred.(memberCredential)
+	for _, revID := range cred.biscuit.RevocationIds() {
+		a.recordRevokedBiscuitID(base64.RawURLEncoding.EncodeToString(revID), time.Now().Add(time.Hour))
+	}
+	a.evictRevokedCredentials()
+
+	if got := b.records.providers(svcKey, time.Now()); len(got) != 0 {
+		t.Fatalf("router B still holds %d provider record(s) after revocation eviction, want 0", len(got))
+	}
 }
 
 var _ peer.ID // ensure peer package stays referenced

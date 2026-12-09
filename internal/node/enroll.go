@@ -90,11 +90,26 @@ func GetOrGenerateKey(s *Store) crypto.PrivKey {
 }
 
 func (n *AgentMeshNode) Enroll(ctx context.Context, controlPlaneURL string, jwt string) error {
+	// If this node already holds a trust root, enforce trustedOnly so a live
+	// renewal fallback cannot swap the trust root and router list via a rogue
+	// /register responder (R3-S08-01).
+	return n.enroll(ctx, controlPlaneURL, jwt, len(n.getTrustedPublicKeys()) > 0)
+}
+
+// EnrollWithRecovery performs an explicit operator-authorized enrollment (e.g.
+// `agentmesh-node join` after being offline past a signing-key grace period),
+// allowing adoption of a new control-plane trust root verified with the
+// caller-supplied credential.
+func (n *AgentMeshNode) EnrollWithRecovery(ctx context.Context, controlPlaneURL string, jwt string) error {
+	return n.enroll(ctx, controlPlaneURL, jwt, false)
+}
+
+func (n *AgentMeshNode) enroll(ctx context.Context, controlPlaneURL string, jwt string, trustedOnly bool) error {
 	peerID, err := n.localPeerID()
 	if err != nil {
 		return err
 	}
-	enrollResp, err := n.enrollHTTP(ctx, controlPlaneURL, jwt, peerID, n.config.PrivKey)
+	enrollResp, err := n.enrollHTTPWithOpts(ctx, controlPlaneURL, jwt, peerID, n.config.PrivKey, trustedOnly)
 	if err != nil {
 		return err
 	}
@@ -159,6 +174,10 @@ func (n *AgentMeshNode) adoptEnrolledKeys(ctx context.Context, controlPlaneURL s
 // identity, so it can run before the libp2p host exists (startup recovery).
 // privKey signs the proof-of-possession challenge; peerID must be its own.
 func (n *AgentMeshNode) enrollHTTP(ctx context.Context, controlPlaneURL, jwt string, peerID peer.ID, privKey crypto.PrivKey) (*api.EnrollResponse, error) {
+	return n.enrollHTTPWithOpts(ctx, controlPlaneURL, jwt, peerID, privKey, false)
+}
+
+func (n *AgentMeshNode) enrollHTTPWithOpts(ctx context.Context, controlPlaneURL, jwt string, peerID peer.ID, privKey crypto.PrivKey, trustedOnly bool) (*api.EnrollResponse, error) {
 	pubBytes, err := crypto.MarshalPublicKey(privKey.GetPublic())
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal public key: %w", err)
@@ -167,7 +186,7 @@ func (n *AgentMeshNode) enrollHTTP(ctx context.Context, controlPlaneURL, jwt str
 	if !strings.HasPrefix(controlPlaneURL, "http://") && !strings.HasPrefix(controlPlaneURL, "https://") {
 		return nil, fmt.Errorf("control plane address must be an HTTP or HTTPS URL for enrollment: %s", controlPlaneURL)
 	}
-	url := controlPlaneURL + "/register"
+	url := strings.TrimSuffix(controlPlaneURL, "/") + "/register"
 	logger.Infof("Enrolling via HTTP at %s", url)
 
 	client := n.cpHTTPClient(30 * time.Second)
@@ -205,7 +224,7 @@ func (n *AgentMeshNode) enrollHTTP(ctx context.Context, controlPlaneURL, jwt str
 		}
 	}()
 
-	enrollResp, err := n.processEnrollResponse(resp)
+	enrollResp, err := n.processEnrollResponseWithOpts(ctx, controlPlaneURL, resp, peerID, trustedOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -215,8 +234,13 @@ func (n *AgentMeshNode) enrollHTTP(ctx context.Context, controlPlaneURL, jwt str
 
 // ReEnrollWithRefreshToken re-enrolls over HTTP with a JWT from the stored
 // refresh token, keeping the PeerID. Must not touch n.Host: startup recovery
-// runs it before the host exists.
+// runs it before the host exists. When the node already trusts a control-plane
+// key, trustedOnly is enforced so live renewal cannot replace the trust root.
 func (n *AgentMeshNode) ReEnrollWithRefreshToken(ctx context.Context) error {
+	return n.reEnrollWithRefreshToken(ctx, len(n.getTrustedPublicKeys()) > 0)
+}
+
+func (n *AgentMeshNode) reEnrollWithRefreshToken(ctx context.Context, trustedOnly bool) error {
 	controlPlaneURL, err := n.Store.LoadControlPlaneURL()
 	if err != nil || controlPlaneURL == "" {
 		return fmt.Errorf("no control plane URL in store")
@@ -233,11 +257,16 @@ func (n *AgentMeshNode) ReEnrollWithRefreshToken(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to derive peer ID from stored key: %w", err)
 	}
-	_, err = n.enrollHTTP(ctx, controlPlaneURL, jwt, peerID, privKey)
+	_, err = n.enrollHTTPWithOpts(ctx, controlPlaneURL, jwt, peerID, privKey, trustedOnly)
 	return err
 }
 
 func (n *AgentMeshNode) processEnrollResponse(resp *http.Response) (*api.EnrollResponse, error) {
+	peerID, _ := n.localPeerID()
+	return n.processEnrollResponseWithOpts(context.Background(), "", resp, peerID, false)
+}
+
+func (n *AgentMeshNode) processEnrollResponseWithOpts(ctx context.Context, controlPlaneURL string, resp *http.Response, peerID peer.ID, trustedOnly bool) (*api.EnrollResponse, error) {
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxControlPlaneBodyBytes))
 		return nil, fmt.Errorf("enrollment failed with status %s: %s", resp.Status, string(body))
@@ -262,10 +291,52 @@ func (n *AgentMeshNode) processEnrollResponse(resp *http.Response) (*api.EnrollR
 	if len(enrollResp.ControlPlanePublicKey) != ed25519.PublicKeySize {
 		return nil, fmt.Errorf("received invalid control plane public key size: %d bytes (expected %d)", len(enrollResp.ControlPlanePublicKey), ed25519.PublicKeySize)
 	}
+	if peerID == "" {
+		var pidErr error
+		peerID, pidErr = n.localPeerID()
+		if pidErr != nil {
+			return nil, fmt.Errorf("cannot verify enrolled biscuit peer binding: %w", pidErr)
+		}
+	}
 
-	if n.config.RequiredRole != "" {
-		if err := identity.VerifyBiscuitRole(enrollResp.BiscuitToken, ed25519.PublicKey(enrollResp.ControlPlanePublicKey), n.config.RequiredRole, n.BiscuitTimeout); err != nil {
-			return nil, fmt.Errorf("enrolled biscuit token lacks required role %q: %w", n.config.RequiredRole, err)
+	if trustedOnly {
+		// Allow a legitimate signing key rotation chained from an already
+		// trusted key via signed /keys before rejecting an unknown key.
+		if !n.isTrustedKey(enrollResp.ControlPlanePublicKey) && controlPlaneURL != "" {
+			_ = n.syncTrustedKeys(ctx, controlPlaneURL)
+		}
+		if !n.isTrustedKey(enrollResp.ControlPlanePublicKey) {
+			return nil, fmt.Errorf("re-enrollment answer names a control plane key this node does not trust (%s); refusing to replace the trust root", keyFingerprintHex(enrollResp.ControlPlanePublicKey))
+		}
+		_, verifyingKey, err := identity.VerifyBiscuitAndGetKey(enrollResp.BiscuitToken, peerID, n.getTrustedPublicKeys(), n.BiscuitTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("re-enrollment credential does not verify under a trusted control plane key: %w", err)
+		}
+		if n.config.RequiredRole != "" {
+			if err := identity.VerifyBiscuitRole(enrollResp.BiscuitToken, verifyingKey, n.config.RequiredRole, n.BiscuitTimeout); err != nil {
+				return nil, fmt.Errorf("enrolled biscuit token lacks required role %q: %w", n.config.RequiredRole, err)
+			}
+		}
+	} else {
+		existingKeys := n.getTrustedPublicKeys()
+		if len(existingKeys) > 0 && !n.isTrustedKey(enrollResp.ControlPlanePublicKey) {
+			oldFPs := make([]string, 0, len(existingKeys))
+			for _, k := range existingKeys {
+				oldFPs = append(oldFPs, keyFingerprintHex(k))
+			}
+			logger.Warnw("[AuthN] Enrollment recovery adopting new control-plane trust root",
+				"old_keys", oldFPs,
+				"new_key", keyFingerprintHex(enrollResp.ControlPlanePublicKey),
+			)
+		}
+		respKey := ed25519.PublicKey(enrollResp.ControlPlanePublicKey)
+		if _, _, err := identity.VerifyBiscuitAndGetKey(enrollResp.BiscuitToken, peerID, []ed25519.PublicKey{respKey}, n.BiscuitTimeout); err != nil {
+			return nil, fmt.Errorf("enrolled biscuit token failed peer-binding or expiry verification: %w", err)
+		}
+		if n.config.RequiredRole != "" {
+			if err := identity.VerifyBiscuitRole(enrollResp.BiscuitToken, respKey, n.config.RequiredRole, n.BiscuitTimeout); err != nil {
+				return nil, fmt.Errorf("enrolled biscuit token lacks required role %q: %w", n.config.RequiredRole, err)
+			}
 		}
 	}
 

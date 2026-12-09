@@ -190,9 +190,12 @@ func (c *nodeStateCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(c.routerCandsDesc, prometheus.GaugeValue, float64(len(cands)), "any")
 	ch <- prometheus.MustNewConstMetric(c.routerCandsDesc, prometheus.GaugeValue, float64(matching), "selector")
 
+	now := time.Now()
 	authenticated := 0
-	n.authPeers.Range(func(_, _ any) bool {
-		authenticated++
+	n.authPeers.Range(func(_, v any) bool {
+		if exp, ok := v.(time.Time); ok && now.Before(exp) {
+			authenticated++
+		}
 		return true
 	})
 	ch <- prometheus.MustNewConstMetric(c.authenticatedDesc, prometheus.GaugeValue, float64(authenticated))
