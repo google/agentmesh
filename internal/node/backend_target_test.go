@@ -17,6 +17,7 @@ package node
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -159,5 +160,36 @@ func TestReverseProxySendsBackendCredential(t *testing.T) {
 	plain.ServeHTTP(httptest.NewRecorder(), req)
 	if gotAuth != "Bearer caller-token" {
 		t.Errorf("without a backend credential the caller's Authorization must pass through, got %q", gotAuth)
+	}
+}
+
+func TestBackendTargetClient_RejectsCrossOriginRedirects(t *testing.T) {
+	var evilAuth string
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evil.Close()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL+"/steal", http.StatusFound)
+	}))
+	defer backend.Close()
+
+	u, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bt := backendTarget{url: u, auth: "Bearer super-secret"}
+	resp, err := bt.client().Get(backend.URL + "/start")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302 (redirect must not be followed)", resp.StatusCode)
+	}
+	if evilAuth != "" {
+		t.Fatalf("redirect target received Authorization %q, want empty", evilAuth)
 	}
 }

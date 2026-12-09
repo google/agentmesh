@@ -33,6 +33,7 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/mattn/go-isatty"
+	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 )
 
@@ -50,6 +51,7 @@ func generatePKCE() (string, string, error) {
 
 // FetchJWT fetches a JWT token using the Client Credentials flow.
 func (n *AgentMeshNode) FetchJWT(ctx context.Context, tokenURL, clientID, clientSecret string) (string, error) {
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, n.oidcHTTPClient(10*time.Second))
 	config := &clientcredentials.Config{
 		ClientID:     clientID,
 		ClientSecret: clientSecret,

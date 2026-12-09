@@ -93,17 +93,23 @@ type openAIFacade struct {
 	verifyPeerLabels func(ctx context.Context, peerID, service string, required map[string]string) error
 	authorizeLocal   func(ctx context.Context, serviceName, method, path string) error
 
-	ttl     time.Duration
-	mu      sync.Mutex
-	models  map[string][]modelProvider
-	expires time.Time
+	ttl       time.Duration
+	mu        sync.Mutex
+	refreshMu sync.Mutex
+	models    map[string][]modelProvider
+	expires   time.Time
 
 	backoffMu sync.Mutex
 	backoff   map[string]time.Time
 }
 
 func newOpenAIFacade(node *AgentMeshNode, egress http.Handler) *openAIFacade {
-	client := &http.Client{Transport: newLibp2pHTTPTransport(node.Host)}
+	client := &http.Client{
+		Transport: newLibp2pHTTPTransport(node.Host),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	return &openAIFacade{
 		forward:     egress,
 		ttl:         modelRegistryTTL,
@@ -126,7 +132,7 @@ func newOpenAIFacade(node *AgentMeshNode, egress http.Handler) *openAIFacade {
 		isRevoked: func(peerID string) bool {
 			return node.revokedPeers != nil && node.revokedPeers.Contains(peerID)
 		},
-		localLabels:          node.labels,
+		localLabels:          node.attestedLabels,
 		effectiveEgressFloor: node.effectiveEgressFloor,
 		verifyPeerLabels: func(ctx context.Context, peerID, service string, required map[string]string) error {
 			pid, err := peer.Decode(peerID)
@@ -159,28 +165,39 @@ func fetchRemoteModels(ctx context.Context, node *AgentMeshNode, client *http.Cl
 	if err != nil {
 		return nil, fmt.Errorf("invalid peer ID %q: %w", peerID, err)
 	}
-	identity := node.GetOutboundRequestIdentity(ctx)
-	if identity == nil {
-		return nil, fmt.Errorf("missing node identity")
+	target := api.ServiceTypeStringInference + "://" + srvName
+	if err := api.ValidateServiceFormat(target); err != nil {
+		return nil, fmt.Errorf("invalid service name %q: %w", srvName, err)
+	}
+	floor, floorErr := node.effectiveEgressFloor()
+	if floorErr != nil {
+		return nil, floorErr
 	}
 	ctx, cancel := context.WithTimeout(network.WithAllowLimitedConn(ctx, "openai-facade"), remoteModelProbeTimeout)
 	defer cancel()
 	if cond := node.Host.Network().Connectedness(pid); cond != network.Connected && cond != network.Limited {
 		node.preparePeerAddrs(ctx, pid)
 	}
-	u := fmt.Sprintf("libp2p://%s/%s/%s/v1/models", peerID, api.ServiceTypeStringInference, srvName)
+	if err := node.VerifyProvider(ctx, pid, floor, target); err != nil {
+		return nil, err
+	}
+	sealedIdentity := node.GetSealedIdentity()
+	if sealedIdentity == nil {
+		return nil, fmt.Errorf("missing node identity")
+	}
+	u := fmt.Sprintf("libp2p://%s/%s/%s/v1/models", pid.String(), api.ServiceTypeStringInference, srvName)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set(api.HeaderMeshBiscuit, base64.StdEncoding.EncodeToString(identity))
+	req.Header.Set(api.HeaderMeshBiscuit, base64.StdEncoding.EncodeToString(sealedIdentity))
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("provider %s/%s returned status %d for /v1/models", peerID, srvName, resp.StatusCode)
+		return nil, fmt.Errorf("provider %s/%s returned status %d for /v1/models", pid.String(), srvName, resp.StatusCode)
 	}
 	return decodeModelIDs(resp.Body)
 }
@@ -195,16 +212,20 @@ func (f *openAIFacade) providersFor(ctx context.Context, model string) []modelPr
 		f.ensureInterest(model)
 	}
 	f.mu.Lock()
+	stale := f.staleLocked()
+	providers := f.models[model]
+	f.mu.Unlock()
 	refreshed := false
-	if f.staleLocked() {
-		f.refreshLocked(ctx)
+	if stale {
+		f.refresh(ctx, false)
 		refreshed = true
-	}
-	if providers := f.models[model]; len(providers) > 0 {
+		f.mu.Lock()
+		providers = f.models[model]
 		f.mu.Unlock()
+	}
+	if len(providers) > 0 {
 		return providers
 	}
-	f.mu.Unlock()
 
 	if f.viewProviders != nil {
 		if providers := f.viewProviders(model); len(providers) > 0 {
@@ -212,11 +233,11 @@ func (f *openAIFacade) providersFor(ctx context.Context, model string) []modelPr
 		}
 	}
 
+	if !refreshed {
+		f.refresh(ctx, true)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !refreshed {
-		f.refreshLocked(ctx)
-	}
 	return f.models[model]
 }
 
@@ -224,11 +245,16 @@ func (f *openAIFacade) providersFor(ctx context.Context, model string) []modelPr
 // returned map is a snapshot: refreshes swap the pointer, never mutate.
 func (f *openAIFacade) modelsView(ctx context.Context) map[string][]modelProvider {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.staleLocked() {
-		f.refreshLocked(ctx)
+	stale := f.staleLocked()
+	models := f.models
+	f.mu.Unlock()
+	if stale {
+		f.refresh(ctx, false)
+		f.mu.Lock()
+		models = f.models
+		f.mu.Unlock()
 	}
-	return f.models
+	return models
 }
 
 // staleLocked reports whether the view needs a refresh. Empty views are never
@@ -237,9 +263,24 @@ func (f *openAIFacade) staleLocked() bool {
 	return len(f.models) == 0 || time.Now().After(f.expires)
 }
 
-func (f *openAIFacade) refreshLocked(ctx context.Context) {
-	f.models = f.collectModels(ctx)
+func (f *openAIFacade) refresh(ctx context.Context, force bool) {
+	f.refreshMu.Lock()
+	defer f.refreshMu.Unlock()
+	if !force {
+		f.mu.Lock()
+		stale := f.staleLocked()
+		f.mu.Unlock()
+		if !stale {
+			return
+		}
+	}
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), remoteModelProbeTimeout)
+	defer cancel()
+	models := f.collectModels(refreshCtx)
+	f.mu.Lock()
+	f.models = models
 	f.expires = time.Now().Add(f.ttl)
+	f.mu.Unlock()
 }
 
 // collectModels aggregates model IDs from local services (first, so they are
@@ -383,11 +424,16 @@ func (f *openAIFacade) handleCompletions(w http.ResponseWriter, r *http.Request)
 	r.Header.Del(api.HeaderMeshAuthentication)
 	r.Header.Del(api.HeaderMeshRequiredLabels)
 
-	maxAttempts := min(3, len(ranked))
-	for i := range maxAttempts {
-		p := ranked[i]
+	const maxForwardAttempts = 3
+	const maxLabelVerifySkips = 16
+	attempts := 0
+	labelSkips := 0
+	for _, p := range ranked {
+		if attempts >= maxForwardAttempts {
+			break
+		}
 		logger.Debugf("[OpenAIFacade] model %q attempt %d/%d -> provider peer=%q service=%q (%d eligible)",
-			req.Model, i+1, maxAttempts, p.peerID, p.service, len(ranked))
+			req.Model, attempts+1, maxForwardAttempts, p.peerID, p.service, len(ranked))
 
 		attempt := r.Clone(r.Context())
 		attempt.Body = io.NopCloser(bytes.NewReader(body))
@@ -395,6 +441,7 @@ func (f *openAIFacade) handleCompletions(w http.ResponseWriter, r *http.Request)
 		aw := newAttemptWriter(w)
 
 		if p.peerID == "" {
+			attempts++
 			f.serveLocal(aw, attempt, p.service)
 		} else {
 			// Every provider is verified before the request body leaves this
@@ -421,8 +468,13 @@ func (f *openAIFacade) handleCompletions(w http.ResponseWriter, r *http.Request)
 				}
 				logger.Warnf("[OpenAIFacade] provider peer=%q service=%q failed verification for %v (egress floor %v): %v; trying next",
 					p.peerID, p.service, requiredLabels, f.floor(), err)
+				labelSkips++
+				if labelSkips >= maxLabelVerifySkips {
+					break
+				}
 				continue
 			}
+			attempts++
 			attempt.URL.Path = fmt.Sprintf("/mesh/%s/%s/%s%s", p.peerID, api.ServiceTypeStringInference, p.service, r.URL.Path)
 			attempt.URL.RawPath = ""
 			f.forward.ServeHTTP(aw, attempt)

@@ -48,8 +48,18 @@ const (
 // CalloutClient manages a google.golang.org/grpc client connection to an
 // external Envoy ExternalProcessor service over unix domain sockets, h2c, or TLS/mTLS.
 type CalloutClient struct {
-	conn   *grpc.ClientConn
-	client extprocv3.ExternalProcessorClient
+	conn                  *grpc.ClientConn
+	client                extprocv3.ExternalProcessorClient
+	allowSignatureHeaders bool
+}
+
+// SetAllowSignatureHeaders configures whether this callout client allows an
+// ext_proc processor (such as an external HTTP Message Signature signer) to set
+// RFC 9421 signing headers (signature, signature-input, content-digest).
+func (c *CalloutClient) SetAllowSignatureHeaders(allow bool) {
+	if c != nil {
+		c.allowSignatureHeaders = allow
+	}
 }
 
 // NewCalloutClient constructs a CalloutClient for cfg using google.golang.org/grpc.
@@ -79,7 +89,7 @@ func NewCalloutClient(cfg *api.ExtProc, secretsDir string) (*CalloutClient, erro
 		if err != nil {
 			return nil, err
 		}
-		return &CalloutClient{conn: conn, client: extprocv3.NewExternalProcessorClient(conn)}, nil
+		return &CalloutClient{conn: conn, client: extprocv3.NewExternalProcessorClient(conn), allowSignatureHeaders: true}, nil
 	}
 
 	useTLS := strings.HasPrefix(rawTarget, "https://") || cfg.GetCa() != "" || cfg.GetClientCertificate() != ""
@@ -128,7 +138,7 @@ func NewCalloutClient(cfg *api.ExtProc, secretsDir string) (*CalloutClient, erro
 	if err != nil {
 		return nil, err
 	}
-	return &CalloutClient{conn: conn, client: extprocv3.NewExternalProcessorClient(conn)}, nil
+	return &CalloutClient{conn: conn, client: extprocv3.NewExternalProcessorClient(conn), allowSignatureHeaders: true}, nil
 }
 
 // Close closes the underlying gRPC ClientConn.
@@ -149,17 +159,16 @@ type CalloutSession struct {
 	msgTimeout time.Duration
 }
 
-// OpenStream opens a new bidirectional Process stream with a stream-level
-// deadline derived from timeout.
+// OpenStream opens a new bidirectional Process stream. Individual message
+// exchanges remain bounded by message_timeout in Recv, while the stream
+// lifetime follows ctx so slow upstream round trips between RequestHeaders and
+// ResponseHeaders do not expire prematurely.
 func (c *CalloutClient) OpenStream(ctx context.Context, cfg *api.ExtProc, timeout time.Duration) (*CalloutSession, error) {
 	msgTimeout := DefaultMessageTimeout
 	if cfg != nil && cfg.GetMessageTimeout().IsValid() && cfg.GetMessageTimeout().AsDuration() > 0 {
 		msgTimeout = cfg.GetMessageTimeout().AsDuration()
 	}
-	if timeout <= 0 {
-		timeout = max(msgTimeout*4, 5*time.Second)
-	}
-	streamCtx, cancel := context.WithTimeout(ctx, timeout)
+	streamCtx, cancel := context.WithCancel(ctx)
 	stream, err := c.client.Process(streamCtx)
 	if err != nil {
 		cancel()
@@ -282,7 +291,7 @@ func (c *CalloutClient) RunRequestPhase(
 			return session, imm, reqBody, nil
 		}
 		if hr := resp.GetRequestHeaders().GetResponse(); hr != nil {
-			ApplySafeHeaderMutations(r.Header, hr.GetHeaderMutation())
+			applyHeaderMutations(r.Header, hr.GetHeaderMutation(), c.allowSignatureHeaders)
 			if bm := hr.GetBodyMutation(); bm != nil {
 				if bm.GetClearBody() {
 					reqBody = nil
@@ -319,7 +328,7 @@ func (c *CalloutClient) RunRequestPhase(
 			return session, imm, reqBody, nil
 		}
 		if br := resp.GetRequestBody().GetResponse(); br != nil {
-			ApplySafeHeaderMutations(r.Header, br.GetHeaderMutation())
+			applyHeaderMutations(r.Header, br.GetHeaderMutation(), c.allowSignatureHeaders)
 			if bm := br.GetBodyMutation(); bm != nil {
 				if bm.GetClearBody() {
 					reqBody = nil
@@ -424,7 +433,13 @@ func (s *CalloutSession) RunResponsePhase(
 func IsProtectedEgressHeader(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch lower {
-	case "authorization", "host", ":authority", "cookie":
+	case "authorization", "host", ":authority", "cookie",
+		"connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization",
+		"te", "trailer", "transfer-encoding", "upgrade",
+		"content-length", "content-encoding",
+		"x-api-key", "x-goog-api-key", "api-key",
+		"signature", "signature-input", "content-digest",
+		"x-peer-id":
 		return true
 	}
 	return strings.HasPrefix(lower, "x-mesh-") || strings.HasPrefix(lower, "x-forwarded-")
@@ -432,11 +447,30 @@ func IsProtectedEgressHeader(name string) bool {
 
 // ApplySafeHeaderMutations applies non-protected header mutations from mut to h.
 func ApplySafeHeaderMutations(h http.Header, mut *extprocv3.HeaderMutation) {
+	applyHeaderMutations(h, mut, false)
+}
+
+func isAllowedSignatureHeader(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "signature", "signature-input", "content-digest":
+		return true
+	default:
+		return false
+	}
+}
+
+func applyHeaderMutations(h http.Header, mut *extprocv3.HeaderMutation, allowSignatureHeaders bool) {
 	if mut == nil {
 		return
 	}
+	isBlocked := func(name string) bool {
+		if allowSignatureHeaders && isAllowedSignatureHeader(name) {
+			return false
+		}
+		return IsProtectedEgressHeader(name)
+	}
 	for _, rem := range mut.GetRemoveHeaders() {
-		if IsProtectedEgressHeader(rem) {
+		if isBlocked(rem) {
 			continue
 		}
 		h.Del(rem)
@@ -447,7 +481,7 @@ func ApplySafeHeaderMutations(h http.Header, mut *extprocv3.HeaderMutation) {
 			continue
 		}
 		key := strings.TrimSpace(hv.GetKey())
-		if key == "" || strings.HasPrefix(key, ":") || IsProtectedEgressHeader(key) {
+		if key == "" || strings.HasPrefix(key, ":") || isBlocked(key) {
 			continue
 		}
 		val := hv.GetValue()

@@ -17,6 +17,7 @@ package credprovider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -698,4 +699,108 @@ func TestExchangersRefuseRedirectsAndTruncateErrorBodies(t *testing.T) {
 	platErr.metadataEndpoint = errSrv.URL
 	_, _, err = platErr.Exchange(context.Background(), "alice", nil)
 	checkTruncated(t, "Platform", err)
+}
+
+func TestIntersectTaskClauses_BlowupCapAndUnconstrainedRuleNarrowing(t *testing.T) {
+	// 1. Identical 16 rules across 4 blocks must deduplicate cleanly to 16 clauses.
+	var distinctBlowup []*api.TaskAuthorizationRule
+	for b := range 4 {
+		var rules []*api.TaskRule
+		for i := range 16 {
+			rules = append(rules, &api.TaskRule{
+				AllowedServices:  []string{"egress://s3.amazonaws.com"},
+				AllowedResources: []string{fmt.Sprintf("arn:aws:s3:::p%d-*", i)},
+				Operation: &api.TaskOperation{
+					AllowedPermissions: []string{"s3:*"},
+				},
+			})
+		}
+		distinctBlowup = append(distinctBlowup, &api.TaskAuthorizationRule{
+			Name:  fmt.Sprintf("dedup-%d", b),
+			Rules: rules,
+		})
+	}
+	clauses, narrowed, err := intersectTaskClauses("s3.amazonaws.com", distinctBlowup)
+	if err != nil {
+		t.Fatalf("deduplicated 4x16 blocks unexpected error: %v", err)
+	}
+	if !narrowed || len(clauses) != 16 {
+		t.Fatalf("deduplicated 4x16 blocks = (%d clauses, narrowed=%v), want (16, true)", len(clauses), narrowed)
+	}
+	// Truly distinct 16x16=256 clauses across 2 blocks must hit maxAWSPolicyClauses (128).
+	var blockA, blockB []*api.TaskRule
+	for i := range 16 {
+		blockA = append(blockA, &api.TaskRule{
+			AllowedServices: []string{"egress://s3.amazonaws.com"},
+			Operation: &api.TaskOperation{
+				AllowedPermissions: []string{fmt.Sprintf("s3:Get%d", i)},
+			},
+		})
+		blockB = append(blockB, &api.TaskRule{
+			AllowedServices:  []string{"egress://s3.amazonaws.com"},
+			AllowedResources: []string{fmt.Sprintf("arn:aws:s3:::bucket-%d/*", i)},
+		})
+	}
+	if _, _, err := intersectTaskClauses("s3.amazonaws.com", []*api.TaskAuthorizationRule{
+		{Name: "a", Rules: blockA},
+		{Name: "b", Rules: blockB},
+	}); err == nil || !strings.Contains(err.Error(), "exceeds maximum AWS policy clauses") {
+		t.Fatalf("16x16 cross-product = %v, want exceeds maximum AWS policy clauses error", err)
+	}
+
+	// 2. A second rule without cloud permissions must NOT erase narrowing from other rules.
+	singleTAR := []*api.TaskAuthorizationRule{{
+		Name: "mixed-rules",
+		Rules: []*api.TaskRule{
+			{
+				AllowedServices:  []string{"egress://s3.amazonaws.com"},
+				AllowedResources: []string{"arn:aws:s3:::docs/*"},
+				Operation: &api.TaskOperation{
+					AllowedPermissions: []string{"s3:GetObject"},
+				},
+			},
+			{
+				AllowedServices: []string{"egress://s3.amazonaws.com"},
+				Operation: &api.TaskOperation{
+					AllowedMethods: []string{"GET"},
+				},
+			},
+		},
+	}}
+	clauses, narrowed, err = intersectTaskClauses("s3.amazonaws.com", singleTAR)
+	if err != nil {
+		t.Fatalf("singleTAR mixed rules unexpected error: %v", err)
+	}
+	if !narrowed || len(clauses) != 1 || len(clauses[0].actions) != 1 || clauses[0].actions[0] != "s3:GetObject" {
+		t.Fatalf("singleTAR mixed rules = (%+v, narrowed=%v), want 1 clause narrowed to s3:GetObject", clauses, narrowed)
+	}
+
+	// 3. A second TAR block without cloud permissions must preserve narrowing from the first block.
+	multiTAR := []*api.TaskAuthorizationRule{
+		{
+			Name: "narrow",
+			Rules: []*api.TaskRule{{
+				AllowedServices: []string{"egress://s3.amazonaws.com"},
+				Operation: &api.TaskOperation{
+					AllowedPermissions: []string{"s3:GetObject"},
+				},
+			}},
+		},
+		{
+			Name: "http-only",
+			Rules: []*api.TaskRule{{
+				AllowedServices: []string{"egress://s3.amazonaws.com"},
+				Operation: &api.TaskOperation{
+					AllowedMethods: []string{"GET"},
+				},
+			}},
+		},
+	}
+	clauses, narrowed, err = intersectTaskClauses("s3.amazonaws.com", multiTAR)
+	if err != nil {
+		t.Fatalf("multiTAR unconstrained second block unexpected error: %v", err)
+	}
+	if !narrowed || len(clauses) != 1 || len(clauses[0].actions) != 1 || clauses[0].actions[0] != "s3:GetObject" {
+		t.Fatalf("multiTAR unconstrained second block = (%+v, narrowed=%v), want s3:GetObject narrowing preserved", clauses, narrowed)
+	}
 }

@@ -89,6 +89,11 @@ type CheckResult struct {
 	// resolved by Host/Authority rather than by a /mcp path prefix) before
 	// finalizing the decision and mutating upstream headers.
 	NeedsRequestBody bool
+	// StripCallerAuth indicates that the resolved target is an external or
+	// local backend rather than a downstream mesh API, so caller auth headers
+	// (x-mesh-authentication, authorization) must be removed unless stamped in
+	// ResponseHeaders.
+	StripCallerAuth bool
 }
 
 // Evaluator evaluates a normalized CheckInput against Agent Mesh's Datalog and TAR policy.
@@ -108,6 +113,11 @@ type GatewayServer struct {
 	// answer to the Evaluator in CheckInput.TrustedTransport. Set it before
 	// the server handles requests. Nil trusts no transport.
 	TrustedTransport func(*http.Request) bool
+
+	// OnRefusal is an optional hook invoked when GatewayServer itself rejects
+	// or short-circuits a request (body limit, partial streamed chunk, missing
+	// buffered body, or stream receive error).
+	OnRefusal func(stage, reason string, in CheckInput)
 }
 
 // NewGatewayServer constructs a GatewayServer backed by a google.golang.org/grpc
@@ -151,6 +161,12 @@ func (s *GatewayServer) RegisterRoutesWrapped(mux *http.ServeMux, wrap func(http
 
 type trustedTransportKey struct{}
 
+func (s *GatewayServer) notifyRefusal(stage, reason string, in CheckInput) {
+	if s.OnRefusal != nil {
+		s.OnRefusal(stage, reason, in)
+	}
+}
+
 func (s *GatewayServer) trustedTransport(r *http.Request) bool {
 	return s.TrustedTransport != nil && s.TrustedTransport(r)
 }
@@ -193,24 +209,22 @@ func (s *GatewayServer) HandleExtAuthzHTTP(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	checkPath := strings.TrimPrefix(r.URL.Path, "/ext_authz")
-	if origPath := headers["x-envoy-original-path"]; origPath != "" {
-		checkPath = origPath
-	} else if origPath := headers["x-original-path"]; origPath != "" {
-		checkPath = origPath
-	}
 	if checkPath == "" {
 		checkPath = "/"
 	}
 	method := r.Method
-	if origMethod := headers["x-original-method"]; origMethod != "" {
-		method = origMethod
-	}
 
 	var bodyBytes []byte
 	if r.Body != nil && r.Body != http.NoBody {
 		b, err := io.ReadAll(io.LimitReader(r.Body, MaxHTTPBodyBytes+1))
 		_ = r.Body.Close()
 		if err != nil || int64(len(b)) > MaxHTTPBodyBytes {
+			s.notifyRefusal("ext_authz_http_body_limit", "request body exceeds limit", CheckInput{
+				Method:  method,
+				Path:    checkPath,
+				Host:    r.Host,
+				Headers: headers,
+			})
 			http.Error(w, "request body exceeds limit", http.StatusRequestEntityTooLarge)
 			return
 		}
@@ -283,7 +297,13 @@ func (s *GatewayServer) Check(ctx context.Context, req *authv3.CheckRequest) (*a
 				AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 			})
 		}
-		headersToRemove := spoofedMeshHeadersToRemove(headers, res.ResponseHeaders)
+		headersToRemove := spoofedMeshHeadersToRemove(headers, res.ResponseHeaders, res.StripCallerAuth)
+		if res.StripCallerAuth {
+			if _, hasUpstreamAuth := res.ResponseHeaders["Authorization"]; !hasUpstreamAuth && headers["authorization"] != "" {
+				headersToRemove = append(headersToRemove, "authorization")
+				sort.Strings(headersToRemove)
+			}
+		}
 		return &authv3.CheckResponse{
 			Status: &rpcstatus.Status{Code: int32(codes.OK)},
 			HttpResponse: &authv3.CheckResponse_OkResponse{
@@ -378,6 +398,12 @@ func (s *GatewayServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 			return nil
 		}
 		if err != nil {
+			s.notifyRefusal("ext_proc_stream_recv", err.Error(), CheckInput{
+				Method:  capturedMethod,
+				Path:    capturedPath,
+				Host:    capturedHost,
+				Headers: capturedHeaders,
+			})
 			return err
 		}
 
@@ -469,7 +495,8 @@ func (s *GatewayServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 					responses = append(responses, buildExtProcResponse(preRes, capturedHeaders, false))
 				}
 			} else {
-				responses = append(responses, s.evaluateExtProcDecision(stream.Context(), capturedMethod, capturedPath, capturedHost, capturedHeaders, "", false, false, extProcMode))
+				_, allowInit := mcpCallOfBody(capturedMethod, nil)
+				responses = append(responses, s.evaluateExtProcDecision(stream.Context(), capturedMethod, capturedPath, capturedHost, capturedHeaders, "", false, allowInit, extProcMode))
 			}
 
 		case *extprocv3.ProcessingRequest_RequestBody:
@@ -479,6 +506,12 @@ func (s *GatewayServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 					pendingCheck = false
 					deferHeaderResponse = false
 					bodyBuf = nil
+					s.notifyRefusal("ext_proc_body_limit", "request body exceeds inspection limit", CheckInput{
+						Method:  capturedMethod,
+						Path:    capturedPath,
+						Host:    capturedHost,
+						Headers: capturedHeaders,
+					})
 					responses = append(responses, &extprocv3.ProcessingResponse{
 						Response: &extprocv3.ProcessingResponse_ImmediateResponse{
 							ImmediateResponse: &extprocv3.ImmediateResponse{
@@ -501,6 +534,12 @@ func (s *GatewayServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 						pendingCheck = false
 						deferHeaderResponse = false
 						bodyBuf = nil
+						s.notifyRefusal("ext_proc_partial_streamed", "partial STREAMED chunk rejected", CheckInput{
+							Method:  capturedMethod,
+							Path:    capturedPath,
+							Host:    capturedHost,
+							Headers: capturedHeaders,
+						})
 						responses = append(responses, &extprocv3.ProcessingResponse{
 							Response: &extprocv3.ProcessingResponse_ImmediateResponse{
 								ImmediateResponse: &extprocv3.ImmediateResponse{
@@ -558,6 +597,12 @@ func (s *GatewayServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 				deferHeaderResponse = false
 				fullBody := bodyBuf
 				bodyBuf = nil
+				s.notifyRefusal("ext_proc_missing_body", "ResponseHeaders arrived before RequestBody", CheckInput{
+					Method:  capturedMethod,
+					Path:    capturedPath,
+					Host:    capturedHost,
+					Headers: capturedHeaders,
+				})
 				if denyResp := s.finalizeExtProcBodyCheck(stream.Context(), capturedMethod, capturedPath, capturedHost, capturedHeaders, fullBody, false, extProcMode); denyResp.GetImmediateResponse() != nil {
 					responses = append(responses, denyResp)
 					break
@@ -709,7 +754,7 @@ func buildExtProcResponse(res CheckResult, headers map[string]string, isBodyPhas
 			AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 		})
 	}
-	removeHeaders := spoofedMeshHeadersToRemove(headers, res.ResponseHeaders)
+	removeHeaders := spoofedMeshHeadersToRemove(headers, res.ResponseHeaders, res.StripCallerAuth)
 	if _, hasUpstreamAuth := res.ResponseHeaders["Authorization"]; !hasUpstreamAuth {
 		if headers["authorization"] != "" {
 			removeHeaders = append(removeHeaders, "authorization")
@@ -742,7 +787,10 @@ func buildExtProcResponse(res CheckResult, headers map[string]string, isBodyPhas
 // Every other inbound X-Mesh-* header (principal, roles, claims, labels,
 // actor-node, origin, task, task-id, ingress, etc.) and X-Peer-Id is stripped
 // unless freshly stamped by the PEP.
-func isCallerInputMeshHeader(lower string) bool {
+func isCallerInputMeshHeader(lower string, stripCallerAuth bool) bool {
+	if lower == strings.ToLower(api.HeaderMeshAuthentication) && stripCallerAuth {
+		return false
+	}
 	return lower == strings.ToLower(api.HeaderMeshTargetService) ||
 		lower == strings.ToLower(api.HeaderMeshAuthentication) ||
 		lower == strings.ToLower(api.HeaderMeshRequiredLabels)
@@ -753,7 +801,7 @@ func isCallerInputMeshHeader(lower string) bool {
 // input routing/auth headers needed by downstream Envoy filters and the
 // sidecar) so untrusted callers cannot smuggle forged provenance or task
 // headers past Envoy ext_authz/ext_proc.
-func spoofedMeshHeadersToRemove(inbound, responseHeaders map[string]string) []string {
+func spoofedMeshHeadersToRemove(inbound, responseHeaders map[string]string, stripCallerAuth bool) []string {
 	if len(inbound) == 0 {
 		return nil
 	}
@@ -765,7 +813,7 @@ func spoofedMeshHeadersToRemove(inbound, responseHeaders map[string]string) []st
 	var remove []string
 	for k := range inbound {
 		lower := strings.ToLower(k)
-		if isCallerInputMeshHeader(lower) {
+		if isCallerInputMeshHeader(lower, stripCallerAuth) {
 			continue
 		}
 		if (strings.HasPrefix(lower, "x-mesh-") || lower == peerHeaderLower) && !stamped[lower] {

@@ -17,6 +17,7 @@ package node
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -930,3 +931,44 @@ func TestA2AServiceCardRelayedUnchangedWhenUnparseable(t *testing.T) {
 		}
 	}
 }
+
+func TestA2AMeshRequest_DoesNotFollowRedirectsAndTLSBase(t *testing.T) {
+	var evilHits int
+	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "peer-evil" {
+			evilHits++
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("evil"))}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": []string{"libp2p://peer-evil/a2a/secret/.well-known/agent-card.json"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	})
+	req := httptest.NewRequest(http.MethodGet, "https://sidecar.local/mesh/peer-b/a2a/agent/.well-known/agent-card.json", nil)
+	req.TLS = &tls.ConnectionState{}
+	route := egressRoute{peerID: "peer-b", serviceType: "a2a", serviceName: "agent"}
+
+	resp, err := a2aMeshRequest(nil, rt, req, route, http.MethodGet, a2aAgentCardPath, nil)
+	if err != nil {
+		t.Fatalf("a2aMeshRequest: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302", resp.StatusCode)
+	}
+	if evilHits != 0 {
+		t.Fatalf("redirected to peer-evil %d times, want 0", evilHits)
+	}
+
+	if got := meshServiceBase(req, route); !strings.HasPrefix(got, "https://") {
+		t.Errorf("meshServiceBase with TLS = %q, want https://", got)
+	}
+	if _, ok := extendedAgentCardCall(req, egressRoute{upstreamPath: "tasks/extendedAgentCard/"}); ok {
+		t.Errorf("tasks/extendedAgentCard/ must not be treated as extendedAgentCardCall")
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

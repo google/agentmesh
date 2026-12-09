@@ -1622,8 +1622,8 @@ func TestCalloutClient_UnixSocketAndMTLS(t *testing.T) {
 		if gotDest != "vertex.googleapis.com" {
 			t.Fatalf("callout destination = %q, want vertex.googleapis.com", gotDest)
 		}
-		if !hadDeadline {
-			t.Fatalf("expected callout stream to have context deadline")
+		if hadDeadline {
+			t.Fatalf("expected callout stream not to impose a stream-wide deadline when request context has none")
 		}
 
 		respHeader := make(http.Header)
@@ -1718,6 +1718,203 @@ func TestCalloutClient_UnixSocketAndMTLS(t *testing.T) {
 			t.Fatalf("expected message_timeout error, got %v", err)
 		}
 	})
+}
+
+func TestIsProtectedEgressHeaderAndMutations(t *testing.T) {
+	protected := []string{
+		"Authorization", "Host", ":authority", "Cookie",
+		"Connection", "Keep-Alive", "Proxy-Connection", "Proxy-Authenticate", "Proxy-Authorization",
+		"TE", "Trailer", "Transfer-Encoding", "Upgrade",
+		"Content-Length", "Content-Encoding",
+		"X-Api-Key", "X-Goog-Api-Key", "Api-Key",
+		"Signature", "Signature-Input", "Content-Digest",
+		"X-Peer-Id", "X-Mesh-Principal", "X-Forwarded-For",
+	}
+	h := make(http.Header)
+	for _, k := range protected {
+		if !IsProtectedEgressHeader(k) {
+			t.Errorf("IsProtectedEgressHeader(%q) = false, want true", k)
+		}
+		h.Set(k, "keep")
+	}
+	h.Set("X-Custom-Header", "orig")
+
+	var setOpts []*corev3.HeaderValueOption
+	for _, k := range protected {
+		setOpts = append(setOpts, &corev3.HeaderValueOption{
+			Header: &corev3.HeaderValue{Key: k, Value: "forged"},
+		})
+	}
+	setOpts = append(setOpts, &corev3.HeaderValueOption{
+		Header: &corev3.HeaderValue{Key: "X-Custom-Header", Value: "updated"},
+	})
+	ApplySafeHeaderMutations(h, &extprocv3.HeaderMutation{
+		RemoveHeaders: protected,
+		SetHeaders:    setOpts,
+	})
+	for _, k := range protected {
+		if got := h.Get(k); got != "keep" {
+			t.Errorf("protected header %q was mutated to %q", k, got)
+		}
+	}
+	if got := h.Get("X-Custom-Header"); got != "updated" {
+		t.Errorf("X-Custom-Header = %q, want updated", got)
+	}
+}
+
+func TestGatewayServer_ExtAuthzHTTPIgnoresOriginalHeaders(t *testing.T) {
+	var got CheckInput
+	gw := NewGatewayServer(func(_ context.Context, in CheckInput) CheckResult {
+		got = in
+		return CheckResult{Allowed: true, HTTPStatus: http.StatusOK}
+	})
+	req := httptest.NewRequest(http.MethodPost, "/ext_authz/mcp/calc", nil)
+	req.Header.Set("X-Original-Method", "GET")
+	req.Header.Set("X-Original-Path", "/egress/api.example.com/public/health")
+	req.Header.Set("X-Envoy-Original-Path", "/egress/api.example.com/public/health")
+
+	rec := httptest.NewRecorder()
+	gw.HandleExtAuthzHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if got.Method != http.MethodPost {
+		t.Errorf("eval Method = %q, want POST", got.Method)
+	}
+	if got.Path != "/mcp/calc" {
+		t.Errorf("eval Path = %q, want /mcp/calc", got.Path)
+	}
+}
+
+func TestGatewayServer_ExtProcWithoutBodyMCPHandshake(t *testing.T) {
+	var seen []CheckInput
+	gw := NewGatewayServer(func(_ context.Context, in CheckInput) CheckResult {
+		seen = append(seen, in)
+		return CheckResult{Allowed: true, HTTPStatus: http.StatusOK}
+	})
+	addr := startH2CGatewayTestServer(t, gw)
+	conn, err := grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	client := extprocv3.NewExternalProcessorClient(conn)
+	for _, tc := range []struct {
+		method   string
+		wantInit bool
+	}{
+		{method: http.MethodGet, wantInit: true},
+		{method: http.MethodDelete, wantInit: true},
+		{method: http.MethodPost, wantInit: false},
+	} {
+		seen = nil
+		stream, err := client.Process(context.Background())
+		if err != nil {
+			t.Fatalf("Process(%s): %v", tc.method, err)
+		}
+		if err := stream.Send(&extprocv3.ProcessingRequest{
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{
+				RequestHeaders: &extprocv3.HttpHeaders{
+					EndOfStream: true,
+					Headers: &corev3.HeaderMap{
+						Headers: []*corev3.HeaderValue{
+							{Key: ":method", Value: tc.method},
+							{Key: ":path", Value: "/mcp/github"},
+						},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Send(%s): %v", tc.method, err)
+		}
+		if _, err := stream.Recv(); err != nil {
+			t.Fatalf("Recv(%s): %v", tc.method, err)
+		}
+		_ = stream.CloseSend()
+		if len(seen) != 1 || seen[0].AllowMCPStreamInit != tc.wantInit {
+			t.Errorf("%s: AllowMCPStreamInit = %v, want %v", tc.method, seen, tc.wantInit)
+		}
+	}
+}
+
+func TestGatewayServer_OnRefusalHook(t *testing.T) {
+	var stages []string
+	gw := NewGatewayServer(func(_ context.Context, _ CheckInput) CheckResult {
+		return CheckResult{Allowed: true, HTTPStatus: http.StatusOK, NeedsRequestBody: true}
+	})
+	gw.OnRefusal = func(stage, _ string, _ CheckInput) {
+		stages = append(stages, stage)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/ext_authz/mcp/github", strings.NewReader(strings.Repeat("a", MaxHTTPBodyBytes+1)))
+	rec := httptest.NewRecorder()
+	gw.HandleExtAuthzHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", rec.Code)
+	}
+	if len(stages) != 1 || stages[0] != "ext_authz_http_body_limit" {
+		t.Fatalf("OnRefusal stages = %v, want [ext_authz_http_body_limit]", stages)
+	}
+}
+
+func TestCalloutClient_SlowUpstreamBetweenRequestAndResponse(t *testing.T) {
+	sockDir, err := os.MkdirTemp("", "am-slow-")
+	if err != nil {
+		t.Fatalf("create a directory for the socket: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "callout-slow.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	callout := &referenceCalloutServer{}
+	srv := grpc.NewServer()
+	extprocv3.RegisterExternalProcessorServer(srv, callout)
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(srv.Stop)
+
+	cfg := &api.ExtProc{
+		Target:            "unix:" + sockPath,
+		MessageTimeout:    durationpb.New(30 * time.Millisecond),
+		AllowModeOverride: true,
+	}
+	client, err := NewCalloutClient(cfg, t.TempDir())
+	if err != nil {
+		t.Fatalf("NewCalloutClient: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "https://vertex.googleapis.com/v1/models/gemini:generateContent", nil)
+	session, imm, _, err := client.RunRequestPhase(req, cfg, "vertex.googleapis.com", []byte("hello"), nil)
+	if err != nil {
+		t.Fatalf("RunRequestPhase: %v", err)
+	}
+	defer session.Close()
+	if imm != nil {
+		t.Fatalf("unexpected ImmediateResponse: %+v", imm)
+	}
+
+	// Simulate an upstream round trip longer than 4 * message_timeout (120ms).
+	done := make(chan struct{})
+	time.AfterFunc(150*time.Millisecond, func() { close(done) })
+	<-done
+
+	respHeader := make(http.Header)
+	immResp, newBody, err := session.RunResponsePhase(http.StatusOK, respHeader, []byte("completion RAW_OUTPUT"))
+	if err != nil {
+		t.Fatalf("RunResponsePhase after slow upstream: %v", err)
+	}
+	if immResp != nil {
+		t.Fatalf("unexpected ImmediateResponse: %+v", immResp)
+	}
+	if string(newBody) != "completion SANITIZED_OUTPUT" {
+		t.Fatalf("newBody = %q, want completion SANITIZED_OUTPUT", string(newBody))
+	}
+	if respHeader.Get("X-Callout-Response") != "verified" {
+		t.Fatalf("X-Callout-Response = %q, want verified", respHeader.Get("X-Callout-Response"))
+	}
 }
 
 func generateTestCerts(t *testing.T) (tls.Certificate, []byte, []byte) {

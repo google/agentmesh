@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1842,5 +1843,53 @@ func TestBufferedResponseInspection_1xxAndOverflow(t *testing.T) {
 	}
 	if ps := resp2.Header.Get("Proxy-Status"); ps == "" {
 		t.Fatal("expected Proxy-Status header on overflow 502")
+	}
+}
+
+func TestModelArmorUnicodeCaseFoldDuplicatesAndSingleKeyInspection(t *testing.T) {
+	// 1. "me\u017f\u017fages" (Unicode long-s U+017F) and Kelvin sign (U+212A) fold to
+	// ASCII under strings.EqualFold; sending both keys must be rejected as duplicates.
+	dupBody := []byte(`{"messages":[{"role":"user","content":"safe"}],"me` + "\u017f\u017f" + `ages":[{"role":"user","content":"evil"}]}`)
+	if _, dupErr, ok := decodeStrictInspectableObject(dupBody); ok || !errors.Is(dupErr, errModelArmorBadRequest) {
+		t.Fatalf("decodeStrictInspectableObject(Unicode fold dup) = (dupErr=%v, ok=%v), want errModelArmorBadRequest", dupErr, ok)
+	}
+	kelvinDup := []byte(`{"key":"a","` + "\u212a" + `ey":"b"}`)
+	if _, dupErr, ok := decodeStrictInspectableObject(kelvinDup); ok || !errors.Is(dupErr, errModelArmorBadRequest) {
+		t.Fatalf("decodeStrictInspectableObject(Kelvin fold dup) = (dupErr=%v, ok=%v), want errModelArmorBadRequest", dupErr, ok)
+	}
+
+	// 2. Sending ONLY "me\u017f\u017fages" must still be extracted for Model Armor inspection.
+	singleBody := []byte(`{"me` + "\u017f\u017f" + `ages":[{"role":"user","content":"secret-prompt"}]}`)
+	doc, dupErr, ok := decodeStrictInspectableObject(singleBody)
+	if !ok || dupErr != nil {
+		t.Fatalf("decodeStrictInspectableObject(single long-s key): dupErr=%v ok=%v", dupErr, ok)
+	}
+	slots := collectInspectableSlots(doc)
+	found := false
+	for _, sl := range slots {
+		if sl.text == "secret-prompt" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("collectInspectableSlots did not extract text from Unicode-folded key; got %+v", slots)
+	}
+
+	// 3. Large object with 4000 unique keys must decode in linear time (no O(K^2) DoS).
+	var sb strings.Builder
+	sb.WriteByte('{')
+	for i := range 4000 {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `"k%d":%d`, i, i)
+	}
+	sb.WriteByte('}')
+	start := time.Now()
+	if _, dupErr, ok := decodeStrictInspectableObject([]byte(sb.String())); !ok || dupErr != nil {
+		t.Fatalf("decodeStrictInspectableObject(4000 keys): dupErr=%v ok=%v", dupErr, ok)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("decodeInspectableStrictObject(4000 keys) took %v, expected linear time", elapsed)
 	}
 }

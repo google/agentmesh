@@ -796,7 +796,7 @@ func intersectAWSClauses(a, b awsPolicyClause) (awsPolicyClause, bool) {
 const maxAWSPolicyClauses = 128
 
 func deduplicateAWSClauses(clauses []awsPolicyClause) []awsPolicyClause {
-	if len(clauses) <= 1 {
+	if len(clauses) == 0 {
 		return clauses
 	}
 	seen := make(map[string]struct{}, len(clauses))
@@ -1224,6 +1224,9 @@ func taskRuleMatchesService(r *api.TaskRule, targetSvc string) bool {
 		return false
 	}
 	svcType, svcName := api.ParseServiceTarget(targetSvc)
+	if svcType == api.ServiceTypeStringEgress && len(r.GetOperation().GetAllowedTools()) > 0 {
+		return false
+	}
 	for _, pat := range r.GetAllowedServices() {
 		if api.MatchServicePattern(pat, svcType, svcName) {
 			return true

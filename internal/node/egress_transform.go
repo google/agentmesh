@@ -162,6 +162,7 @@ func decodeStrictJSONMap(dec *json.Decoder, depth int) (map[string]any, error) {
 		return nil, fmt.Errorf("%w: JSON nesting depth exceeds %d", errEgressTransformBadRequest, maxStrictJSONDepth)
 	}
 	m := make(map[string]any)
+	seenFold := make(map[string]string)
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -171,9 +172,11 @@ func decodeStrictJSONMap(dec *json.Decoder, depth int) (map[string]any, error) {
 		if !ok {
 			return nil, fmt.Errorf("%w: expected string object key", errEgressTransformBadRequest)
 		}
-		if _, dup := m[key]; dup {
-			return nil, fmt.Errorf("%w: duplicate JSON key %q", errEgressTransformBadRequest, key)
+		foldKey := canonicalCaseFoldKey(key)
+		if prev, dup := seenFold[foldKey]; dup {
+			return nil, fmt.Errorf("%w: duplicate JSON key %q (conflicts with %q)", errEgressTransformBadRequest, key, prev)
 		}
+		seenFold[foldKey] = key
 		val, err := decodeStrictJSONValue(dec, depth+1)
 		if err != nil {
 			return nil, err

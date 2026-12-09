@@ -56,6 +56,15 @@ func newNodeEnvoyGateway(node *AgentMeshNode) *envoy.GatewayServer {
 		return evaluateExtAuthz(ctx, node, in)
 	})
 	gw.TrustedTransport = fromTrustedTransport
+	gw.OnRefusal = func(stage, reason string, in envoy.CheckInput) {
+		logger.Warnw("ExtProc refused",
+			"stage", stage,
+			"reason", reason,
+			"method", in.Method,
+			"host", in.Host,
+			"path", in.Path,
+		)
+	}
 	return gw
 }
 
@@ -110,6 +119,26 @@ func evaluateExtAuthz(ctx context.Context, node *AgentMeshNode, in extAuthzCheck
 		}
 	}
 
+	rawPath := in.Path
+	if idx := strings.IndexByte(rawPath, '?'); idx >= 0 {
+		rawPath = rawPath[:idx]
+	}
+	if rawPath != "" && (!api.IsSafeRequestHTTPPath(rawPath) || strings.Contains(rawPath, "//") || strings.Contains(rawPath, "\\")) {
+		logger.Warnw("ExtAuthz denied",
+			"stage", "path_validation",
+			"method", in.Method,
+			"host", in.Host,
+			"path", in.Path,
+			"status", http.StatusBadRequest,
+			"reason", "unsafe request path",
+		)
+		return extAuthzCheckResult{
+			Allowed:    false,
+			HTTPStatus: http.StatusBadRequest,
+			Message:    "Bad Request: unsafe request path",
+		}
+	}
+
 	target, reqPath := resolveExtAuthzTarget(node, in)
 	if target == "" {
 		logger.Warnw("ExtAuthz denied",
@@ -151,6 +180,15 @@ func evaluateExtAuthz(ctx context.Context, node *AgentMeshNode, in extAuthzCheck
 	// through an HTTP gateway PEP use the verified Block 0 client_peer_id.
 	localPID, pErr := node.localPeerID()
 	if pErr != nil || localPID == "" {
+		logger.Warnw("ExtAuthz denied",
+			"stage", "no_peer_id",
+			"method", in.Method,
+			"host", in.Host,
+			"path", in.Path,
+			"target", target,
+			"status", http.StatusServiceUnavailable,
+			"reason", "node has no peer ID",
+		)
 		return extAuthzCheckResult{
 			Allowed:    false,
 			HTTPStatus: http.StatusServiceUnavailable,
@@ -207,6 +245,15 @@ func evaluateExtAuthz(ctx context.Context, node *AgentMeshNode, in extAuthzCheck
 		}
 	}
 	if err := node.VerifyBiscuitToken(rawBiscuit, reqCtx); err != nil {
+		logger.Warnw("ExtAuthz denied",
+			"stage", "verify_token",
+			"method", method,
+			"host", in.Host,
+			"path", in.Path,
+			"target", target,
+			"status", http.StatusForbidden,
+			"reason", err.Error(),
+		)
 		return extAuthzCheckResult{
 			Allowed:    false,
 			HTTPStatus: http.StatusForbidden,
@@ -215,10 +262,70 @@ func evaluateExtAuthz(ctx context.Context, node *AgentMeshNode, in extAuthzCheck
 	}
 
 	if in.ExtProcMode != "" {
-		logger.Infow("ExtProc protocol config", "target", target, "method", method, "path", reqPath, "headers_only", in.HeadersOnly, "mode", in.ExtProcMode)
+		logger.Debugw("ExtProc protocol config", "target", target, "method", method, "path", reqPath, "headers_only", in.HeadersOnly, "mode", in.ExtProcMode)
 	}
 
-	respHeaders := buildExtAuthzProvenanceHeaders(rawBiscuit, claims)
+	sealedBiscuit, sErr := identity.SealBiscuitForWire(rawBiscuit)
+	if sErr != nil {
+		logger.Warnw("ExtAuthz denied",
+			"stage", "seal_biscuit",
+			"method", method,
+			"host", in.Host,
+			"path", in.Path,
+			"target", target,
+			"status", http.StatusInternalServerError,
+			"reason", sErr.Error(),
+		)
+		return extAuthzCheckResult{
+			Allowed:    false,
+			HTTPStatus: http.StatusInternalServerError,
+			Message:    "Internal Server Error: failed to seal credential",
+		}
+	}
+	respHeaders := buildExtAuthzProvenanceHeaders(sealedBiscuit, claims)
+	isMeshRoute := false
+	if strings.HasPrefix(rawPath, "/mesh/") {
+		if route, ok := parseEgressRoute(rawPath); ok && isExtAuthzServiceScheme(route.serviceType) && target == route.serviceType+"://"+route.serviceName {
+			isMeshRoute = true
+		}
+	}
+	isLocalService := false
+	if node.services != nil {
+		switch {
+		case strings.HasPrefix(target, api.MCPServicePrefix):
+			if _, ok := node.services.GetTyped(api.ServiceType_SERVICE_TYPE_MCP, strings.TrimPrefix(target, api.MCPServicePrefix)); ok {
+				isLocalService = true
+			}
+		case strings.HasPrefix(target, "a2a://"):
+			if _, ok := node.services.GetTyped(api.ServiceType_SERVICE_TYPE_A2A, strings.TrimPrefix(target, "a2a://")); ok {
+				isLocalService = true
+			}
+		case strings.HasPrefix(target, "acp://"):
+			if _, ok := node.services.GetTyped(api.ServiceType_SERVICE_TYPE_ACP, strings.TrimPrefix(target, "acp://")); ok {
+				isLocalService = true
+			}
+		case strings.HasPrefix(target, api.EgressServicePrefix):
+			if _, ok := node.services.GetTyped(api.ServiceType_SERVICE_TYPE_EGRESS, strings.TrimPrefix(target, api.EgressServicePrefix)); ok {
+				isLocalService = true
+			}
+		}
+	}
+	isMeshAPI := isMeshRoute || strings.HasPrefix(target, api.InferenceServicePrefix)
+	if !isMeshAPI && !isLocalService {
+		switch {
+		case strings.HasPrefix(target, api.MCPServicePrefix),
+			strings.HasPrefix(target, "a2a://"),
+			strings.HasPrefix(target, "acp://"),
+			strings.HasPrefix(target, api.EgressServicePrefix):
+			// Remote/gateway-rewritten mesh services (such as kgateway rewriting
+			// /mcp/calc -> /mesh/<peer>/mcp/calc or an ingress gateway forwarding
+			// to /mesh/<peer>/egress/<dest> after ext_authz) need the sealed
+			// X-Mesh-Biscuit on the forwarded request. Local services hosted on
+			// this node and plain http:// targets omit X-Mesh-Biscuit.
+			isMeshAPI = true
+		}
+	}
+	stripCallerAuth := !isMeshAPI
 
 	var mcpTargetAuth string
 	if after, ok := strings.CutPrefix(target, api.MCPServicePrefix); ok && node.services != nil {
@@ -245,50 +352,78 @@ func evaluateExtAuthz(ctx context.Context, node *AgentMeshNode, in extAuthzCheck
 	// backend credential injection until RequestBody is evaluated against TAR
 	// allowed_tools.
 	if in.HeadersOnly && strings.HasPrefix(target, api.MCPServicePrefix) && strings.EqualFold(method, http.MethodPost) && reqCtx.MCPTool == "" {
+		if !isMeshAPI {
+			delete(respHeaders, api.HeaderMeshBiscuit)
+		}
 		return extAuthzCheckResult{
 			Allowed:          true,
 			HTTPStatus:       http.StatusOK,
 			ResponseHeaders:  respHeaders,
 			NeedsRequestBody: true,
+			StripCallerAuth:  stripCallerAuth,
 		}
 	}
-	if after, ok := strings.CutPrefix(target, api.EgressServicePrefix); ok && node.services != nil {
-		if svc, ok := node.services.GetTyped(api.ServiceType_SERVICE_TYPE_EGRESS, after); ok {
-			if es, ok := svc.(*EgressService); ok && es.exchanger != nil {
-				// An application on the same host can send this check too.
-				// Only the transport tells it from the gateway.
-				if !in.TrustedTransport {
-					logger.Warnf("[ExtAuthz] Check for %s by %s refused: %s", target, claims.Principal(), upstreamCredentialTransportRule)
-					return extAuthzCheckResult{
-						Allowed:    false,
-						HTTPStatus: http.StatusForbidden,
-						Message:    "Forbidden: " + upstreamCredentialTransportRule,
+	if after, ok := strings.CutPrefix(target, api.EgressServicePrefix); ok {
+		isLocalEgress := false
+		if node.services != nil {
+			if svc, ok := node.services.GetTyped(api.ServiceType_SERVICE_TYPE_EGRESS, after); ok {
+				if es, ok := svc.(*EgressService); ok {
+					isLocalEgress = true
+					if es.exchanger != nil {
+						// An application on the same host can send this check too.
+						// Only the transport tells it from the gateway.
+						if !in.TrustedTransport {
+							logger.Warnf("[ExtAuthz] Check for %s by %s refused: %s", target, claims.Principal(), upstreamCredentialTransportRule)
+							return extAuthzCheckResult{
+								Allowed:    false,
+								HTTPStatus: http.StatusForbidden,
+								Message:    "Forbidden: " + upstreamCredentialTransportRule,
+							}
+						}
+						authHdr, _, bErr := es.resolveAuthorization(WithCallerBiscuit(ctx, rawBiscuit))
+						if bErr != nil {
+							logger.Warnw("ExtAuthz denied",
+								"stage", "egress_broker",
+								"method", method,
+								"host", in.Host,
+								"path", in.Path,
+								"target", target,
+								"status", http.StatusBadGateway,
+								"reason", bErr.Error(),
+							)
+							return extAuthzCheckResult{
+								Allowed:    false,
+								HTTPStatus: http.StatusBadGateway,
+								Message:    fmt.Sprintf("egress credential broker failed: %v", bErr),
+							}
+						}
+						if authHdr != "" {
+							respHeaders["Authorization"] = authHdr
+						}
 					}
 				}
-				authHdr, _, bErr := es.resolveAuthorization(WithCallerBiscuit(ctx, rawBiscuit))
-				if bErr != nil {
-					return extAuthzCheckResult{
-						Allowed:    false,
-						HTTPStatus: http.StatusBadGateway,
-						Message:    fmt.Sprintf("egress credential broker failed: %v", bErr),
-					}
-				}
-				if authHdr != "" {
-					respHeaders["Authorization"] = authHdr
-				}
-				// Do not forward internal mesh Biscuits to external upstreams
-				// when this PEP is brokering an egress credential.
-				delete(respHeaders, api.HeaderMeshBiscuit)
 			}
 		}
-	} else if mcpTargetAuth != "" {
-		respHeaders["Authorization"] = mcpTargetAuth
+		if isLocalEgress && !isMeshRoute {
+			// Never forward internal mesh Biscuits or provenance headers to
+			// external upstreams served by a local egress PEP.
+			stripExtAuthzMeshProvenanceHeaders(respHeaders)
+			stripCallerAuth = true
+		}
+	} else {
+		if !isMeshAPI {
+			delete(respHeaders, api.HeaderMeshBiscuit)
+		}
+		if mcpTargetAuth != "" {
+			respHeaders["Authorization"] = mcpTargetAuth
+		}
 	}
 
 	return extAuthzCheckResult{
 		Allowed:         true,
 		HTTPStatus:      http.StatusOK,
 		ResponseHeaders: respHeaders,
+		StripCallerAuth: stripCallerAuth,
 	}
 }
 
@@ -420,24 +555,55 @@ func parseSchemePathTarget(trimmed string) (target, reqPath string) {
 	return scheme + "://" + name, rest
 }
 
+func stripExtAuthzMeshProvenanceHeaders(respHeaders map[string]string) {
+	for _, h := range []string{
+		api.HeaderMeshBiscuit,
+		api.HeaderMeshPrincipal,
+		api.HeaderMeshRoles,
+		api.HeaderMeshClaims,
+		api.HeaderMeshLabels,
+		api.HeaderMeshActorNode,
+		api.HeaderMeshOrigin,
+		api.HeaderMeshTask,
+		api.HeaderMeshTaskID,
+	} {
+		delete(respHeaders, h)
+	}
+}
+
 func resolveExtAuthzTarget(node *AgentMeshNode, in extAuthzCheckInput) (target, reqPath string) {
 	path := in.Path
 	if idx := strings.IndexByte(path, '?'); idx >= 0 {
 		path = path[:idx]
 	}
+	resolvedTarget, resolvedPath := resolveExtAuthzTargetFromPathOrHost(node, in, path)
 	if explicit := strings.TrimSpace(in.Headers[strings.ToLower(api.HeaderMeshTargetService)]); explicit != "" {
 		scheme, name := api.ParseServiceTarget(explicit)
 		scheme = strings.ToLower(scheme)
-		if isExtAuthzServiceScheme(scheme) && name != "" {
-			if scheme == api.ServiceTypeStringEgress {
-				name = api.NormalizeMeshHost(name)
-			}
-			if name != "" {
-				return scheme + "://" + name, path
-			}
+		if !isExtAuthzServiceScheme(scheme) || name == "" {
+			return "", path
 		}
-		return "", path
+		if scheme == api.ServiceTypeStringEgress {
+			name = api.NormalizeMeshHost(name)
+		}
+		if name == "" {
+			return "", path
+		}
+		explicitTarget := scheme + "://" + name
+		if resolvedTarget != "" && resolvedTarget != explicitTarget {
+			logger.Warnf("[ExtAuthz] target conflict: %s=%q conflicts with resolved target %q (host=%q path=%q); denying",
+				api.HeaderMeshTargetService, explicitTarget, resolvedTarget, in.Host, path)
+			return "", path
+		}
+		if resolvedTarget == explicitTarget {
+			return resolvedTarget, resolvedPath
+		}
+		return explicitTarget, path
 	}
+	return resolvedTarget, resolvedPath
+}
+
+func resolveExtAuthzTargetFromPathOrHost(node *AgentMeshNode, in extAuthzCheckInput, path string) (target, reqPath string) {
 	if strings.HasPrefix(path, "/mesh/") {
 		if t, rest := parseSchemePathTarget(strings.TrimPrefix(path, "/mesh/")); t != "" {
 			return t, rest

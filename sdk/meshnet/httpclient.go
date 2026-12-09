@@ -40,6 +40,9 @@ import (
 func (s *Server) HTTPClient() *http.Client {
 	return &http.Client{
 		Transport: &meshRoundTripper{s: s},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 }
 

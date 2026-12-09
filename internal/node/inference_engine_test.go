@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/google/agentmesh/api"
@@ -157,5 +158,12 @@ func TestSingleJoiningSlash(t *testing.T) {
 				t.Errorf("singleJoiningSlash(%q, %q) = %q, want %q", tt.a, tt.b, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDecodeModelIDs_RejectsOversizedBody(t *testing.T) {
+	oversized := `{"data":[{"id":"` + strings.Repeat("a", maxModelListBytes+64) + `"}]}`
+	if _, err := decodeModelIDs(strings.NewReader(oversized)); err == nil {
+		t.Fatal("expected error for oversized /v1/models body")
 	}
 }

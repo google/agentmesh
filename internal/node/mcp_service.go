@@ -222,6 +222,13 @@ var passThroughDrainTimeout = 5 * time.Second
 
 // HandleStreamPassThrough connects to the backend and proxies JSON-RPC messages.
 func (m *MCPService) HandleStreamPassThrough(s network.Stream, reqCtx RequestContext) {
+	m.HandleStreamPassThroughWithRevocation(s, reqCtx, nil)
+}
+
+// HandleStreamPassThroughWithRevocation connects to the backend and proxies
+// JSON-RPC messages while enforcing authority expiration (reqCtx.EffectiveExp)
+// and optional mid-stream revocation checks.
+func (m *MCPService) HandleStreamPassThroughWithRevocation(s network.Stream, reqCtx RequestContext, checkRevoked func() error) {
 	defer func() {
 		if err := s.Close(); err != nil {
 			logger.Debugf("[MCPService] Failed to close MCP stream: %v", err)
@@ -234,7 +241,13 @@ func (m *MCPService) HandleStreamPassThrough(s network.Stream, reqCtx RequestCon
 		return
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if !reqCtx.EffectiveExp.IsZero() {
+		ctx, cancel = context.WithDeadline(context.Background(), reqCtx.EffectiveExp)
+	} else {
+		ctx, cancel = context.WithCancel(context.Background())
+	}
 	defer cancel()
 
 	backendConn, err := backendTransport.Connect(ctx)
@@ -313,6 +326,18 @@ func (m *MCPService) HandleStreamPassThrough(s network.Stream, reqCtx RequestCon
 				logger.Debugf("[MCPService] %s: client read error: %v", m.info.Name, err)
 				clientErrc <- err
 				return
+			}
+			if !reqCtx.EffectiveExp.IsZero() && !time.Now().Before(reqCtx.EffectiveExp) {
+				logger.Debugf("[MCPService] %s: caller credential expired mid-stream", m.info.Name)
+				clientErrc <- errors.New("caller credential expired")
+				return
+			}
+			if checkRevoked != nil {
+				if revErr := checkRevoked(); revErr != nil {
+					logger.Debugf("[MCPService] %s: caller credential revoked mid-stream: %v", m.info.Name, revErr)
+					clientErrc <- revErr
+					return
+				}
 			}
 			if req, ok := msg.(*jsonrpc.Request); ok && preflightMethodsUnsupportedByPassThrough[req.Method] {
 				resp := &jsonrpc.Response{ID: req.ID, Error: &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: req.Method + " is not supported by this pass-through proxy"}}

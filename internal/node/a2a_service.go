@@ -266,13 +266,22 @@ func a2aMeshRequest(node *AgentMeshNode, rt http.RoundTripper, r *http.Request, 
 	req.Header.Del("If-None-Match")
 	req.Header.Del("If-Modified-Since")
 	req.Host = route.peerID
-	return (&http.Client{Transport: rt}).Do(req)
+	return (&http.Client{
+		Transport: rt,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}).Do(req)
 }
 
 // meshServiceBase is the mesh URL of the service a held client request
 // names, which every interface of a card served to that client points at.
 func meshServiceBase(r *http.Request, route egressRoute) string {
-	return fmt.Sprintf("http://%s/mesh/%s/%s/%s", r.Host, route.peerID, route.serviceType, route.serviceName)
+	scheme := "http"
+	if r != nil && r.TLS != nil {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s/mesh/%s/%s/%s", scheme, r.Host, route.peerID, route.serviceType, route.serviceName)
 }
 
 // a2aExtendedCardMethod is the JSON-RPC method that returns the extended
@@ -372,8 +381,9 @@ func extendedAgentCardCall(r *http.Request, route egressRoute) ([]byte, bool) {
 	switch r.Method {
 	case http.MethodGet:
 		// The last segment, unless it is a task or push config ID.
-		parent := path.Base(path.Dir(route.upstreamPath))
-		return nil, path.Base(route.upstreamPath) == a2aExtendedCardSegment && parent != "tasks" && parent != "pushNotificationConfigs"
+		cleanPath := path.Clean("/" + route.upstreamPath)
+		parent := path.Base(path.Dir(cleanPath))
+		return nil, path.Base(cleanPath) == a2aExtendedCardSegment && parent != "tasks" && parent != "pushNotificationConfigs"
 	case http.MethodPost:
 		if r.Body == nil || r.Body == http.NoBody {
 			return nil, false
