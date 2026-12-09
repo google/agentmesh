@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -37,6 +38,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"google.golang.org/protobuf/proto"
@@ -51,7 +53,36 @@ const (
 	defaultGCEMetadataTokenEndpoint     = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 	maxAWSSessionPolicyBytes            = 2048
 	maxSTSResponseBytes                 = 1 << 20 // 1 MiB
+	maxSTSErrorSnippetBytes             = 512
 )
+
+func refuseHTTPRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func hardenBrokerHTTPClient(c *http.Client, defaultTimeout time.Duration) *http.Client {
+	if c == nil {
+		return &http.Client{
+			Timeout:       defaultTimeout,
+			CheckRedirect: refuseHTTPRedirect,
+		}
+	}
+	cp := *c
+	cp.CheckRedirect = refuseHTTPRedirect
+	return &cp
+}
+
+func truncateErrorBody(body []byte) string {
+	s := strings.TrimSpace(string(body))
+	if len(s) <= maxSTSErrorSnippetBytes {
+		return s
+	}
+	n := maxSTSErrorSnippetBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "... (truncated)"
+}
 
 type callerBiscuitContextKey struct{}
 
@@ -142,9 +173,7 @@ type OIDCFederationExchanger struct {
 
 // NewOIDCFederationExchanger constructs an OIDCFederationExchanger for destName.
 func NewOIDCFederationExchanger(destName string, cfg *api.OIDCFederation, mintJWT BorderJWTMintFunc, httpClient *http.Client) *OIDCFederationExchanger {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
-	}
+	httpClient = hardenBrokerHTTPClient(httpClient, 10*time.Second)
 	cache, _ := lru.New[string, cachedBrokerToken](512)
 	return &OIDCFederationExchanger{
 		destName:               destName,
@@ -229,7 +258,7 @@ func (e *OIDCFederationExchanger) Exchange(ctx context.Context, principal string
 		return "", time.Time{}, fmt.Errorf("read STS response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", time.Time{}, fmt.Errorf("STS %s returned status %d: %s", tokenEndpoint, resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", time.Time{}, fmt.Errorf("STS %s returned status %d: %s", tokenEndpoint, resp.StatusCode, truncateErrorBody(body))
 	}
 
 	var stsResp struct {
@@ -301,7 +330,7 @@ func (e *OIDCFederationExchanger) impersonateServiceAccount(ctx context.Context,
 		return "", time.Time{}, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", time.Time{}, fmt.Errorf("service account impersonation returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", time.Time{}, fmt.Errorf("service account impersonation returned %d: %s", resp.StatusCode, truncateErrorBody(body))
 	}
 	var impResp struct {
 		AccessToken string `json:"accessToken"`
@@ -333,9 +362,7 @@ type AWSAssumeRoleExchanger struct {
 
 // NewAWSAssumeRoleExchanger constructs an AWSAssumeRoleExchanger for destName.
 func NewAWSAssumeRoleExchanger(destName string, cfg *api.AWSAssumeRole, mintJWT BorderJWTMintFunc, httpClient *http.Client) *AWSAssumeRoleExchanger {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
-	}
+	httpClient = hardenBrokerHTTPClient(httpClient, 10*time.Second)
 	cache, _ := lru.New[string, cachedBrokerToken](512)
 	return &AWSAssumeRoleExchanger{
 		destName:    destName,
@@ -408,7 +435,7 @@ func (e *AWSAssumeRoleExchanger) Exchange(ctx context.Context, principal string,
 		return "", time.Time{}, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", time.Time{}, fmt.Errorf("AWS STS returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", time.Time{}, fmt.Errorf("AWS STS returned %d: %s", resp.StatusCode, truncateErrorBody(body))
 	}
 
 	token, expiry, err := parseAWSAssumeRoleResponse(body)
@@ -515,9 +542,7 @@ type PlatformIdentityExchanger struct {
 
 // NewPlatformIdentityExchanger constructs a PlatformIdentityExchanger.
 func NewPlatformIdentityExchanger(destName string, cfg *api.PlatformIdentity, httpClient *http.Client) *PlatformIdentityExchanger {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 5 * time.Second}
-	}
+	httpClient = hardenBrokerHTTPClient(httpClient, 5*time.Second)
 	return &PlatformIdentityExchanger{
 		destName:         destName,
 		cfg:              cfg,
@@ -564,7 +589,7 @@ func (e *PlatformIdentityExchanger) Exchange(ctx context.Context, _ string, rule
 		return "", time.Time{}, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", time.Time{}, fmt.Errorf("platform metadata returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return "", time.Time{}, fmt.Errorf("platform metadata returned %d: %s", resp.StatusCode, truncateErrorBody(body))
 	}
 	var tokResp struct {
 		AccessToken string `json:"access_token"`
@@ -721,112 +746,386 @@ func IntersectTaskPermissionsAndResources(destName string, rules []*api.TaskAuth
 	return perms, resources, nil
 }
 
-// CompileAWSSessionPolicy compiles an inline AWS IAM session policy JSON from
-// the destination's session_policy template intersected with the TAR chain.
-// It enforces the "TAR narrows, never selects" invariant: if templateJSON
-// defines allowed Actions or Resources, the TAR chain can only narrow them to
-// a subset, never add Actions or Resources outside the template.
-func CompileAWSSessionPolicy(templateJSON, destName string, rules []*api.TaskAuthorizationRule) (string, error) {
-	tarPerms, tarResources, err := IntersectTaskPermissionsAndResources(destName, rules)
-	if err != nil {
-		return "", err
-	}
+// awsPolicyClause represents one TAR-permitted (actions, resources) pair.
+// An empty slice on either axis means that axis is unconstrained by the TAR.
+type awsPolicyClause struct {
+	actions   []string
+	resources []string
+}
 
-	var tmplActions []string
-	var tmplResources []string
-	hasTemplate := strings.TrimSpace(templateJSON) != ""
-	if hasTemplate {
-		type awsStatement struct {
-			Effect   string `json:"Effect"`
-			Action   any    `json:"Action"`
-			Resource any    `json:"Resource"`
-		}
-		var doc struct {
-			Version   string          `json:"Version"`
-			Statement json.RawMessage `json:"Statement"`
-		}
-		if err := json.Unmarshal([]byte(templateJSON), &doc); err != nil {
-			return "", fmt.Errorf("invalid aws_assume_role.session_policy JSON: %w", err)
-		}
-		var statements []awsStatement
-		trimmedStmt := bytes.TrimSpace(doc.Statement)
-		if len(trimmedStmt) > 0 {
-			if trimmedStmt[0] == '[' {
-				if err := json.Unmarshal(trimmedStmt, &statements); err != nil {
-					return "", fmt.Errorf("invalid aws_assume_role.session_policy Statement array: %w", err)
-				}
-			} else {
-				var st awsStatement
-				if err := json.Unmarshal(trimmedStmt, &st); err != nil {
-					return "", fmt.Errorf("invalid aws_assume_role.session_policy Statement object: %w", err)
-				}
-				statements = []awsStatement{st}
-			}
-		}
-		for _, st := range statements {
-			if !strings.EqualFold(st.Effect, "Allow") {
-				continue
-			}
-			tmplActions = append(tmplActions, stringOrSlice(st.Action)...)
-			tmplResources = append(tmplResources, stringOrSlice(st.Resource)...)
-		}
-	}
+type parsedAWSStatement struct {
+	raw       map[string]any
+	effect    string // "Allow" or "Deny"
+	actions   []string
+	resources []string
+	actionKey string
+	resKey    string
+	sidKey    string
+}
 
+func intersectAWSClauses(a, b awsPolicyClause) (awsPolicyClause, bool) {
 	var actions []string
 	switch {
-	case hasTemplate && len(tarPerms) > 0:
-		actions = intersectWildcardSets(tmplActions, tarPerms)
+	case len(a.actions) == 0:
+		actions = b.actions
+	case len(b.actions) == 0:
+		actions = a.actions
+	default:
+		actions = intersectWildcardSets(a.actions, b.actions)
 		if len(actions) == 0 {
-			return "", errors.New("task allowed_permissions have empty intersection with AWS session_policy template Actions")
+			return awsPolicyClause{}, false
 		}
-	case hasTemplate:
-		actions = tmplActions
-	case len(tarPerms) > 0:
-		actions = tarPerms
 	}
 
 	var resources []string
 	switch {
-	case hasTemplate && len(tarResources) > 0:
-		resources = intersectWildcardSets(tmplResources, tarResources)
+	case len(a.resources) == 0:
+		resources = b.resources
+	case len(b.resources) == 0:
+		resources = a.resources
+	default:
+		resources = intersectWildcardSets(a.resources, b.resources)
 		if len(resources) == 0 {
-			return "", errors.New("task allowed_resources have empty intersection with AWS session_policy template Resources")
+			return awsPolicyClause{}, false
 		}
-	case hasTemplate:
-		resources = tmplResources
-	case len(tarResources) > 0:
-		resources = tarResources
 	}
 
-	if len(actions) == 0 && len(resources) == 0 {
-		return "", nil
+	return awsPolicyClause{actions: actions, resources: resources}, true
+}
+
+const maxAWSPolicyClauses = 128
+
+func deduplicateAWSClauses(clauses []awsPolicyClause) []awsPolicyClause {
+	if len(clauses) <= 1 {
+		return clauses
 	}
-	if len(actions) == 0 {
-		actions = []string{"*"}
+	seen := make(map[string]struct{}, len(clauses))
+	out := make([]awsPolicyClause, 0, len(clauses))
+	for _, c := range clauses {
+		actions := slices.Clone(c.actions)
+		resources := slices.Clone(c.resources)
+		slices.Sort(actions)
+		slices.Sort(resources)
+		key := strings.Join(actions, "\x00") + "\x01" + strings.Join(resources, "\x00")
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, awsPolicyClause{actions: actions, resources: resources})
 	}
-	if len(resources) == 0 {
-		resources = []string{"*"}
+	return out
+}
+
+func intersectTaskClauses(destName string, rules []*api.TaskAuthorizationRule) (clauses []awsPolicyClause, constrained bool, err error) {
+	targetSvc := api.EgressServicePrefix + api.NormalizeMeshHost(strings.TrimPrefix(destName, api.EgressServicePrefix))
+	var current []awsPolicyClause
+	initialized := false
+
+	for _, tar := range rules {
+		if tar == nil {
+			continue
+		}
+		matchedService := false
+		var tarClauses []awsPolicyClause
+		for _, r := range tar.GetRules() {
+			if !taskRuleMatchesService(r, targetSvc) {
+				continue
+			}
+			matchedService = true
+			var rPerms []string
+			for _, p := range r.GetOperation().GetAllowedPermissions() {
+				if p = strings.TrimSpace(p); p != "" && !slices.Contains(rPerms, p) {
+					rPerms = append(rPerms, p)
+				}
+			}
+			var rRes []string
+			for _, res := range r.GetAllowedResources() {
+				if res = strings.TrimSpace(res); res != "" && !slices.Contains(rRes, res) {
+					rRes = append(rRes, res)
+				}
+			}
+			if len(rPerms) == 0 && len(rRes) == 0 {
+				continue
+			}
+			tarClauses = append(tarClauses, awsPolicyClause{actions: rPerms, resources: rRes})
+		}
+		if !matchedService {
+			return nil, false, fmt.Errorf("task authorization rule %q does not allow service %s", tar.GetName(), targetSvc)
+		}
+		tarClauses = deduplicateAWSClauses(tarClauses)
+		if len(tarClauses) == 0 {
+			continue
+		}
+		if !initialized {
+			if len(tarClauses) > maxAWSPolicyClauses {
+				return nil, false, fmt.Errorf("task authorization rule %q exceeds maximum AWS policy clauses (%d)", tar.GetName(), maxAWSPolicyClauses)
+			}
+			current = tarClauses
+			initialized = true
+			continue
+		}
+		var next []awsPolicyClause
+		for _, a := range current {
+			for _, b := range tarClauses {
+				if merged, ok := intersectAWSClauses(a, b); ok {
+					next = append(next, merged)
+					if len(next) > maxAWSPolicyClauses*4 {
+						next = deduplicateAWSClauses(next)
+						if len(next) > maxAWSPolicyClauses {
+							return nil, false, fmt.Errorf("task authorization rule %q exceeds maximum AWS policy clauses (%d)", tar.GetName(), maxAWSPolicyClauses)
+						}
+					}
+				}
+			}
+		}
+		next = deduplicateAWSClauses(next)
+		if len(next) == 0 {
+			return nil, false, fmt.Errorf("task authorization rule %q has empty allowed_permissions/allowed_resources intersection", tar.GetName())
+		}
+		if len(next) > maxAWSPolicyClauses {
+			return nil, false, fmt.Errorf("task authorization rule %q exceeds maximum AWS policy clauses (%d)", tar.GetName(), maxAWSPolicyClauses)
+		}
+		current = next
 	}
-	for _, a := range actions {
-		if err := validateAWSAction(a); err != nil {
+	if !initialized {
+		return nil, false, nil
+	}
+	return current, true, nil
+}
+
+func parseAWSSessionPolicyTemplate(templateJSON string) (string, []parsedAWSStatement, error) {
+	var doc struct {
+		Version   string          `json:"Version"`
+		Statement json.RawMessage `json:"Statement"`
+	}
+	if err := json.Unmarshal([]byte(templateJSON), &doc); err != nil {
+		return "", nil, fmt.Errorf("invalid aws_assume_role.session_policy JSON: %w", err)
+	}
+	trimmedStmt := bytes.TrimSpace(doc.Statement)
+	if len(trimmedStmt) == 0 || string(trimmedStmt) == "null" {
+		return "", nil, errors.New("invalid aws_assume_role.session_policy: missing Statement")
+	}
+
+	var rawStmts []map[string]any
+	switch trimmedStmt[0] {
+	case '[':
+		if err := json.Unmarshal(trimmedStmt, &rawStmts); err != nil {
+			return "", nil, fmt.Errorf("invalid aws_assume_role.session_policy Statement array: %w", err)
+		}
+	case '{':
+		var st map[string]any
+		if err := json.Unmarshal(trimmedStmt, &st); err != nil {
+			return "", nil, fmt.Errorf("invalid aws_assume_role.session_policy Statement object: %w", err)
+		}
+		rawStmts = []map[string]any{st}
+	default:
+		return "", nil, errors.New("invalid aws_assume_role.session_policy: Statement must be an object or array")
+	}
+	if len(rawStmts) == 0 {
+		return "", nil, errors.New("invalid aws_assume_role.session_policy: Statement list is empty")
+	}
+
+	parsed := make([]parsedAWSStatement, 0, len(rawStmts))
+	allowCount := 0
+	for i, m := range rawStmts {
+		if m == nil {
+			return "", nil, fmt.Errorf("invalid aws_assume_role.session_policy: statement[%d] is null", i)
+		}
+		seenLower := make(map[string]bool, len(m))
+		var effectKey, actionKey, resKey, sidKey string
+		for k := range m {
+			lk := strings.ToLower(k)
+			if seenLower[lk] {
+				return "", nil, fmt.Errorf("invalid aws_assume_role.session_policy: statement[%d] has duplicate key %q", i, k)
+			}
+			seenLower[lk] = true
+			switch lk {
+			case "notaction", "notresource", "principal", "notprincipal":
+				return "", nil, fmt.Errorf("invalid aws_assume_role.session_policy: statement[%d] uses unsupported field %q", i, k)
+			case "effect":
+				effectKey = k
+			case "action":
+				actionKey = k
+			case "resource":
+				resKey = k
+			case "sid":
+				sidKey = k
+			}
+		}
+		effectRaw, ok := m[effectKey].(string)
+		if !ok {
+			return "", nil, fmt.Errorf("invalid aws_assume_role.session_policy: statement[%d] missing string Effect", i)
+		}
+		var effect string
+		switch {
+		case strings.EqualFold(effectRaw, "Allow"):
+			effect = "Allow"
+			allowCount++
+		case strings.EqualFold(effectRaw, "Deny"):
+			effect = "Deny"
+		default:
+			return "", nil, fmt.Errorf("invalid aws_assume_role.session_policy: statement[%d] has unsupported Effect %q", i, effectRaw)
+		}
+		actions, ok := parseAWSStringOrSlice(m[actionKey])
+		if !ok || len(actions) == 0 {
+			return "", nil, fmt.Errorf("invalid aws_assume_role.session_policy: statement[%d] must specify non-empty Action", i)
+		}
+		for _, a := range actions {
+			if err := validateAWSAction(a); err != nil {
+				return "", nil, err
+			}
+		}
+		resources, ok := parseAWSStringOrSlice(m[resKey])
+		if !ok || len(resources) == 0 {
+			return "", nil, fmt.Errorf("invalid aws_assume_role.session_policy: statement[%d] must specify non-empty Resource", i)
+		}
+		for _, res := range resources {
+			if err := validateAWSResource(res); err != nil {
+				return "", nil, err
+			}
+		}
+		parsed = append(parsed, parsedAWSStatement{
+			raw:       m,
+			effect:    effect,
+			actions:   actions,
+			resources: resources,
+			actionKey: actionKey,
+			resKey:    resKey,
+			sidKey:    sidKey,
+		})
+	}
+	if allowCount == 0 {
+		return "", nil, errors.New("invalid aws_assume_role.session_policy: must contain at least one Allow statement")
+	}
+	version := doc.Version
+	if version == "" {
+		version = "2012-10-17"
+	}
+	return version, parsed, nil
+}
+
+// CompileAWSSessionPolicy compiles an inline AWS IAM session policy JSON from
+// the destination's session_policy template intersected with the TAR chain.
+// It enforces the "TAR narrows, never selects" invariant while preserving per-
+// statement Action/Resource boundaries, Deny statements, and Condition blocks
+// (never flattening statements or cross-multiplying Action x Resource).
+func CompileAWSSessionPolicy(templateJSON, destName string, rules []*api.TaskAuthorizationRule) (string, error) {
+	tarClauses, hasTARConstraint, err := intersectTaskClauses(destName, rules)
+	if err != nil {
+		return "", err
+	}
+
+	hasTemplate := strings.TrimSpace(templateJSON) != ""
+	var version string
+	var tmplStmts []parsedAWSStatement
+	if hasTemplate {
+		version, tmplStmts, err = parseAWSSessionPolicyTemplate(templateJSON)
+		if err != nil {
 			return "", err
 		}
+	} else {
+		version = "2012-10-17"
 	}
-	for _, res := range resources {
-		if err := validateAWSResource(res); err != nil {
-			return "", err
+
+	if !hasTemplate && !hasTARConstraint {
+		return "", nil
+	}
+
+	var outStmts []map[string]any
+	switch {
+	case hasTemplate && !hasTARConstraint:
+		// Preserve every template statement verbatim (including Deny and Condition).
+		outStmts = make([]map[string]any, 0, len(tmplStmts))
+		for _, st := range tmplStmts {
+			outStmts = append(outStmts, maps.Clone(st.raw))
+		}
+	case !hasTemplate && hasTARConstraint:
+		// Emit one Allow statement per TAR clause so distinct TaskRules never
+		// cross-multiply their Actions and Resources.
+		outStmts = make([]map[string]any, 0, len(tarClauses))
+		for _, c := range tarClauses {
+			actions := c.actions
+			if len(actions) == 0 {
+				actions = []string{"*"}
+			}
+			resources := c.resources
+			if len(resources) == 0 {
+				resources = []string{"*"}
+			}
+			for _, a := range actions {
+				if err := validateAWSAction(a); err != nil {
+					return "", err
+				}
+			}
+			for _, res := range resources {
+				if err := validateAWSResource(res); err != nil {
+					return "", err
+				}
+			}
+			outStmts = append(outStmts, map[string]any{
+				"Effect":   "Allow",
+				"Action":   actions,
+				"Resource": resources,
+			})
+		}
+	default:
+		// Both template and TAR constraints present: narrow each Allow statement
+		// independently against each TAR clause (keeping its Condition intact),
+		// and preserve every Deny statement verbatim.
+		allowCount := 0
+		for _, st := range tmplStmts {
+			if st.effect == "Deny" {
+				outStmts = append(outStmts, maps.Clone(st.raw))
+				continue
+			}
+			var matched []map[string]any
+			for _, c := range tarClauses {
+				actions := st.actions
+				if len(c.actions) > 0 {
+					actions = intersectWildcardSets(st.actions, c.actions)
+					if len(actions) == 0 {
+						continue
+					}
+				}
+				resources := st.resources
+				if len(c.resources) > 0 {
+					resources = intersectWildcardSets(st.resources, c.resources)
+					if len(resources) == 0 {
+						continue
+					}
+				}
+				for _, a := range actions {
+					if err := validateAWSAction(a); err != nil {
+						return "", err
+					}
+				}
+				for _, res := range resources {
+					if err := validateAWSResource(res); err != nil {
+						return "", err
+					}
+				}
+				cp := maps.Clone(st.raw)
+				cp[st.actionKey] = actions
+				cp[st.resKey] = resources
+				matched = append(matched, cp)
+			}
+			if len(matched) > 1 && st.sidKey != "" {
+				// Avoid duplicate Sid values if one Allow statement splits across multiple TAR clauses.
+				for _, m := range matched {
+					delete(m, st.sidKey)
+				}
+			}
+			allowCount += len(matched)
+			outStmts = append(outStmts, matched...)
+		}
+		if allowCount == 0 {
+			return "", errors.New("task allowed_permissions/allowed_resources have empty intersection with AWS session_policy template")
 		}
 	}
 
 	policyDoc := map[string]any{
-		"Version": "2012-10-17",
-		"Statement": []map[string]any{
-			{
-				"Effect":   "Allow",
-				"Action":   actions,
-				"Resource": resources,
-			},
-		},
+		"Version":   version,
+		"Statement": outStmts,
 	}
 	encoded, err := json.Marshal(policyDoc)
 	if err != nil {
@@ -878,31 +1177,59 @@ func validateAWSResource(res string) error {
 	return nil
 }
 
-func stringOrSlice(v any) []string {
+func parseAWSStringOrSlice(v any) ([]string, bool) {
 	switch val := v.(type) {
 	case string:
-		if strings.TrimSpace(val) != "" {
-			return []string{strings.TrimSpace(val)}
+		if s := strings.TrimSpace(val); s != "" {
+			return []string{s}, true
 		}
+		return nil, false
 	case []any:
-		var out []string
-		for _, item := range val {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, strings.TrimSpace(s))
-			}
+		if len(val) == 0 {
+			return nil, false
 		}
-		return out
+		out := make([]string, 0, len(val))
+		for _, item := range val {
+			s, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			s = strings.TrimSpace(s)
+			if s == "" {
+				return nil, false
+			}
+			out = append(out, s)
+		}
+		return out, true
 	case []string:
-		return val
+		if len(val) == 0 {
+			return nil, false
+		}
+		out := make([]string, 0, len(val))
+		for _, s := range val {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				return nil, false
+			}
+			out = append(out, s)
+		}
+		return out, true
+	default:
+		return nil, false
 	}
-	return nil
 }
 
 func taskRuleMatchesService(r *api.TaskRule, targetSvc string) bool {
 	if r == nil || len(r.GetAllowedServices()) == 0 {
-		return true
+		return false
 	}
-	return matchesAnyWildcard(targetSvc, r.GetAllowedServices())
+	svcType, svcName := api.ParseServiceTarget(targetSvc)
+	for _, pat := range r.GetAllowedServices() {
+		if api.MatchServicePattern(pat, svcType, svcName) {
+			return true
+		}
+	}
+	return false
 }
 
 func matchesAnyWildcard(val string, patterns []string) bool {

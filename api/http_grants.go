@@ -19,9 +19,11 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2"
+	"github.com/eclipse-biscuit/biscuit-go/v2/parser"
 )
 
 // httpMethodSyntax is the token form of an HTTP method, uppercase as the
@@ -85,19 +87,38 @@ func ValidateHTTPGrant(g *HTTPGrant, allowedServices []string) error {
 	return nil
 }
 
+type httpGrantKeyPair struct {
+	svcType string
+	key     string
+}
+
+func canonicalStringSet(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	sorted := slices.Clone(values)
+	sort.Strings(sorted)
+	return slices.Compact(sorted)
+}
+
 // ValidateHTTPGrants validates all PolicyRole.http entries for a single role,
-// ensuring each entry is valid and no two entries narrow the same service
+// ensuring each entry is valid and no two entries share an HTTPGrantKey
 // (which would otherwise combine their method and path facts across grants).
 func ValidateHTTPGrants(grants []*HTTPGrant, allowedServices []string) error {
-	seen := make(map[string]bool, len(grants))
+	seen := make(map[httpGrantKeyPair]string, len(grants))
 	for _, g := range grants {
 		if err := ValidateHTTPGrant(g, allowedServices); err != nil {
 			return err
 		}
-		if seen[g.GetService()] {
-			return fmt.Errorf("duplicate http entry for service %q; combine methods and paths into a single entry", g.GetService())
+		_, svcType, key := HTTPGrantKey(g.GetService())
+		k := httpGrantKeyPair{svcType: svcType, key: key}
+		if prev, exists := seen[k]; exists {
+			if prev == g.GetService() {
+				return fmt.Errorf("duplicate http entry for service %q; combine methods and paths into a single entry", g.GetService())
+			}
+			return fmt.Errorf("duplicate http entry: service %q collides with %q on HTTP grant key (%s, %s); combine methods and paths into a single entry", g.GetService(), prev, svcType, key)
 		}
-		seen[g.GetService()] = true
+		seen[k] = g.GetService()
 	}
 	return nil
 }
@@ -197,6 +218,105 @@ func BuildHTTPGrantFacts(g *HTTPGrant) []biscuit.Fact {
 		}})
 	}
 	return facts
+}
+
+// BuildRoleHTTPGrantRules compiles one narrowed PolicyRole.http grant into
+// role-scoped Biscuit Datalog rules. Scoping method and path predicates by
+// roleName prevents two roles narrowing the same service key from forming a
+// Cartesian product when a principal holds both roles.
+func BuildRoleHTTPGrantRules(roleName string, g *HTTPGrant) ([]PolicyRule, error) {
+	factName, svcType, key := HTTPGrantKey(g.GetService())
+	qRole := strconv.Quote(roleName)
+	qType := strconv.Quote(svcType)
+	qKey := strconv.Quote(key)
+
+	var ruleTexts []string
+	if len(g.GetMethods()) == 0 {
+		ruleTexts = append(ruleTexts, fmt.Sprintf(
+			`role_http_method_ok(%s, %s, %s) <- %s(%s), %s($m), !($m == "CONNECT")`,
+			qRole, qType, qKey, FactRole, qRole, FactMethod,
+		))
+	} else {
+		ruleTexts = append(ruleTexts, fmt.Sprintf(
+			`role_http_method_ok(%s, %s, %s) <- %s(%s), %s($m), %s.contains($m)`,
+			qRole, qType, qKey, FactRole, qRole, FactMethod, quoteStringSet(g.GetMethods()),
+		))
+	}
+
+	var exact, prefixes []string
+	for _, p := range g.GetPaths() {
+		if strings.HasSuffix(p, "*") {
+			prefixes = append(prefixes, strings.TrimSuffix(p, "*"))
+		} else {
+			exact = append(exact, p)
+		}
+	}
+	if len(exact) == 0 && len(prefixes) == 0 {
+		ruleTexts = append(ruleTexts, fmt.Sprintf(
+			`role_http_path_ok(%s, %s, %s) <- %s(%s), %s($p), $p.starts_with("/")`,
+			qRole, qType, qKey, FactRole, qRole, FactPath,
+		))
+	}
+	if len(exact) > 0 {
+		ruleTexts = append(ruleTexts, fmt.Sprintf(
+			`role_http_path_ok(%s, %s, %s) <- %s(%s), %s($p), %s.contains($p)`,
+			qRole, qType, qKey, FactRole, qRole, FactPath, quoteStringSet(exact),
+		))
+	}
+	prefixes = canonicalStringSet(prefixes)
+	for _, prefix := range prefixes {
+		ruleTexts = append(ruleTexts, fmt.Sprintf(
+			`role_http_path_ok(%s, %s, %s) <- %s(%s), %s($p), $p.starts_with(%s)`,
+			qRole, qType, qKey, FactRole, qRole, FactPath, strconv.Quote(prefix),
+		))
+	}
+
+	switch factName {
+	case FactHTTPGrantedServiceExact:
+		ruleTexts = append(ruleTexts, fmt.Sprintf(
+			`%s(%s, %s) <- %s(%s), %s(%s, %s), role_http_method_ok(%s, %s, %s), role_http_path_ok(%s, %s, %s)`,
+			FactGrantedServiceExact, qType, qKey, FactRole, qRole, FactService, qType, qKey, qRole, qType, qKey, qRole, qType, qKey,
+		))
+	case FactHTTPGrantedServiceSuffix:
+		ruleTexts = append(ruleTexts, fmt.Sprintf(
+			`%s(%s, %s) <- %s(%s), %s(%s, $n), $n.ends_with(%s), role_http_method_ok(%s, %s, %s), role_http_path_ok(%s, %s, %s)`,
+			FactGrantedServiceSuffix, qType, qKey, FactRole, qRole, FactService, qType, qKey, qRole, qType, qKey, qRole, qType, qKey,
+		))
+	case FactHTTPGrantedServicePrefix:
+		ruleTexts = append(ruleTexts, fmt.Sprintf(
+			`%s(%s, %s) <- %s(%s), %s(%s, $n), $n.starts_with(%s), role_http_method_ok(%s, %s, %s), role_http_path_ok(%s, %s, %s)`,
+			FactGrantedServicePrefix, qType, qKey, FactRole, qRole, FactService, qType, qKey, qRole, qType, qKey, qRole, qType, qKey,
+		))
+	case FactHTTPGrantedServiceAll:
+		ruleTexts = append(ruleTexts, fmt.Sprintf(
+			`%s(%s) <- %s(%s), %s(%s, $n), role_http_method_ok(%s, %s, "*"), role_http_path_ok(%s, %s, "*")`,
+			FactGrantedServiceAll, qType, FactRole, qRole, FactService, qType, qRole, qType, qRole, qType,
+		))
+	case FactHTTPGrantedServiceAllTypes:
+		ruleTexts = append(ruleTexts, fmt.Sprintf(
+			`%s(true) <- %s(%s), %s($t, $n), role_http_method_ok(%s, "*", "*"), role_http_path_ok(%s, "*", "*")`,
+			FactGrantedServiceAllTypes, FactRole, qRole, FactService, qRole, qRole,
+		))
+	}
+
+	rules := make([]PolicyRule, 0, len(ruleTexts))
+	for _, txt := range ruleTexts {
+		r, err := parser.FromStringRule(txt)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse role HTTP grant rule %q: %w", txt, err)
+		}
+		rules = append(rules, PolicyRule{Rule: r, Text: txt})
+	}
+	return rules, nil
+}
+
+func quoteStringSet(values []string) string {
+	sorted := canonicalStringSet(values)
+	quoted := make([]string, len(sorted))
+	for i, v := range sorted {
+		quoted[i] = strconv.Quote(v)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
 }
 
 // stringSet builds a sorted, deduplicated Biscuit Set of strings.

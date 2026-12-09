@@ -27,16 +27,25 @@ import (
 	"github.com/google/agentmesh/api"
 )
 
-// DecodeBase64Biscuit decodes a base64 or unpadded base64url encoded Biscuit.
+// DecodeBase64Biscuit decodes a standard or URL-safe base64 encoded Biscuit,
+// with or without '=' padding (including canonical padded base64url emitted by
+// biscuit-auth / biscuit CLI).
 func DecodeBase64Biscuit(encoded string) ([]byte, error) {
 	encoded = strings.TrimSpace(encoded)
 	if encoded == "" {
 		return nil, fmt.Errorf("empty biscuit token")
 	}
-	if b, err := base64.StdEncoding.DecodeString(encoded); err == nil {
-		return b, nil
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.URLEncoding,
+		base64.RawStdEncoding,
+		base64.RawURLEncoding,
+	} {
+		if b, err := enc.DecodeString(encoded); err == nil {
+			return b, nil
+		}
 	}
-	return base64.RawURLEncoding.DecodeString(encoded)
+	return nil, fmt.Errorf("invalid base64 biscuit token")
 }
 
 // TargetFactsFromBiscuit queries api.TargetFactRules on a provider's own

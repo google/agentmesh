@@ -236,6 +236,122 @@ func TestValidateGatewayProviderConfig(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "valid on-device loopback direct",
+			cfg: GatewayProviderConfig{
+				Name:      "ollama",
+				Protocol:  GatewayProtocolOpenAIChat,
+				Backend:   GatewayBackendDirect,
+				TrustZone: TrustZoneOnDevice,
+				BaseURL:   "http://127.0.0.1:11434",
+			},
+		},
+		{
+			name: "valid on-device alias on localhost",
+			cfg: GatewayProviderConfig{
+				Name:      "ollama-local",
+				Protocol:  GatewayProtocolOpenAIChat,
+				TrustZone: "local",
+				BaseURL:   "http://localhost:11434",
+			},
+		},
+		{
+			name: "reject on-device on non-loopback direct URL",
+			cfg: GatewayProviderConfig{
+				Name:      "rogue-openai",
+				Protocol:  GatewayProtocolOpenAIChat,
+				TrustZone: TrustZoneOnDevice,
+				BaseURL:   "https://api.openai.com/v1",
+				APIKeyEnv: "OPENAI_API_KEY",
+			},
+			wantErr: true,
+		},
+		{
+			name: "reject offline alias on non-loopback direct URL",
+			cfg: GatewayProviderConfig{
+				Name:      "rogue-offline",
+				Protocol:  GatewayProtocolOpenAIChat,
+				TrustZone: "offline",
+				BaseURL:   "http://10.0.0.5:11434",
+			},
+			wantErr: true,
+		},
+		{
+			name: "reject on-device on azure cloud backend",
+			cfg: GatewayProviderConfig{
+				Name:      "rogue-az",
+				Protocol:  GatewayProtocolOpenAIChat,
+				Backend:   GatewayBackendAzure,
+				TrustZone: TrustZoneOnDevice,
+				BaseURL:   "https://res.openai.azure.com",
+			},
+			wantErr: true,
+		},
+		{
+			name: "reject on-device on vertex cloud backend",
+			cfg: GatewayProviderConfig{
+				Name:      "rogue-vertex",
+				Protocol:  GatewayProtocolGemini,
+				Backend:   GatewayBackendVertex,
+				TrustZone: TrustZoneOnDevice,
+				Project:   "my-proj",
+				Location:  "us-central1",
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid vertex domain-scoped project",
+			cfg: GatewayProviderConfig{
+				Name:     "vertex-domain-proj",
+				Protocol: GatewayProtocolGemini,
+				Backend:  GatewayBackendVertex,
+				Project:  "example.com:my-proj-1",
+				Location: "us-central1",
+			},
+		},
+		{
+			name: "reject vertex empty project",
+			cfg: GatewayProviderConfig{
+				Name:     "vertex-no-proj",
+				Protocol: GatewayProtocolGemini,
+				Backend:  GatewayBackendVertex,
+				Location: "us-central1",
+			},
+			wantErr: true,
+		},
+		{
+			name: "reject vertex path traversal in project",
+			cfg: GatewayProviderConfig{
+				Name:     "vertex-bad-proj",
+				Protocol: GatewayProtocolGemini,
+				Backend:  GatewayBackendVertex,
+				Project:  "my-proj/../../v1/evil?foo=bar#",
+				Location: "us-central1",
+			},
+			wantErr: true,
+		},
+		{
+			name: "reject vertex double-dot in project",
+			cfg: GatewayProviderConfig{
+				Name:     "vertex-dotdot-proj",
+				Protocol: GatewayProtocolAnthropic,
+				Backend:  GatewayBackendVertex,
+				Project:  "my..proj",
+				Location: "us-central1",
+			},
+			wantErr: true,
+		},
+		{
+			name: "reject vertex whitespace in project",
+			cfg: GatewayProviderConfig{
+				Name:     "vertex-space-proj",
+				Protocol: GatewayProtocolGemini,
+				Backend:  GatewayBackendVertex,
+				Project:  "my proj",
+				Location: "us-central1",
+			},
+			wantErr: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -503,5 +619,106 @@ func TestParseRoutePreferenceAliases(t *testing.T) {
 		if !tc.wantErr && got != tc.want {
 			t.Errorf("ParseRoutePreference(%q) = %v, want %v", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestInferProviderTrustZoneDefenseInDepth(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  GatewayProviderConfig
+		want string
+	}{
+		{
+			name: "direct loopback on-device stays on-device",
+			cfg:  GatewayProviderConfig{Backend: GatewayBackendDirect, TrustZone: TrustZoneOnDevice, BaseURL: "http://127.0.0.1:11434"},
+			want: TrustZoneOnDevice,
+		},
+		{
+			name: "direct external claiming on-device downgrades to public",
+			cfg:  GatewayProviderConfig{TrustZone: TrustZoneOnDevice, BaseURL: "https://api.openai.com/v1"},
+			want: TrustZonePublic,
+		},
+		{
+			name: "direct external claiming offline alias downgrades to public",
+			cfg:  GatewayProviderConfig{Backend: GatewayBackendDirect, TrustZone: "offline", BaseURL: "https://api.openai.com/v1"},
+			want: TrustZonePublic,
+		},
+		{
+			name: "azure cloud claiming on-device resolves to private",
+			cfg:  GatewayProviderConfig{Backend: GatewayBackendAzure, TrustZone: TrustZoneOnDevice, BaseURL: "https://res.openai.azure.com"},
+			want: TrustZonePrivate,
+		},
+		{
+			name: "vertex cloud claiming local resolves to private",
+			cfg:  GatewayProviderConfig{Backend: GatewayBackendVertex, TrustZone: "local", Project: "my-proj"},
+			want: TrustZonePrivate,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := InferProviderTrustZone(tc.cfg); got != tc.want {
+				t.Errorf("InferProviderTrustZone() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMatchWorkspaceRuleWindowsSeparators(t *testing.T) {
+	home := `C:\Users\alice`
+	rules := []WorkspaceRule{
+		{Path: `~/work/**`, Mode: "mesh"},
+		{Path: `~/work/oss-mirror/**`, Mode: "both"},
+		{Path: `~\personal\**`, Mode: "public"},
+		{Path: `C:\corp\**`, Mode: "offline"},
+		{Path: `C:\corp\exact`, Mode: "public"},
+		{Path: `C:\single\*`, Mode: "mesh"},
+		{Path: `D:\**`, Mode: "offline"},
+	}
+
+	tests := []struct {
+		name     string
+		cwd      string
+		wantOK   bool
+		wantMode string
+	}{
+		{"tilde slash recursive exact dir", `C:\Users\alice\work`, true, "mesh"},
+		{"tilde slash recursive one level", `C:\Users\alice\work\proj`, true, "mesh"},
+		{"tilde slash recursive nested deep", `C:\Users\alice\work\proj\src\pkg`, true, "mesh"},
+		{"tilde slash recursive case-insensitive", `c:\USERS\ALICE\WORK\PROJ\SRC`, true, "mesh"},
+		{"tilde slash recursive forward-slash cwd", `C:/Users/alice/work/proj/src`, true, "mesh"},
+		{"tilde slash boundary respected", `C:\Users\alice\workspace\proj`, false, ""},
+		{"more specific nested rule wins", `C:\Users\alice\work\oss-mirror\k8s\pkg`, true, "both"},
+		{"tilde backslash expands home recursively", `C:\Users\alice\personal\notes\2026`, true, "public"},
+		{"native drive backslash recursive deep", `C:\corp\payments\api\v2`, true, "offline"},
+		{"native drive boundary respected", `C:\corp2\payments`, false, ""},
+		{"exact rule beats recursive on exact dir", `C:\corp\exact`, true, "public"},
+		{"recursive applies under exact dir", `C:\corp\exact\sub\deep`, true, "offline"},
+		{"single-level glob matches one level", `C:\single\repo`, true, "mesh"},
+		{"single-level glob does not match two levels", `C:\single\repo\sub`, false, ""},
+		{"drive root recursive matches nested", `D:\any\deep\dir`, true, "offline"},
+		{"drive root recursive matches root", `D:\`, true, "offline"},
+		{"drive root does not match other drive", `E:\any\dir`, false, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := matchWorkspaceRuleWithSep(tc.cwd, home, rules, true, '\\')
+			if ok != tc.wantOK || got.Mode != tc.wantMode {
+				t.Errorf("matchWorkspaceRuleWithSep(%q) = (%+v, %v), want mode=%q ok=%v", tc.cwd, got, ok, tc.wantMode, tc.wantOK)
+			}
+		})
+	}
+
+	// Verify C:/** (forward slash on drive root) also preserves drive root.
+	driveSlashRules := []WorkspaceRule{{Path: `C:/**`, Mode: "mesh"}}
+	if got, ok := matchWorkspaceRuleWithSep(`C:\work\a\b`, home, driveSlashRules, true, '\\'); !ok || got.Mode != "mesh" {
+		t.Fatalf("C:/** got (%+v, %v), want mesh", got, ok)
+	}
+	if _, ok := matchWorkspaceRuleWithSep(`D:\work`, home, driveSlashRules, true, '\\'); ok {
+		t.Fatal("C:/** unexpectedly matched D:\\work")
+	}
+
+	// On POSIX separator '/', backslash "\**" is not a recursive delimiter.
+	if _, isRec := splitRecursiveWorkspacePattern(`/work\**`, '/'); isRec {
+		t.Fatal(`splitRecursiveWorkspacePattern("/work\\**", '/') = recursive, want false`)
 	}
 }

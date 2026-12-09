@@ -18,11 +18,13 @@
 package tlsconfig
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/url"
@@ -65,15 +67,45 @@ func ValidateCACertURL(caCertPath, rawURL string) error {
 }
 
 // LoadCACertPool parses one or more PEM-encoded CA certificates from path into
-// a fresh x509.CertPool (custom-only, never merged with system roots).
+// a fresh x509.CertPool (custom-only, never merged with system roots). It fails
+// closed if any PEM block is damaged, non-CERTIFICATE, unparseable, or followed
+// by non-whitespace trailing data.
 func LoadCACertPool(path string) (*x509.CertPool, error) {
 	pemBytes, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read CA certificate %q: %w", path, err)
 	}
 	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pemBytes) {
+	rest := pemBytes
+	count := 0
+	for {
+		block, next := pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		consumed := rest[:len(rest)-len(next)]
+		if bytes.Count(consumed, []byte("-----BEGIN ")) > 1 {
+			return nil, fmt.Errorf("CA certificate %q: malformed PEM block before certificate %d", path, count)
+		}
+		if block.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf("CA certificate %q: PEM block %d has type %q, want \"CERTIFICATE\"", path, count, block.Type)
+		}
+		if len(block.Headers) != 0 {
+			return nil, fmt.Errorf("CA certificate %q: PEM block %d has unsupported PEM headers", path, count)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("CA certificate %q: parse PEM block %d: %w", path, count, err)
+		}
+		pool.AddCert(cert)
+		count++
+		rest = next
+	}
+	if count == 0 {
 		return nil, fmt.Errorf("CA certificate %q: no valid PEM certificates found", path)
+	}
+	if len(bytes.TrimSpace(rest)) > 0 {
+		return nil, fmt.Errorf("CA certificate %q: trailing or malformed PEM data after %d certificate(s)", path, count)
 	}
 	return pool, nil
 }

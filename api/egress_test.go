@@ -95,6 +95,39 @@ func TestValidateEgressDestination(t *testing.T) {
 		{"no served_by", &EgressDestination{Name: "api.github.com"}, "served_by"},
 		{"unknown role", &EgressDestination{Name: "api.github.com", ServedBy: []string{"nobody"}}, "neither a role"},
 		{"bad label value", &EgressDestination{Name: "api.github.com", ServedBy: []string{"site="}}, "label value"},
+		{
+			"valid model_armor template",
+			&EgressDestination{
+				Name:     "api.openai.com",
+				ServedBy: []string{"pep"},
+				Inspection: &Inspection{Inspectors: []*Inspector{{
+					Kind: &Inspector_ModelArmor{ModelArmor: &ModelArmor{Template: "projects/my-proj/locations/us-central1/templates/default-v1"}},
+				}}},
+			},
+			"",
+		},
+		{
+			"model_armor template host hijack rejected",
+			&EgressDestination{
+				Name:     "api.openai.com",
+				ServedBy: []string{"pep"},
+				Inspection: &Inspection{Inspectors: []*Inspector{{
+					Kind: &Inspector_ModelArmor{ModelArmor: &ModelArmor{Template: "projects/p/locations/x@attacker.example?/templates/t"}},
+				}}},
+			},
+			"model_armor.template",
+		},
+		{
+			"model_armor template raw URL rejected",
+			&EgressDestination{
+				Name:     "api.openai.com",
+				ServedBy: []string{"pep"},
+				Inspection: &Inspection{Inspectors: []*Inspector{{
+					Kind: &Inspector_ModelArmor{ModelArmor: &ModelArmor{Template: "https://attacker.example/v1/projects/p/locations/us-central1/templates/t"}},
+				}}},
+			},
+			"model_armor.template",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -184,5 +217,39 @@ func TestWithEgressPublish(t *testing.T) {
 	got = WithEgressPublish(nil, egress, []string{"mesh:role:node"}, map[string]string{"site": "eu"})
 	if len(got) != 1 || got[0].GetName() != "mesh:role:node" || !slices.Equal(got[0].AllowedPublish, []string{"egress://mam.internal.example.com"}) {
 		t.Fatalf("undefined role: got %v", got)
+	}
+}
+
+func TestValidateModelArmorTemplate(t *testing.T) {
+	valid := []string{
+		"projects/p/locations/l/templates/t",
+		"projects/my-proj-123/locations/us-central1/templates/prompt_guard.v1",
+		"projects/example.com:my-proj/locations/global/templates/t1",
+	}
+	for _, tmpl := range valid {
+		if err := ValidateModelArmorTemplate(tmpl); err != nil {
+			t.Errorf("ValidateModelArmorTemplate(%q) unexpected error: %v", tmpl, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"projects/p/locations/x@attacker.example?/templates/t",
+		"https://attacker.example/v1/projects/p/locations/us-central1/templates/t",
+		"projects/p/locations/us-central1/templates/t?foo=bar",
+		"projects/p/locations/us-central1/templates/t#frag",
+		"projects/a..b/locations/us-central1/templates/t",
+		"projects/p/locations/us-central1/templates/../evil",
+		"projects/p/locations/-bad/templates/t",
+		"projects/p/locations/bad-/templates/t",
+		"projects/p/locations/US-CENTRAL1/templates/t",
+		"projects/p/locations/us-central1",
+		" projects/p/locations/us-central1/templates/t ",
+	}
+	for _, tmpl := range invalid {
+		if err := ValidateModelArmorTemplate(tmpl); err == nil {
+			t.Errorf("ValidateModelArmorTemplate(%q) = nil, want error", tmpl)
+		}
 	}
 }

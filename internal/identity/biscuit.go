@@ -464,6 +464,17 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 		addedFacts[factStr] = true
 		return nil
 	}
+	addedRules := make(map[string]bool)
+	addRule := func(pr api.PolicyRule) error {
+		if addedRules[pr.Text] {
+			return nil
+		}
+		if err := builder.AddAuthorityRule(pr.Rule); err != nil {
+			return err
+		}
+		addedRules[pr.Text] = true
+		return nil
+	}
 
 	if err := addFact(biscuit.Fact{Predicate: biscuit.Predicate{
 		Name: api.FactExpiration,
@@ -530,9 +541,6 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 	// stay siloed per role, and merging keeps fact counts flat regardless of how many roles match.
 	var allServices []string
 	var allTargets []string
-	// Narrowed grants (PolicyRole.http) are minted per entry: they are keyed
-	// by the entry they narrow, so there is nothing to merge across roles.
-	var allHTTP []*api.HTTPGrant
 	// What the holder may serve. A delegated subject serves nothing: it is a
 	// caller the actor node speaks for, not a member that publishes.
 	var allPublish []string
@@ -563,7 +571,18 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 		if pr, ok := rolesMap[role]; ok {
 			plainServices, narrowed := api.SplitHTTPGrants(pr)
 			allServices = append(allServices, plainServices...)
-			allHTTP = append(allHTTP, narrowed...)
+			for _, g := range narrowed {
+				grantRules, rErr := api.BuildRoleHTTPGrantRules(role, g)
+				if rErr != nil {
+					errs = append(errs, fmt.Errorf("failed to build http grant rules for role %s: %w", role, rErr))
+					continue
+				}
+				for _, gr := range grantRules {
+					if err := addRule(gr); err != nil {
+						errs = append(errs, fmt.Errorf("failed to add http grant rule for role %s: %w", role, err))
+					}
+				}
+			}
 			allTargets = append(allTargets, pr.AllowedTargets...)
 			if !delegated {
 				allPublish = append(allPublish, pr.AllowedPublish...)
@@ -599,13 +618,6 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 	for _, fact := range api.BuildServiceDatalogFacts(allServices) {
 		if err := addFact(fact); err != nil {
 			errs = append(errs, fmt.Errorf("failed to add service fact: %w", err))
-		}
-	}
-	for _, g := range allHTTP {
-		for _, fact := range api.BuildHTTPGrantFacts(g) {
-			if err := addFact(fact); err != nil {
-				errs = append(errs, fmt.Errorf("failed to add http grant fact: %w", err))
-			}
 		}
 	}
 	for _, fact := range api.BuildTargetDatalogFacts(allTargets) {
@@ -877,7 +889,7 @@ func extractPeerID(trustedPublicKeys []ed25519.PublicKey, biscuitData []byte, ti
 	}
 
 	if len(facts) == 0 {
-		return "", fmt.Errorf("no %s fact found in biscuit. Authorizer state: %s", api.FactNode, authorizer.PrintWorld())
+		return "", fmt.Errorf("no %s fact found in biscuit", api.FactNode)
 	}
 
 	// Extract value from fact

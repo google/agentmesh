@@ -16,14 +16,23 @@ package api
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 )
+
+// uriSchemeRegex enforces RFC 3986 §3.1 scheme syntax (bounded to 32 chars)
+// so policy service URIs cannot inject quotes, control chars, or malformed
+// schemes into rendered Datalog rules.
+var uriSchemeRegex = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]{0,31}$`)
 
 // ValidateServiceFormat ensures the service string follows the explicit URI format.
 func ValidateServiceFormat(svc string) error {
 	if svc == "*" {
 		return nil
+	}
+	if err := validateBindingMemberCharset(svc); err != nil {
+		return fmt.Errorf("invalid service format %q: %w", svc, err)
 	}
 
 	matches := rfc3986URIRegex.FindStringSubmatch(svc)
@@ -37,6 +46,9 @@ func ValidateServiceFormat(svc string) error {
 
 	if scheme == "" || !hasAuthority {
 		return fmt.Errorf("invalid service format %q: must follow explicit URI format (e.g., mcp://name)", svc)
+	}
+	if !uriSchemeRegex.MatchString(scheme) {
+		return fmt.Errorf("invalid service format %q: invalid URI scheme %q", svc, scheme)
 	}
 
 	if matches[6] != "" {
@@ -66,8 +78,23 @@ func ValidateServiceFormat(svc string) error {
 	parts := strings.SplitN(val, "/", 2)
 	host := parts[0]
 
+	if strings.Count(host, "*") > 1 {
+		return fmt.Errorf("invalid service format %q: at most one wildcard is allowed", svc)
+	}
 	if !dnsNameRegex.MatchString(host) {
 		return fmt.Errorf("invalid service format %q: %q is not a valid DNS name", svc, host)
+	}
+	if len(parts) == 2 {
+		path := parts[1]
+		if path == "" {
+			return fmt.Errorf("invalid service format %q: path after '/' cannot be empty", svc)
+		}
+		if strings.Contains(host, "*") {
+			return fmt.Errorf("invalid service format %q: wildcards cannot be combined with a path", svc)
+		}
+		if strings.ContainsAny(path, " \t*") || HasDotSegment("/"+path) {
+			return fmt.Errorf("invalid service format %q: invalid service path %q", svc, path)
+		}
 	}
 
 	return nil
@@ -92,9 +119,16 @@ func ValidateTargetFormat(target string) error {
 	if err := validateBindingMemberCharset(val); err != nil {
 		return fmt.Errorf("invalid target format %q: %w", target, err)
 	}
-	// "*" as the fact matches every target_fact (granted_target_all_facts).
-	if fact != "*" && !slices.Contains(TargetFactNames(), fact) {
-		return fmt.Errorf("invalid target %q: %q is not a target fact, so nothing would ever match it (want %s or \"*\")", target, fact, strings.Join(TargetFactNames(), ", "))
+	// "*" as the fact matches every target_fact (granted_target_all_facts),
+	// and is valid only when paired with wildcard value "*".
+	if fact == "*" {
+		if val != "*" {
+			return fmt.Errorf("invalid target %q: wildcard fact \"*\" may only be paired with wildcard value \"*\" (use \"*:*\" or \"*\")", target)
+		}
+		return nil
+	}
+	if !slices.Contains(TargetFactNames(), fact) {
+		return fmt.Errorf("invalid target %q: %q is not a target fact, so nothing would ever match it (want %s or \"*:*\")", target, fact, strings.Join(TargetFactNames(), ", "))
 	}
 	return nil
 }

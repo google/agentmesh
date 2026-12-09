@@ -235,17 +235,17 @@ func TestBuildPolicyRulesRendersHTTPGrants(t *testing.T) {
 	texts := PolicyRuleTexts(rules)
 	for _, want := range []string{
 		`granted_service_set("mcp", ["tools"]) <- role("contractor")`,
-		`http_granted_service_exact("egress", "mam.internal.example.com") <- role("contractor")`,
-		`granted_method("egress", "mam.internal.example.com", ["GET"]) <- role("contractor")`,
-		`granted_path_prefix("egress", "mam.internal.example.com", "/v2/public/") <- role("contractor")`,
+		`role_http_method_ok("contractor", "egress", "mam.internal.example.com") <- role("contractor"), method($m), ["GET"].contains($m)`,
+		`role_http_path_ok("contractor", "egress", "mam.internal.example.com") <- role("contractor"), path($p), $p.starts_with("/v2/public/")`,
+		`granted_service_exact("egress", "mam.internal.example.com") <- role("contractor"), service("egress", "mam.internal.example.com"), role_http_method_ok("contractor", "egress", "mam.internal.example.com"), role_http_path_ok("contractor", "egress", "mam.internal.example.com")`,
 	} {
 		if !slices.Contains(texts, want) {
 			t.Errorf("rules lack %q; got:\n%s", want, strings.Join(texts, "\n"))
 		}
 	}
 	for _, text := range texts {
-		if strings.HasPrefix(text, `granted_service_exact("egress"`) || strings.HasPrefix(text, `granted_service_set("egress"`) {
-			t.Errorf("narrowed entry rendered as a plain grant: %s", text)
+		if text == `granted_service_exact("egress", "mam.internal.example.com") <- role("contractor")` || strings.HasPrefix(text, `granted_service_set("egress"`) {
+			t.Errorf("narrowed entry rendered as an unconditional plain grant: %s", text)
 		}
 	}
 	// The rendered text is what every other implementation parses.
@@ -298,5 +298,87 @@ func TestValidateHTTPGrantsRejectsDuplicateService(t *testing.T) {
 	}
 	if err := ValidateHTTPGrants(dup, allowed); err == nil || !strings.Contains(err.Error(), "duplicate http entry") {
 		t.Fatalf("ValidateHTTPGrants(dup) = %v, want duplicate error", err)
+	}
+}
+
+func TestCrossRoleHTTPGrantsNoCartesianProduct(t *testing.T) {
+	roles := []*PolicyRole{
+		{
+			Name:            "contractor",
+			AllowedServices: []string{"egress://api.github.com"},
+			Http: []*HTTPGrant{{
+				Service: "egress://api.github.com",
+				Methods: []string{"GET"},
+				Paths:   []string{"/public/*"},
+			}},
+		},
+		{
+			Name:            "developer",
+			AllowedServices: []string{"egress://api.github.com"},
+			Http: []*HTTPGrant{{
+				Service: "egress://api.github.com",
+				Methods: []string{"POST"},
+				Paths:   []string{"/issues/*"},
+			}},
+		},
+	}
+	bindings := []*PolicyBinding{
+		{Role: "contractor", Members: []string{SystemAuthenticated}},
+		{Role: "developer", Members: []string{"user:alice"}},
+	}
+	rules, warnings := BuildPolicyRules(roles, bindings)
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	// Verify rules round-trip cleanly through Datalog text (the cross-SDK contract).
+	parsed, err := ParseDatalogRules(PolicyRuleTexts(rules))
+	if err != nil {
+		t.Fatalf("ParseDatalogRules: %v", err)
+	}
+
+	pub, priv := makeKeyPair(t)
+	builder := biscuit.NewBuilder(priv)
+	if err := builder.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{Name: FactUser, IDs: []biscuit.Term{biscuit.String("alice")}}}); err != nil {
+		t.Fatalf("AddAuthorityFact: %v", err)
+	}
+	tok, err := builder.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+
+	eval := func(method, path string) bool {
+		auth, err := tok.Authorizer(pub, biscuit.WithWorldOptions(datalog.WithMaxDuration(5*time.Second)))
+		if err != nil {
+			t.Fatalf("Authorizer: %v", err)
+		}
+		auth.AddFact(biscuit.Fact{Predicate: biscuit.Predicate{Name: FactService, IDs: []biscuit.Term{biscuit.String("egress"), biscuit.String("api.github.com")}}})
+		auth.AddFact(biscuit.Fact{Predicate: biscuit.Predicate{Name: FactMethod, IDs: []biscuit.Term{biscuit.String(method)}}})
+		auth.AddFact(biscuit.Fact{Predicate: biscuit.Predicate{Name: FactPath, IDs: []biscuit.Term{biscuit.String(path)}}})
+		for _, r := range BaselineRules {
+			auth.AddRule(r)
+		}
+		for _, r := range BaselineHTTPRules {
+			auth.AddRule(r)
+		}
+		for _, r := range parsed {
+			auth.AddRule(r)
+		}
+		for _, p := range BaselinePolicies {
+			auth.AddPolicy(p)
+		}
+		return auth.Authorize() == nil
+	}
+
+	if !eval("GET", "/public/readme") {
+		t.Error("GET /public/readme denied for alice (contractor), want allow")
+	}
+	if !eval("POST", "/issues/42") {
+		t.Error("POST /issues/42 denied for alice (developer), want allow")
+	}
+	if eval("POST", "/public/readme") {
+		t.Error("POST /public/readme allowed for alice: cross-role Cartesian product!")
+	}
+	if eval("GET", "/issues/42") {
+		t.Error("GET /issues/42 allowed for alice: cross-role Cartesian product!")
 	}
 }

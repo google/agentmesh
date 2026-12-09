@@ -18,7 +18,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/eclipse-biscuit/biscuit-go/v2"
+	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
 	"github.com/eclipse-biscuit/biscuit-go/v2/parser"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -254,5 +257,126 @@ func TestBuildPolicyRulesWildcardsAndInjectionDefense(t *testing.T) {
 
 	if _, err := ParseDatalogRules(texts); err != nil {
 		t.Fatalf("ParseDatalogRules failed on generated rules: %v", err)
+	}
+}
+
+func TestBuildPolicyRulesCustomDatalogCommentAndStringScoping(t *testing.T) {
+	roles := []*PolicyRole{
+		{
+			Name: "admin",
+			CustomDatalog: []string{
+				"// grant admin service <- when authorized\ngranted_service_exact(\"mcp\", \"admin-vault\") <- user($u)",
+				"// first <- fake\n// second <- fake2\ncustom_multi($u) <- user($u)",
+				"custom_arrow(\"<- \") <- user($u)",
+				"custom_url(\"https://example.com\") <- user($u)",
+			},
+		},
+	}
+
+	rules, warnings := BuildPolicyRules(roles, nil)
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	texts := PolicyRuleTexts(rules)
+	for _, want := range []string{
+		`granted_service_exact("mcp", "admin-vault") <- role("admin"), user($u)`,
+		`custom_multi($u) <- role("admin"), user($u)`,
+		`custom_arrow("<- ") <- role("admin"), user($u)`,
+		`custom_url("https://example.com") <- role("admin"), user($u)`,
+	} {
+		if !slices.Contains(texts, want) {
+			t.Errorf("missing expected scoped rule %q in:\n%s", want, strings.Join(texts, "\n"))
+		}
+	}
+	parsed, err := ParseDatalogRules(texts)
+	if err != nil {
+		t.Fatalf("ParseDatalogRules: %v", err)
+	}
+
+	// End-to-end Biscuit authorization proof: guest + user("mallory") must be
+	// denied mcp://admin-vault, while admin + user("alice") must be allowed.
+	eval := func(roleName, userName string) error {
+		pub, priv := makeKeyPair(t)
+		b := biscuit.NewBuilder(priv)
+		if err := b.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{Name: FactRole, IDs: []biscuit.Term{biscuit.String(roleName)}}}); err != nil {
+			t.Fatalf("AddAuthorityFact(role): %v", err)
+		}
+		if err := b.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{Name: FactUser, IDs: []biscuit.Term{biscuit.String(userName)}}}); err != nil {
+			t.Fatalf("AddAuthorityFact(user): %v", err)
+		}
+		tok, err := b.Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		auth, err := tok.Authorizer(pub, biscuit.WithWorldOptions(datalog.WithMaxDuration(5*time.Second)))
+		if err != nil {
+			t.Fatalf("Authorizer: %v", err)
+		}
+		auth.AddFact(biscuit.Fact{Predicate: biscuit.Predicate{Name: FactService, IDs: []biscuit.Term{biscuit.String("mcp"), biscuit.String("admin-vault")}}})
+		for _, r := range parsed {
+			auth.AddRule(r)
+		}
+		for _, p := range BaselinePolicies {
+			auth.AddPolicy(p)
+		}
+		return auth.Authorize()
+	}
+
+	if err := eval("guest", "mallory"); err == nil {
+		t.Fatal("guest user was allowed mcp://admin-vault via comment-bypass custom_datalog rule")
+	}
+	if err := eval("admin", "alice"); err != nil {
+		t.Fatalf("admin user denied mcp://admin-vault: %v", err)
+	}
+}
+
+func TestBuildPolicyRulesTargetWildcardAllFactsAndHTTPWarning(t *testing.T) {
+	roles := []*PolicyRole{
+		{
+			Name:            "all-targets",
+			AllowedServices: []string{"mcp://calc"},
+			AllowedTargets:  []string{"*:*"},
+		},
+		{
+			Name:            "bad-target",
+			AllowedServices: []string{"mcp://calc"},
+			AllowedTargets:  []string{"*:backend"},
+		},
+	}
+	rules, warnings := BuildPolicyRules(roles, nil)
+	texts := PolicyRuleTexts(rules)
+	for _, want := range []string{
+		`target_restricted(true) <- role("all-targets")`,
+		`granted_target_all_facts(true) <- role("all-targets")`,
+	} {
+		if !slices.Contains(texts, want) {
+			t.Errorf("missing expected rule %q in %v", want, texts)
+		}
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], `"*:backend"`) {
+		t.Fatalf("warnings = %v, want exactly 1 warning for *:backend", warnings)
+	}
+	if _, err := ParseDatalogRules(texts); err != nil {
+		t.Fatalf("ParseDatalogRules: %v", err)
+	}
+
+	// Distinct HTTP grants across roles compile into role-scoped rules with no
+	// cross-role Cartesian product and no warning.
+	conflictRoles := []*PolicyRole{
+		{Name: "r1", AllowedServices: []string{"egress://api.github.com"}, Http: []*HTTPGrant{{Service: "egress://api.github.com", Methods: []string{"GET"}}}},
+		{Name: "r2", AllowedServices: []string{"egress://api.github.com"}, Http: []*HTTPGrant{{Service: "egress://api.github.com", Methods: []string{"POST"}}}},
+	}
+	conflictRules, conflictWarnings := BuildPolicyRules(conflictRoles, nil)
+	if len(conflictWarnings) != 0 {
+		t.Fatalf("expected 0 warnings for role-scoped cross-role HTTP grants, got %v", conflictWarnings)
+	}
+	conflictTexts := PolicyRuleTexts(conflictRules)
+	for _, want := range []string{
+		`role_http_method_ok("r1", "egress", "api.github.com") <- role("r1"), method($m), ["GET"].contains($m)`,
+		`role_http_method_ok("r2", "egress", "api.github.com") <- role("r2"), method($m), ["POST"].contains($m)`,
+	} {
+		if !slices.Contains(conflictTexts, want) {
+			t.Errorf("missing role-scoped HTTP rule %q in %v", want, conflictTexts)
+		}
 	}
 }

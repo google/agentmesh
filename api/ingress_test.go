@@ -263,6 +263,14 @@ func TestMatchIngressAllow(t *testing.T) {
 	if MatchIngressAllow([]string{"email:other@example.com", "group:ops"}, claims) {
 		t.Fatal("non-matching allow entries must return false")
 	}
+	// Unknown claim prefixes (not in BindingMemberPrefixes) must be rejected even if present in claims.
+	claimsWithRole := map[string][]string{
+		FactEmail: {"carol@example.com"},
+		FactRole:  {"admin"},
+	}
+	if MatchIngressAllow([]string{"role:admin", "bogus:carol@example.com"}, claimsWithRole) {
+		t.Fatal("unknown allow prefixes must not match")
+	}
 }
 
 func TestIngressDatalogPolicyEvaluation(t *testing.T) {

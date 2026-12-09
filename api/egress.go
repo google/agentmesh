@@ -31,11 +31,25 @@ import (
 var credentialNameSyntax = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
 
 var (
-	httpHeaderTokenSyntax = regexp.MustCompile(`^[a-zA-Z0-9!#$%&'*+.^_` + "`" + `|~-]{1,64}$`)
-	httpMethodTokenSyntax = regexp.MustCompile(`^[A-Z]{2,16}$`)
-	sigLabelSyntax        = regexp.MustCompile(`^[a-z*][a-z0-9_.*-]{0,31}$`)
-	sigTagSyntax          = regexp.MustCompile(`^[a-zA-Z0-9._:/-]{1,64}$`)
+	httpHeaderTokenSyntax    = regexp.MustCompile(`^[a-zA-Z0-9!#$%&'*+.^_` + "`" + `|~-]{1,64}$`)
+	httpMethodTokenSyntax    = regexp.MustCompile(`^[A-Z]{2,16}$`)
+	sigLabelSyntax           = regexp.MustCompile(`^[a-z*][a-z0-9_.*-]{0,31}$`)
+	sigTagSyntax             = regexp.MustCompile(`^[a-zA-Z0-9._:/-]{1,64}$`)
+	modelArmorTemplateSyntax = regexp.MustCompile(`^projects/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/locations/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?/templates/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
+
+// ValidateModelArmorTemplate checks that tmpl is a canonical GCP Model Armor
+// template resource name (projects/<project>/locations/<location>/templates/<template>)
+// with safe identifier characters and no path traversal or URL injection characters.
+func ValidateModelArmorTemplate(tmpl string) error {
+	if strings.TrimSpace(tmpl) == "" {
+		return fmt.Errorf("model_armor.template is required")
+	}
+	if strings.Contains(tmpl, "..") || !modelArmorTemplateSyntax.MatchString(tmpl) {
+		return fmt.Errorf("model_armor.template %q must match projects/<project>/locations/<location>/templates/<template>", tmpl)
+	}
+	return nil
+}
 
 const (
 	// DefaultEgressSigningMaxBodyBytes bounds request bodies buffered for
@@ -127,8 +141,11 @@ func ValidateEgressDestination(d *EgressDestination, roleNames map[string]bool) 
 		}
 		switch kind := ins.GetKind().(type) {
 		case *Inspector_ModelArmor:
-			if kind.ModelArmor == nil || strings.TrimSpace(kind.ModelArmor.GetTemplate()) == "" {
+			if kind.ModelArmor == nil {
 				return fmt.Errorf("egress %q: inspector[%d].model_armor.template is required", d.GetName(), i)
+			}
+			if err := ValidateModelArmorTemplate(kind.ModelArmor.GetTemplate()); err != nil {
+				return fmt.Errorf("egress %q: inspector[%d].%w", d.GetName(), i, err)
 			}
 		case *Inspector_ExtProc:
 			if kind.ExtProc == nil || strings.TrimSpace(kind.ExtProc.GetTarget()) == "" {

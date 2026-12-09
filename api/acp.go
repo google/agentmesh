@@ -20,6 +20,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 const (
@@ -30,6 +32,21 @@ const (
 )
 
 var acpAgentIDRegexp = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
+
+// ValidateACPServiceName checks that name is a concrete ACP service name
+// (a valid DNS label/hostname with no wildcards, paths, or surrounding whitespace).
+func ValidateACPServiceName(name string) error {
+	if name == "" || strings.TrimSpace(name) != name {
+		return fmt.Errorf("service name must be non-empty without surrounding whitespace")
+	}
+	if strings.ContainsAny(name, "*/") {
+		return fmt.Errorf("service name %q must be a concrete name without wildcards or paths", name)
+	}
+	if err := ValidateServiceFormat(ACPServicePrefix + name); err != nil {
+		return err
+	}
+	return nil
+}
 
 // SanitizeACPServiceName converts a hostname or directory basename into a valid
 // DNS-label ACP service name (for example "devbox-01.example.com" -> "devbox-01").
@@ -58,7 +75,7 @@ func SanitizeACPServiceName(raw string) string {
 	if out == "" {
 		return DefaultACPServiceNameFallback
 	}
-	if err := ValidateServiceFormat(ACPServicePrefix + out); err != nil {
+	if err := ValidateACPServiceName(out); err != nil {
 		return DefaultACPServiceNameFallback
 	}
 	return out
@@ -67,7 +84,7 @@ func SanitizeACPServiceName(raw string) string {
 // ValidateACPConfig checks operator-configured ACP supervisor settings.
 func ValidateACPConfig(cfg ACPConfig) error {
 	if cfg.ServiceName != "" {
-		if err := ValidateServiceFormat(ACPServicePrefix + cfg.ServiceName); err != nil {
+		if err := ValidateACPServiceName(cfg.ServiceName); err != nil {
 			return fmt.Errorf("invalid acp.service_name %q: %w", cfg.ServiceName, err)
 		}
 	}
@@ -84,8 +101,15 @@ func ValidateACPConfig(cfg ACPConfig) error {
 		if trimmed == "" {
 			return fmt.Errorf("acp.allowed_principals[%d] must not be empty", i)
 		}
-		if _, _, ok := strings.Cut(trimmed, ":"); !ok {
-			return fmt.Errorf("acp.allowed_principals[%d] %q must be prefixed (email:, user:, group:, idp_role:, or node:)", i, p)
+		if err := ValidateBindingMember(trimmed, "acp.allowed_principals"); err != nil {
+			return fmt.Errorf("acp.allowed_principals[%d]: %w", i, err)
+		}
+		if prefix, val, ok := strings.Cut(trimmed, ":"); ok && prefix == FactNode {
+			pID, err := peer.Decode(val)
+			if err != nil {
+				return fmt.Errorf("acp.allowed_principals[%d] %q has invalid peer ID: %w", i, p, err)
+			}
+			cfg.AllowedPrincipals[i] = prefix + ":" + pID.String()
 		}
 	}
 	if mode := strings.TrimSpace(cfg.DefaultGatewayMode); mode != "" {
@@ -141,7 +165,7 @@ func ValidateACPConfig(cfg ACPConfig) error {
 // uses HTTPS (or loopback HTTP for local testing) and contains no embedded userinfo.
 func ValidateACPNotificationURL(raw, field string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" {
+	if err != nil || u.Hostname() == "" {
 		return fmt.Errorf("invalid %s: must be a valid URL", field)
 	}
 	if u.User != nil {

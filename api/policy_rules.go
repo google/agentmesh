@@ -250,9 +250,12 @@ func BuildPolicyRules(roles []*PolicyRole, bindings []*PolicyBinding) (rules []P
 			add(fact.Predicate, fromRole)
 		}
 		for _, g := range narrowed {
-			for _, fact := range BuildHTTPGrantFacts(g) {
-				add(fact.Predicate, fromRole)
+			grantRules, err := BuildRoleHTTPGrantRules(roleName, g)
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("Role %s HTTP grant %q skipped: %v", roleName, g.GetService(), err))
+				continue
 			}
+			rules = append(rules, grantRules...)
 		}
 		for _, fact := range BuildPublishDatalogFacts(role.AllowedPublish) {
 			add(fact.Predicate, fromRole)
@@ -276,6 +279,10 @@ func BuildPolicyRules(roles []*PolicyRole, bindings []*PolicyBinding) (rules []P
 				continue
 			}
 			tFact, tVal := ParseServiceTarget(t)
+			if tFact == "*" && tVal == "*" {
+				nonWildcardTargets = append(nonWildcardTargets, t)
+				continue
+			}
 			if tVal == "" || (tFact != "" && ValidateLabelKey(tFact) != nil) {
 				warnings = append(warnings, fmt.Sprintf("Role %s target %q has invalid format and is skipped", roleName, t))
 				continue
@@ -308,11 +315,19 @@ func BuildPolicyRules(roles []*PolicyRole, bindings []*PolicyBinding) (rules []P
 			if trimmed == "" {
 				continue
 			}
-			if _, err := parser.FromStringRule(trimmed); err == nil {
-				headStr, bodyStr, _ := strings.Cut(trimmed, "<-")
-				scopedText := strings.TrimSpace(headStr) + " <- " + fromRole.String() + ", " + strings.TrimSpace(bodyStr)
+			if origRule, err := parser.FromStringRule(trimmed); err == nil {
+				headStr, bodyStr, ok := splitDatalogRule(trimmed)
+				if !ok {
+					warnings = append(warnings, fmt.Sprintf("Failed to split custom Datalog rule %q for role %s", dl, roleName))
+					continue
+				}
+				scopedText := headStr + " <- " + fromRole.String() + ", " + bodyStr
 				scopedRule, scopedErr := parser.FromStringRule(scopedText)
-				if scopedErr != nil {
+				if scopedErr != nil ||
+					len(scopedRule.Body) != len(origRule.Body)+1 ||
+					scopedRule.Body[0].String() != fromRole.String() ||
+					scopedRule.Head.String() != origRule.Head.String() ||
+					len(scopedRule.Expressions) != len(origRule.Expressions) {
 					warnings = append(warnings, fmt.Sprintf("Failed to scope custom Datalog rule %q for role %s: %v", dl, roleName, scopedErr))
 					continue
 				}
@@ -330,6 +345,101 @@ func BuildPolicyRules(roles []*PolicyRole, bindings []*PolicyBinding) (rules []P
 	}
 
 	return rules, warnings
+}
+
+// stripDatalogComments removes // line comments and /* */ block comments
+// outside double-quoted string literals so comment text cannot interfere with
+// top-level Datalog token scanning.
+func stripDatalogComments(src string) (string, bool) {
+	var b strings.Builder
+	b.Grow(len(src))
+	inString := false
+	for i := 0; i < len(src); i++ {
+		ch := src[i]
+		if inString {
+			b.WriteByte(ch)
+			if ch == '\\' && i+1 < len(src) {
+				i++
+				b.WriteByte(src[i])
+				continue
+			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '/' && i+1 < len(src) && src[i+1] == '/' {
+			i += 2
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			if i < len(src) && src[i] == '\n' {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if ch == '/' && i+1 < len(src) && src[i+1] == '*' {
+			i += 2
+			closed := false
+			for i+1 < len(src) {
+				if src[i] == '*' && src[i+1] == '/' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", false
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	if inString {
+		return "", false
+	}
+	return b.String(), true
+}
+
+// splitDatalogRule splits a Datalog rule into trimmed head and body around the
+// first top-level "<-" delimiter outside comments and string literals.
+func splitDatalogRule(src string) (head, body string, ok bool) {
+	cleaned, valid := stripDatalogComments(src)
+	if !valid {
+		return "", "", false
+	}
+	cleaned = strings.TrimRight(strings.TrimSpace(cleaned), ";")
+	inString := false
+	for i := 0; i < len(cleaned); i++ {
+		ch := cleaned[i]
+		if inString {
+			if ch == '\\' && i+1 < len(cleaned) {
+				i++
+				continue
+			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = true
+			continue
+		}
+		if ch == '<' && i+1 < len(cleaned) && cleaned[i+1] == '-' {
+			head = strings.TrimSpace(cleaned[:i])
+			body = strings.TrimSpace(cleaned[i+2:])
+			return head, body, head != "" && body != ""
+		}
+	}
+	return "", "", false
 }
 
 // renderRule writes a predicate-only rule as Datalog text. An unconditional

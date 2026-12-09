@@ -277,3 +277,76 @@ func TestDefaultConnsPerSourceIP(t *testing.T) {
 		t.Errorf("2 -> %d, want the floor of 1", got)
 	}
 }
+
+func TestObservedIPv6RefusalLogDeduplicationAndCap(t *testing.T) {
+	t.Run("distinct IPv6 addresses in one /64 share one /56 refusal log bucket", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		refused := newRefusedCounter()
+		lines := 0
+		m := Observe(&network.NullResourceManager{}, 4, refused, func(string, ...any) { lines++ })
+		m.SetClock(func() time.Time { return now })
+
+		const total = 5000
+		var refusedCount float64
+		for i := 1; i <= total; i++ {
+			addr := multiaddr.StringCast(fmt.Sprintf("/ip6/2001:db8:0:1::%x/tcp/4001", i))
+			if s, err := m.OpenConnection(network.DirInbound, true, addr); err == nil {
+				s.Done()
+			} else {
+				refusedCount++
+			}
+		}
+		if refusedCount == 0 {
+			t.Fatal("expected rate limiter to refuse connections past burst")
+		}
+		if lines != 1 {
+			t.Errorf("refusal log lines = %d, want 1 across %d distinct IPv6 addresses in one /64", lines, total)
+		}
+		if got := m.SourcesLogged(); got != 1 {
+			t.Errorf("SourcesLogged() = %d, want 1", got)
+		}
+		if _, ok := m.LastLoggedAt("2001:db8::/56"); !ok {
+			t.Errorf("expected /56 prefix bucket \"2001:db8::/56\" in LastLoggedAt")
+		}
+		if got := counterValue(t, refused.WithLabelValues(RefusedRateLimit)); got != refusedCount {
+			t.Errorf("refused{rate_limit} counter = %v, want %v", got, refusedCount)
+		}
+	})
+
+	t.Run("distinct sources are capped at maxRefusalLogEntries until prune interval", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		refused := newRefusedCounter()
+		lines := 0
+		m := Observe(&refusingResourceManager{err: ErrPerSourceRate}, 100, refused, func(string, ...any) { lines++ })
+		m.SetClock(func() time.Time { return now })
+
+		const extra = 200
+		total := maxRefusalLogEntries + extra
+		for i := 0; i < total; i++ {
+			// Distinct /56 prefixes: 2001:db8:<hi>:<lo>00::1
+			hi := i >> 8
+			lo := i & 0xff
+			addr := multiaddr.StringCast(fmt.Sprintf("/ip6/2001:db8:%x:%x00::1/tcp/4001", hi, lo))
+			_, _ = m.OpenConnection(network.DirInbound, true, addr)
+		}
+		if got := m.SourcesLogged(); got != maxRefusalLogEntries {
+			t.Errorf("SourcesLogged() = %d, want cap %d", got, maxRefusalLogEntries)
+		}
+		if lines != maxRefusalLogEntries {
+			t.Errorf("log lines = %d, want cap %d", lines, maxRefusalLogEntries)
+		}
+		if got := counterValue(t, refused.WithLabelValues(RefusedRateLimit)); got != float64(total) {
+			t.Errorf("refused{rate_limit} = %v, want %d", got, total)
+		}
+
+		// After RefusalLogInterval, stale buckets prune cleanly and new refusals log again.
+		now = now.Add(RefusalLogInterval)
+		_, _ = m.OpenConnection(network.DirInbound, true, multiaddr.StringCast("/ip6/2001:db8:ffff:ff00::1/tcp/4001"))
+		if got := m.SourcesLogged(); got != 1 {
+			t.Errorf("SourcesLogged() after prune = %d, want 1", got)
+		}
+		if lines != maxRefusalLogEntries+1 {
+			t.Errorf("log lines after prune = %d, want %d", lines, maxRefusalLogEntries+1)
+		}
+	})
+}

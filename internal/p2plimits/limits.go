@@ -147,6 +147,11 @@ const StreamWindow = 256 << 10
 // the counter carries the rate.
 const RefusalLogInterval = time.Minute
 
+// maxRefusalLogEntries caps the number of distinct source buckets tracked for
+// refusal log deduplication within one RefusalLogInterval so high-cardinality
+// floods cannot grow memory unboundedly or stall the accept loop.
+const maxRefusalLogEntries = 4096
+
 // Observed applies the per-source cap and rate to the inbound connections
 // that come from an address, and counts and logs what it or the wrapped
 // manager refuses. A connection that comes through a relay carries the
@@ -160,14 +165,15 @@ const RefusalLogInterval = time.Minute
 // connection limit visible to libp2p's connmgr sanity check.
 type Observed struct {
 	network.ResourceManager
-	perIP     int
-	rate      *xrate.Limiter
-	refused   *prometheus.CounterVec
-	warnf     func(format string, args ...any)
-	mu        sync.Mutex
-	conns     map[netip.Addr]int
-	lastLogAt map[string]time.Time
-	now       func() time.Time
+	perIP       int
+	rate        *xrate.Limiter
+	refused     *prometheus.CounterVec
+	warnf       func(format string, args ...any)
+	mu          sync.Mutex
+	conns       map[netip.Addr]int
+	lastLogAt   map[string]time.Time
+	lastPruneAt time.Time
+	now         func() time.Time
 }
 
 // Observe wraps inner with a per-source cap of perIP. refused is counted
@@ -318,28 +324,60 @@ func (m *Observed) GetConnLimit() int {
 
 var _ connmgr.GetConnLimiter = (*Observed)(nil)
 
+// refusalLogKey returns the deduplication bucket key and display address for
+// an inbound connection refusal. IPv6 sources are bucketed by /56 (matching
+// sourceRateLimiter) so rotation across a /64 cannot flood refusal logs or
+// inflate lastLogAt.
+func refusalLogKey(endpoint multiaddr.Multiaddr) (logKey, displaySource string) {
+	if endpoint == nil {
+		return "?", "?"
+	}
+	ip, err := manet.ToIP(endpoint)
+	if err != nil {
+		return "?", "?"
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		s := ip.String()
+		return s, s
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 56).Masked().String(), addr.String()
+	}
+	s := addr.String()
+	return s, s
+}
+
 func (m *Observed) refusedConn(endpoint multiaddr.Multiaddr, err error) {
 	reason := RefusalReason(err)
 	m.refused.WithLabelValues(reason).Inc()
 
 	// The QUIC transport passes no address when it could not build one.
-	source := "?"
-	if endpoint != nil {
-		if ip, ipErr := manet.ToIP(endpoint); ipErr == nil {
-			source = ip.String()
-		}
-	}
+	logKey, source := refusalLogKey(endpoint)
 	m.mu.Lock()
-	last, seen := m.lastLogAt[source]
 	now := m.now()
-	shouldLog := !seen || now.Sub(last) >= RefusalLogInterval
-	if shouldLog {
-		m.lastLogAt[source] = now
+	if m.lastPruneAt.IsZero() {
+		m.lastPruneAt = now
+	}
+	if now.Sub(m.lastPruneAt) >= RefusalLogInterval {
 		for k, t := range m.lastLogAt {
 			if now.Sub(t) >= RefusalLogInterval {
 				delete(m.lastLogAt, k)
 			}
 		}
+		m.lastPruneAt = now
+	}
+	last, seen := m.lastLogAt[logKey]
+	shouldLog := false
+	if seen {
+		if now.Sub(last) >= RefusalLogInterval {
+			m.lastLogAt[logKey] = now
+			shouldLog = true
+		}
+	} else if len(m.lastLogAt) < maxRefusalLogEntries {
+		m.lastLogAt[logKey] = now
+		shouldLog = true
 	}
 	m.mu.Unlock()
 	if shouldLog {

@@ -18,6 +18,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1012,4 +1013,30 @@ func TestInspectVerifiedBiscuit_ExtractsAuthorityLabels(t *testing.T) {
 			t.Fatalf("InspectVerifiedBiscuit(forged label block) err = %v, want wrapping %v", err, ErrAppendedBlocks)
 		}
 	})
+}
+
+func TestVerifyAndExtractPeerIDNoWorldDump(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	actorPeer := newTestPeer(t)
+	delToken, err := MintDelegatedBiscuitToken(priv, jwt.MapClaims{
+		"sub":    "uid-alice",
+		"email":  "alice@example.com",
+		"groups": []any{"finance"},
+	}, actorPeer, time.Now().Add(time.Hour), []string{"analyst"}, nil, nil, false)
+	if err != nil {
+		t.Fatalf("MintDelegatedBiscuitToken: %v", err)
+	}
+	_, err = VerifyAndExtractPeerID([]ed25519.PublicKey{pub}, delToken, testTimeout)
+	if err == nil {
+		t.Fatal("VerifyAndExtractPeerID(delegated token without node fact) = nil, want error")
+	}
+	msg := err.Error()
+	for _, forbidden := range []string{"alice@example.com", "finance", "Authorizer state", "Facts:"} {
+		if strings.Contains(msg, forbidden) {
+			t.Errorf("VerifyAndExtractPeerID error leaked %q: %s", forbidden, msg)
+		}
+	}
 }

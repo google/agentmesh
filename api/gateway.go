@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -281,6 +282,9 @@ func ValidateGatewayProviderConfig(p GatewayProviderConfig) error {
 			return fmt.Errorf("provider %q: bedrock backend does not support custom base_url; set aws_region", name)
 		}
 	}
+	if backend == GatewayBackendVertex && !isValidGCPProject(p.Project) {
+		return fmt.Errorf("provider %q: invalid vertex project %q", name, p.Project)
+	}
 	if backend == GatewayBackendVertex && p.Location != "" && !isValidCloudRegion(p.Location) {
 		return fmt.Errorf("provider %q: invalid vertex location %q", name, p.Location)
 	}
@@ -289,10 +293,14 @@ func ValidateGatewayProviderConfig(p GatewayProviderConfig) error {
 	}
 
 	if p.TrustZone != "" {
-		switch NormalizeTrustZone(p.TrustZone) {
+		tz := NormalizeTrustZone(p.TrustZone)
+		switch tz {
 		case TrustZonePrivate, TrustZonePublic, TrustZoneOnDevice:
 		default:
 			return fmt.Errorf("provider %q: invalid trust_zone %q (want private, public, or on-device)", name, p.TrustZone)
+		}
+		if tz == TrustZoneOnDevice && (backend != GatewayBackendDirect || !IsLoopbackURL(p.BaseURL)) {
+			return fmt.Errorf("provider %q: trust_zone %q requires a direct backend targeting a loopback URL", name, TrustZoneOnDevice)
 		}
 	}
 
@@ -320,12 +328,26 @@ func ValidateGatewayProviderConfig(p GatewayProviderConfig) error {
 
 // InferProviderTrustZone returns the configured trust zone or derives a safe
 // default from backend and base URL (loopback -> on-device, vertex/bedrock/azure/mesh
-// -> private, otherwise public).
+// -> private, otherwise public). As defense in depth, on-device is returned only
+// for direct providers targeting a loopback URL.
 func InferProviderTrustZone(p GatewayProviderConfig) string {
-	if p.TrustZone != "" {
-		return NormalizeTrustZone(p.TrustZone)
+	backend := p.Backend
+	if backend == "" {
+		backend = GatewayBackendDirect
 	}
-	switch p.Backend {
+	if p.TrustZone != "" {
+		tz := NormalizeTrustZone(p.TrustZone)
+		if tz == TrustZoneOnDevice && (backend != GatewayBackendDirect || !IsLoopbackURL(p.BaseURL)) {
+			switch backend {
+			case GatewayBackendVertex, GatewayBackendBedrock, GatewayBackendAzure, GatewayBackendMesh:
+				return TrustZonePrivate
+			default:
+				return TrustZonePublic
+			}
+		}
+		return tz
+	}
+	switch backend {
 	case GatewayBackendVertex, GatewayBackendBedrock, GatewayBackendAzure, GatewayBackendMesh:
 		return TrustZonePrivate
 	}
@@ -398,6 +420,33 @@ func isValidCloudRegion(region string) bool {
 	return region[0] != '-' && region[len(region)-1] != '-'
 }
 
+// isValidGCPProject validates a GCP project ID, numeric project number, or
+// domain-scoped project ID (e.g. "my-proj-1", "123456789", "example.com:my-proj"),
+// rejecting path traversal, URL delimiters, and whitespace.
+func isValidGCPProject(project string) bool {
+	if project == "" || len(project) > 128 || strings.Contains(project, "..") {
+		return false
+	}
+	for i := 0; i < len(project); i++ {
+		c := project[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 || i == len(project)-1 {
+			if !isAlphaNum {
+				return false
+			}
+			continue
+		}
+		if !isAlphaNum && c != '-' && c != '.' && c != ':' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
 // MatchWorkspaceRule evaluates workspace rules against cwd (normalized against
 // homeDir for leading "~", resolved through symlinks, and case-folded on
 // case-insensitive OSes) and returns the most specific matching rule.
@@ -406,10 +455,14 @@ func MatchWorkspaceRule(cwd, homeDir string, rules []WorkspaceRule) (WorkspaceRu
 }
 
 func matchWorkspaceRule(cwd, homeDir string, rules []WorkspaceRule, caseInsensitive bool) (WorkspaceRule, bool) {
+	return matchWorkspaceRuleWithSep(cwd, homeDir, rules, caseInsensitive, filepath.Separator)
+}
+
+func matchWorkspaceRuleWithSep(cwd, homeDir string, rules []WorkspaceRule, caseInsensitive bool, sep rune) (WorkspaceRule, bool) {
 	if cwd == "" || len(rules) == 0 {
 		return WorkspaceRule{}, false
 	}
-	cleanCWD := canonicalizeWorkspacePath(cwd, caseInsensitive)
+	cleanCWD := canonicalizeWorkspacePathWithSep(cwd, caseInsensitive, sep)
 	bestScore := -1
 	var best WorkspaceRule
 	for _, r := range rules {
@@ -417,13 +470,9 @@ func matchWorkspaceRule(cwd, homeDir string, rules []WorkspaceRule, caseInsensit
 		if pat == "" {
 			continue
 		}
-		if strings.HasPrefix(pat, "~/") && homeDir != "" {
-			pat = filepath.Join(homeDir, pat[2:])
-		} else if pat == "~" && homeDir != "" {
-			pat = homeDir
-		}
-		canonicalPat, isRecursive := canonicalizeWorkspacePattern(pat, caseInsensitive)
-		if matchCanonicalDirPattern(cleanCWD, canonicalPat, isRecursive) {
+		pat = expandWorkspaceHome(pat, homeDir, sep)
+		canonicalPat, isRecursive := canonicalizeWorkspacePatternWithSep(pat, caseInsensitive, sep)
+		if matchCanonicalDirPatternWithSep(cleanCWD, canonicalPat, isRecursive, sep) {
 			specificity := len(strings.TrimRight(canonicalPat, "/\\*")) * 2
 			if !isRecursive && !strings.ContainsAny(canonicalPat, "*?[") {
 				specificity++
@@ -438,6 +487,118 @@ func matchWorkspaceRule(cwd, homeDir string, rules []WorkspaceRule, caseInsensit
 		return WorkspaceRule{}, false
 	}
 	return best, true
+}
+
+func expandWorkspaceHome(pat, homeDir string, sep rune) string {
+	if homeDir == "" {
+		return pat
+	}
+	if pat == "~" {
+		return homeDir
+	}
+	var rest string
+	switch {
+	case strings.HasPrefix(pat, "~/"):
+		rest = pat[2:]
+	case sep == '\\' && strings.HasPrefix(pat, `~\`):
+		rest = pat[2:]
+	default:
+		return pat
+	}
+	if sep == filepath.Separator {
+		return filepath.Join(homeDir, rest)
+	}
+	return joinWorkspacePath(homeDir, rest, sep)
+}
+
+func joinWorkspacePath(base, rel string, sep rune) string {
+	sepStr := string(sep)
+	if sep == '\\' {
+		base = strings.ReplaceAll(base, "/", `\`)
+		rel = strings.ReplaceAll(rel, "/", `\`)
+	}
+	baseTrimmed := strings.TrimRight(base, sepStr)
+	relTrimmed := strings.TrimLeft(rel, sepStr)
+	if baseTrimmed == "" {
+		return sepStr + relTrimmed
+	}
+	if relTrimmed == "" {
+		if sep == '\\' && len(baseTrimmed) == 2 && baseTrimmed[1] == ':' && isASCIIAlpha(baseTrimmed[0]) {
+			return baseTrimmed + `\`
+		}
+		return baseTrimmed
+	}
+	return baseTrimmed + sepStr + relTrimmed
+}
+
+// splitRecursiveWorkspacePattern detects a trailing recursive glob ("/**" on
+// POSIX, or "/**" / "\**" on Windows) and returns the directory prefix with
+// root paths (such as "/" or "C:\") preserved intact.
+func splitRecursiveWorkspacePattern(pattern string, sep rune) (prefix string, isRecursive bool) {
+	if sep == '\\' {
+		norm := strings.ReplaceAll(pattern, "/", `\`)
+		if !strings.HasSuffix(norm, `\**`) {
+			return pattern, false
+		}
+		rawPrefix := strings.TrimRight(strings.TrimSuffix(norm, `\**`), `\`)
+		if rawPrefix == "" {
+			return `\`, true
+		}
+		if len(rawPrefix) == 2 && rawPrefix[1] == ':' && isASCIIAlpha(rawPrefix[0]) {
+			return rawPrefix + `\`, true
+		}
+		return rawPrefix, true
+	}
+	if !strings.HasSuffix(pattern, "/**") {
+		return pattern, false
+	}
+	rawPrefix := strings.TrimRight(strings.TrimSuffix(pattern, "/**"), "/")
+	if rawPrefix == "" {
+		return "/", true
+	}
+	return rawPrefix, true
+}
+
+func cleanWorkspacePath(p string, sep rune) string {
+	if sep == filepath.Separator {
+		return filepath.Clean(p)
+	}
+	if sep == '\\' {
+		norm := strings.ReplaceAll(p, "/", `\`)
+		var prefix string
+		rest := norm
+		if len(norm) >= 2 && norm[1] == ':' && isASCIIAlpha(norm[0]) {
+			prefix = norm[:2]
+			rest = norm[2:]
+		} else if strings.HasPrefix(norm, `\\`) {
+			trimmed := strings.TrimPrefix(norm, `\\`)
+			parts := strings.SplitN(trimmed, `\`, 3)
+			if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
+				prefix = `\\` + parts[0] + `\` + parts[1]
+				if len(parts) == 3 {
+					rest = `\` + parts[2]
+				} else {
+					rest = ""
+				}
+			}
+		}
+		if rest == "" {
+			if prefix != "" {
+				return prefix
+			}
+			return "."
+		}
+		cleaned := path.Clean(strings.ReplaceAll(rest, `\`, "/"))
+		cleaned = strings.ReplaceAll(cleaned, "/", `\`)
+		if prefix != "" {
+			if cleaned == "." {
+				return prefix
+			}
+			return prefix + cleaned
+		}
+		return cleaned
+	}
+	return path.Clean(p)
 }
 
 func resolveSymlinksBestEffort(p string) string {
@@ -463,59 +624,72 @@ func resolveSymlinksBestEffort(p string) string {
 	}
 }
 
-func canonicalizeWorkspacePath(p string, caseInsensitive bool) string {
-	resolved := resolveSymlinksBestEffort(p)
+func canonicalizeWorkspacePathWithSep(p string, caseInsensitive bool, sep rune) string {
+	var resolved string
+	if sep == filepath.Separator {
+		resolved = resolveSymlinksBestEffort(p)
+	} else {
+		resolved = cleanWorkspacePath(p, sep)
+	}
 	if caseInsensitive {
 		return strings.ToLower(resolved)
 	}
 	return resolved
 }
 
-func canonicalizeWorkspacePattern(pattern string, caseInsensitive bool) (string, bool) {
-	if strings.HasSuffix(pattern, "/**") {
-		rawPrefix := strings.TrimSuffix(pattern, "/**")
-		if rawPrefix == "" {
-			return string(filepath.Separator), true
-		}
-		return canonicalizeWorkspacePath(rawPrefix, caseInsensitive), true
+func canonicalizeWorkspacePatternWithSep(pattern string, caseInsensitive bool, sep rune) (string, bool) {
+	if rawPrefix, isRecursive := splitRecursiveWorkspacePattern(pattern, sep); isRecursive {
+		return canonicalizeWorkspacePathWithSep(rawPrefix, caseInsensitive, sep), true
 	}
-	clean := filepath.Clean(pattern)
+	clean := cleanWorkspacePath(pattern, sep)
 	if !strings.ContainsAny(clean, "*?[") {
-		return canonicalizeWorkspacePath(clean, caseInsensitive), false
+		return canonicalizeWorkspacePathWithSep(clean, caseInsensitive, sep), false
 	}
-	var tail []string
-	cur := clean
-	for strings.ContainsAny(cur, "*?[") {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
+	if sep == filepath.Separator {
+		var tail []string
+		cur := clean
+		for strings.ContainsAny(cur, "*?[") {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			tail = append(tail, filepath.Base(cur))
+			cur = parent
 		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
-	if !strings.ContainsAny(cur, "*?[") {
-		cur = resolveSymlinksBestEffort(cur)
-	}
-	for i := len(tail) - 1; i >= 0; i-- {
-		cur = filepath.Join(cur, tail[i])
+		if !strings.ContainsAny(cur, "*?[") {
+			cur = resolveSymlinksBestEffort(cur)
+		}
+		for i := len(tail) - 1; i >= 0; i-- {
+			cur = filepath.Join(cur, tail[i])
+		}
+		clean = cur
 	}
 	if caseInsensitive {
-		cur = strings.ToLower(cur)
+		clean = strings.ToLower(clean)
 	}
-	return cur, false
+	return clean, false
 }
 
-func matchCanonicalDirPattern(cwd, pattern string, isRecursive bool) bool {
+func matchCanonicalDirPatternWithSep(cwd, pattern string, isRecursive bool, sep rune) bool {
+	sepStr := string(sep)
 	if isRecursive {
-		if pattern == string(filepath.Separator) {
+		if strings.HasSuffix(pattern, sepStr) {
 			return strings.HasPrefix(cwd, pattern)
 		}
-		return cwd == pattern || strings.HasPrefix(cwd, pattern+string(filepath.Separator))
+		return cwd == pattern || strings.HasPrefix(cwd, pattern+sepStr)
 	}
 	if cwd == pattern {
 		return true
 	}
-	matched, err := filepath.Match(pattern, cwd)
+	if sep == filepath.Separator {
+		matched, err := filepath.Match(pattern, cwd)
+		return err == nil && matched
+	}
+	if sep == '\\' {
+		matched, err := path.Match(strings.ReplaceAll(pattern, `\`, "/"), strings.ReplaceAll(cwd, `\`, "/"))
+		return err == nil && matched
+	}
+	matched, err := path.Match(pattern, cwd)
 	return err == nil && matched
 }
 

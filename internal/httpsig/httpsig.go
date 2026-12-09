@@ -160,24 +160,32 @@ func LoadPEMBundle(path string) ([]*Key, error) {
 	return ParsePEMBundle(raw)
 }
 
-// ParsePEMBundle parses one or more PEM-encoded private keys from raw bytes.
+// ParsePEMBundle parses one or more PEM-encoded private keys from raw bytes,
+// failing closed if any PEM block is damaged or followed by trailing non-whitespace data.
 func ParsePEMBundle(raw []byte) ([]*Key, error) {
 	var keys []*Key
 	rest := raw
 	for {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
+		block, next := pem.Decode(rest)
 		if block == nil {
 			break
 		}
+		consumed := rest[:len(rest)-len(next)]
+		if bytes.Count(consumed, []byte("-----BEGIN ")) > 1 {
+			return nil, fmt.Errorf("malformed PEM block before private key %d", len(keys))
+		}
 		k, err := parsePEMBlock(block)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("private key block %d: %w", len(keys), err)
 		}
 		keys = append(keys, k)
+		rest = next
 	}
 	if len(keys) == 0 {
 		return nil, errors.New("no PEM private key block found")
+	}
+	if len(bytes.TrimSpace(rest)) > 0 {
+		return nil, fmt.Errorf("trailing or malformed PEM data after %d private key(s)", len(keys))
 	}
 	return keys, nil
 }

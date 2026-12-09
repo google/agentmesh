@@ -203,6 +203,44 @@ func TestLoadCACertPoolAndClientTLSConfig(t *testing.T) {
 			t.Fatalf("bundle failed to verify CA %d leaf: %v", i+1, err)
 		}
 	}
+
+	// Comments before and between PEM blocks must continue to load cleanly.
+	commentedPath := filepath.Join(dir, "commented.pem")
+	commented := append([]byte("# CA 1\n"), ca1.certPEM...)
+	commented = append(commented, []byte("\n# CA 2\n")...)
+	commented = append(commented, ca2.certPEM...)
+	commented = append(commented, []byte("\n  \t\n")...)
+	writeFile(t, commentedPath, commented)
+	if _, err := LoadCACertPool(commentedPath); err != nil {
+		t.Fatalf("LoadCACertPool(commented bundle): %v", err)
+	}
+
+	// Damaged, truncated, non-CERTIFICATE, sandwiched, or trailing garbage PEM blocks must fail closed.
+	blk2, _ := pem.Decode(ca2.certPEM)
+	truncatedDER := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: blk2.Bytes[:len(blk2.Bytes)/2]})
+	nonCertBlock := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: []byte{1, 2, 3}})
+	corruptEnd := []byte(strings.Replace(string(ca2.certPEM), "END CERTIFICATE", "END CORRUPT", 1))
+	unclosed := []byte("-----BEGIN CERTIFICATE-----\nAAAA\n")
+
+	badBundles := []struct {
+		name string
+		data []byte
+	}{
+		{"valid CA + truncated DER CA", append(append([]byte(nil), ca1.certPEM...), truncatedDER...)},
+		{"valid CA + non-CERTIFICATE block", append(append([]byte(nil), ca1.certPEM...), nonCertBlock...)},
+		{"valid CA + corrupted END line", append(append([]byte(nil), ca1.certPEM...), corruptEnd...)},
+		{"valid CA + trailing garbage", append(append([]byte(nil), ca1.certPEM...), []byte("trailing garbage\n")...)},
+		{"damaged block sandwiched between two valid CAs", append(append(append([]byte(nil), ca1.certPEM...), unclosed...), ca2.certPEM...)},
+	}
+	for _, tc := range badBundles {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "_")+".pem")
+			writeFile(t, p, tc.data)
+			if _, err := LoadCACertPool(p); err == nil {
+				t.Fatalf("LoadCACertPool(%s) = nil, want fail-closed error", tc.name)
+			}
+		})
+	}
 }
 
 func TestCertReloaderFailFastAndWarnings(t *testing.T) {
