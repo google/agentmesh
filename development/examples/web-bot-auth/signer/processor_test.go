@@ -50,6 +50,7 @@ func startProcessor(t *testing.T, s *signer) (*envoy.CalloutClient, *api.ExtProc
 	if err != nil {
 		t.Fatalf("NewCalloutClient: %v", err)
 	}
+	client.SetAllowSignatureHeaders(true)
 	t.Cleanup(func() { _ = client.Close() })
 	return client, cfg
 }

@@ -290,3 +290,68 @@ func TestValidateEndpointURLAndNoRedirectTokenLeak(t *testing.T) {
 		t.Fatalf("expected 307 error in JSON-RPC reply, got: %s", out.String())
 	}
 }
+
+func TestBridgeRun_ExitsOnContextCancelWithOpenStdin(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
+
+	bridge, err := New(Options{Endpoint: "http://127.0.0.1:1/mcp"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- bridge.Run(ctx, pr, io.Discard)
+	}()
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned error on cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Bridge.Run hung on ctx cancel while stdin pipe remained open")
+	}
+}
+
+func TestBridgeRun_OversizedResponseReturnsJSONRPCError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"blob":"`))
+		_, _ = w.Write(bytes.Repeat([]byte("a"), maxStdioLineBytes+128))
+		_, _ = w.Write([]byte(`"}}`))
+	}))
+	defer srv.Close()
+
+	bridge, err := New(Options{
+		Client:   srv.Client(),
+		Endpoint: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var out bytes.Buffer
+	if err := bridge.Run(context.Background(), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`+"\n"), &out); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	var rpc struct {
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &rpc); err != nil {
+		t.Fatalf("stdout must be valid JSON-RPC error, got invalid JSON: %v", err)
+	}
+	if rpc.Error == nil || !strings.Contains(rpc.Error.Message, "exceeds") {
+		t.Fatalf("expected oversized response JSON-RPC error, got %+v", rpc)
+	}
+}
+
+func TestParseSSEPayloads_PropagatesScannerError(t *testing.T) {
+	oversized := append([]byte("data: "), bytes.Repeat([]byte("x"), maxStdioLineBytes+10)...)
+	if _, err := parseSSEPayloads(oversized); err == nil {
+		t.Fatal("expected error for oversized SSE line")
+	}
+}

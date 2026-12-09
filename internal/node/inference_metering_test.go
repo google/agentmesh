@@ -604,3 +604,10 @@ func TestInferenceService_ExcludeDiscoveryProbes(t *testing.T) {
 		t.Errorf("inference requests: got %f, want 1", diff)
 	}
 }
+
+func TestBoundedModelLabels_UTF8TruncationDoesNotPanic(t *testing.T) {
+	// 63 ASCII bytes + 2-byte UTF-8 rune ("é") straddles byte offset 64.
+	multiByte := strings.Repeat("a", 63) + "é"
+	recordTokens("peer-utf8", "svc-utf8", multiByte, 1, 2)
+	recordTokens("peer-utf8", "svc-utf8", "\xff\xfeinvalid", 1, 2)
+}

@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/google/agentmesh/api"
@@ -653,6 +654,11 @@ func (s *EgressService) getExtProcClient(cfg *api.ExtProc) (*envoy.CalloutClient
 	c, err := envoy.NewCalloutClient(cfg, s.secretsDir)
 	if err != nil {
 		return nil, err
+	}
+	if s.signer != nil {
+		// Prevent an ext_proc inspector from injecting or colliding with
+		// built-in RFC 9421 HTTP message signing headers.
+		c.SetAllowSignatureHeaders(false)
 	}
 	s.extProcClients[key] = c
 	return c, nil
@@ -1302,7 +1308,7 @@ func extractSSEInspectableText(body []byte) (string, bool) {
 		}
 		var evSlots []inspectableSlot
 		// OpenAI Responses API delta string or Anthropic delta object.
-		if d, ok := ev["delta"]; ok {
+		if _, d, ok := findKeyFold(ev, "delta"); ok {
 			switch dv := d.(type) {
 			case string:
 				if dv != "" {
@@ -1314,8 +1320,10 @@ func extractSSEInspectableText(body []byte) (string, bool) {
 				appendMapStringSlot(&evSlots, dv, "thinking")
 			}
 		}
-		if cb, ok := ev["content_block"].(map[string]any); ok {
-			collectPartObject(&evSlots, cb, 0)
+		if _, cbVal, ok := findKeyFold(ev, "content_block"); ok {
+			if cb, ok := cbVal.(map[string]any); ok {
+				collectPartObject(&evSlots, cb, 0)
+			}
 		}
 		evSlots = append(evSlots, collectInspectableSlots(ev)...)
 		for _, sl := range evSlots {
@@ -1373,11 +1381,37 @@ func decodeStrictInspectableObject(body []byte) (doc map[string]any, dupErr erro
 	return obj, nil, true
 }
 
+// canonicalCaseFoldKey maps every rune to the smallest rune in its
+// unicode.SimpleFold equivalence class, giving O(n) exact equivalence with
+// strings.EqualFold (including Unicode fold pairs such as 'ſ' U+017F <-> 's').
+func canonicalCaseFoldKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < unicode.MaxASCII {
+			if r >= 'a' && r <= 'z' {
+				r -= 'a' - 'A'
+			}
+			b.WriteByte(byte(r))
+			continue
+		}
+		minR := r
+		for cur := unicode.SimpleFold(r); cur != r; cur = unicode.SimpleFold(cur) {
+			if cur < minR {
+				minR = cur
+			}
+		}
+		b.WriteRune(minR)
+	}
+	return b.String()
+}
+
 func decodeInspectableStrictMap(dec *json.Decoder, depth int) (map[string]any, error) {
 	if depth > maxStrictJSONDepth {
 		return nil, errors.New("JSON nesting depth exceeded")
 	}
 	m := make(map[string]any)
+	seenFold := make(map[string]string)
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -1387,11 +1421,11 @@ func decodeInspectableStrictMap(dec *json.Decoder, depth int) (map[string]any, e
 		if !ok {
 			return nil, errors.New("expected string object key")
 		}
-		for prev := range m {
-			if strings.EqualFold(prev, key) {
-				return nil, fmt.Errorf("%w: duplicate JSON key %q (conflicts with %q)", errModelArmorBadRequest, key, prev)
-			}
+		foldKey := canonicalCaseFoldKey(key)
+		if prev, dup := seenFold[foldKey]; dup {
+			return nil, fmt.Errorf("%w: duplicate JSON key %q (conflicts with %q)", errModelArmorBadRequest, key, prev)
 		}
+		seenFold[foldKey] = key
 		val, err := decodeInspectableStrictValue(dec, depth+1)
 		if err != nil {
 			return nil, err

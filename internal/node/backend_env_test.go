@@ -23,17 +23,25 @@ import (
 func TestBackendEnvStripsNodeSecrets(t *testing.T) {
 	t.Setenv("AGENTMESH_API_TOKEN", "node-secret")
 	t.Setenv("AGENTMESH_CLIENT_SECRET", "oidc-secret")
-	t.Setenv("AGENTMESH_API_TOKEN_SUFFIX", "kept") // only exact names are stripped
-	t.Setenv("HARMLESS", "kept")
+	t.Setenv("AGENTMESH_BOOTSTRAP_TOKEN", "bootstrap-secret")
+	t.Setenv("agentmesh_admin_token", "mixed-case-secret")
+	t.Setenv("HARMLESS", "ambient")
 
-	env := backendEnv(map[string]string{"BACKEND_KEY": "value"})
+	env := backendEnv(map[string]string{
+		"BACKEND_KEY": "value",
+		"HARMLESS":    "overridden",
+	})
 
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "AGENTMESH_API_TOKEN=") || strings.HasPrefix(kv, "AGENTMESH_CLIENT_SECRET=") {
+		key, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(strings.ToUpper(key), "AGENTMESH_") {
 			t.Errorf("node secret leaked into backend env: %s", kv)
 		}
+		if kv == "HARMLESS=ambient" {
+			t.Errorf("ambient key was not overridden by extra: %s", kv)
+		}
 	}
-	for _, want := range []string{"HARMLESS=kept", "AGENTMESH_API_TOKEN_SUFFIX=kept", "BACKEND_KEY=value"} {
+	for _, want := range []string{"HARMLESS=overridden", "BACKEND_KEY=value"} {
 		if !slices.Contains(env, want) {
 			t.Errorf("backend env missing %q", want)
 		}

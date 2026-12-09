@@ -17,6 +17,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1043,4 +1044,40 @@ func TestFacade_Completions_FloorGatesSilentCaller(t *testing.T) {
 			t.Errorf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
 		}
 	})
+}
+
+func TestHandleCompletions_SkipsLabelFailuresBeyondThree(t *testing.T) {
+	f := newTestFacade()
+	f.models = map[string][]modelProvider{
+		"gpt-4": {
+			{peerID: "peer-1", service: "s1"},
+			{peerID: "peer-2", service: "s2"},
+			{peerID: "peer-3", service: "s3"},
+			{peerID: "peer-4", service: "s4"},
+		},
+	}
+	f.expires = time.Now().Add(time.Hour)
+	f.verifyPeerLabels = func(_ context.Context, peerID, _ string, _ map[string]string) error {
+		if peerID != "peer-4" {
+			return errors.New("label mismatch")
+		}
+		return nil
+	}
+	var forwardedPeer string
+	f.forward = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		forwardedPeer = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	f.handleCompletions(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(forwardedPeer, "/mesh/peer-4/") {
+		t.Fatalf("forwarded to %q, want peer-4", forwardedPeer)
+	}
 }

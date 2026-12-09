@@ -153,6 +153,8 @@ func ResolveWrapSessionToken(env []string) string {
 	return ""
 }
 
+const maxConcurrentStdioFrames = 64
+
 // Run reads newline-delimited JSON-RPC messages from stdin, forwards them to
 // the daemon's Streamable HTTP /mcp endpoint, and writes replies and live tool
 // change notifications to stdout until stdin reaches EOF or ctx is canceled.
@@ -160,45 +162,82 @@ func (b *Bridge) Run(ctx context.Context, stdin io.Reader, stdout io.Writer) err
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	defer cancelWatch()
 
-	scanner := bufio.NewScanner(stdin)
-	scanner.Buffer(make([]byte, 0, 64<<10), maxStdioLineBytes)
+	type scanResult struct {
+		frame []byte
+		err   error
+	}
+	frames := make(chan scanResult, 16)
+	go func() {
+		defer close(frames)
+		scanner := bufio.NewScanner(stdin)
+		scanner.Buffer(make([]byte, 0, 64<<10), maxStdioLineBytes)
+		for scanner.Scan() {
+			raw := bytes.TrimSpace(scanner.Bytes())
+			if len(raw) == 0 {
+				continue
+			}
+			frame := append([]byte(nil), raw...)
+			select {
+			case frames <- scanResult{frame: frame}:
+			case <-watchCtx.Done():
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
+			select {
+			case frames <- scanResult{err: err}:
+			case <-watchCtx.Done():
+			}
+		}
+	}()
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	sem := make(chan struct{}, maxConcurrentStdioFrames)
 
-	for scanner.Scan() {
-		raw := bytes.TrimSpace(scanner.Bytes())
-		if len(raw) == 0 {
-			continue
+	for {
+		select {
+		case <-ctx.Done():
+			cancelWatch()
+			return nil
+		case res, ok := <-frames:
+			if !ok {
+				cancelWatch()
+				return nil
+			}
+			if res.err != nil {
+				cancelWatch()
+				return fmt.Errorf("reading MCP stdin: %w", res.err)
+			}
+			frame := res.frame
+			var envelope struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.Unmarshal(frame, &envelope)
+
+			// Process initialize synchronously so sessionID and protocolVersion are
+			// captured before pipelined requests or the background watcher start.
+			if envelope.Method == "initialize" {
+				b.handleFrame(ctx, frame, envelope.ID, envelope.Method, stdout)
+				b.maybeStartWatcher(watchCtx, stdout, &wg)
+				continue
+			}
+
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				cancelWatch()
+				return nil
+			}
+			wg.Add(1)
+			go func(payload []byte, id json.RawMessage, method string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				b.handleFrame(ctx, payload, id, method, stdout)
+			}(frame, envelope.ID, envelope.Method)
 		}
-		frame := append([]byte(nil), raw...)
-
-		var envelope struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-		}
-		_ = json.Unmarshal(frame, &envelope)
-
-		// Process initialize synchronously so sessionID and protocolVersion are
-		// captured before pipelined requests or the background watcher start.
-		if envelope.Method == "initialize" {
-			b.handleFrame(ctx, frame, envelope.ID, envelope.Method, stdout)
-			b.maybeStartWatcher(watchCtx, stdout, &wg)
-			continue
-		}
-
-		wg.Add(1)
-		go func(payload []byte, id json.RawMessage, method string) {
-			defer wg.Done()
-			b.handleFrame(ctx, payload, id, method, stdout)
-		}(frame, envelope.ID, envelope.Method)
 	}
-
-	cancelWatch()
-	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
-		return fmt.Errorf("reading MCP stdin: %w", err)
-	}
-	return nil
 }
 
 func (b *Bridge) maybeStartWatcher(ctx context.Context, stdout io.Writer, wg *sync.WaitGroup) {
@@ -363,9 +402,12 @@ func (b *Bridge) postJSONRPC(ctx context.Context, frame []byte) ([][]byte, error
 		return nil, nil
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxStdioLineBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxStdioLineBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading MCP response: %w", err)
+	}
+	if len(body) > maxStdioLineBytes {
+		return nil, fmt.Errorf("MCP response exceeds %d bytes", maxStdioLineBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg := strings.TrimSpace(string(body))
@@ -377,7 +419,7 @@ func (b *Bridge) postJSONRPC(ctx context.Context, frame []byte) ([][]byte, error
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
-		return parseSSEPayloads(body), nil
+		return parseSSEPayloads(body)
 	}
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
@@ -386,7 +428,7 @@ func (b *Bridge) postJSONRPC(ctx context.Context, frame []byte) ([][]byte, error
 	return [][]byte{trimmed}, nil
 }
 
-func parseSSEPayloads(raw []byte) [][]byte {
+func parseSSEPayloads(raw []byte) ([][]byte, error) {
 	var out [][]byte
 	var cur bytes.Buffer
 	flush := func() {
@@ -420,8 +462,11 @@ func parseSSEPayloads(raw []byte) [][]byte {
 			cur.WriteString(data)
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("reading SSE response: %w", err)
+	}
 	flush()
-	return out
+	return out, nil
 }
 
 func extractToolListFingerprint(payload []byte) (string, bool) {

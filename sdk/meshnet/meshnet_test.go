@@ -1731,3 +1731,64 @@ func TestDeliverHTTPHandlerThatIgnoresBody(t *testing.T) {
 		return true
 	})
 }
+
+func TestServerHTTPClient_DoesNotFollowRedirects(t *testing.T) {
+	s := &Server{}
+	hc := s.HTTPClient()
+	if hc.CheckRedirect == nil {
+		t.Fatal("Server.HTTPClient().CheckRedirect must be non-nil")
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://agentmesh.local/mesh/peerA/a2a/svc", nil)
+	if err := hc.CheckRedirect(req, []*http.Request{req}); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect = %v, want http.ErrUseLastResponse", err)
+	}
+}
+
+func TestOnCredentialLapseCallingCloseDoesNotDeadlock(t *testing.T) {
+	closedCh := make(chan error, 1)
+	var s *Server
+	s = &Server{
+		OnCredentialLapse: func(error) {
+			closedCh <- s.Close()
+		},
+	}
+	lapseCh := make(chan error, 4)
+	lapseStop := make(chan struct{})
+	s.lapseCh = lapseCh
+	s.lapseStop = lapseStop
+	runCtx, runCancel := context.WithCancel(context.Background())
+	s.runCancel = runCancel
+	s.started = true
+
+	// Simulate an active renewal goroutine blocked in handleCredentialLapse -> exit on runCtx.
+	s.renewalWG.Add(1)
+	go func() {
+		defer s.renewalWG.Done()
+		s.handleCredentialLapse("12D3KooWTestPeer", errors.New("expired"))
+		<-runCtx.Done()
+	}()
+	go func() {
+		for {
+			select {
+			case err := <-lapseCh:
+				select {
+				case <-lapseStop:
+					return
+				default:
+				}
+				s.OnCredentialLapse(err)
+			case <-lapseStop:
+				return
+			}
+		}
+	}()
+
+	select {
+	case err := <-closedCh:
+		if err != nil {
+			t.Fatalf("s.Close() inside OnCredentialLapse returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock: s.Close() inside OnCredentialLapse did not return within 5s")
+	}
+}

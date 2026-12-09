@@ -15,7 +15,9 @@
 package node
 
 import (
+	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -41,11 +43,19 @@ func newBoundedModelLabels(limit int) *boundedModelLabels {
 }
 
 func (b *boundedModelLabels) normalize(model string) string {
+	model = strings.ToValidUTF8(model, "")
 	if model == "" {
 		return "unknown"
 	}
 	if len(model) > maxInferenceModelLabelLen {
-		model = model[:maxInferenceModelLabelLen]
+		cut := maxInferenceModelLabelLen
+		for cut > 0 && !utf8.RuneStart(model[cut]) {
+			cut--
+		}
+		model = model[:cut]
+		if model == "" {
+			return "unknown"
+		}
 	}
 	b.mu.RLock()
 	_, ok := b.seen[model]

@@ -16,19 +16,25 @@ package node
 
 import (
 	"os"
+	"runtime"
 	"strings"
 )
 
-// nodeSecretEnvVars are this process's own credentials. A command backend is
-// the operator's program, not the node's, so it never needs them.
-var nodeSecretEnvVars = []string{"AGENTMESH_API_TOKEN", "AGENTMESH_CLIENT_SECRET"}
-
 // backendEnv builds the environment for a command-backed service: the node's
-// environment minus its own secrets, plus the operator-declared extras.
+// environment minus all AGENTMESH_* secrets, plus the operator-declared extras
+// (with extra overriding any preexisting ambient key of the same name).
 func backendEnv(extra map[string]string) []string {
+	override := make(map[string]struct{}, len(extra))
+	for k := range extra {
+		override[envKeyNorm(k)] = struct{}{}
+	}
 	env := make([]string, 0, len(os.Environ())+len(extra))
 	for _, kv := range os.Environ() {
 		if isNodeSecretEnv(kv) {
+			continue
+		}
+		key, _, _ := strings.Cut(kv, "=")
+		if _, ok := override[envKeyNorm(key)]; ok {
 			continue
 		}
 		env = append(env, kv)
@@ -39,11 +45,14 @@ func backendEnv(extra map[string]string) []string {
 	return env
 }
 
-func isNodeSecretEnv(kv string) bool {
-	for _, name := range nodeSecretEnvVars {
-		if strings.HasPrefix(kv, name+"=") {
-			return true
-		}
+func envKeyNorm(key string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(key)
 	}
-	return false
+	return key
+}
+
+func isNodeSecretEnv(kv string) bool {
+	key, _, _ := strings.Cut(kv, "=")
+	return strings.HasPrefix(strings.ToUpper(key), "AGENTMESH_")
 }

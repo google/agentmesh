@@ -24,6 +24,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -101,15 +102,22 @@ func main() {
 			baseURL = baseURL + "/mesh/service/discover"
 		}
 
-		discoveryURL := fmt.Sprintf("%s?type=%s&stream=true", baseURL, serviceType)
+		u, err := url.Parse(baseURL)
+		if err != nil {
+			log.Fatalf("Invalid discovery URL: %v", err)
+		}
+		q := u.Query()
+		q.Set("type", serviceType)
+		q.Set("stream", "true")
 		if serviceName != "" {
-			discoveryURL = fmt.Sprintf("%s&name=%s", discoveryURL, serviceName)
+			q.Set("name", serviceName)
 		}
 		if *timeoutArgs > 0 {
-			discoveryURL = fmt.Sprintf("%s&timeout=%ds", discoveryURL, *timeoutArgs)
+			q.Set("timeout", fmt.Sprintf("%ds", *timeoutArgs))
 		}
+		u.RawQuery = q.Encode()
 
-		req, err := http.NewRequestWithContext(ctx, "GET", discoveryURL, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
 		if err != nil {
 			log.Fatalf("Failed to create request: %v", err)
 		}
@@ -118,7 +126,12 @@ func main() {
 			req.Header.Set(api.HeaderMeshAuthentication, "Bearer "+resolvedToken)
 		}
 
-		resp, err := http.DefaultClient.Do(req)
+		streamClient := &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		resp, err := streamClient.Do(req)
 		if err != nil {
 			log.Fatalf("Request failed: %v", err)
 		}
@@ -129,24 +142,14 @@ func main() {
 		}()
 
 		if resp.StatusCode != http.StatusOK {
-			bodyBytes, _ := io.ReadAll(resp.Body)
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			log.Fatalf("Discovery failed with status: %d, error: %s", resp.StatusCode, string(bodyBytes))
 		}
 
-		reader := bufio.NewReader(resp.Body)
-		for {
-			line, err := reader.ReadString('\n')
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				if ctx.Err() != nil {
-					return // Context canceled
-				}
-				log.Fatalf("Failed to read stream: %v", err)
-			}
-
-			line = strings.TrimSpace(line)
+		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
 			if line == "" {
 				continue
 			}
@@ -158,6 +161,12 @@ func main() {
 				fmt.Printf("[%s]\n", strings.TrimSpace(strings.TrimPrefix(line, "event:")))
 			}
 		}
+		if err := scanner.Err(); err != nil {
+			if ctx.Err() != nil {
+				return // Context canceled
+			}
+			log.Fatalf("Failed to read stream: %v", err)
+		}
 		return
 	}
 
@@ -168,11 +177,18 @@ func main() {
 	}, nil)
 
 	// Connect to server using the URL
-	var mcpTransport mcp.Transport = &mcp.StreamableClientTransport{Endpoint: *serverURL}
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	var mcpTransport mcp.Transport = &mcp.StreamableClientTransport{
+		Endpoint:   *serverURL,
+		HTTPClient: &http.Client{CheckRedirect: noRedirect},
+	}
 	if resolvedToken != "" {
 		mcpTransport = &mcp.StreamableClientTransport{
 			Endpoint: *serverURL,
 			HTTPClient: &http.Client{
+				CheckRedirect: noRedirect,
 				Transport: &authTransport{
 					token:      resolvedToken,
 					underlying: http.DefaultTransport,

@@ -63,6 +63,8 @@ func (e *openAIEngine) Models(ctx context.Context) ([]string, error) {
 	return decodeModelIDs(resp.Body)
 }
 
+const maxModelListBytes = 1 << 20
+
 // decodeModelIDs parses an OpenAI-style /v1/models list response.
 func decodeModelIDs(r io.Reader) ([]string, error) {
 	var list struct {
@@ -70,7 +72,14 @@ func decodeModelIDs(r io.Reader) ([]string, error) {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(r).Decode(&list); err != nil {
+	data, err := io.ReadAll(io.LimitReader(r, maxModelListBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("invalid models response: %w", err)
+	}
+	if len(data) > maxModelListBytes {
+		return nil, fmt.Errorf("models response exceeds %d bytes", maxModelListBytes)
+	}
+	if err := json.Unmarshal(data, &list); err != nil {
 		return nil, fmt.Errorf("invalid models response: %w", err)
 	}
 	ids := make([]string, 0, len(list.Data))

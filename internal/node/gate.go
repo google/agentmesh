@@ -92,7 +92,9 @@ func (n *AgentMeshNode) HandleMCPStream(s network.Stream, reqCtx RequestContext)
 		if t, err := api.ParseServiceType(targetType); err == nil && t == api.ServiceType_SERVICE_TYPE_MCP {
 			if svc, ok := n.services.GetTyped(t, targetName); ok {
 				if mcpSvc, isMcp := svc.(*MCPService); isMcp {
-					mcpSvc.HandleStreamPassThrough(s, reqCtx)
+					mcpSvc.HandleStreamPassThroughWithRevocation(s, reqCtx, func() error {
+						return n.checkCallerRevoked(reqCtx.PeerID, reqCtx.ActorNode, reqCtx.RevocationIDs)
+					})
 					return
 				}
 			}

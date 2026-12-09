@@ -113,10 +113,16 @@ func (t backendTarget) apply(h http.Header) {
 // client returns an HTTP client that presents the backend credential on
 // every request, for backends dialled through an SDK rather than a proxy.
 func (t backendTarget) client() *http.Client {
-	if t.auth == "" {
-		return http.DefaultClient
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
-	return &http.Client{Transport: backendAuthTransport{target: t, base: http.DefaultTransport}}
+	if t.auth == "" {
+		return &http.Client{CheckRedirect: noRedirect}
+	}
+	return &http.Client{
+		Transport:     backendAuthTransport{target: t, base: http.DefaultTransport},
+		CheckRedirect: noRedirect,
+	}
 }
 
 type backendAuthTransport struct {
@@ -126,6 +132,8 @@ type backendAuthTransport struct {
 
 func (b backendAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
-	b.target.apply(req.Header)
+	if b.target.url != nil && strings.EqualFold(req.URL.Scheme, b.target.url.Scheme) && strings.EqualFold(req.URL.Host, b.target.url.Host) {
+		b.target.apply(req.Header)
+	}
 	return b.base.RoundTrip(req)
 }

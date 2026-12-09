@@ -955,6 +955,13 @@ func TestOIDCMethodsRejectPlaintextNonLoopbackTransport(t *testing.T) {
 				return err
 			},
 		},
+		{
+			name: "FetchJWT",
+			call: func() error {
+				_, err := strictNode.FetchJWT(ctx, nonLoopbackIssuer+"/token", "client-id", "client-secret")
+				return err
+			},
+		},
 	}
 
 	for _, tc := range cases {
