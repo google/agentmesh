@@ -47,7 +47,12 @@ const serviceSchema = z.object({
 });
 type Service = z.infer<typeof serviceSchema>;
 type ToolRow = { peer_id: string; tool_name?: string; description?: string; error?: string };
-const types: Record<string, number> = { mcp: 1, inference: 2, a2a: 3 };
+const types = new Map<string, number>([
+  ["mcp", 1],
+  ["inference", 2],
+  ["a2a", 3],
+  ["acp", 5],
+]);
 
 function text(value: unknown): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify(value) }] };
@@ -100,10 +105,12 @@ async function call(session: Session, peer: Peer, service: string, name: string,
 }
 
 async function catalog(session: Session, peer: Peer, type: string, signal: AbortSignal): Promise<Service[]> {
+  const typeId = types.get(type);
+  if (typeId === undefined) throw new Error("type must be mcp, inference, a2a or acp");
   const result = await call(session, peer, `system://${BASELINE_DATALOG.catalog_target}`, "list_local_services", { type }, { signal });
   const content = result.content[0];
   if (result.isError || content?.type !== "text") throw new Error("provider refused its service catalog");
-  return z.array(serviceSchema).max(MAX_SERVICES).parse(JSON.parse(content.text)).filter((s) => s.type === types[type]);
+  return z.array(serviceSchema).max(MAX_SERVICES).parse(JSON.parse(content.text)).filter((s) => s.type === typeId);
 }
 
 // Follow MCP cursors, but never accept an unbounded or looping catalog.
@@ -184,7 +191,7 @@ export function meshTools(ready: Session | Promise<Session>): MeshTool[] {
     annotations: { readOnlyHint: true, untrustedContentHint: true },
     description: "Discover remote services by type and optional name. Returns peer_id, srv_name and srv_description. This SDK member has no local_proxy_url; inference and A2A services require an SDK client or an agentmesh-node HTTP proxy.",
     inputSchema: {
-      type: z.string().describe("Required. One of: mcp, inference, a2a."),
+      type: z.string().describe("Required. One of: mcp, inference, a2a, acp."),
       name: z.string().optional().describe("Optional service name. Omit to list all services of the given type."),
       limit: z.number().int().optional().describe("Optional limit for pagination. Defaults to 20."),
       offset: z.number().int().optional().describe("Optional offset for pagination. Defaults to 0."),
@@ -193,7 +200,7 @@ export function meshTools(ready: Session | Promise<Session>): MeshTool[] {
     const setup = AbortSignal.any([extra.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
     const s = await withSignal(ready, setup);
     const type = args.type.toLowerCase();
-    if (types[type] === undefined) throw new Error("type must be mcp, inference or a2a");
+    if (!types.has(type)) throw new Error("type must be mcp, inference, a2a or acp");
     const name = args.name ? serviceTarget(args.name, type).slice(type.length + 3) : undefined;
     const peers = await withSignal(s.discover(type, name, { limit: MAX_PROVIDERS }), setup);
     const rows: { peer_id: string; srv_name: string; srv_description: string }[] = [];
@@ -202,15 +209,20 @@ export function meshTools(ready: Session | Promise<Session>): MeshTool[] {
       // alone; no provider is contacted, so none can fail or stall it.
       for (const peer of peers) rows.push({ peer_id: peer.peerId, srv_name: `${type}://${name}`, srv_description: "" });
     } else {
-      // A provider that fails or stalls is dropped, as in agentmesh-node.
-      const catalogs = await fanOut(peers, extra.signal, (peer, signal) => catalog(s, peer, type, signal));
+      // A provider that fails, stalls, or advertises malformed names is dropped, as in agentmesh-node.
+      const catalogs = await fanOut(peers, extra.signal, async (peer, signal) =>
+        (await catalog(s, peer, type, signal)).map((svc) => ({
+          srv_name: serviceTarget(svc.name, type),
+          srv_description: svc.description ?? "",
+        })),
+      );
       catalogs.forEach((result, i) => {
         if (result.status === "rejected") {
           console.error(`agentmesh: catalog from ${peers[i]!.peerId} failed: ${JSON.stringify(String(result.reason))}`);
           return;
         }
         for (const svc of result.value) {
-          rows.push({ peer_id: peers[i]!.peerId, srv_name: serviceTarget(svc.name, type), srv_description: svc.description ?? "" });
+          rows.push({ peer_id: peers[i]!.peerId, srv_name: svc.srv_name, srv_description: svc.srv_description });
           if (rows.length > MAX_RESULTS) throw new Error("too many services; narrow the discovery by name");
         }
       });

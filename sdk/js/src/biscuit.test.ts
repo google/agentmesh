@@ -15,7 +15,18 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { AUTHORIZER_LIMITS, BiscuitVerificationError, ROLE_ROUTER, loadBiscuit, requireRole, verifyPeerBiscuit, withinLimits } from "./biscuit.ts";
+import {
+  AUTHORIZER_LIMITS,
+  BiscuitVerificationError,
+  NotABiscuitError,
+  ROLE_ROUTER,
+  attenuateBiscuit,
+  loadBiscuit,
+  requireRole,
+  sealBiscuitForWire,
+  verifyPeerBiscuit,
+  withinLimits,
+} from "./biscuit.ts";
 import { ROLE_NODE } from "./controlplane.ts";
 
 interface Vector {
@@ -169,4 +180,49 @@ test("a fact-generation pass longer than biscuit-wasm's own 1 ms budget still co
   denied.addPolicy(wasm.Policy.fromString("allow if true"));
   const a2 = denied.buildAuthenticated(token);
   assert.throws(() => withinLimits(() => a2.authorizeWithLimits(limits)), (err: unknown) => "FailedLogic" in (err as object));
+});
+
+test("sealBiscuitForWire seals idempotently and distinguishes non-biscuits from untrusted biscuits", async () => {
+  const wasm = await loadBiscuit();
+  const kp = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+  const other = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+  const pub = new Uint8Array(32);
+  kp.getPublicKey().toBytes(pub);
+  const otherPub = new Uint8Array(32);
+  other.getPublicKey().toBytes(otherPub);
+
+  const peerId = "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB";
+  const b = wasm.Biscuit.builder();
+  b.addFact(wasm.Fact.fromString(`node(${JSON.stringify(peerId)})`));
+  b.addFact(wasm.Fact.fromString("expiration(2035-01-01T00:00:00Z)"));
+  b.addFact(wasm.Fact.fromString('role("mesh:role:node")'));
+  const raw = b.build(kp.getPrivateKey()).toBytes();
+
+  // Unsealed biscuit accepts tar_block attenuation locally.
+  const attenuated = await attenuateBiscuit(raw, { name: "local", rules: [{ allowedServices: ["mcp://calc"] }] }, [pub]);
+  assert.equal((await verifyPeerBiscuit(attenuated, peerId, [pub], NOW)).taskRules.length, 1);
+
+  // Wire-sealed biscuit verifies cleanly and rejects any further tar_block attenuation.
+  const sealedOnce = await sealBiscuitForWire(raw, [pub]);
+  assert.notDeepEqual(sealedOnce, raw);
+  const verified = await verifyPeerBiscuit(sealedOnce, peerId, [pub], NOW);
+  assert.equal(verified.peerId, peerId);
+  assert.deepEqual(verified.taskRules, []);
+  await assert.rejects(
+    attenuateBiscuit(sealedOnce, { name: "forged", rules: [{ allowedServices: ["*"] }] }, [pub]),
+    BiscuitVerificationError,
+  );
+
+  // Idempotent on an already-sealed biscuit (never throws AlreadySealed).
+  const sealedTwice = await sealBiscuitForWire(sealedOnce, [pub]);
+  assert.deepEqual(sealedTwice, sealedOnce);
+
+  // Non-biscuit stubs throw NotABiscuitError, whereas a real biscuit under an
+  // untrusted key throws BiscuitVerificationError (NOT NotABiscuitError).
+  await assert.rejects(sealBiscuitForWire(new TextEncoder().encode("not-a-biscuit"), [pub]), NotABiscuitError);
+  await assert.rejects(sealBiscuitForWire(new Uint8Array(0), [pub]), NotABiscuitError);
+  await assert.rejects(
+    sealBiscuitForWire(raw, [otherPub]),
+    (err: unknown) => err instanceof BiscuitVerificationError && !(err instanceof NotABiscuitError),
+  );
 });

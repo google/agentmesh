@@ -102,6 +102,7 @@ async function serveMCP(stream: Stream, connection: Connection): Promise<void> {
   }
   servedTargets.push(frame.targetService);
   await auth.write(toBinary(AuthResponseSchema, create(AuthResponseSchema, { success: true, biscuit: providerBiscuit })));
+  const rawStream = auth.unwrap();
 
   const server = new McpServer({ name: type === "" ? "catalog" : "calc", version: "0.0.1" });
   if (type === "") {
@@ -112,8 +113,11 @@ async function serveMCP(stream: Stream, connection: Connection): Promise<void> {
       content: [{ type: "text", text: String(a + b) }],
       structuredContent: { sum: a + b },
     }));
+    server.registerTool("blob", { inputSchema: { size: z.number() } }, async ({ size }) => ({
+      content: [{ type: "text", text: "a".repeat(size) }],
+    }));
   }
-  await server.connect(new StreamTransport(stream));
+  await server.connect(new StreamTransport(rawStream));
 }
 
 before(async () => {
@@ -156,7 +160,7 @@ test("a tool is listed and called over the mesh stream, and the provider is veri
     assert.equal(mcp.provider.peerId, provider.peerId.toString());
     assert.deepEqual(mcp.provider.labels, { region: "eu" });
     const { tools } = await mcp.client.listTools();
-    assert.deepEqual(tools.map((t) => t.name), ["add"]);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["add", "blob"]);
     const result = await mcp.client.callTool({ name: "add", arguments: { a: 2, b: 3 } });
     assert.deepEqual(result.content, [{ type: "text", text: "5" }]);
     assert.deepEqual(result.structuredContent, { sum: 5 });
@@ -296,4 +300,72 @@ test("only a node granted the service is its provider, as agentmesh-node's check
   } finally {
     providerBiscuit = nodeBiscuit;
   }
+});
+
+test("openMCPSession unwraps auth lpStream and StreamTransport accepts 5 MiB MCP frames", async () => {
+  const conn = await caller.dial(provider.getMultiaddrs()[0] as Parameters<typeof caller.dial>[0]);
+  const mcp = await openMCPSession(conn, frame("mcp://calc"), [cpKey]);
+  try {
+    // 5 MiB payload exceeds default 4 MiB byteStream maxBufferSize while staying under 8 MiB MAX_MCP_MESSAGE_BYTES.
+    const size = 5 * 1024 * 1024;
+    const res = await mcp.client.callTool({ name: "blob", arguments: { size } });
+    const content = res.content as Array<{ type: string; text: string }>;
+    assert.equal(content[0]?.text.length, size);
+  } finally {
+    await mcp.close();
+  }
+});
+
+test("StreamTransport closes underlying stream with timeout signal when read loop exits on error", async () => {
+  const target = new EventTarget();
+  let closeCalls = 0;
+  let sawSignal = false;
+  let abortCalls = 0;
+  const fakeStream = Object.assign(target, {
+    status: "open",
+    readStatus: "readable",
+    writeStatus: "writable",
+    log: Object.assign(() => {}, { error: () => {} }),
+    send: () => true,
+    push: () => {},
+    unshift: () => {},
+    close: async (opts?: { signal?: AbortSignal }) => {
+      closeCalls++;
+      sawSignal = opts?.signal !== undefined;
+      throw new Error("hung close");
+    },
+    abort: () => {
+      abortCalls++;
+    },
+  }) as unknown as Stream;
+
+  const transport = new StreamTransport(fakeStream);
+  let errorSeen: Error | undefined;
+  let closeCount = 0;
+  const closedDone = new Promise<void>((resolve) => {
+    transport.onclose = () => {
+      closeCount++;
+      resolve();
+    };
+  });
+  transport.onerror = (err) => {
+    errorSeen = err;
+  };
+  await transport.start();
+
+  // Deliver a valid varint-framed invalid JSON payload to trigger SyntaxError in #readLoop.
+  const bad = new TextEncoder().encode("{not-json");
+  const frameBytes = new Uint8Array(1 + bad.length);
+  frameBytes[0] = bad.length;
+  frameBytes.set(bad, 1);
+  target.dispatchEvent(Object.assign(new Event("message"), { data: frameBytes }));
+
+  await closedDone;
+  // Calling close() again afterwards must be a safe idempotent no-op.
+  await transport.close();
+  assert.ok(errorSeen instanceof SyntaxError, `expected SyntaxError, got ${String(errorSeen)}`);
+  assert.equal(closeCalls, 1, "readLoop finally must close the underlying stream once");
+  assert.equal(sawSignal, true, "StreamTransport.close must pass AbortSignal.timeout to stream.close()");
+  assert.equal(abortCalls, 1, "StreamTransport.close must fall back to abort when stream.close() rejects");
+  assert.equal(closeCount, 1, "onclose must fire exactly once");
 });

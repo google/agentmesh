@@ -26,7 +26,7 @@ import {
   goAwayStreamHandler,
 } from "./auth.ts";
 import { normalizeACPServiceTarget, openACPStream, type ACPStream, type ACPStreamOptions } from "./acp.ts";
-import { ROLE_ROUTER, attenuateBiscuit, requirePublish, requireRole, sealBiscuit, type VerifiedBiscuit } from "./biscuit.ts";
+import { ROLE_ROUTER, attenuateBiscuit, requirePublish, requireRole, sealBiscuit, sealBiscuitForWire, type VerifiedBiscuit } from "./biscuit.ts";
 import { ROLE_NODE } from "./controlplane.ts";
 import { encodeAuthFrame } from "./credential.ts";
 import { canonicalPeerId } from "./identity.ts";
@@ -184,6 +184,12 @@ export const JOIN_TIMEOUT_MS = 60_000;
 export const JOIN_SYNC_TIMEOUT_MS = 5_000;
 /** How long a provider's positive egress verdict is kept; agentmesh-node's labelGateTTL. */
 const EGRESS_VERDICT_TTL_MS = 5 * 60 * 1000;
+/** Maximum cached (peerId, targetService) egress verdicts before evicting expired/oldest entries. */
+const MAX_EGRESS_VERDICTS = 1024;
+/** Maximum distinct unjoined relay routers dialed concurrently from a single directory lookup. */
+const MAX_PENDING_RELAYS = 16;
+/** Maximum 32-bit signed setTimeout delay in Node.js and browsers (~24.85 days). */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * A member that is on the mesh: a libp2p host authenticated with at least
@@ -223,8 +229,9 @@ export class MeshSession {
   readonly #policyRulesRef: { current: string[] | undefined };
   readonly #egressRequireLabels: Record<string, string> | undefined;
   /** Peers verified as enrolled and holding the floor, until when; misses are never kept. */
-  readonly #egressVerdicts = new Map<string, Date>();
+  readonly #egressVerdicts: Map<string, Date>;
   readonly #taskBiscuit: Uint8Array | undefined;
+  #sealedTaskBiscuit: Uint8Array | undefined;
   readonly #isTaskView: boolean;
   readonly #closeController = new AbortController();
   #closed = false;
@@ -241,7 +248,9 @@ export class MeshSession {
       goAwayReceived: Map<string, number>;
       shunnedRouters: Map<string, number>;
       policyRulesRef: { current: string[] | undefined };
+      egressVerdicts: Map<string, Date>;
     },
+    sealedTaskBiscuit?: Uint8Array,
   ) {
     this.mesh = mesh;
     this.node = node;
@@ -251,6 +260,7 @@ export class MeshSession {
     this.shunnedRouters = sharedState?.shunnedRouters ?? new Map<string, number>();
     this.#heldRouterIds = sharedState?.heldRouterIds ?? new Set(routers.map((r) => r.peerId));
     this.#policyRulesRef = sharedState?.policyRulesRef ?? { current: undefined };
+    this.#egressVerdicts = sharedState?.egressVerdicts ?? new Map<string, Date>();
     this.#targetRouters = options.routers !== undefined && options.routers > 0 ? options.routers : DEFAULT_ROUTERS;
     this.#routerSelector = options.routerSelector;
     this.#routerPrefer = options.routerPrefer;
@@ -262,6 +272,7 @@ export class MeshSession {
     this.#syncJitterMs = options.controlPlaneSyncJitterMs ?? DEFAULT_CONTROL_PLANE_SYNC_JITTER_MS;
     this.#egressRequireLabels = options.egressRequireLabels;
     this.#taskBiscuit = taskBiscuit;
+    this.#sealedTaskBiscuit = sealedTaskBiscuit;
     this.#isTaskView = taskBiscuit !== undefined;
     if (!this.#isTaskView) {
       this.#scheduleRefresh();
@@ -279,19 +290,41 @@ export class MeshSession {
     return this.node.peerId.toString();
   }
 
-  /** The Biscuit presented on outbound service calls (task-attenuated when derived via attenuate()). */
+  /**
+   * The sealed Biscuit presented on outbound service calls (task-attenuated
+   * when derived via attenuate()). Always sealed so downstream peers cannot
+   * append tar_block attenuations offline.
+   */
   get biscuit(): Uint8Array {
+    return this.#sealedTaskBiscuit ?? this.mesh.wireBiscuit;
+  }
+
+  /** Local unsealed source Biscuit used solely for local .attenuate() / .seal(). */
+  #unsealedBiscuit(): Uint8Array {
     return this.#taskBiscuit ?? this.mesh.credential.biscuit;
+  }
+
+  /** Returns the sealed Biscuit for P2P wire transmission, sealing lazily if needed. */
+  async #wireBiscuit(): Promise<Uint8Array> {
+    if (this.#sealedTaskBiscuit !== undefined) {
+      return this.#sealedTaskBiscuit;
+    }
+    if (this.#taskBiscuit !== undefined) {
+      this.#sealedTaskBiscuit = await sealBiscuitForWire(this.#taskBiscuit, this.mesh.credential.controlPlaneKeys);
+      return this.#sealedTaskBiscuit;
+    }
+    return this.mesh.wireBiscuit;
   }
 
   /**
    * Returns a task-scoped MeshSession view sharing the underlying libp2p host
    * whose outbound MCP and HTTP service calls carry a Biscuit attenuated offline
-   * in memory with rule.
+   * in memory with rule (and sealed on the wire).
    */
   async attenuate(rule: MessageInitShape<typeof TaskAuthorizationRuleSchema>): Promise<MeshSession> {
-    const nextBiscuit = await attenuateBiscuit(this.biscuit, rule, this.mesh.credential.controlPlaneKeys);
-    return this.#deriveWithBiscuit(nextBiscuit);
+    const nextBiscuit = await attenuateBiscuit(this.#unsealedBiscuit(), rule, this.mesh.credential.controlPlaneKeys);
+    const wireCopy = await sealBiscuitForWire(nextBiscuit, this.mesh.credential.controlPlaneKeys);
+    return this.#deriveWithBiscuit(nextBiscuit, wireCopy);
   }
 
   /**
@@ -299,11 +332,11 @@ export class MeshSession {
    * holders cannot append any further blocks.
    */
   async seal(): Promise<MeshSession> {
-    const sealed = await sealBiscuit(this.biscuit, this.mesh.credential.controlPlaneKeys);
-    return this.#deriveWithBiscuit(sealed);
+    const sealed = await sealBiscuit(this.#unsealedBiscuit(), this.mesh.credential.controlPlaneKeys);
+    return this.#deriveWithBiscuit(sealed, sealed);
   }
 
-  #deriveWithBiscuit(taskBiscuit: Uint8Array): MeshSession {
+  #deriveWithBiscuit(taskBiscuit: Uint8Array, sealedTaskBiscuit: Uint8Array): MeshSession {
     const opts: JoinOptions = {
       refreshLeadMs: this.#refreshLeadMs,
       refreshRetryMs: this.#refreshRetryMs,
@@ -316,12 +349,22 @@ export class MeshSession {
       ...(this.#pinnedRouterAddresses !== undefined ? { routerAddresses: this.#pinnedRouterAddresses } : {}),
       ...(this.#egressRequireLabels !== undefined ? { egressRequireLabels: this.#egressRequireLabels } : {}),
     };
-    return new MeshSession(this.mesh, this.node, this.routers, this.banned, opts, taskBiscuit, {
-      heldRouterIds: this.#heldRouterIds,
-      goAwayReceived: this.goAwayReceived,
-      shunnedRouters: this.shunnedRouters,
-      policyRulesRef: this.#policyRulesRef,
-    });
+    return new MeshSession(
+      this.mesh,
+      this.node,
+      this.routers,
+      this.banned,
+      opts,
+      taskBiscuit,
+      {
+        heldRouterIds: this.#heldRouterIds,
+        goAwayReceived: this.goAwayReceived,
+        shunnedRouters: this.shunnedRouters,
+        policyRulesRef: this.#policyRulesRef,
+        egressVerdicts: this.#egressVerdicts,
+      },
+      sealedTaskBiscuit,
+    );
   }
 
   /**
@@ -378,8 +421,7 @@ export class MeshSession {
 
   async #detachRouter(peerId: string): Promise<void> {
     this.#heldRouterIds.delete(peerId);
-    const idx = this.routers.findIndex((r) => r.peerId === peerId);
-    if (idx !== -1) {
+    for (let idx = this.routers.findIndex((r) => r.peerId === peerId); idx !== -1; idx = this.routers.findIndex((r) => r.peerId === peerId)) {
       this.routers.splice(idx, 1);
     }
     await this.#hangUp(peerId);
@@ -415,7 +457,7 @@ export class MeshSession {
     const candidates = this.#candidatesForHolding();
     let matched = 0;
     for (const c of candidates) {
-      if (matchesLabels(c.labels, this.#routerSelector)) {
+      if (!this.banned.has(c.peerId) && matchesLabels(c.labels, this.#routerSelector)) {
         matched++;
       }
     }
@@ -451,7 +493,8 @@ export class MeshSession {
   #keepRouterAdmissions(): void {
     this.node.addEventListener("connection:open", (evt) => {
       const conn = evt.detail;
-      if (this.#closed || !this.routers.some((r) => r.peerId === conn.remotePeer.toString())) {
+      const remoteId = conn.remotePeer.toString();
+      if (this.#closed || this.banned.has(remoteId) || !this.routers.some((r) => r.peerId === remoteId)) {
         return;
       }
       void this.#authenticateRouter(conn).catch(() => {});
@@ -517,7 +560,7 @@ export class MeshSession {
       if (this.#closed) {
         return;
       }
-      if (this.#isRouterShunned(r.peerId)) {
+      if (this.banned.has(r.peerId) || this.#isRouterShunned(r.peerId)) {
         await this.#detachRouter(r.peerId);
         continue;
       }
@@ -529,13 +572,13 @@ export class MeshSession {
       }
       let reconnected = false;
       for (const backoffMs of [0, ...this.#redialBackoffsMs]) {
-        if (this.#closed || this.#isRouterShunned(r.peerId)) {
+        if (this.#closed || this.banned.has(r.peerId) || this.#isRouterShunned(r.peerId)) {
           break;
         }
         if (backoffMs > 0) {
           await sleepUnref(backoffMs, this.#closeController.signal);
         }
-        if (this.#closed || this.#isRouterShunned(r.peerId)) {
+        if (this.#closed || this.banned.has(r.peerId) || this.#isRouterShunned(r.peerId)) {
           break;
         }
         const addrs = this.#candidateAddressesFor(r.peerId, r.addr);
@@ -583,7 +626,7 @@ export class MeshSession {
         return failures;
       }
       const need = want - this.#heldRouterIds.size;
-      const exclude = new Set<string>([...this.#heldRouterIds, ...tried]);
+      const exclude = new Set<string>([...this.#heldRouterIds, ...tried, ...this.banned.peers()]);
       const picks = selectRouters(candidates, need, {
         ...(this.#routerSelector !== undefined ? { selector: this.#routerSelector } : {}),
         ...(this.#routerPrefer !== undefined ? { prefer: this.#routerPrefer } : {}),
@@ -784,24 +827,48 @@ export class MeshSession {
     const out: Multiaddr[] = [];
     const pendingRelays = new Map<string, Multiaddr[]>();
     for (const text of found.addrs) {
-      const ma = multiaddr(text);
-      const circuit = text.indexOf("/p2p-circuit");
-      if (circuit === -1) {
-        out.push(targetPeerOf(ma) === undefined ? ma.encapsulate(`/p2p/${peerId}`) : ma);
+      let ma: Multiaddr;
+      try {
+        ma = multiaddr(text);
+      } catch {
         continue;
       }
-      const relayAddr = multiaddr(text.slice(0, circuit));
-      const relay = targetPeerOf(relayAddr);
+      const circuit = text.indexOf("/p2p-circuit");
+      if (circuit === -1) {
+        let target: string | undefined;
+        try {
+          target = targetPeerOf(ma);
+        } catch {
+          continue;
+        }
+        if (target !== undefined && target !== peerId) {
+          continue;
+        }
+        out.push(target === undefined ? ma.encapsulate(`/p2p/${peerId}`) : ma);
+        continue;
+      }
+      let relayAddr: Multiaddr;
+      let relay: string | undefined;
+      try {
+        relayAddr = multiaddr(text.slice(0, circuit));
+        relay = targetPeerOf(relayAddr);
+      } catch {
+        continue;
+      }
       if (relay === undefined || this.banned.has(relay)) {
         continue;
       }
-      if (this.routers.some((r) => r.peerId === relay)) {
-        out.push(relayAddr.encapsulate(`/p2p-circuit/p2p/${peerId}`));
+      const held = this.routers.find((r) => r.peerId === relay);
+      if (held !== undefined) {
+        out.push(held.addr.encapsulate(`/p2p-circuit/p2p/${peerId}`));
         continue;
       }
-      const list = pendingRelays.get(relay) ?? [];
-      list.push(relayAddr);
-      pendingRelays.set(relay, list);
+      const list = pendingRelays.get(relay);
+      if (list !== undefined) {
+        list.push(relayAddr);
+      } else if (pendingRelays.size < MAX_PENDING_RELAYS) {
+        pendingRelays.set(relay, [relayAddr]);
+      }
     }
     if (pendingRelays.size > 0) {
       await Promise.all(
@@ -850,16 +917,27 @@ export class MeshSession {
       return { peerId: targetPeerOf(ma), addrs: [ma] };
     }
     const peerId = canonicalPeerId(peer.peerId);
-    const advertised = peer.addrs.map((text) => {
-      const ma = multiaddr(text);
-      return targetPeerOf(ma) === undefined ? ma.encapsulate(`/p2p/${peerId}`) : ma;
-    });
+    const advertised: Multiaddr[] = [];
+    for (const text of peer.addrs) {
+      let ma: Multiaddr;
+      let target: string | undefined;
+      try {
+        ma = multiaddr(text);
+        target = targetPeerOf(ma);
+      } catch {
+        continue;
+      }
+      if (target !== undefined && target !== peerId) {
+        continue;
+      }
+      advertised.push(target === undefined ? ma.encapsulate(`/p2p/${peerId}`) : ma);
+    }
     return { peerId, addrs: [...advertised, ...this.relayedAddresses(peerId)] };
   }
 
   /** `<router>/p2p-circuit/p2p/<peer>` through every router that admitted this member. */
   relayedAddresses(peerId: string): Multiaddr[] {
-    return this.routers.map((r) => r.addr.encapsulate(`/p2p-circuit/p2p/${peerId}`));
+    return this.routers.filter((r) => !this.banned.has(r.peerId)).map((r) => r.addr.encapsulate(`/p2p-circuit/p2p/${peerId}`));
   }
 
   /** Connects to a peer and runs the mutual auth handshake, returning its verified credential. */
@@ -904,7 +982,8 @@ export class MeshSession {
    */
   async openMCP(peer: Peer, targetService: string, options: MCPSessionOptions = {}): Promise<MCPSession> {
     const conn = await this.connect(peer, options.signal);
-    return openMCPSession(conn, encodeAuthFrame(this.biscuit, targetService), this.mesh.credential.controlPlaneKeys, { ...options, policyRules: this.policyRules }, this.#egressRequireLabels);
+    const wireBiscuit = await this.#wireBiscuit();
+    return openMCPSession(conn, encodeAuthFrame(wireBiscuit, targetService), this.mesh.credential.controlPlaneKeys, { ...options, policyRules: this.policyRules }, this.#egressRequireLabels);
   }
 
   /**
@@ -916,9 +995,10 @@ export class MeshSession {
   async openACPStream(peer: Peer, serviceNameOrURI: string, options: ACPStreamOptions = {}): Promise<ACPStream> {
     const targetService = normalizeACPServiceTarget(serviceNameOrURI);
     const conn = await this.connect(peer, options.signal);
+    const wireBiscuit = await this.#wireBiscuit();
     return openACPStream(
       conn,
-      encodeAuthFrame(this.biscuit, targetService),
+      encodeAuthFrame(wireBiscuit, targetService),
       this.mesh.credential.controlPlaneKeys,
       { ...options, policyRules: this.policyRules },
       this.#egressRequireLabels,
@@ -959,7 +1039,9 @@ export class MeshSession {
   /** Refreshes now and reschedules; exposed so a caller can force it. */
   async refresh(): Promise<void> {
     await this.#refreshCredential();
-    this.#scheduleRefresh();
+    if (!this.#isTaskView) {
+      this.#scheduleRefresh();
+    }
   }
 
   /**
@@ -1014,7 +1096,14 @@ export class MeshSession {
   }
 
   async #syncOnce(): Promise<ControlPlaneSync> {
-    const result = await this.mesh.syncControlPlane();
+    const signal = this.#closeController.signal;
+    const result = await this.mesh.syncControlPlane(signal);
+    if (result.keysChanged) {
+      this.#egressVerdicts.clear();
+    }
+    if (this.#closed) {
+      return result;
+    }
     if (result.refreshed) {
       await this.#readmitRouters();
     }
@@ -1022,17 +1111,25 @@ export class MeshSession {
       const { banned } = this.banned.reconcile(canonicalPeerIds(result.bannedPeerIds), result.fetchedAt);
       await Promise.all(banned.map((peerId) => this.#evict(peerId)));
     }
-    if (!this.#closed && this.#heldRouterIds.size < this.#wantRouters()) {
-      await this.topUpRouters().catch(() => {});
+    if (this.#closed) {
+      return result;
+    }
+    if (this.#heldRouterIds.size < this.#wantRouters()) {
+      await this.topUpRouters(signal).catch(() => {});
     }
     if (!this.#closed) {
       void this.keepRouters().catch(() => {});
     }
+    if (this.#closed) {
+      return result;
+    }
     // The policy is what grants a provider the service it serves (requirePublish).
     try {
-      await this.syncPolicy();
+      await this.syncPolicy(signal);
     } catch (err) {
-      result.errors.push(`policy: ${err instanceof Error ? err.message : String(err)}`);
+      if (!this.#closed) {
+        result.errors.push(`policy: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     return result;
   }
@@ -1050,6 +1147,7 @@ export class MeshSession {
 
   #scheduleSync(delayMs: number): void {
     clearTimeout(this.#syncTimer);
+    const clampedDelay = Math.min(MAX_TIMEOUT_MS, Math.max(0, Number.isFinite(delayMs) ? delayMs : 0));
     this.#syncTimer = setTimeout(() => {
       this.#syncTriggered = false;
       const run = ++this.#syncRuns;
@@ -1067,13 +1165,48 @@ export class MeshSession {
             this.#scheduleSync(this.#syncIntervalMs + Math.floor(Math.random() * (this.#syncIntervalMs / 10 + 1)));
           }
         });
-    }, delayMs);
+    }, clampedDelay);
     this.#syncTimer.unref?.();
   }
 
-  /** Drops a banned peer's connections. */
+  #purgeEgressVerdictsForPeer(peerId: string): void {
+    const prefix = `${peerId}|`;
+    for (const key of this.#egressVerdicts.keys()) {
+      if (key.startsWith(prefix)) {
+        this.#egressVerdicts.delete(key);
+      }
+    }
+  }
+
+  #recordEgressVerdict(key: string, expiry: Date, nowMs: number): void {
+    this.#egressVerdicts.delete(key);
+    if (this.#egressVerdicts.size >= MAX_EGRESS_VERDICTS) {
+      for (const [k, exp] of this.#egressVerdicts) {
+        if (exp.getTime() <= nowMs) {
+          this.#egressVerdicts.delete(k);
+        }
+      }
+      while (this.#egressVerdicts.size >= MAX_EGRESS_VERDICTS) {
+        const oldest = this.#egressVerdicts.keys().next().value;
+        if (oldest === undefined) {
+          break;
+        }
+        this.#egressVerdicts.delete(oldest);
+      }
+    }
+    this.#egressVerdicts.set(key, expiry);
+  }
+
+  /** Drops a banned peer's connections, router admission, and cached verdicts. */
   async #evict(peerId: string): Promise<void> {
-    await this.#hangUp(peerId);
+    let canonical = peerId;
+    try {
+      canonical = canonicalPeerId(peerId);
+    } catch {
+      // Non-canonical input; still drop any matching verdicts/connections.
+    }
+    this.#purgeEgressVerdictsForPeer(canonical);
+    await this.#detachRouter(canonical);
   }
 
   /**
@@ -1129,8 +1262,9 @@ export class MeshSession {
   }
 
   /** Re-reads the mesh policy from the control plane. */
-  async syncPolicy(): Promise<void> {
-    this.#policyRulesRef.current = await this.mesh.controlPlane.policyRules(this.mesh.identity, this.mesh.credential.biscuit);
+  async syncPolicy(signal?: AbortSignal): Promise<void> {
+    this.#policyRulesRef.current = await this.mesh.controlPlane.policyRules(this.mesh.identity, this.mesh.credential.biscuit, signal);
+    this.#egressVerdicts.clear();
   }
 
   /**
@@ -1139,7 +1273,8 @@ export class MeshSession {
    */
   async request(peer: Peer, targetService: string, path: string, options: HTTPRequestOptions = {}): Promise<HTTPResponse> {
     const conn = await this.#egressConnection(peer, targetService, options.signal);
-    return httpRequestOverStream(conn, this.biscuit, targetService, path, options);
+    const wireBiscuit = await this.#wireBiscuit();
+    return httpRequestOverStream(conn, wireBiscuit, targetService, path, options);
   }
 
   /**
@@ -1149,21 +1284,32 @@ export class MeshSession {
    */
   async #egressConnection(peer: Peer, targetService: string, signal?: AbortSignal): Promise<Connection> {
     const conn = await this.connect(peer, signal);
-    const verdict = `${conn.remotePeer.toString()}|${targetService}`;
+    const remotePeerId = conn.remotePeer.toString();
+    if (this.banned.has(remotePeerId)) {
+      throw new Error(`peer ${remotePeerId} is banned by the control plane`);
+    }
+    const verdict = `${remotePeerId}|${targetService}`;
+    const nowMs = Date.now();
     const until = this.#egressVerdicts.get(verdict);
-    if (until !== undefined && until.getTime() > Date.now()) {
-      return conn;
+    if (until !== undefined) {
+      if (until.getTime() > nowMs) {
+        // Refresh insertion order for bounded LRU eviction.
+        this.#egressVerdicts.delete(verdict);
+        this.#egressVerdicts.set(verdict, until);
+        return conn;
+      }
+      this.#egressVerdicts.delete(verdict);
     }
     const provider = await authenticateWithPeer(conn, this.mesh.authFrame(), this.mesh.credential.controlPlaneKeys, signal);
     // Only nodes host services; a router's or an admin's credential is a member, not a provider.
     requireRole(provider, ROLE_NODE);
     await requirePublish(provider, targetService, this.policyRules);
     requireEgressLabels(provider, this.#egressRequireLabels);
-    const nowMs = Date.now();
-    const providerExpMs = provider.expiration instanceof Date ? provider.expiration.getTime() : nowMs + EGRESS_VERDICT_TTL_MS;
-    const verdictExpiryMs = Math.min(nowMs + EGRESS_VERDICT_TTL_MS, providerExpMs);
-    if (verdictExpiryMs > nowMs) {
-      this.#egressVerdicts.set(verdict, new Date(verdictExpiryMs));
+    const verifiedAtMs = Date.now();
+    const providerExpMs = provider.expiration instanceof Date ? provider.expiration.getTime() : verifiedAtMs + EGRESS_VERDICT_TTL_MS;
+    const verdictExpiryMs = Math.min(verifiedAtMs + EGRESS_VERDICT_TTL_MS, providerExpMs);
+    if (verdictExpiryMs > verifiedAtMs) {
+      this.#recordEgressVerdict(verdict, new Date(verdictExpiryMs), verifiedAtMs);
     }
     return conn;
   }
@@ -1190,23 +1336,35 @@ export class MeshSession {
       if (callerSignal !== undefined) {
         streamOptions.signal = callerSignal;
       }
-      return fetchOverStream(conn, this.biscuit, request, streamOptions);
+      const wireBiscuit = await this.#wireBiscuit();
+      return fetchOverStream(conn, wireBiscuit, request, streamOptions);
     };
   }
 
   #scheduleRefresh(): void {
-    if (this.#closed) {
+    if (this.#closed || this.#isTaskView) {
       return;
     }
     clearTimeout(this.#refreshTimer);
     const dueMs = this.mesh.credential.expiration * 1000 - this.#refreshLeadMs - Date.now();
-    const delay = Math.max(MIN_REFRESH_DELAY_MS, dueMs);
+    const delay = Math.min(MAX_TIMEOUT_MS, Math.max(MIN_REFRESH_DELAY_MS, dueMs));
     this.#refreshTimer = setTimeout(() => {
+      if (this.#closed) {
+        return;
+      }
+      // Delays longer than MAX_TIMEOUT_MS (~24.85 days) wake early to prevent
+      // 32-bit timer overflow; reschedule until the credential is actually due.
+      const remainingMs = this.mesh.credential.expiration * 1000 - this.#refreshLeadMs - Date.now();
+      if (remainingMs > MIN_REFRESH_DELAY_MS) {
+        this.#scheduleRefresh();
+        return;
+      }
       this.#refreshCredential().then(
         () => this.#scheduleRefresh(),
         () => {
           if (!this.#closed) {
-            this.#refreshTimer = setTimeout(() => this.#scheduleRefresh(), this.#refreshRetryMs);
+            const retryDelay = Math.min(MAX_TIMEOUT_MS, Math.max(0, this.#refreshRetryMs));
+            this.#refreshTimer = setTimeout(() => this.#scheduleRefresh(), retryDelay);
             this.#refreshTimer.unref?.();
           }
         },
@@ -1423,8 +1581,9 @@ export async function joinMesh(mesh: AgentMesh, options: JoinOptions = {}, timeo
   // persisted, and the sync that would have brought the new key runs only
   // once joined. Best effort; the stored credential serves when the control
   // plane cannot be reached.
+  let preJoinSync: ControlPlaneSync | undefined;
   try {
-    await mesh.syncControlPlane(AbortSignal.any([signal, AbortSignal.timeout(JOIN_SYNC_TIMEOUT_MS)]));
+    preJoinSync = await mesh.syncControlPlane(AbortSignal.any([signal, AbortSignal.timeout(JOIN_SYNC_TIMEOUT_MS)]));
   } catch {
     // Joining goes on with what the credential holds, unless the caller
     // stopped the join while the control plane kept it waiting.
@@ -1442,6 +1601,9 @@ export async function joinMesh(mesh: AgentMesh, options: JoinOptions = {}, timeo
   }
 
   const banned = new BanSet();
+  if (preJoinSync?.bannedPeerIds !== undefined) {
+    banned.reconcile(canonicalPeerIds(preJoinSync.bannedPeerIds), preJoinSync.fetchedAt);
+  }
   const node = await createMeshHost(mesh.identity, { ...options, banned });
   let session: MeshSession | undefined;
   try {

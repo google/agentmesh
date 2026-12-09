@@ -20,6 +20,8 @@
 import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
 import { timestampFromMs } from "@bufbuild/protobuf/wkt";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import http from "node:http";
 import { test } from "node:test";
 import {
   egressChallenge,
@@ -364,5 +366,135 @@ test("an injected fetch is called unbound, as a browser's window.fetch requires"
   const client = new ControlPlaneClient({ url: "http://127.0.0.1:1", fetch: strict });
   await client.keys([cpKey.publicKeyRaw]);
   assert.equal(receiver, undefined);
+});
+
+test("ControlPlaneClient refuses HTTP redirects without forwarding bodies or challenge headers", async () => {
+  let targetHits = 0;
+  const target = http.createServer((_req, res) => {
+    targetHits++;
+    res.writeHead(200);
+    res.end();
+  });
+  target.listen(0, "127.0.0.1");
+  await once(target, "listening");
+  const targetPort = (target.address() as { port: number }).port;
+
+  const redirector = http.createServer((_req, res) => {
+    res.writeHead(307, { Location: `http://127.0.0.1:${targetPort}/stolen` });
+    res.end();
+  });
+  redirector.listen(0, "127.0.0.1");
+  await once(redirector, "listening");
+  const redirectPort = (redirector.address() as { port: number }).port;
+
+  try {
+    const id = Identity.generate();
+    const client = new ControlPlaneClient({ url: `http://127.0.0.1:${redirectPort}` });
+    await assert.rejects(client.enrollBootstrap({ identity: id, bootstrapToken: "sbt_secret" }));
+    await assert.rejects(client.refresh({ identity: id, biscuit }));
+    assert.equal(targetHits, 0, "redirect target must never receive enrollment or refresh requests");
+  } finally {
+    redirector.close();
+    target.close();
+  }
+});
+
+test("ControlPlaneClient preserves subpath base URLs across endpoints", async () => {
+  const id = Identity.generate();
+  const seenUrls: string[] = [];
+  const mockFetch: typeof globalThis.fetch = (async (input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
+    const req = new Request(input, init);
+    seenUrls.push(req.url);
+    const u = new URL(req.url);
+    if (req.method === "GET" && u.pathname === "/agentmesh/keys") {
+      return proto(toBinary(KeysResponseSchema, signedKeys([cpKey])));
+    }
+    if (req.method === "GET" && u.pathname === "/agentmesh/policies") {
+      return proto(toBinary(PolicyConfigGetResponseSchema, create(PolicyConfigGetResponseSchema, { datalogRules: ["r(true) <- true"] })));
+    }
+    return new Response(`unexpected ${req.method} ${u.pathname}`, { status: 404 });
+  }) as typeof globalThis.fetch;
+
+  for (const base of ["https://corp.example/agentmesh", "https://corp.example/agentmesh/"]) {
+    seenUrls.length = 0;
+    const client = new ControlPlaneClient({ url: base, fetch: mockFetch });
+    assert.deepEqual(await client.keys([cpKey.publicKeyRaw]), [cpKey.publicKeyRaw]);
+    assert.deepEqual(await client.policyRules(id, biscuit), ["r(true) <- true"]);
+    assert.deepEqual(seenUrls, ["https://corp.example/agentmesh/keys", "https://corp.example/agentmesh/policies"]);
+  }
+});
+
+test("ControlPlaneClient cancels oversized streaming responses immediately instead of buffering whole body", async () => {
+  let pulls = 0;
+  let cancelled = false;
+  const hugeStream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulls++;
+      controller.enqueue(new Uint8Array(256 * 1024));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const client = new ControlPlaneClient({
+    url: "http://127.0.0.1:1",
+    fetch: (async () => new Response(hugeStream, { status: 200 })) as typeof fetch,
+  });
+  await assert.rejects(client.info(), /exceeds the 1048576 byte limit/);
+  assert.equal(cancelled, true, "oversized response stream must be cancelled immediately");
+  assert.ok(pulls <= 6, `expected reader to stop right after 1 MiB, pulled ${pulls} chunks`);
+});
+
+test("enrollBootstrap and policyRules honor AbortSignal on HTTP requests and clamp huge pollIntervalSeconds", async () => {
+  const id = Identity.generate();
+  let enrollCalls = 0;
+  let statusCalls = 0;
+  const preAborted = AbortSignal.abort(new Error("already cancelled"));
+  const client = new ControlPlaneClient({
+    url: "http://127.0.0.1:1",
+    fetch: (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const req = new Request(input, init);
+      const path = new URL(req.url).pathname;
+      if (path === "/enroll") {
+        enrollCalls++;
+        return proto(
+          toBinary(
+            BootstrapEnrollResponseSchema,
+            create(BootstrapEnrollResponseSchema, { status: EnrollmentStatus.PENDING, pollIntervalSeconds: 2_147_483_647 }),
+          ),
+        );
+      }
+      if (path === "/enroll/status") {
+        statusCalls++;
+      }
+      return new Promise<Response>((_, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          reject(sig.reason);
+          return;
+        }
+        sig?.addEventListener("abort", () => reject(sig.reason), { once: true });
+      });
+    }) as typeof fetch,
+  });
+
+  // Pre-aborted signal never dispatches POST /enroll or GET /policies.
+  await assert.rejects(client.enrollBootstrap({ identity: id, bootstrapToken: "x", signal: preAborted }), /already cancelled/);
+  assert.equal(enrollCalls, 0);
+  await assert.rejects(client.policyRules(id, biscuit, preAborted), /already cancelled/);
+
+  // Huge pollIntervalSeconds must not overflow 32-bit setTimeout into a 1ms polling storm.
+  const ctl = new AbortController();
+  const pending = client.enrollBootstrap({ identity: id, bootstrapToken: "x", signal: ctl.signal });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(statusCalls, 0, "overflowing pollIntervalSeconds must stay clamped instead of busy-looping");
+  ctl.abort(new Error("stop polling"));
+  await assert.rejects(pending, /stop polling/);
+
+  // In-flight GET /policies aborts promptly via signal.
+  const polCtl = new AbortController();
+  const polReq = client.policyRules(id, biscuit, polCtl.signal);
+  polCtl.abort(new Error("policy cancelled"));
+  await assert.rejects(polReq, /policy cancelled/);
 });
 
