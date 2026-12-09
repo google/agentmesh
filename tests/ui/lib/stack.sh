@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -55,7 +56,7 @@ stack_cleanup() {
 wait_for() {
   local url="$1" name="$2"
   for _ in $(seq 1 50); do
-    if curl -fsS -o /dev/null "${url}" 2>/dev/null; then
+    if curl -fsS --noproxy '127.0.0.1,localhost' -o /dev/null "${url}" 2>/dev/null; then
       return 0
     fi
     sleep 0.2

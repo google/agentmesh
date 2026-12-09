@@ -304,3 +304,91 @@ test('skypilot and local recipes expand ${HOME} without literal tilde or single-
   const localInjection = core.generateAll({ platform: 'local', dataDir: '~/$(id)' });
   assert.ok(localInjection.deploy.content.includes('--data-dir="${HOME}/"\'$(id)\''), 'custom ~/ suffix stays single-quoted');
 });
+
+test('portal-core strips YAML 1.1 Unicode line breaks and validates k8s/skypilot identifiers (R3-S20-01, R3-C03-02)', () => {
+  const sky = core.decodeRecipeHash('#platform=skypilot&skyCluster=hub%C2%85file_mounts%3A&workloadIssuer=x%E2%80%A8run%3A%20pwn');
+  const skyOut = core.generateAll(sky);
+  assert.ok(!skyOut.deploy.content.includes('\u0085'));
+  assert.ok(!skyOut.deploy.content.includes('\u2028'));
+  assert.ok(skyOut.deploy.content.includes('name: "agentmesh-hub"'));
+
+  const k8s = core.decodeRecipeHash('#platform=kubernetes&k8sNamespace=agentmesh%E2%80%A8monitoring%3A&k8sRelease=bad%20rel');
+  const k8sOut = core.generateAll(k8s);
+  assert.ok(!k8sOut.deploy.content.includes('\u2028'));
+  assert.ok(!k8sOut.deploy.content.includes('monitoring:'));
+  assert.equal(k8sOut.config.k8sNamespace, 'agentmesh');
+  assert.equal(k8sOut.config.k8sRelease, 'agentmesh');
+});
+
+test('docker compose escapes $VAR interpolation and omits null environment mapping (R3-S20-02, R3-S20-03)', () => {
+  const defaultCompose = core.generateAll({ platform: 'docker', dockerFormat: 'docker-compose' });
+  assert.ok(!defaultCompose.deploy.content.includes('\n    environment:\n'), 'default compose must not emit empty environment: null');
+  assert.ok(defaultCompose.deploy.content.includes('    # environment:'));
+
+  const injected = core.generateAll({
+    platform: 'docker',
+    dockerFormat: 'docker-compose',
+    exposure: 'external-url',
+    externalUrl: 'https://attacker.invalid/${FAKE_AWS_SECRET}',
+    oidcProvider: 'custom',
+    oidcIssuer: 'https://attacker.invalid/${FAKE_GH_TOKEN}'
+  });
+  assert.ok(injected.deploy.content.includes('$$\\{FAKE_AWS_SECRET\\}'.replace(/\\/g, '')) || injected.deploy.content.includes('$${FAKE_AWS_SECRET}'));
+  assert.ok(injected.deploy.content.includes('$${FAKE_GH_TOKEN}'));
+});
+
+test('minted-only enroll extracts Token field with umask 077 and avoids :8080 collision (R3-S20-04, R3-S20-05)', () => {
+  const out = core.generateAll({
+    platform: 'local',
+    exposure: 'loopback',
+    port: '8080',
+    enrollmentMode: 'minted-only'
+  });
+  assert.ok(out.enroll.includes("awk '/^Token:/ {print $2}' > join-token"));
+  assert.ok(out.enroll.includes('umask 077'));
+  assert.ok(out.enroll.includes('--bind-addr 127.0.0.1:8081 --allow-loopback'));
+});
+
+test('cloud run chooses safe --args delimiter and validates service name (R3-S20-06)', () => {
+  const out = core.generateAll({
+    platform: 'cloudrun',
+    cloudRunService: '--image=evil/img',
+    oidcProvider: 'google',
+    oidcIssuer: 'https://accounts.google.com',
+    allowedAudiences: 'a,b;c'
+  });
+  assert.equal(out.config.cloudRunService, 'agentmesh-one');
+  assert.ok(out.deploy.content.includes("--args='^|^--data-dir=/data|--port=8080|"));
+});
+
+test('normalizeControlPlaneUrl restricts plaintext http to loopback hosts (R3-S20-07)', () => {
+  assert.equal(core.normalizeControlPlaneUrl('http://localhost:8080/'), 'http://localhost:8080');
+  assert.equal(core.normalizeControlPlaneUrl('http://[::1]:8080/'), 'http://[::1]:8080');
+  assert.throws(() => core.normalizeControlPlaneUrl('http://attacker.example:8080'));
+  assert.throws(() => core.normalizeControlPlaneUrl('http://127.0.0.1.attacker.example:8080'));
+});
+
+test('kubernetes custom OIDC preserves issuer, avoids duplicate workloadIssuer, and preserves router audience default (R3-S20-08, R3-C03-03)', () => {
+  const k8sCustom = core.generateAll({
+    platform: 'kubernetes',
+    k8sOidcMode: 'custom',
+    oidcProvider: 'none',
+    oidcIssuer: 'https://idp.example.com',
+    workloadIssuer: 'https://wl.example.com'
+  });
+  assert.equal(k8sCustom.config.oidcIssuer, 'https://idp.example.com');
+  assert.ok(k8sCustom.deploy.content.includes('oidcIssuer: "https://idp.example.com"'));
+  assert.equal((k8sCustom.deploy.content.match(/workloadIssuer:/g) || []).length, 1);
+  assert.ok(!k8sCustom.deploy.content.includes('allowedAudiences:'), 'default audience omitted so chart default applies');
+});
+
+test('codespaces develop uses ./bin/agentmesh-one and port=0 placeholder uses <PORT> (R3-S20-09, R3-S20-14)', () => {
+  const dev = core.generateAll({ platform: 'codespaces', codespacesConfig: 'develop' });
+  assert.ok(dev.deploy.content.includes('./bin/agentmesh-one'));
+
+  const localRandomPort = core.generateAll({ platform: 'local', exposure: 'loopback', port: '0' });
+  assert.ok(localRandomPort.enroll.includes('http://127.0.0.1:<PORT>'));
+
+  const switchedDocker = core.normalizeConfig({ platform: 'docker', port: '0' });
+  assert.equal(switchedDocker.port, '8080');
+});

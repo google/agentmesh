@@ -344,8 +344,8 @@ None of the fields in `broker` is a secret value:
   plane and calls AWS STS `AssumeRoleWithWebIdentity`:
   - `role_arn`: required. IAM role ARN to assume.
   - `session_policy`: optional IAM session policy JSON template intersected with
-    the caller's `TaskAuthorizationRule` (`allowed_permissions` ->
-    `Action`, `allowed_resources` -> `Resource`).
+    the caller's `TaskAuthorizationRule` (`allowed_permissions` →
+    `Action`, `allowed_resources` → `Resource`).
 - **`platform_identity`** (`PlatformIdentity`): uses the egress node's own
   ambient cloud identity (such as the GCE/GKE metadata server) narrowed by
   `scopes`.
@@ -436,7 +436,8 @@ directory at `GET/HEAD /ingress/<peer_id>/<path>`:
 `PolicyConfig.gateway_policy` (`GatewayPolicy` in `api/agentmesh.proto`) is an
 optional mesh guardrail block distributed to enrolled nodes in
 `GET /policies` and refreshed live on every policy update. When an OS-managed
-policy file (`/etc/agentmesh/managed-policy.yaml`) is also present on a node,
+policy file (`/etc/agentmesh/managed-policy.yaml` on Unix, or
+`%ProgramData%\agentmesh\managed-policy.yaml` on Windows) is also present on a node,
 the two are merged with **strictest-wins** semantics—mesh policy only
 tightens local controls and can never loosen them.
 
@@ -545,7 +546,8 @@ statements.
 | `granted_ingress_exact`, `_set`, `_prefix`, `_suffix`, `_all`, `_all_types` | type, name/set/pattern, auth mode | control plane and node rules, from `allowed_ingress` |
 | `granted_ingress_documents` | `true` | control plane and node rules, from `allow_ingress_documents` and `served_by` destinations with published keys or ingress documents |
 | `granted_target_exact`, `_set`, `_prefix`, `_suffix`, `_all`, `_all_facts` | fact, value/set/pattern | control plane and node rules |
-| `http_granted_service_exact`, `_prefix`, `_suffix`, `_all`, `_all_types` | type, name/pattern | control plane and node rules, for an `http` entry |
+| `role_http_method_ok`, `role_http_path_ok` | role, type, key | role-scoped Datalog rules minted in Block 0 and shipped in `datalog_rules` for each `http` entry so two roles narrowing the same service key never combine methods and paths across roles |
+| `http_granted_service_exact`, `_prefix`, `_suffix`, `_all`, `_all_types` | type, name/pattern | legacy baseline rules for direct `http` facts |
 | `granted_method` | type, key, set | control plane and node rules, for an `http` entry |
 | `granted_path_exact`, `granted_path_prefix` | type, key, set/prefix | control plane and node rules, for an `http` entry |
 | `granted_method_any`, `granted_path_any` | type, key | control plane and node rules, for an `http` entry with no `methods` or no `paths` |

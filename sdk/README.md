@@ -9,7 +9,7 @@ its own process, without a `agentmesh-node` sidecar. Three languages are in scop
   listeners (private P2P and public external HTTP ingress), `WhoIs`, outbound
   mesh `*http.Client`, local progressive-discovery `MCPHandler()`, and
   zero-secret OpenAI `/v1` `InferenceHandler()`.
-- [`js/`](js/) — `agentmesh-p2p`, TypeScript for Node.js, built on
+- [`js/`](js/) — `@agentmesh-p2p/sdk`, TypeScript for Node.js, built on
   [js-libp2p](https://github.com/libp2p/js-libp2p).
 - [`python/`](python/) — `agentmesh-p2p` (import `agent_mesh`), built on
   [py-libp2p](https://github.com/libp2p/py-libp2p).
@@ -266,7 +266,7 @@ messages in `api/agentmesh.proto`. Bodies are capped at 1 MiB on both sides.
 
 ### Streams
 
-Four protocols. The first two and the last start with a length-prefixed
+Five protocols. The first two, `/mesh/acp/1.0.0`, and `/mesh/goaway/1.0.0` start with a length-prefixed
 protobuf frame; framing is the go-msgio varint style (unsigned varint byte
 length, then the bytes), with a 64 KiB cap on the first frame.
 
@@ -299,6 +299,10 @@ length, then the bytes), with a 64 KiB cap on the first frame.
   `Content-Length` or chunked transfer coding; a response with neither runs
   to the end of the stream. The JS SDK frames these itself
   (`http1.ts`), so the same code runs in a browser.
+- `/mesh/acp/1.0.0` (`internal/acp/transport.go`). Client opens a stream carrying
+  ACP JSON-RPC and SSE event-stream traffic (`acp.ts` in `sdk/js`) to a
+  supervised coding-agent session (`acp://`). The SDKs are clients of this
+  protocol only; they serve no ACP sessions.
 - `/mesh/goaway/1.0.0` (`HandleGoAway`). A router opens it to a member it
   will no longer hold and sends one `RouterGoAway{reason, retry_after}`:
   `DRAINING` when it is stopping, `OVERLOADED` when it holds more members
@@ -315,7 +319,7 @@ length, then the bytes), with a 64 KiB cap on the first frame.
 
 A provider announces a service to a router it holds as a record under
 the key `sha256("mesh:service:<type>[:<name>]")`, once for the type and once
-for the name (`<type>` is `mcp`, `inference`, `a2a` or `egress`), with the
+for the name (`<type>` is `mcp`, `inference`, `a2a`, `egress` or `acp`), with the
 addresses it is reached at; the router keeps the record and places it on
 the routers closest to the key. A consumer asks a router it holds for the
 providers of the same key, dials one and opens `/mesh/mcp/1.0.0`. The SDKs
@@ -551,23 +555,22 @@ holds against the control plane's records.
   persisted; a restarted member reads them from `/info`.
 - Ban enforcement: `connect()` refuses to dial a banned peer, and its
   connections are dropped when the ban lands.
-- Publishing: `.github/workflows/sdk.yml` stamps the release tag's
+- Publishing: `.github/workflows/release.yml` stamps the release tag's
   version on both packages (`hack/sdk-version.sh`) and publishes
-  `agentmesh-p2p` to npm and `agentmesh-p2p` to PyPI through trusted
-  publishing. A prerelease tag (`v0.1.0-rc.4`) publishes under the npm
+  `@agentmesh-p2p/sdk` to npm via `publish-sdk-js` (OIDC trusted publishing)
+  and `agentmesh-p2p` to PyPI via `publish-sdk-python` (Google Cloud OSS Exit
+  Gate `oss-exit-gate-prod/agentmesh--pypi/`). `.github/workflows/sdk.yml` is
+  test-only. A prerelease tag (`v0.1.0-rc.4`) publishes under the npm
   dist-tag `next`, a stable tag under `latest`; PyPI needs no tag, `pip`
   skips prereleases on its own. When a publish job (`publish-sdk-js`
   or `publish-sdk-python`) fails after the GitHub release exists, re-run
   the failed job, or run the workflow by hand from the Actions tab with
   the tag and target SDK as input; it checks out that tag and publishes
-  the selected SDK. One-time setup by a package owner: on npmjs.com, publish `agentmesh-p2p` 0.1.0 once by hand
+  the selected SDK. One-time setup by a package owner: on npmjs.com, publish `@agentmesh-p2p/sdk` 0.1.0 once by hand
   (`cd sdk/js && npm publish --access public`; the trusted-publisher
   settings live on the package page, which exists only after that), then
-  register `google/agentmesh` with workflow `sdk.yml` under the package's
-  Settings, Trusted publishing; on pypi.org, add a pending publisher for
-  project `agentmesh-p2p` with the same repository and workflow (environment
-  `release`), which reserves the name and lets the first tag create the
-  project. No publishing token is stored in the repository.
+  register `google/agentmesh` with workflow `release.yml` under the package's
+  Settings, Trusted publishing. No publishing token is stored in the repository.
 - Docs: `site/content/docs/guides/native-sdks.md`.
 - Tests. Unit: a fake control plane rotates its key and bans a peer; each
   SDK learns both from a pull, refreshes under the new key and only under
@@ -673,6 +676,7 @@ one follows is named so a change on one side can be carried to the others.
 | `session.ts` | `session.py` | `MeshSession`: join, held routers, refresh loop, control plane sync loop, gossip events, `request()`, `fetch()` |
 | `discovery.ts` | `discovery.py` | service keys and directory requests to a held router, as `internal/node/directory_client.go`; lookups only, no records |
 | `mcp.ts` | `mcp_client.py` | MCP over `/mesh/mcp/1.0.0`, the client side of `internal/node/gate.go` |
+| `acp.ts` | — | ACP client helpers over `/mesh/acp/1.0.0` (`internal/acp/transport.go`) |
 | `libp2p-http.ts` | `libp2p_http.py` | `/libp2p-http` client (streaming), as go-libp2p-http; mesh URLs |
 | `http1.ts` | — | HTTP/1.1 heads and bodies on a libp2p stream, for `libp2p-http.ts` (Python uses `h11` in `libp2p_http.py`) |
 | `platform/*.ts`, `platform/*.browser.ts` | — | what differs between Node and a browser: transports and security (TCP+WebSocket with TLS; WebSocket and WebTransport with Noise), state (files; IndexedDB), the biscuit WASM loader. `package.json`'s `browser` field maps each to its twin; `scripts/bundle-browser.mjs` bundles for a page and fails if the browser graph reaches a `node:` module |

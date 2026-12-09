@@ -42,7 +42,7 @@ stack_start
 api() {
   local method="$1" path="$2"
   shift 2
-  curl -fsS -X "${method}" \
+  curl -fsS --noproxy '127.0.0.1,localhost' -X "${method}" \
     -H "Authorization: Bearer ${STACK_ADMIN_TOKEN}" \
     "$@" "${STACK_CP_URL}${path}"
 }

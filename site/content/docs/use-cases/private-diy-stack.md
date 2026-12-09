@@ -91,12 +91,10 @@ services:
     name: erp-db
     description: "Private Enterprise ERP SQLite Database (Invoices, Inventory, Wire Transfers)"
     target_url: "http://127.0.0.1:18890/mcp"
-    protocol: "streamable-http"
   - type: mcp
     name: payroll-vault
     description: "Restricted Executive Payroll Database (Default-Deny test target)"
     target_url: "http://127.0.0.1:18890/payroll-mcp"
-    protocol: "streamable-http"
 ```
 
 ### 2. Zero Trust Identity & Default-Deny Policy
@@ -169,7 +167,7 @@ Act 3 proves that an LLM or compromised harness cannot bypass enterprise guardra
 
 1. **3a. Unpermitted Service Name (`mcp://payroll-vault`):** Denied by control-plane Datalog policy (`biscuit: denied by no matching policies`).
 2. **3b. Unpermitted HTTP Mutation (`POST /v1/vendors/ACME-01`):** Denied with `HTTP 403`.
-3. **3c. Cross-Department Call (`dept=external` $\rightarrow$ `mcp://erp-db`):** Denied by the Vault node's local Datalog check (`failed to verify check #3: check if label("dept", "finance")`).
+3. **3c. Cross-Department Call (`dept=external` → `mcp://erp-db`):** Denied by the Vault node's local Datalog check (`failed to verify check #3: check if label("dept", "finance")`).
 4. **3d. Prompt-Injected Wire Transfer (`execute_wire_transfer`):** Blocked by the sealed `tar_block` on the task Biscuit while `lookup_invoice` continues to succeed:
 
 ```text

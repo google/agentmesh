@@ -181,7 +181,7 @@ OS background service running in gateway mode (`run --gateway --bind-addr 127.0.
 
 - **macOS (`launchd`)**: writes `~/Library/LaunchAgents/com.google.agentmesh.node.plist` and manages it with `launchctl`.
 - **Linux (`systemd --user`)**: writes `~/.config/systemd/user/agentmesh-node.service` (or recognizes distro-installed `/usr/lib/systemd/user/agentmesh-node.service`) and manages it with `systemctl --user`.
-- **Windows (Task Scheduler)**: writes `<data-dir>\agentmesh-node-service.cmd` and registers a limited-privilege logon task (`AgentMeshNode`) via `schtasks`.
+- **Windows (Task Scheduler)**: writes `<data-dir>\agentmesh-node-service.xml` and registers a limited-privilege logon task (`AgentMeshNode`) via `schtasks` launching `agentmesh-node.exe` directly without `cmd.exe`.
 
 Subcommands: `service install [--bind-addr 127.0.0.1:8080] [--mode <mode>]`, `service status`, `service start`, `service stop`, `service uninstall`.
 

@@ -26,9 +26,28 @@ import { ClientFactory, DefaultAgentCardResolver, JsonRpcTransportFactory } from
 import { AgentMesh, MeshSession } from "@agentmesh-p2p/sdk";
 
 const $ = (id) => document.getElementById(id);
+
+function isLoopbackHttpUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "http:") return false;
+    return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1" || u.hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+// Read non-secret defaults from query params and bootstrapToken from location.hash only.
 const params = new URLSearchParams(location.search);
+const hashParams = new URLSearchParams(location.hash.startsWith("#") ? location.hash.slice(1) : location.hash);
+const initialBootstrapToken = hashParams.get("bootstrapToken") ?? "";
+if (hashParams.has("bootstrapToken")) {
+  hashParams.delete("bootstrapToken");
+  const nextHash = hashParams.toString();
+  history.replaceState(null, "", location.pathname + location.search + (nextHash ? `#${nextHash}` : ""));
+}
 $("control-plane-url").value = params.get("controlPlaneUrl") ?? location.origin;
-$("bootstrap-token").value = params.get("bootstrapToken") ?? "";
+$("bootstrap-token").value = initialBootstrapToken;
 $("target-peer").value = params.get("peerId") ?? "";
 $("target-service").value = params.get("service") ?? "";
 
@@ -41,11 +60,15 @@ async function join(controlPlaneUrl, bootstrapToken) {
     // Empty resumes the enrollment saved in IndexedDB under this name.
     ...(bootstrapToken !== "" ? { bootstrapToken } : {}),
     stateDir: "browser-caller",
-    // A plaintext http:// control plane is otherwise accepted only on loopback.
-    allowInsecure: params.get("allowInsecure") === "true",
+    // Accept plaintext http:// only for exact loopback control planes.
+    allowInsecure: isLoopbackHttpUrl(controlPlaneUrl),
   });
   $("status").textContent = "joining";
   session = await mesh.join();
+  $("bootstrap-token").value = "";
+  if (location.hash) {
+    history.replaceState(null, "", location.pathname + location.search);
+  }
   $("peer-id").textContent = session.peerId;
   $("status").textContent = "on the mesh";
   window.addEventListener("pagehide", () => void session.close());

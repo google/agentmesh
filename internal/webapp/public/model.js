@@ -663,6 +663,34 @@ export function takeFragmentACP(hash) {
   };
 }
 
+export const SSE_MAX_BUFFER_CHARS = 4 * 1024 * 1024;
+
+/**
+ * Returns the in-memory deep-link pair code only when the active target
+ * (peerId, service) matches the target the code was issued for.
+ * @param {{ peerId: string, service: string, code: string } | undefined} scoped
+ * @param {string} peerId
+ * @param {string} service
+ * @returns {string}
+ */
+export function matchScopedPairCode(scoped, peerId, service) {
+  if (!scoped || !scoped.code || !service) return "";
+  if (scoped.service !== service) return "";
+  if (scoped.peerId !== "" && scoped.peerId !== peerId) return "";
+  return scoped.code;
+}
+
+/**
+ * Whether an ACP SSE stream should schedule a reconnect after a clean EOF.
+ * Exited sessions replay buffered events and close immediately; reconnecting
+ * them would spin against the host's SQLite store.
+ * @param {string} status
+ * @returns {boolean}
+ */
+export function shouldReconnectSSE(status) {
+  return status !== "exited";
+}
+
 /**
  * Incremental Server-Sent Events parser for chunked Fetch streams.
  * Normalizes CRLF, ignores comment lines (e.g. ": keepalive"), and leaves incomplete frames in rest.
@@ -673,13 +701,14 @@ export function parseSSEBuffer(buffer) {
   // Hold back a trailing CR so a CRLF split across chunks is not turned into "\n\n".
   const trailingCR = buffer.endsWith("\r");
   const head = trailingCR ? buffer.slice(0, -1) : buffer;
-  let normalized = head.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const normalized = head.includes("\r") ? head.replace(/\r\n/g, "\n").replace(/\r/g, "\n") : head;
   /** @type {{ id: number, data: string }[]} */
   const events = [];
+  let offset = 0;
   let sep;
-  while ((sep = normalized.indexOf("\n\n")) !== -1) {
-    const block = normalized.slice(0, sep);
-    normalized = normalized.slice(sep + 2);
+  while ((sep = normalized.indexOf("\n\n", offset)) !== -1) {
+    const block = normalized.slice(offset, sep);
+    offset = sep + 2;
     let id = 0;
     /** @type {string[]} */
     const dataLines = [];
@@ -697,7 +726,7 @@ export function parseSSEBuffer(buffer) {
       events.push({ id, data: dataLines.join("\n") });
     }
   }
-  return { events, rest: normalized + (trailingCR ? "\r" : "") };
+  return { events, rest: normalized.slice(offset) + (trailingCR ? "\r" : "") };
 }
 
 /**

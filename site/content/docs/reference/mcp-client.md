@@ -23,6 +23,7 @@ mcp-client -url <url> -stream -args '{"type":"mcp"}'      stream a service disco
 | `-tool` | | Tool to call. |
 | `-args` | `{}` | JSON object with the tool's arguments. With `-stream`, the discovery parameters: `type` (required) and `name`. |
 | `-stream` | `false` | Call `GET /mesh/service/discover?stream=true` on the node instead of an MCP server, and print each event as it arrives. |
+| `-pretty` | `false` | Indent JSON output. |
 | `-timeout` | `10` | Seconds before the client gives up. With `-stream`, also sent as the `timeout` of the discovery. |
 | `-token-path` | | File containing the node's API token, sent as `X-Mesh-Authentication: Bearer <token>`. Can also be set with `AGENTMESH_API_TOKEN`. |
 | `-token` | | The token as a value. Deprecated, because the value is visible in process listings. `-token-path` and the variable are preferred. |

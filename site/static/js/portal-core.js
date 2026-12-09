@@ -365,7 +365,22 @@
     if (typeof value !== 'string') {
       return '';
     }
-    return value.replace(/[\r\n\0]/g, '').trim();
+    return value
+      .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, '')
+      .trim();
+  }
+
+  function isLoopbackHost(hostname) {
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1' || hostname === '[::1]';
+  }
+
+  function isLoopbackHttpUrl(rawUrl) {
+    try {
+      var parsed = new URL(rawUrl);
+      return parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname);
+    } catch (_err) {
+      return false;
+    }
   }
 
   // POSIX single-quote escaping; safe against command substitution and expansion.
@@ -385,6 +400,11 @@
     return '"' + clean.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
   }
 
+  // Docker Compose interpolates $VAR / ${VAR} even inside double-quoted YAML strings.
+  function composeYamlQuote(value) {
+    return yamlQuote(value).replace(/\$/g, '$$$$');
+  }
+
   function normalizeConfig(input) {
     var cfg = {};
     var src = input && typeof input === 'object' ? input : {};
@@ -397,10 +417,37 @@
     if (!POLICY_PRESETS[cfg.policyPreset]) {
       cfg.policyPreset = DEFAULT_CONFIG.policyPreset;
     }
+    if (!/^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/.test(cfg.k8sNamespace)) {
+      cfg.k8sNamespace = DEFAULT_CONFIG.k8sNamespace;
+    }
+    if (!/^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/.test(cfg.k8sRelease)) {
+      cfg.k8sRelease = DEFAULT_CONFIG.k8sRelease;
+    }
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/.test(cfg.skyCluster)) {
+      cfg.skyCluster = DEFAULT_CONFIG.skyCluster;
+    }
+    if (!/^[a-zA-Z0-9._/-]{1,64}$/.test(cfg.skyInfra)) {
+      cfg.skyInfra = DEFAULT_CONFIG.skyInfra;
+    }
+    if (!/^[a-z]([a-z0-9-]{0,48}[a-z0-9])?$/.test(cfg.cloudRunService)) {
+      cfg.cloudRunService = DEFAULT_CONFIG.cloudRunService;
+    }
+    if (!/^[a-z]+-[a-z0-9-]+$/.test(cfg.cloudRunRegion)) {
+      cfg.cloudRunRegion = DEFAULT_CONFIG.cloudRunRegion;
+    }
+    if (!/^\d+$/.test(cfg.cloudRunTimeout)) {
+      cfg.cloudRunTimeout = DEFAULT_CONFIG.cloudRunTimeout;
+    }
+    if (cfg.platform === 'docker' && ['8080', '8443', '9090'].indexOf(cfg.port) === -1) {
+      cfg.port = '8080';
+    }
+    if (cfg.platform === 'skypilot' && ['cloudflare-quick', 'cloudflare-named'].indexOf(cfg.exposure) === -1) {
+      cfg.exposure = 'cloudflare-quick';
+    }
     if (cfg.oidcProvider !== 'none' && !cfg.oidcIssuer && OIDC_DEFAULTS[cfg.oidcProvider]) {
       cfg.oidcIssuer = OIDC_DEFAULTS[cfg.oidcProvider];
     }
-    if (cfg.oidcProvider === 'none') {
+    if (cfg.oidcProvider === 'none' && !(cfg.platform === 'kubernetes' && cfg.k8sOidcMode === 'custom')) {
       cfg.oidcIssuer = '';
     }
     if (!cfg.allowedAudiences) {
@@ -614,7 +661,8 @@
     if (cfg.codespacesTunnel === 'codespaces' && extraFlags.length === 0) {
       lines.push('make testnet');
     } else {
-      var cmdParts = ['agentmesh-one', '--data-dir=/workspaces/agentmesh/.agentmesh-one', '--port=8080'];
+      var bin = cfg.codespacesConfig === 'develop' ? './bin/agentmesh-one' : 'agentmesh-one';
+      var cmdParts = [bin, '--data-dir=/workspaces/agentmesh/.agentmesh-one', '--port=8080'];
       if (cfg.codespacesTunnel === 'codespaces') {
         cmdParts.push('--tunnel=codespaces');
       }
@@ -671,8 +719,20 @@
       includeQrFlag: false
     }));
 
-    var hasComma = args.some(function (a) { return a.indexOf(',') !== -1; });
-    var argsFlag = hasComma ? '^;^' + args.join(';') : args.join(',');
+    var delims = [',', ';', '|', ':', '@', '!', '^', '~'];
+    var chosenDelim = '';
+    for (var d = 0; d < delims.length; d++) {
+      var candidate = delims[d];
+      if (!args.some(function (a) { return a.indexOf(candidate) !== -1; })) {
+        chosenDelim = candidate;
+        break;
+      }
+    }
+    if (!chosenDelim) {
+      chosenDelim = ';';
+      args = args.map(function (a) { return a.replace(/;/g, ''); });
+    }
+    var argsFlag = chosenDelim === ',' ? args.join(',') : '^' + chosenDelim + '^' + args.join(chosenDelim);
 
     var lines = [];
     lines.push('#!/usr/bin/env bash');
@@ -886,7 +946,7 @@
       yaml.push('    image: ' + image);
       yaml.push('    restart: unless-stopped');
       yaml.push('    ports:');
-      yaml.push('      - ' + yamlQuote(portBinding));
+      yaml.push('      - ' + composeYamlQuote(portBinding));
       yaml.push('    volumes:');
       yaml.push('      - ' + volumeMount);
       if (policyJson) {
@@ -896,30 +956,35 @@
         yaml.push('      - ./tls:/etc/agentmesh/tls:ro');
       }
 
-      var envLines = [];
+      var envEntries = [];
       if (ephemeralSecrets && ephemeralSecrets.adminToken) {
-        envLines.push('      AGENTMESH_ADMIN_TOKEN: ' + yamlQuote(ephemeralSecrets.adminToken));
-      } else {
-        envLines.push('      # Optional: pin tokens via .env or let agentmesh-one generate them in /data');
-        envLines.push('      # AGENTMESH_ADMIN_TOKEN: ${AGENTMESH_ADMIN_TOKEN}');
+        envEntries.push('      AGENTMESH_ADMIN_TOKEN: ' + composeYamlQuote(ephemeralSecrets.adminToken));
       }
       if (cfg.enrollmentMode !== 'minted-only' && ephemeralSecrets && ephemeralSecrets.joinToken) {
-        envLines.push('      AGENTMESH_TOKEN: ' + yamlQuote(ephemeralSecrets.joinToken));
+        envEntries.push('      AGENTMESH_TOKEN: ' + composeYamlQuote(ephemeralSecrets.joinToken));
       }
       if (cfg.exposure === 'cloudflare-named') {
-        envLines.push('      AGENTMESH_TUNNEL_TOKEN: ${AGENTMESH_TUNNEL_TOKEN:?set in .env}');
+        envEntries.push('      AGENTMESH_TUNNEL_TOKEN: ${AGENTMESH_TUNNEL_TOKEN:?set in .env}');
       }
       if (cfg.dbDriver === 'postgres') {
-        envLines.push('      AGENTMESH_DB_DSN: ${AGENTMESH_DB_DSN:?set in .env}');
+        envEntries.push('      AGENTMESH_DB_DSN: ${AGENTMESH_DB_DSN:?set in .env}');
       }
-      if (envLines.length > 0) {
+      if (envEntries.length > 0) {
         yaml.push('    environment:');
-        yaml = yaml.concat(envLines);
+        if (!(ephemeralSecrets && ephemeralSecrets.adminToken)) {
+          yaml.push('      # Optional: pin tokens via .env or let agentmesh-one generate them in /data');
+          yaml.push('      # AGENTMESH_ADMIN_TOKEN: ${AGENTMESH_ADMIN_TOKEN}');
+        }
+        yaml = yaml.concat(envEntries);
+      } else {
+        yaml.push('    # environment:');
+        yaml.push('      # Optional: pin tokens via .env or let agentmesh-one generate them in /data');
+        yaml.push('      # AGENTMESH_ADMIN_TOKEN: ${AGENTMESH_ADMIN_TOKEN}');
       }
 
       yaml.push('    command:');
       for (var j = 0; j < args.length; j++) {
-        yaml.push('      - ' + yamlQuote(args[j]));
+        yaml.push('      - ' + composeYamlQuote(args[j]));
       }
       if (cfg.dockerVolume !== 'bind') {
         yaml.push('');
@@ -1003,7 +1068,7 @@
     yaml.push('# Read startup banner & URL:');
     yaml.push('#   sky logs ' + shellQuote(cluster) + ' 1 --no-follow');
     yaml.push('');
-    yaml.push('name: ' + cluster);
+    yaml.push('name: ' + yamlQuote(cluster));
     yaml.push('');
     yaml.push('resources:');
     yaml.push('  disk_size: 20');
@@ -1118,25 +1183,34 @@
     if (cfg.k8sOidcMode === 'k8s-cluster') {
       values.push('  insecureSkipTlsVerify: true');
       values.push('  oidcIssuer: "" # Set via --set controlPlane.oidcIssuer="$ISSUER"');
-      values.push('  workloadIssuer: "" # Set via --set controlPlane.workloadIssuer="$ISSUER"');
+      values.push(cfg.workloadIssuer
+        ? '  workloadIssuer: ' + yamlQuote(cfg.workloadIssuer)
+        : '  workloadIssuer: "" # Set via --set controlPlane.workloadIssuer="$ISSUER"');
     } else if (cfg.k8sOidcMode === 'gke-public') {
       values.push('  insecureSkipTlsVerify: false');
       values.push('  oidcIssuer: "https://container.googleapis.com/v1/projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>"');
-      values.push('  workloadIssuer: "https://container.googleapis.com/v1/projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>"');
+      values.push(cfg.workloadIssuer
+        ? '  workloadIssuer: ' + yamlQuote(cfg.workloadIssuer)
+        : '  workloadIssuer: "https://container.googleapis.com/v1/projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>"');
     } else if (cfg.k8sOidcMode === 'google') {
       values.push('  insecureSkipTlsVerify: false');
       values.push('  oidcIssuer: "https://accounts.google.com"');
+      if (cfg.workloadIssuer) {
+        values.push('  workloadIssuer: ' + yamlQuote(cfg.workloadIssuer));
+      }
     } else {
       values.push('  insecureSkipTlsVerify: false');
       values.push('  oidcIssuer: ' + yamlQuote(cfg.oidcIssuer || 'https://auth.example.com'));
-    }
-    if (cfg.workloadIssuer) {
-      values.push('  workloadIssuer: ' + yamlQuote(cfg.workloadIssuer));
+      if (cfg.workloadIssuer) {
+        values.push('  workloadIssuer: ' + yamlQuote(cfg.workloadIssuer));
+      }
     }
     if (cfg.workloadSessionTtl) {
       values.push('  workloadSessionTtl: ' + yamlQuote(cfg.workloadSessionTtl));
     }
-    values.push('  allowedAudiences: ' + yamlQuote(cfg.allowedAudiences));
+    if (cfg.allowedAudiences && cfg.allowedAudiences !== DEFAULT_CONFIG.allowedAudiences) {
+      values.push('  allowedAudiences: ' + yamlQuote(cfg.allowedAudiences));
+    }
     values.push('');
     values.push('database:');
     values.push('  type: postgres');
@@ -1213,13 +1287,23 @@
     if (cfg.exposure === 'cloudflare-quick') {
       return 'https://<quick-tunnel>.trycloudflare.com';
     }
-    return 'http://127.0.0.1:' + (cfg.port || '8080');
+    var port = cfg.port === '0' ? '<PORT>' : (cfg.port || '8080');
+    return 'http://127.0.0.1:' + port;
   }
 
   function generateNodeEnrollCommands(rawCfg, overrideUrl) {
     var cfg = normalizeConfig(rawCfg);
     var url = sanitizeLine(overrideUrl || '') || inferControlPlaneUrlPlaceholder(cfg);
-    var isLocal = /^http:\/\/(127\.0\.0\.1|localhost)/i.test(url);
+    var isLocal = isLoopbackHttpUrl(url);
+    var collidesDefaultNodePort = false;
+    if (isLocal) {
+      try {
+        var parsedLocal = new URL(url);
+        collidesDefaultNodePort = parsedLocal.port === '8080';
+      } catch (_err) {
+        collidesDefaultNodePort = false;
+      }
+    }
     var lines = [];
 
     lines.push('# 1. Install agentmesh-node on any laptop, VM, or sandbox');
@@ -1234,18 +1318,17 @@
       lines.push('agentmesh-node join "$URL"' + (isLocal ? ' --allow-loopback' : ''));
     } else if (cfg.enrollmentMode === 'minted-only') {
       lines.push('# 2. Mint a one-time bootstrap token from your admin workstation');
-      lines.push('agentmesh-one token create --server "$URL" --role mesh:role:node --max-usages 1 > join-token');
-      lines.push('chmod 600 join-token');
+      lines.push('(umask 077 && agentmesh-one token create --server "$URL" --role mesh:role:node --max-usages 1 | awk \'/^Token:/ {print $2}\' > join-token)');
       lines.push('agentmesh-node join "$URL" --bootstrap-token-path join-token' + (isLocal ? ' --allow-loopback' : ''));
     } else {
       lines.push('# 2. Save the Join Token printed in the startup banner');
-      lines.push('printf \'%s\' "<JOIN_TOKEN>" > join-token && chmod 600 join-token');
+      lines.push('(umask 077 && printf \'%s\' "<JOIN_TOKEN>" > join-token)');
       lines.push('agentmesh-node join "$URL" --bootstrap-token-path join-token' + (isLocal ? ' --allow-loopback' : ''));
     }
 
     lines.push('');
     lines.push('# 3. Run the node daemon and install the agent skill');
-    lines.push('agentmesh-node run --daemonize' + (isLocal ? ' --allow-loopback' : ''));
+    lines.push('agentmesh-node run --daemonize' + (collidesDefaultNodePort ? ' --bind-addr 127.0.0.1:8081' : '') + (isLocal ? ' --allow-loopback' : ''));
     lines.push('agentmesh-node skill install');
     return lines.join('\n');
   }
@@ -1338,6 +1421,9 @@
     }
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       throw new Error('Only https:// and http:// control plane URLs are supported.');
+    }
+    if (parsed.protocol === 'http:' && !isLoopbackHost(parsed.hostname)) {
+      throw new Error('Plaintext http:// is only allowed for loopback addresses (127.0.0.1, localhost, [::1]). Use https:// for remote control planes.');
     }
     if (parsed.username || parsed.password) {
       throw new Error('Do not include credentials in the control plane URL.');

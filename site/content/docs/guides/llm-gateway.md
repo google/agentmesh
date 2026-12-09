@@ -19,7 +19,7 @@ and zero agent restarts.
 
 Install `agentmesh-node` and `agentmesh-tray` for your OS (see
 [Quick start](../../getting-started/quickstart/#1-install) for `.deb`, `.rpm`,
-`.apk`, Homebrew, Scoop, and Winget options):
+`.apk`, Homebrew, and Scoop options):
 
 ```bash
 # macOS / Linux:
@@ -304,8 +304,9 @@ to override a `mesh` workspace with `-p` or `-b` is refused unless
 Organizations can enforce hard ceilings above user configuration in two ways,
 merged with **strictest-wins** semantics:
 
-1. **OS-managed file** (`/etc/agentmesh/managed-policy.yaml`, root-owned,
-   deployed via MDM): can set `locked_mode`, `allowed_modes`,
+1. **OS-managed file** (`/etc/agentmesh/managed-policy.yaml` on Unix, or
+   `%ProgramData%\agentmesh\managed-policy.yaml` on Windows, deployed via MDM):
+   can set `control_plane_url`, `locked_mode`, `allowed_modes`,
    `forbid_mesh_detach`, `forbid_static_local_api_keys`,
    `require_inspected_inference`, `mandatory_egress_floor`, and locked
    `workspaces:`. Ready-to-deploy MDM templates for `/etc/agentmesh/managed-policy.yaml`,
@@ -315,7 +316,7 @@ merged with **strictest-wins** semantics:
    enrolled nodes in `GET /policies` and refreshed on every policy update.
 
 See [Node configuration](../../reference/node-config/#gateway) and
-[Mesh policy](../../reference/policy/#gateway-policy) for every field.
+[Mesh policy](../../reference/policy/#gateway-policy-gateway_policy) for every field.
 
 ## Usage tracking, status line, and dashboard
 
@@ -369,8 +370,9 @@ when they run as your OS user and can invoke shell commands via a Bash tool:
 
 - **Operator vs. agent plane split**: mutating controls (`mode`, `use`, `join`,
   `detach`, `ui`, session creation) are served exclusively on a separate Unix
-  socket (`<data-dir>/operator.sock`, mode `0600`), never on TCP. On Linux and
-  macOS, the daemon inspects `SO_PEERCRED` / `LOCAL_PEERPID` and walks the
+  socket (`<data-dir>/operator.sock`, mode `0600`), never on TCP. The daemon
+  inspects kernel peer credentials (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on
+  macOS, `SIO_AF_UNIX_GETPEERPID` + owner SID on Windows) and walks the
   process ancestry tree to reject connections from any wrapped agent PID or its
   descendants.
 - **Read-only, zone-scoped MCP**: `/mcp` exposes only read-only gateway tools

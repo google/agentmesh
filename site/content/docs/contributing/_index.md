@@ -18,9 +18,10 @@ in the repository has the details.
 
 | Path | Contents |
 |---|---|
-| `cmd/` | One directory per binary: `agentmesh-node`, `agentmesh-control-plane`, `agentmesh-router`, `agentmesh-one`, `agentmesh-console`, `agentmesh-webapp`, `mcp-client`, `agentmesh-bench`, and smaller tools. |
+| `cmd/` | One directory per binary: `agentmesh-node`, `agentmesh-control-plane`, `agentmesh-router`, `agentmesh-one`, `agentmesh-console`, `agentmesh-tray`, `agentmesh-webapp`, `mcp-client`, `agentmesh-bench`, and smaller tools. |
 | `api/` | The wire contract: `agentmesh.proto` and its generated code, plus the Go types for the JSON admin API and the validation and Datalog helpers both sides share. |
 | `internal/` | Implementation, one package per component (`node`, `controlplane`, `router`, `standalone`, `console`, `identity`, `storage`, ...). |
+| `mobile/android/` | Native Android WebView Connect app (`dev.agentmesh.connect`). |
 | `charts/` | The `agentmesh`, `agentmesh-node` and `agentmesh-webapp` Helm charts. |
 | `tests/integration/` | Go tests that start several components in one process. |
 | `tests/e2e/` | Bats tests that drive the built binaries and containers. |
@@ -36,7 +37,7 @@ For the security model, token invariants, and scope boundaries of the mesh, see
 
 ## Build
 
-You need Go 1.25 or later. Docker is needed for the container tests and the
+You need Go 1.26.6 or later. Docker is needed for the container tests and the
 linter, and `bats-core` for the end-to-end tests.
 
 ```bash
@@ -133,7 +134,7 @@ it, and checks the answer.
 ## The documentation
 
 The site is Hugo with the Docsy theme, under `site/`. The deploy workflow
-pins Hugo 0.136.5, and newer Hugo releases do not build the current Docsy
+pins Hugo 0.147.5, and newer Hugo releases may emit deprecations on the current Docsy
 version, so use that release locally too. Run `npm ci` once in `site/` for
 the CSS pipeline, then `hugo server`. The site deploys from `main` to
 `google.github.io/agentmesh`. When a page moves, keep its old URL with `aliases` in the
@@ -143,7 +144,7 @@ snippet is a change to a test.
 
 ## Releases and testnets
 
-A `v*` tag produces a GitHub release with binaries and images through
-`goreleaser`, and deploys to the `hub.sam-mesh.dev` testnet. Every push to
-`main` deploys to `bananas.sam-mesh.dev`. [Testnets](testnets/) describes
-both.
+A stable `v*` tag (excluding `-rc` prereleases) produces a GitHub release
+with binaries and images through `goreleaser`, and deploys to the
+`hub.sam-mesh.dev` testnet. Every push to `main` deploys to
+`bananas.sam-mesh.dev`. [Testnets](testnets/) describes both.

@@ -105,7 +105,7 @@ three read-only gateway tools:
 |---|---|
 | `get_mesh_info` | The routers the node holds, its connected peers, the local socket path. A quick health check. |
 | `list_local_services` | The services this node publishes. |
-| `discover_remote_services` | The services other nodes publish, by type (`mcp`, `inference`, `a2a`) and optionally by name. Returns the hosting peer ID for each. |
+| `discover_remote_services` | The services other nodes publish, by type (`mcp`, `inference`, `a2a`, `egress`, `acp`) and optionally by name. Returns the hosting peer ID for each. |
 | `find_remote_tools` | The tools behind MCP services, across the mesh or limited to a peer, a service, or a tool name. |
 | `describe_remote_tool` | The input schema of one tool on one peer. Call this before `call_remote_tool`, because the provider chooses the argument names. |
 | `call_remote_tool` | Run a tool on a peer. Takes `peer_id`, the namespaced `tool_name` (`mcp://service/tool`) and `arguments`. |

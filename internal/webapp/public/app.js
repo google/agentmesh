@@ -421,13 +421,16 @@ async function forget(keepIdentity, send) {
   try {
     await sdk.AgentMesh.forget(STATE_DIR, { keepIdentity });
     // The mesh stays with the key: only a new identity may join another mesh.
-    if (!keepIdentity) writePrefs({ keyKept: false, server: undefined });
+    if (!keepIdentity) writePrefs({ keyKept: false, server: undefined, agent: false, browserAgent: false });
     mesh = undefined;
     signInError = undefined;
+    agentCalls = [];
+    agentCallCount = 0;
     acp.reset();
     selectedTab = "dashboard";
     writeAgents([]);
     setPairing(false);
+    syncAgentTools();
     send({ type: "forgotten", keepIdentity });
   } catch (err) {
     send({ type: "failed", failure: classify(err), message: messageOf(err) });
@@ -603,9 +606,11 @@ function syncAgentTools() {
   };
   (NATIVE_WEBMCP ? Promise.resolve() : loadAgentBridge())
     .then(async () => {
+      if (controller.signal.aborted) return;
       if (!NATIVE_WEBMCP) await modelContext().registerTool(pairTool, { signal: controller.signal });
+      if (controller.signal.aborted) return;
       await sdk.registerWebMCPTools(modelContext(), sdk.meshTools(joined), agentVerifier, log, controller.signal);
-      if (NATIVE_WEBMCP) return;
+      if (controller.signal.aborted || NATIVE_WEBMCP) return;
       // The page script reconnects on this message, sent as its parent window: the page itself.
       const wake = setInterval(() => window.postMessage({ type: "webmcp.connect" }, location.origin), RELAY_WAKE_MS);
       controller.signal.addEventListener("abort", () => clearInterval(wake), { once: true });

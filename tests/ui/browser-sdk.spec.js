@@ -63,8 +63,9 @@ for (const topology of topologies) {
       stops.push(() => site.stop());
 
       // Enroll and join from the page, on an origin of its own.
-      const query = new URLSearchParams({ controlPlaneUrl: samOne.publicUrl, bootstrapToken: samOne.joinToken, allowInsecure: 'true' });
-      await page.goto(`${site.url}/?${query}`);
+      const query = new URLSearchParams({ controlPlaneUrl: samOne.publicUrl, allowInsecure: 'true' });
+      const hash = new URLSearchParams({ bootstrapToken: samOne.joinToken });
+      await page.goto(`${site.url}/?${query}#${hash}`);
       await page.getByRole('button', { name: 'Join' }).click();
       await expect(page.locator('#status')).toHaveText('on the mesh', { timeout: 30_000 });
       const browserPeer = (await page.locator('#peer-id').textContent()).trim();
@@ -109,8 +110,9 @@ test('a browser page reaches a router by IP over WebTransport', async ({ page })
     const site = await stack.serveStatic(stack.PAGE_DIR);
     stops.push(() => site.stop());
 
-    const query = new URLSearchParams({ controlPlaneUrl: samOne.publicUrl, bootstrapToken: samOne.joinToken, allowInsecure: 'true' });
-    await page.goto(`${site.url}/?${query}`);
+    const query = new URLSearchParams({ controlPlaneUrl: samOne.publicUrl, allowInsecure: 'true' });
+    const hash = new URLSearchParams({ bootstrapToken: samOne.joinToken });
+    await page.goto(`${site.url}/?${query}#${hash}`);
     await page.getByRole('button', { name: 'Join' }).click();
     await expect(page.locator('#status')).toHaveText('on the mesh', { timeout: 30_000 });
 

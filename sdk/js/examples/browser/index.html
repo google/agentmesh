@@ -17,6 +17,7 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <meta name="referrer" content="no-referrer" />
     <title>Agent Mesh browser caller</title>
     <style>
       body { font: 14px system-ui, sans-serif; margin: 2rem; max-width: 48rem; }
@@ -35,7 +36,7 @@
     </p>
     <form id="join-form">
       <label>Control plane URL <input id="control-plane-url" name="controlPlaneUrl" required /></label>
-      <label>Join token (empty to resume a saved enrollment) <input id="bootstrap-token" name="bootstrapToken" autocomplete="off" /></label>
+      <label>Join token (empty to resume a saved enrollment) <input id="bootstrap-token" name="bootstrapToken" type="password" autocomplete="off" /></label>
       <button type="submit" id="join">Join</button>
     </form>
     <p>Status: <span id="status">not joined</span></p>

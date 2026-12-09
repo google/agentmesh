@@ -13,13 +13,14 @@
 // limitations under the License.
 
 // Strings from the network reach the DOM through textContent only.
-import { parseACPTarget, parseSSEBuffer, summarizeACPTool } from "./model.js";
+import { SSE_MAX_BUFFER_CHARS, matchScopedPairCode, parseACPTarget, parseSSEBuffer, shouldReconnectSSE, summarizeACPTool } from "./model.js";
 
 const ACP_KEY = "agentmesh-app.acp";
 const ACP_PENDING_KEY = "agentmesh-app.acp-pending";
 const PAIR_HEADER = "X-AgentMesh-Pair-Code";
 const SSE_RETRY_BASE_MS = 1_500;
 const SSE_RETRY_MAX_MS = 15_000;
+const SSE_HEALTHY_MS = 5_000;
 
 const $ = (id) => /** @type {HTMLElement} */ (document.getElementById(id));
 
@@ -43,19 +44,23 @@ export function createACPController(hooks = {}) {
   let meshFetch;
 
   let rpcCounter = 0;
+  let connectGen = 0;
+  let attachGen = 0;
   let connected = false;
   let connecting = false;
   let activePeerId = "";
   let activeService = "";
   let activeSessionId = "";
+  let activeSessionStatus = "idle";
   let activeLastSeq = 0;
   /** @type {Record<string, any> | undefined} */
   let hostInfo;
   /** @type {Record<string, any>[]} */
   let sessions = [];
 
-  // Single-use pairing code from a scanned QR deep link; never persisted.
-  let memoryPairCode = "";
+  // Single-use pairing code from a scanned QR deep link; scoped to its target and never persisted.
+  /** @type {{ peerId: string, service: string, code: string } | undefined} */
+  let scopedPairCode;
   /** @type {ACPDeepLink | undefined} */
   let pendingLink;
 
@@ -65,6 +70,10 @@ export function createACPController(hooks = {}) {
   let sseRetryTimer;
   let sseRetryAttempt = 0;
   let sseLive = false;
+
+  /** @type {AbortController | undefined} */
+  let promptAbort;
+  let promptInFlight = false;
 
   /** @type {{ el: HTMLElement, raw: string } | undefined} */
   let activeAgentBubble;
@@ -137,6 +146,7 @@ export function createACPController(hooks = {}) {
   /** @param {string} statusText */
   function setSessionStatus(statusText) {
     const label = statusText || "idle";
+    activeSessionStatus = label;
     const el = $("acp-session-status");
     el.textContent = label;
     if (label === "waiting_permission") el.dataset.tone = "warn";
@@ -172,7 +182,7 @@ export function createACPController(hooks = {}) {
     $("acp-refresh-sessions").toggleAttribute("disabled", !online || !connected);
     const canSend = online && connected && activeSessionId !== "";
     promptInput.toggleAttribute("disabled", !canSend);
-    $("acp-send-btn").toggleAttribute("disabled", !canSend);
+    $("acp-send-btn").toggleAttribute("disabled", !canSend || promptInFlight);
   }
 
   function stopSSE() {
@@ -181,6 +191,12 @@ export function createACPController(hooks = {}) {
     sseLive = false;
     sseAbort?.abort();
     sseAbort = undefined;
+  }
+
+  function stopPrompt() {
+    promptAbort?.abort();
+    promptAbort = undefined;
+    promptInFlight = false;
   }
 
   function clearTimeline() {
@@ -435,20 +451,23 @@ export function createACPController(hooks = {}) {
   /** @param {Record<string, string>} [extra] */
   function authHeaders(extra = {}) {
     const headers = { ...extra };
-    const code = pairCodeInput.value.trim() || memoryPairCode;
+    const code = pairCodeInput.value.trim() || matchScopedPairCode(scopedPairCode, activePeerId, activeService);
     if (code !== "") headers[PAIR_HEADER] = code;
     return headers;
   }
 
-  /** @param {string} method @param {Record<string, unknown>} [params] */
-  async function rpcCall(method, params = {}) {
+  /** @param {string} method @param {Record<string, unknown>} [params] @param {{ signal?: AbortSignal }} [options] */
+  async function rpcCall(method, params = {}, options = {}) {
     if (!meshFetch) throw new Error("Node is not online.");
     const id = `connect_${++rpcCounter}`;
-    const resp = await meshFetch(endpointURL("/acp"), {
+    /** @type {RequestInit} */
+    const init = {
       method: "POST",
       headers: authHeaders({ "content-type": "application/json" }),
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-    });
+    };
+    if (options.signal) init.signal = options.signal;
+    const resp = await meshFetch(endpointURL("/acp"), init);
     const text = await resp.text();
     let parsed;
     try {
@@ -546,10 +565,11 @@ export function createACPController(hooks = {}) {
     }
   }
 
-  /** @param {string} sessionId @param {number} afterSeq @param {boolean} isReconnect */
-  async function openSSE(sessionId, afterSeq, isReconnect) {
+  /** @param {string} sessionId @param {number} afterSeq @param {boolean} isReconnect @param {number} [expectedAttachGen] @param {number} [expectedConnectGen] */
+  async function openSSE(sessionId, afterSeq, isReconnect, expectedAttachGen = attachGen, expectedConnectGen = connectGen) {
     stopSSE();
     if (!meshFetch || session === undefined) return;
+    if (expectedAttachGen !== attachGen || expectedConnectGen !== connectGen || activeSessionId !== sessionId) return;
     const controller = (sseAbort = new AbortController());
     const { signal } = controller;
 
@@ -559,26 +579,63 @@ export function createACPController(hooks = {}) {
       headers: authHeaders({ accept: "text/event-stream" }),
       signal,
     });
+    if (signal.aborted || sseAbort !== controller || expectedAttachGen !== attachGen || expectedConnectGen !== connectGen || activeSessionId !== sessionId) {
+      void resp.body?.cancel?.().catch(() => {});
+      return;
+    }
     if (!resp.ok || !resp.body) {
       throw new Error(`Event stream refused (HTTP ${resp.status})`);
     }
     sseLive = true;
-    sseRetryAttempt = 0;
 
     let replayed = 0;
+    let overflowed = false;
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let pendingCR = false;
+
+    const healthyTimer = setTimeout(() => {
+      if (sseAbort === controller && !signal.aborted && expectedAttachGen === attachGen) {
+        sseRetryAttempt = 0;
+      }
+    }, SSE_HEALTHY_MS);
+    const onAbort = () => {
+      void reader.cancel().catch(() => {});
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
 
     (async () => {
       try {
-        while (!signal.aborted) {
+        while (!signal.aborted && sseAbort === controller && expectedAttachGen === attachGen && expectedConnectGen === connectGen) {
           const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
+          if (done || signal.aborted || sseAbort !== controller || expectedAttachGen !== attachGen || expectedConnectGen !== connectGen) break;
+          let chunk = decoder.decode(value, { stream: true });
+          if (chunk.length === 0) continue;
+          if (pendingCR) {
+            pendingCR = false;
+            if (chunk.startsWith("\n")) chunk = chunk.slice(1);
+            if (chunk.length === 0) continue;
+          }
+          if (chunk.endsWith("\r")) {
+            pendingCR = true;
+            chunk = chunk.slice(0, -1) + "\n";
+          }
+          if (chunk.includes("\r")) {
+            chunk = chunk.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+          }
+          if (buffer.length + chunk.length > SSE_MAX_BUFFER_CHARS) {
+            overflowed = true;
+            setAlert("error", "ACP event stream exceeded the maximum buffered event size.");
+            controller.abort();
+            break;
+          }
+          buffer += chunk;
+          if (!buffer.includes("\n\n")) continue;
           const parsed = parseSSEBuffer(buffer);
           buffer = parsed.rest;
           for (const ev of parsed.events) {
+            if (signal.aborted || sseAbort !== controller || expectedAttachGen !== attachGen || expectedConnectGen !== connectGen) break;
             if (isReconnect) replayed++;
             let msg;
             try {
@@ -594,31 +651,57 @@ export function createACPController(hooks = {}) {
           console.warn("[agentmesh-app] ACP SSE stream interrupted", err);
         }
       } finally {
+        clearTimeout(healthyTimer);
+        signal.removeEventListener("abort", onAbort);
+        await reader.cancel().catch(() => {});
         if (isReconnect && replayed > 0) {
           console.info(`[agentmesh-app] ACP replayed ${replayed} event(s) for ${sessionId}`);
         }
         if (sseAbort === controller) {
           sseLive = false;
           sseAbort = undefined;
-          if (!signal.aborted && session !== undefined && activeSessionId === sessionId) {
-            scheduleSSEReconnect(sessionId);
+          if (
+            !signal.aborted &&
+            !overflowed &&
+            session !== undefined &&
+            expectedAttachGen === attachGen &&
+            expectedConnectGen === connectGen &&
+            activeSessionId === sessionId &&
+            shouldReconnectSSE(activeSessionStatus)
+          ) {
+            scheduleSSEReconnect(sessionId, expectedAttachGen, expectedConnectGen);
           }
         }
       }
     })();
   }
 
-  /** @param {string} sessionId */
-  function scheduleSSEReconnect(sessionId) {
+  /** @param {string} sessionId @param {number} [expectedAttachGen] @param {number} [expectedConnectGen] */
+  function scheduleSSEReconnect(sessionId, expectedAttachGen = attachGen, expectedConnectGen = connectGen) {
     clearTimeout(sseRetryTimer);
+    if (!shouldReconnectSSE(activeSessionStatus)) return;
     const delay = Math.min(SSE_RETRY_MAX_MS, SSE_RETRY_BASE_MS * 2 ** sseRetryAttempt);
     sseRetryAttempt++;
     sseRetryTimer = setTimeout(() => {
-      if (session === undefined || activeSessionId !== sessionId) return;
-      openSSE(sessionId, activeLastSeq, true).catch((err) => {
+      if (
+        session === undefined ||
+        expectedAttachGen !== attachGen ||
+        expectedConnectGen !== connectGen ||
+        activeSessionId !== sessionId ||
+        !shouldReconnectSSE(activeSessionStatus)
+      ) {
+        return;
+      }
+      openSSE(sessionId, activeLastSeq, true, expectedAttachGen, expectedConnectGen).catch((err) => {
         console.warn("[agentmesh-app] ACP SSE reconnect failed", err);
-        if (session !== undefined && activeSessionId === sessionId) {
-          scheduleSSEReconnect(sessionId);
+        if (
+          session !== undefined &&
+          expectedAttachGen === attachGen &&
+          expectedConnectGen === connectGen &&
+          activeSessionId === sessionId &&
+          shouldReconnectSSE(activeSessionStatus)
+        ) {
+          scheduleSSEReconnect(sessionId, expectedAttachGen, expectedConnectGen);
         }
       });
     }, delay);
@@ -626,7 +709,14 @@ export function createACPController(hooks = {}) {
 
   /** @param {string} sessionId @param {boolean} isReconnect */
   async function attachSession(sessionId, isReconnect) {
+    const myAttachGen = ++attachGen;
+    const myConnectGen = connectGen;
+    stopSSE();
+    stopPrompt();
+    sseRetryAttempt = 0;
+
     activeSessionId = sessionId;
+    activeSessionStatus = "idle";
     activeLastSeq = 0;
     $("acp-seq-badge").textContent = "seq 0";
     pendingPerms.clear();
@@ -638,10 +728,12 @@ export function createACPController(hooks = {}) {
 
     try {
       const loaded = await rpcCall("session/load", { sessionId });
+      if (myAttachGen !== attachGen || myConnectGen !== connectGen || activeSessionId !== sessionId) return;
       const meta = loaded._meta?.agentmesh?.session || {};
       setSessionStatus(typeof meta.status === "string" ? meta.status : "idle");
-      await openSSE(sessionId, 0, isReconnect);
+      await openSSE(sessionId, 0, isReconnect, myAttachGen, myConnectGen);
     } catch (err) {
+      if (myAttachGen !== attachGen || myConnectGen !== connectGen) return;
       setAlert("error", `Could not attach to session: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -662,20 +754,33 @@ export function createACPController(hooks = {}) {
       return;
     }
     box.hidden = false;
+    const typed = serviceName !== "";
     const label = document.createElement("span");
     label.className = "help";
-    label.textContent = providers.length === 1 ? "Discovered ACP host:" : "Select an ACP host:";
+    label.textContent = typed
+      ? providers.length === 1
+        ? "Discovered ACP host:"
+        : "Select an ACP host:"
+      : providers.length === 1
+        ? "Discovered ACP peer (append /<service>):"
+        : "Select an ACP peer (append /<service>):";
     const chips = providers.map((p) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "acp-peer-chip mono";
       const shortId = p.peerId.length > 16 ? `${p.peerId.slice(0, 8)}…${p.peerId.slice(-6)}` : p.peerId;
-      btn.textContent = `${shortId}/${serviceName}`;
-      btn.title = `${p.peerId}/${serviceName}`;
+      btn.textContent = typed ? `${shortId}/${serviceName}` : shortId;
+      btn.title = typed ? `${p.peerId}/${serviceName}` : p.peerId;
       btn.addEventListener("click", () => {
-        targetInput.value = `${p.peerId}/${serviceName}`;
-        box.hidden = true;
-        void connect();
+        if (typed) {
+          targetInput.value = `${p.peerId}/${serviceName}`;
+          box.hidden = true;
+          void connect();
+          return;
+        }
+        targetInput.value = `${p.peerId}/`;
+        targetInput.focus();
+        setAlert("info", "Append the ACP service name after / (for example, <peer-id>/<service>) and click Connect.");
       });
       return btn;
     });
@@ -684,26 +789,50 @@ export function createACPController(hooks = {}) {
 
   async function discoverHosts() {
     if (session === undefined) return;
+    const myConnectGen = connectGen;
+    const mySession = session;
     setAlert("", "");
     const raw = targetInput.value.trim();
     const parsed = raw ? parseACPTarget(raw) : undefined;
-    const serviceName = parsed && !("error" in parsed) ? parsed.service : "devbox";
+    const requestedService = parsed && !("error" in parsed) ? parsed.service : "";
     $("acp-discover-btn").toggleAttribute("disabled", true);
     try {
-      let providers = await session.discover("acp", serviceName);
-      if (providers.length === 0) {
-        providers = await session.discover("acp");
+      if (requestedService !== "") {
+        const exactProviders = await mySession.discover("acp", requestedService);
+        if (myConnectGen !== connectGen || session !== mySession) return;
+        if (exactProviders.length > 0) {
+          renderDiscovered(exactProviders, requestedService);
+          if (exactProviders.length === 1 && !targetInput.value.trim()) {
+            targetInput.value = `${exactProviders[0].peerId}/${requestedService}`;
+          }
+          return;
+        }
       }
-      if (providers.length === 0) {
-        renderDiscovered([], serviceName);
-        setAlert("info", `No ACP host found advertising acp://${serviceName} on this mesh.`);
+      const fallbackProviders = await mySession.discover("acp");
+      if (myConnectGen !== connectGen || session !== mySession) return;
+      if (fallbackProviders.length === 0) {
+        renderDiscovered([], "");
+        setAlert(
+          "info",
+          requestedService
+            ? `No ACP host found advertising acp://${requestedService} on this mesh.`
+            : "No ACP host found on this mesh.",
+        );
         return;
       }
-      renderDiscovered(providers, serviceName);
-      if (providers.length === 1 && !targetInput.value.trim()) {
-        targetInput.value = `${providers[0].peerId}/${serviceName}`;
+      renderDiscovered(fallbackProviders, "");
+      if (fallbackProviders.length === 1 && !targetInput.value.trim()) {
+        targetInput.value = `${fallbackProviders[0].peerId}/`;
+        targetInput.focus();
       }
+      setAlert(
+        "info",
+        requestedService
+          ? `No peer advertised acp://${requestedService}. Select a peer above and append /<service> to connect.`
+          : "Select an ACP peer above, append /<service>, and click Connect.",
+      );
     } catch (err) {
+      if (myConnectGen !== connectGen || session !== mySession) return;
       setAlert("error", `Discovery failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       syncAvailability();
@@ -719,6 +848,20 @@ export function createACPController(hooks = {}) {
       return;
     }
 
+    const myConnectGen = ++connectGen;
+    attachGen++;
+    const mySession = session;
+    stopSSE();
+    stopPrompt();
+    sseRetryAttempt = 0;
+
+    connected = false;
+    activeSessionId = "";
+    activeSessionStatus = "idle";
+    activeLastSeq = 0;
+    pendingPerms.clear();
+    renderPermissionsDock();
+
     connecting = true;
     setAlert("", "");
     setAuthBadge("warn", "Connecting…");
@@ -728,7 +871,8 @@ export function createACPController(hooks = {}) {
       let peerId = parsed.peerId;
       const service = parsed.service;
       if (peerId === "") {
-        const providers = await session.discover("acp", service);
+        const providers = await mySession.discover("acp", service);
+        if (myConnectGen !== connectGen || session !== mySession) return;
         if (providers.length === 0) {
           throw new Error(`No peer is advertising acp://${service} on this mesh.`);
         }
@@ -742,20 +886,26 @@ export function createACPController(hooks = {}) {
         targetInput.value = `${peerId}/${service}`;
       }
 
-      if (Array.isArray(session.policyRules) && session.policyRules.length === 0) {
-        await session.syncPolicy().catch(() => {});
+      if (Array.isArray(mySession.policyRules) && mySession.policyRules.length === 0) {
+        await mySession.syncPolicy().catch(() => {});
+        if (myConnectGen !== connectGen || session !== mySession) return;
       }
 
       activePeerId = peerId;
       activeService = service;
+      // Lock a service-only deep-link pair code to the first resolved peer so a failure never leaks it to another peer.
+      if (scopedPairCode && scopedPairCode.peerId === "" && scopedPairCode.service === service) {
+        scopedPairCode = { ...scopedPairCode, peerId };
+      }
 
       const res = await rpcCall("initialize", {
         protocolVersion: 1,
         clientInfo: { name: "agentmesh-connect-webapp", version: "0.1.0" },
       });
+      if (myConnectGen !== connectGen || session !== mySession) return;
 
       // Clear any one-time pair code immediately once the supervisor accepts our PeerID.
-      memoryPairCode = "";
+      scopedPairCode = undefined;
       pairCodeInput.value = "";
       pendingLink = undefined;
 
@@ -786,6 +936,7 @@ export function createACPController(hooks = {}) {
       $("acp-workspace").hidden = false;
 
       const list = await refreshSessions();
+      if (myConnectGen !== connectGen || session !== mySession) return;
       const targetSession =
         desiredSessionId ||
         (list.find((s) => s && s._meta?.agentmesh?.status === "waiting_permission")?.sessionId ??
@@ -801,6 +952,7 @@ export function createACPController(hooks = {}) {
         setSessionStatus("idle");
       }
     } catch (err) {
+      if (myConnectGen !== connectGen || session !== mySession) return;
       connected = false;
       const status = /** @type {{ status?: number }} */ (err)?.status;
       setAuthBadge("err", status ? `Refused (${status})` : "Failed");
@@ -813,7 +965,9 @@ export function createACPController(hooks = {}) {
           : `Could not connect: ${msg}`,
       );
     } finally {
-      connecting = false;
+      if (myConnectGen === connectGen) {
+        connecting = false;
+      }
       syncAvailability();
     }
   }
@@ -841,19 +995,41 @@ export function createACPController(hooks = {}) {
 
   async function sendPrompt() {
     const text = promptInput.value.trim();
-    if (!text || !activeSessionId || !connected) return;
+    if (promptInFlight || !text || !activeSessionId || !connected) return;
+    const myAttachGen = attachGen;
+    const myConnectGen = connectGen;
+    const targetSessionId = activeSessionId;
+    const prevStatus = activeSessionStatus;
+
     promptInput.value = "";
-    $("acp-send-btn").toggleAttribute("disabled", true);
+    stopPrompt();
+    const controller = (promptAbort = new AbortController());
+    promptInFlight = true;
+    syncAvailability();
     setSessionStatus("running");
     setAlert("", "");
     try {
-      await rpcCall("session/prompt", {
-        sessionId: activeSessionId,
-        prompt: [{ type: "text", text }],
-      });
+      // Pass an explicit signal so long-running agent turns do not trip the SDK's
+      // 60s default header timeout when waiting on builds, tests, or permission prompts.
+      await rpcCall(
+        "session/prompt",
+        {
+          sessionId: targetSessionId,
+          prompt: [{ type: "text", text }],
+        },
+        { signal: controller.signal },
+      );
     } catch (err) {
+      if (controller.signal.aborted || myAttachGen !== attachGen || myConnectGen !== connectGen) return;
+      if (activeSessionId === targetSessionId && activeSessionStatus === "running") {
+        setSessionStatus(prevStatus);
+      }
       setAlert("error", `Prompt failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
+      if (promptAbort === controller) {
+        promptAbort = undefined;
+        promptInFlight = false;
+      }
       syncAvailability();
     }
   }
@@ -869,6 +1045,13 @@ export function createACPController(hooks = {}) {
   }
 
   // Event bindings.
+  targetInput.addEventListener("input", () => {
+    if (!scopedPairCode) return;
+    const parsed = parseACPTarget(targetInput.value);
+    if ("error" in parsed || !matchScopedPairCode(scopedPairCode, parsed.peerId, parsed.service)) {
+      scopedPairCode = undefined;
+    }
+  });
   $("acp-connect-form").addEventListener("submit", (event) => {
     event.preventDefault();
     void connect();
@@ -887,6 +1070,7 @@ export function createACPController(hooks = {}) {
   promptInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
+      if (promptInFlight || $("acp-send-btn").hasAttribute("disabled")) return;
       void sendPrompt();
     }
   });
@@ -896,12 +1080,14 @@ export function createACPController(hooks = {}) {
   return {
     /**
      * Applies a parsed #acp=... deep link from the URL fragment.
-     * Pair code stays strictly in memory and is never persisted.
+     * Pair code stays strictly in memory, scoped to its target, and is never persisted.
      * @param {ACPDeepLink} link
      */
     applyDeepLink(link) {
       pendingLink = link;
-      memoryPairCode = link.pairCode || "";
+      scopedPairCode = link.pairCode
+        ? { peerId: link.peerId, service: link.service, code: link.pairCode }
+        : undefined;
       targetInput.value = formatTarget(link.peerId, link.service);
       pairCodeInput.value = "";
       $("acp-connect-form").hidden = false;
@@ -949,7 +1135,11 @@ export function createACPController(hooks = {}) {
 
     /** Updates the live MeshSession when the node enters or leaves online state. */
     setSession(nextSession, sdkRef) {
+      connectGen++;
+      attachGen++;
       stopSSE();
+      stopPrompt();
+      connecting = false;
       session = nextSession;
       if (sdkRef !== undefined) sdk = sdkRef;
       meshFetch = nextSession !== undefined ? nextSession.fetch() : undefined;
@@ -975,16 +1165,24 @@ export function createACPController(hooks = {}) {
 
     /** Re-establishes a dropped SSE stream when a phone unlocks or returns to the tab. */
     onWake() {
-      if (session === undefined || !connected || !activeSessionId || sseLive) return;
-      openSSE(activeSessionId, activeLastSeq, true).catch((err) => {
+      if (session === undefined || !connected || !activeSessionId || sseLive || !shouldReconnectSSE(activeSessionStatus)) return;
+      const myAttachGen = attachGen;
+      const myConnectGen = connectGen;
+      openSSE(activeSessionId, activeLastSeq, true, myAttachGen, myConnectGen).catch((err) => {
         console.warn("[agentmesh-app] ACP wake reconnect failed", err);
-        scheduleSSEReconnect(activeSessionId);
+        if (myAttachGen === attachGen && myConnectGen === connectGen) {
+          scheduleSSEReconnect(activeSessionId, myAttachGen, myConnectGen);
+        }
       });
     },
 
     /** Clears all in-memory and saved ACP state on unenroll/reset. */
     reset() {
+      connectGen++;
+      attachGen++;
       stopSSE();
+      stopPrompt();
+      sseRetryAttempt = 0;
       session = undefined;
       meshFetch = undefined;
       connected = false;
@@ -992,8 +1190,9 @@ export function createACPController(hooks = {}) {
       activePeerId = "";
       activeService = "";
       activeSessionId = "";
+      activeSessionStatus = "idle";
       activeLastSeq = 0;
-      memoryPairCode = "";
+      scopedPairCode = undefined;
       pendingLink = undefined;
       hostInfo = undefined;
       sessions = [];
