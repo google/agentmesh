@@ -1794,27 +1794,27 @@ func (s *Server) HandlePolicies(w http.ResponseWriter, r *http.Request) {
 
 		roles, bindings, err := s.store.GetMeshPolicy(r.Context())
 		if err != nil && err != storage.ErrNotFound {
-			logger.Errorf("Failed to load policy: %v", err)
+			logger.Errorw("Failed to load policy", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 		egress, err := s.store.GetEgressDestinations(r.Context())
 		if err != nil && err != storage.ErrNotFound {
-			logger.Errorf("Failed to load egress destinations: %v", err)
+			logger.Errorw("Failed to load egress destinations", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 
 		policyRules, warnings := api.BuildPolicyRules(roles, bindings)
 		for _, warning := range warnings {
-			logger.Warnf("mesh policy: %s", warning)
+			logger.Warnw("mesh policy: rule warning", "warning", warning)
 		}
 		// The nodes that serve a destination are granted it, so the serving
 		// node authorizes local requests with its own credential.
 		policyRules = append(policyRules, api.BuildEgressServingRules(egress)...)
 		gatewayPolicy, err := s.store.GetGatewayPolicy(r.Context())
 		if err != nil && err != storage.ErrNotFound {
-			logger.Errorf("Failed to load gateway policy: %v", err)
+			logger.Errorw("Failed to load gateway policy", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -1823,7 +1823,7 @@ func (s *Server) HandlePolicies(w http.ResponseWriter, r *http.Request) {
 			GatewayPolicy: gatewayPolicy,
 		})
 		if err != nil {
-			logger.Errorf("Failed to marshal policy response: %v", err)
+			logger.Errorw("Failed to marshal policy response", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -1871,14 +1871,14 @@ func (s *Server) HandlePolicies(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if err := s.store.SavePolicyConfig(r.Context(), req); err != nil {
-			logger.Errorf("Failed to save policy: %v", err)
+			logger.Errorw("Failed to save policy", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 		s.warnUnservedEgress(r.Context(), req)
 
 		if err := s.getMeshAdapter().PublishEvent(r.Context(), api.MeshEvent_POLICY_UPDATE, "", nil); err != nil {
-			logger.Warnf("Failed to publish POLICY_UPDATE event to mesh: %v", err)
+			logger.Warnw("Failed to publish POLICY_UPDATE event to mesh", "error", err)
 		}
 
 		resp := &api.PolicyConfigUpdateResponse{Success: true}
@@ -1903,16 +1903,16 @@ func (s *Server) HandlePolicies(w http.ResponseWriter, r *http.Request) {
 func (s *Server) warnUnservedEgress(ctx context.Context, policy *api.PolicyConfig) {
 	unserved, unresolved, err := s.unservedEgress(ctx, policy)
 	if err != nil {
-		logger.Warnf("mesh policy: cannot check egress selectors against enrolled nodes: %v", err)
+		logger.Warnw("mesh policy: cannot check egress selectors against enrolled nodes", "error", err)
 		return
 	}
 	// Named before the destinations: one that only this node would serve
 	// otherwise reads as a selector that matches nothing.
 	for _, n := range unresolved {
-		logger.Warnf("mesh policy: roles of node %s cannot be resolved, so it serves no egress destination: %v", n.peerID, n.err)
+		logger.Warnw("mesh policy: roles of a node cannot be resolved, so it serves no egress destination", "peer_id", n.peerID, "error", n.err)
 	}
 	for _, d := range unserved {
-		logger.Warnf("mesh policy: egress destination %s is served by no enrolled node (served_by %v); callers get 404 until one matches", d.GetName(), d.GetServedBy())
+		logger.Warnw("mesh policy: egress destination is served by no enrolled node; callers get 404 until one matches", "destination", d.GetName(), "served_by", d.GetServedBy())
 	}
 }
 
@@ -1992,7 +1992,7 @@ func (s *Server) admittedNodeWithChallenge(w http.ResponseWriter, r *http.Reques
 	}
 	pubKey, err := crypto.UnmarshalPublicKey(nodeRecord.PublicKey)
 	if err != nil {
-		logger.Errorf("Corrupted public key stored for node %s: %v", nodeRecord.PeerID, err)
+		logger.Errorw("Corrupted public key stored for node", "peer_id", nodeRecord.PeerID, "error", err)
 		writeChallengeError(w, "Unauthorized")
 		return nil
 	}
@@ -2094,19 +2094,19 @@ func (s *Server) HandleEgress(w http.ResponseWriter, r *http.Request) {
 	}
 	_, bindings, err := s.store.GetMeshPolicy(r.Context())
 	if err != nil && err != storage.ErrNotFound {
-		logger.Errorf("Failed to load policy: %v", err)
+		logger.Errorw("Failed to load policy", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 	egress, err := s.store.GetEgressDestinations(r.Context())
 	if err != nil && err != storage.ErrNotFound {
-		logger.Errorf("Failed to load egress destinations: %v", err)
+		logger.Errorw("Failed to load egress destinations", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 	roles, err := nodeRoles(nodeRecord, bindings)
 	if err != nil {
-		logger.Errorf("Failed to resolve roles for node %s: %v", nodeRecord.PeerID, err)
+		logger.Errorw("Failed to resolve roles for node", "peer_id", nodeRecord.PeerID, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -2133,7 +2133,7 @@ func (s *Server) HandleEgress(w http.ResponseWriter, r *http.Request) {
 func (s *Server) mintRoles(ctx context.Context, policyRoles []*api.PolicyRole, roles []string, labels map[string]string) []*api.PolicyRole {
 	egress, err := s.store.GetEgressDestinations(ctx)
 	if err != nil {
-		logger.Warnf("Minting without egress publish grants: destinations not read: %v", err)
+		logger.Warnw("Minting without egress publish grants: destinations not read", "error", err)
 		return policyRoles
 	}
 	return api.WithEgressPublish(policyRoles, egress, roles, labels)
@@ -2192,7 +2192,7 @@ func (s *Server) HandleAdminPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	policy, err := s.loadPolicyConfig(r.Context())
 	if err != nil {
-		logger.Errorf("Failed to load policy: %v", err)
+		logger.Errorw("Failed to load policy", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -2208,7 +2208,7 @@ func writeProtoJSON(w http.ResponseWriter, msg proto.Message) {
 func writeProtoJSONStatus(w http.ResponseWriter, status int, msg proto.Message) {
 	out, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(msg)
 	if err != nil {
-		logger.Errorf("Failed to render %T: %v", msg, err)
+		logger.Errorw("Failed to render response", "message_type", fmt.Sprintf("%T", msg), "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -3886,11 +3886,11 @@ func resolveRoles(peerID string, claims jwt.MapClaims, bindings []*api.PolicyBin
 	// (including "iss") is enforced identically at mint time and in Datalog rules.
 	bindingClaimPaths, err := api.CollectPolicyClaimPaths(bindings, nil)
 	if err != nil {
-		logger.Warnf("Failed to collect policy claim paths in resolveRoles for peer %s: %v", peerID, err)
+		logger.Warnw("Failed to collect policy claim paths in resolveRoles", "peer_id", peerID, "error", err)
 	}
 	extractedClaims, claimWarnings := api.ExtractVerifiedClaims(claims, bindingClaimPaths)
 	for _, w := range claimWarnings {
-		logger.Warnf("Claim extraction warning in resolveRoles for peer %s: %s", peerID, w)
+		logger.Warnw("Claim extraction warning in resolveRoles", "peer_id", peerID, "warning", w)
 	}
 
 	resolvedRoles := make(map[string]bool)
