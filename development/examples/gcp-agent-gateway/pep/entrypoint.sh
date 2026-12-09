@@ -114,7 +114,7 @@ done
 curl --noproxy '*' -sf "http://127.0.0.1:${CP_PORT}/readyz" >/dev/null
 
 # Enroll the PEP node on first start (or reuse persisted identity if mounted).
-if [ ! -f "${DATA_DIR}/node/identity.bin" ]; then
+if [ ! -f "${DATA_DIR}/node/agent.db" ]; then
   ADMIN_TOKEN="$(cat "${DATA_DIR}/run/admin.token")"
   BT_JSON="$(curl --noproxy '*' -sf -X POST "http://127.0.0.1:${CP_PORT}/admin/bootstrap-tokens" \
     -H "Authorization: Bearer ${ADMIN_TOKEN}" \

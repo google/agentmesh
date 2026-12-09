@@ -292,6 +292,7 @@ type stsBenchEnv struct {
 	nodePriv      crypto.PrivKey
 	nodePeerID    peer.ID
 	nodeBiscuit   []byte
+	nodeStore     *node.Store
 	samNode       *node.AgentMeshNode
 	exchangeCalls atomic.Int64
 	stsCalls      atomic.Int64
@@ -500,6 +501,7 @@ func newSTSEnv(ctx context.Context) (*stsBenchEnv, error) {
 		env.Close()
 		return nil, err
 	}
+	env.nodeStore = nodeStore
 	if err := nodeStore.SaveIdentity(env.nodeBiscuit); err != nil {
 		env.Close()
 		return nil, err
@@ -586,6 +588,12 @@ func (e *stsBenchEnv) precomputeTaskBiscuits(workloads, totalRequests, reqsPerTa
 }
 
 func (e *stsBenchEnv) Close() {
+	if e.samNode != nil {
+		_ = e.samNode.Teardown()
+	}
+	if e.nodeStore != nil {
+		_ = e.nodeStore.Close()
+	}
 	if e.cpProxySrv != nil {
 		e.cpProxySrv.Close()
 	}

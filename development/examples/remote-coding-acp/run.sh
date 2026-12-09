@@ -76,6 +76,8 @@ if [[ "$USE_TUNNEL" == "1" ]]; then
   "$BIN_DIR/agentmesh-one" \
     --data-dir "$WORK_DIR/one" \
     --policy-file "$EXAMPLE_DIR/policy.json" \
+    --bind-address 127.0.0.1 \
+    --port 0 \
     --tunnel cloudflare \
     --tunnel-install \
     --enroll-qr=false \
@@ -234,9 +236,6 @@ fi
 python3 -m http.server "$UI_PORT" --bind 127.0.0.1 --directory "$WORK_DIR/browser-acp" >/dev/null 2>&1 &
 PIDS+=($!)
 
-ALLOW_INSECURE="false"
-[[ "$USE_TUNNEL" == "0" ]] && ALLOW_INSECURE="true"
-
 echo ""
 echo "══════════════════════════════════════════════════════════════════"
 echo "Remote Coding Agents (ACP) Live Stack Ready!"
@@ -247,7 +246,7 @@ echo "ACP Service:         acp://devbox  (root: $REPO_COPY)"
 echo "Ops MCP Service:     mcp://ops-telemetry"
 echo ""
 echo "1. Open the Browser ACP client:"
-echo "   http://127.0.0.1:$UI_PORT/?controlPlaneUrl=$API_URL&peerId=$DEVBOX_PEER&service=devbox&allowInsecure=$ALLOW_INSECURE"
+echo "   http://127.0.0.1:$UI_PORT/?controlPlaneUrl=$API_URL&peerId=$DEVBOX_PEER&service=devbox"
 echo "   Join token (paste in Join Token field): $JOIN_TOKEN"
 echo ""
 echo "2. Mint a one-time pairing code from another terminal:"

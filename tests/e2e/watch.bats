@@ -4,6 +4,10 @@ setup() {
   export AGENTMESH_NODE_BINARY="${AGENTMESH_NODE_BINARY:-./bin/agentmesh-node}"
 
 
+  export GOPATH="${GOPATH:-$(go env GOPATH)}"
+  export GOCACHE="${GOCACHE:-$(go env GOCACHE)}"
+  export GOMODCACHE="${GOMODCACHE:-$(go env GOMODCACHE)}"
+
   export TEST_TMPDIR
   TEST_TMPDIR="$(mktemp -d)"
   export HOME="$TEST_TMPDIR/home"

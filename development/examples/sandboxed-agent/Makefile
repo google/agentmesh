@@ -35,7 +35,7 @@ mcp:
 	npx -y @modelcontextprotocol/server-everything streamableHttp
 
 mesh:
-	$(AGENTMESH_ONE) --data-dir "$(DEMO_DIR)/one" --port $(PORT) \
+	$(AGENTMESH_ONE) --data-dir "$(DEMO_DIR)/one" --bind-address 127.0.0.1 --port $(PORT) \
 	  --tunnel cloudflare --tunnel-install \
 	  --policy-file policy.json --no-join-token --enroll-qr=false --log-level warn
 

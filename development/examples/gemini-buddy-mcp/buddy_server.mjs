@@ -47,58 +47,69 @@ function runGemini(text) {
   });
 }
 
-const server = new McpServer({ name: "gemini-buddy", version: "1.0.0" });
+function newServer() {
+  const server = new McpServer({ name: "gemini-buddy", version: "1.0.0" });
 
-server.registerTool(
-  "chat",
-  {
-    description:
-      "Chat with your Gemini buddy. Send one message; the buddy remembers the " +
-      "conversation across calls (per session_id), so you never resend history. " +
-      "Returns the buddy's reply.",
-    inputSchema: {
-      message: z.string().describe("Your next message to the buddy."),
-      session_id: z.string().optional().describe("Conversation id; defaults to 'default'."),
+  server.registerTool(
+    "chat",
+    {
+      description:
+        "Chat with your Gemini buddy. Send one message; the buddy remembers the " +
+        "conversation across calls (per session_id), so you never resend history. " +
+        "Returns the buddy's reply.",
+      inputSchema: {
+        message: z.string().describe("Your next message to the buddy."),
+        session_id: z.string().optional().describe("Conversation id; defaults to 'default'."),
+      },
     },
-  },
-  async ({ message, session_id }) => {
-    const id = session_id ?? "default";
-    const turns = transcript(id);
-    turns.push({ role: "user", text: message });
-    try {
-      const reply = await runGemini(render(turns));
-      turns.push({ role: "assistant", text: reply });
-      return { content: [{ type: "text", text: reply }] };
-    } catch (err) {
-      turns.pop(); // drop the turn we couldn't answer so it can be retried
-      return { content: [{ type: "text", text: String(err?.message ?? err) }], isError: true };
-    }
-  },
-);
-
-server.registerTool(
-  "reset",
-  {
-    description: "Forget a conversation and start fresh with your buddy.",
-    inputSchema: {
-      session_id: z.string().optional().describe("Conversation id to clear; defaults to 'default'."),
+    async ({ message, session_id }) => {
+      const id = session_id ?? "default";
+      const turns = transcript(id);
+      const userTurn = { role: "user", text: message };
+      const snapshot = [...turns, userTurn];
+      try {
+        const reply = await runGemini(render(snapshot));
+        turns.push(userTurn, { role: "assistant", text: reply });
+        return { content: [{ type: "text", text: reply }] };
+      } catch (err) {
+        return { content: [{ type: "text", text: String(err?.message ?? err) }], isError: true };
+      }
     },
-  },
-  async ({ session_id }) => {
-    const id = session_id ?? "default";
-    sessions.delete(id);
-    return { content: [{ type: "text", text: `Okay, wiped the '${id}' chat. Clean slate! 🧽` }] };
-  },
-);
+  );
 
-// Stateless Streamable HTTP: a fresh transport per request.
+  server.registerTool(
+    "reset",
+    {
+      description: "Forget a conversation and start fresh with your buddy.",
+      inputSchema: {
+        session_id: z.string().optional().describe("Conversation id to clear; defaults to 'default'."),
+      },
+    },
+    async ({ session_id }) => {
+      const id = session_id ?? "default";
+      sessions.delete(id);
+      return { content: [{ type: "text", text: `Okay, wiped the '${id}' chat. Clean slate! 🧽` }] };
+    },
+  );
+
+  return server;
+}
+
+// Stateless Streamable HTTP: a fresh server + transport per request.
 const app = express();
 app.use(express.json());
 app.post("/mcp", async (req, res) => {
+  const server = newServer();
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-  res.on("close", () => { transport.close(); });
-  await server.connect(transport);
-  await transport.handleRequest(req, res, req.body);
+  res.on("close", () => { transport.close(); server.close(); });
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: String(err?.message ?? err) }, id: null });
+    }
+  }
 });
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`gemini-buddy MCP server on :${PORT}/mcp`);

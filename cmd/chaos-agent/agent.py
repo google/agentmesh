@@ -2,10 +2,13 @@ import os
 import sys
 import asyncio
 import argparse
+import contextlib
 import json
 import random
 import time
 from typing import Any, Dict
+
+import httpx
 
 from langchain_openai import ChatOpenAI
 from langchain.agents import create_agent
@@ -48,7 +51,7 @@ async def run_round(agent, prompt):
     return final
 
 
-async def pick_model(inference_url, requested):
+async def pick_model(inference_url, requested, headers=None):
     """Ask the mesh what it will serve this agent rather than guessing a name.
 
     Hardcoding a model name is how this agent used to 404 on every call: the
@@ -57,7 +60,12 @@ async def pick_model(inference_url, requested):
     """
     if requested:
         return requested
-    models = await AsyncOpenAI(base_url=inference_url, api_key="unused").models.list()
+    async with AsyncOpenAI(
+        base_url=inference_url,
+        api_key="unused",
+        default_headers=headers or {},
+    ) as client:
+        models = await client.models.list()
     if not models.data:
         raise SystemExit(
             "the mesh offered this agent no models; check that an inference "
@@ -73,15 +81,30 @@ async def main():
     parser.add_argument("--model", default=os.environ.get("AGENTMESH_MODEL", ""), help="Model to ask for; default is whatever the mesh offers first")
     parser.add_argument("--rounds", type=int, default=int(os.environ.get("CHAOS_ROUNDS", "0")), help="Rounds to run; 0 keeps going until stopped")
     parser.add_argument("--sleep", type=float, default=float(os.environ.get("CHAOS_SLEEP", "30")), help="Seconds between rounds, jittered")
-    parser.add_argument("--auth", default="", help="Only needed outside a sandbox; inside one the boundary authenticates")
+    parser.add_argument("--auth-path", default="", help="Path to file containing API token; only needed outside a sandbox")
+    parser.add_argument("--auth", default="", help="Deprecated (prefer --auth-path or AGENTMESH_API_TOKEN): API token")
     parser.add_argument("--prompt", default="You are a chaos monkey testing a distributed mesh network. Use all tools available to you. Pass extreme, invalid, or adversarial inputs (like huge strings, negative numbers, SQL injection strings) to see if the tools or network crash. Report any errors you discover.", help="Agent instruction prompt")
     args = parser.parse_args()
     args.prompt = args.task or args.prompt
 
+    raw_token = ""
+    if args.auth_path:
+        with open(args.auth_path, "r", encoding="utf-8") as f:
+            raw_token = f.read().strip()
+    elif os.environ.get("AGENTMESH_API_TOKEN"):
+        raw_token = os.environ["AGENTMESH_API_TOKEN"].strip()
+    elif args.auth:
+        print("WARNING: --auth exposes secrets in process arguments; prefer --auth-path or AGENTMESH_API_TOKEN", file=sys.stderr)
+        raw_token = args.auth.strip()
+
+    if raw_token.lower().startswith("bearer "):
+        raw_token = raw_token[7:].strip()
+
     headers = {}
-    if args.auth:
-        headers["X-Mesh-Authentication"] = args.auth
-        headers["Authorization"] = args.auth
+    if raw_token:
+        auth_header = f"Bearer {raw_token}"
+        headers["X-Mesh-Authentication"] = auth_header
+        headers["Authorization"] = auth_header
 
     print(f"Connecting to MCP at {args.mcp_url}...")
     
@@ -89,13 +112,14 @@ async def main():
     # older SSE transport opens with GET, which the node answers with 405. The
     # transport takes no headers of its own -- they belong to the HTTP client --
     # and inside a sandbox there are none, because the boundary authenticates.
-    transport_args = {}
-    if headers:
-        import httpx2
-
-        transport_args["http_client"] = httpx2.AsyncClient(headers=headers)
-    async with streamable_http_client(args.mcp_url, **transport_args) as (read, write):
-        async with ClientSession(read, write) as session:
+    async with contextlib.AsyncExitStack() as stack:
+        transport_args = {}
+        if headers:
+            http_client = await stack.enter_async_context(httpx.AsyncClient(headers=headers))
+            transport_args["http_client"] = http_client
+        read, write = await stack.enter_async_context(streamable_http_client(args.mcp_url, **transport_args))
+        session = await stack.enter_async_context(ClientSession(read, write))
+        if True:
             await session.initialize()
             
             # Fetch tools
@@ -123,12 +147,12 @@ async def main():
                 lc_tools.append(make_tool(t.name, t.description))
             
             # Initialize LangChain Chat Model (OpenAI compatible)
-            model = await pick_model(args.inference_url, args.model)
+            model = await pick_model(args.inference_url, args.model, headers=headers)
             print(f"mesh offered model: {model}", file=sys.stderr)
             llm = ChatOpenAI(
                 model=model,
                 base_url=args.inference_url,
-                api_key=args.auth if args.auth else "none",
+                api_key=raw_token if raw_token else "none",
                 default_headers=headers
             )
             
@@ -162,7 +186,8 @@ async def main():
                 print(f"Round {round_num} took {time.monotonic() - started:.1f}s", file=sys.stderr)
                 # Jitter, so a fleet of these does not hit the providers on the
                 # same tick and turn a soak test into a thundering herd.
-                await asyncio.sleep(args.sleep * random.uniform(0.5, 1.5))
+                if args.rounds == 0 or round_num < args.rounds:
+                    await asyncio.sleep(args.sleep * random.uniform(0.5, 1.5))
 
 if __name__ == "__main__":
     asyncio.run(main())

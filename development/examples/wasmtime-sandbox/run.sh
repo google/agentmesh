@@ -27,8 +27,9 @@ ensure_binaries() {
   if [[ -n "${AGENTMESH_BIN_DIR:-}" ]] && [[ -x "${AGENTMESH_BIN_DIR}/agentmesh-one" || -f "${AGENTMESH_BIN_DIR}/agentmesh-one.exe" ]]; then
     return 0
   fi
-  if [[ -x "../../bin/agentmesh-one" && -x "../../bin/agentmesh-node" ]]; then
-    export AGENTMESH_BIN_DIR="$(cd ../../bin && pwd)"
+  if [[ -x "../../../bin/agentmesh-one" && -x "../../../bin/agentmesh-node" ]]; then
+    AGENTMESH_BIN_DIR="$(cd ../../../bin && pwd)"
+    export AGENTMESH_BIN_DIR
     return 0
   fi
   if [[ -x "${BIN_DIR}/agentmesh-one" || -f "${BIN_DIR}/agentmesh-one.exe" ]]; then
@@ -40,7 +41,7 @@ ensure_binaries() {
   fi
 
   mkdir -p "${BIN_DIR}"
-  local uname_s uname_m os arch ext archive sha_cmd
+  local uname_s uname_m os arch ext archive
   uname_s="$(uname -s)"
   uname_m="$(uname -m)"
 
@@ -64,13 +65,16 @@ ensure_binaries() {
   trap 'rm -rf "${tmp_dir}"' RETURN
 
   echo "Downloading ${archive} (${AGENTMESH_VERSION})..." >&2
-  curl -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}"
-  curl -fsSL "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"
+  curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/${archive}" -o "${tmp_dir}/${archive}"
+  curl --proto '=https' --tlsv1.2 -fsSL "${base_url}/checksums.txt" -o "${tmp_dir}/checksums.txt"
 
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "${tmp_dir}" && grep " ${archive}\$" checksums.txt | sha256sum -c - >/dev/null)
+    (cd "${tmp_dir}" && awk -v a="${archive}" '$2 == a {print; found=1} END {exit !found}' checksums.txt | sha256sum -c - >/dev/null)
   elif command -v shasum >/dev/null 2>&1; then
-    (cd "${tmp_dir}" && grep " ${archive}\$" checksums.txt | shasum -a 256 -c - >/dev/null)
+    (cd "${tmp_dir}" && awk -v a="${archive}" '$2 == a {print; found=1} END {exit !found}' checksums.txt | shasum -a 256 -c - >/dev/null)
+  else
+    echo "Error: sha256sum or shasum is required to verify ${archive}" >&2
+    exit 1
   fi
 
   if [[ "${ext}" == "tar.gz" ]]; then

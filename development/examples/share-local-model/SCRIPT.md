@@ -50,7 +50,7 @@ may call only `system://mesh.catalog`.
 ### 2. One command starts the mesh
 
 ```bash
-agentmesh-one --data-dir ~/data/one --port 9000 --policy-file mesh-policy.json \
+agentmesh-one --data-dir ~/data/one --bind-address 127.0.0.1 --port 9000 --policy-file mesh-policy.json \
   --admin-token-path ~/data/admin-token --no-join-token --enroll-qr=false --log-level warn
 ```
 

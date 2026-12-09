@@ -33,7 +33,11 @@ async def main(url: str) -> None:
                 context_id=context_id,
             )
             async for event in client.send_message(SendMessageRequest(message=message)):
-                if event.HasField("message"):
+                if event.HasField("task"):
+                    context_id = event.task.context_id or context_id
+                    if event.task.HasField("status") and event.task.status.HasField("message"):
+                        print(f"agent> {get_message_text(event.task.status.message)}")
+                elif event.HasField("message"):
                     context_id = event.message.context_id or context_id
                     print(f"agent> {get_message_text(event.message)}")
 

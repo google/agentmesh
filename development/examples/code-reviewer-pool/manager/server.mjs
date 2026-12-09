@@ -68,71 +68,82 @@ function leaseFree() {
   return null;
 }
 
-const server = new McpServer({ name: "pool-manager", version: "1.0.0" });
+function newServer() {
+  const server = new McpServer({ name: "pool-manager", version: "1.0.0" });
 
-server.registerTool(
-  "acquire_worker",
-  {
-    description:
-      `Acquire (lease) a free worker from the '${POOL_SERVICE}' pool. Returns {peer_id, tool, lease_id, token}: ` +
-      "call the tool via call_remote_tool — forward token in the tool arguments (the pool requires it) — then release_worker with the same peer_id and lease_id. " +
-      "Blocks up to timeout_secs if all workers are busy; returns {available:false} if none free by then.",
-    inputSchema: { timeout_secs: z.number().optional().describe("Max seconds to wait for a free worker (default 10).") },
-  },
-  async ({ timeout_secs }) => {
-    const deadline = now() + (timeout_secs ?? 10) * 1000;
-    for (;;) {
-      const w = leaseFree();
-      if (w) return { content: [{ type: "text", text: JSON.stringify(w) }] };
-      if (now() >= deadline) return { content: [{ type: "text", text: JSON.stringify({ available: false }) }] };
-      await sleep(ACQUIRE_POLL_MS);
-    }
-  },
-);
-
-server.registerTool(
-  "release_worker",
-  {
-    description:
-      "Release a worker previously acquired with acquire_worker. Pass the lease_id from acquire so a " +
-      "stale release cannot clear a newer lease; released:false means the lease_id did not match.",
-    inputSchema: {
-      peer_id: z.string().describe("Peer id returned by acquire_worker."),
-      lease_id: z.string().optional().describe("Lease id returned by acquire_worker (recommended)."),
+  server.registerTool(
+    "acquire_worker",
+    {
+      description:
+        `Acquire (lease) a free worker from the '${POOL_SERVICE}' pool. Returns {peer_id, tool, lease_id, token}: ` +
+        "call the tool via call_remote_tool — forward token in the tool arguments (the pool requires it) — then release_worker with the same peer_id and lease_id. " +
+        "Blocks up to timeout_secs if all workers are busy; returns {available:false} if none free by then.",
+      inputSchema: { timeout_secs: z.number().optional().describe("Max seconds to wait for a free worker (default 10).") },
     },
-  },
-  async ({ peer_id, lease_id }) => {
-    const entry = roster.get(peer_id);
-    let released = false;
-    // Fencing: only clear if the caller holds the current lease (or no id given).
-    if (entry && (lease_id === undefined || entry.leaseId === lease_id)) {
-      entry.leasedUntil = 0;
-      entry.leaseId = null;
-      released = true;
-    }
-    return { content: [{ type: "text", text: JSON.stringify({ released }) }] };
-  },
-);
+    async ({ timeout_secs }) => {
+      const deadline = now() + (timeout_secs ?? 10) * 1000;
+      for (;;) {
+        const w = leaseFree();
+        if (w) return { content: [{ type: "text", text: JSON.stringify(w) }] };
+        if (now() >= deadline) return { content: [{ type: "text", text: JSON.stringify({ available: false }) }] };
+        await sleep(ACQUIRE_POLL_MS);
+      }
+    },
+  );
 
-server.registerTool(
-  "list_workers",
-  {
-    description: `List the '${POOL_SERVICE}' pool with per-worker free/busy state.`,
-    inputSchema: {},
-  },
-  async () => {
-    const workers = [...roster.entries()].map(([peer, e]) => ({ peer_id: peer, tool: e.tool, free: e.leasedUntil <= now() }));
-    return { content: [{ type: "text", text: JSON.stringify(workers) }] };
-  },
-);
+  server.registerTool(
+    "release_worker",
+    {
+      description:
+        "Release a worker previously acquired with acquire_worker. Pass the lease_id from acquire so a " +
+        "stale release cannot clear a newer lease; released:false means the lease_id did not match.",
+      inputSchema: {
+        peer_id: z.string().describe("Peer id returned by acquire_worker."),
+        lease_id: z.string().describe("Lease id returned by acquire_worker."),
+      },
+    },
+    async ({ peer_id, lease_id }) => {
+      const entry = roster.get(peer_id);
+      let released = false;
+      // Fencing: only clear if the caller holds the current lease.
+      if (entry && lease_id && entry.leaseId === lease_id) {
+        entry.leasedUntil = 0;
+        entry.leaseId = null;
+        released = true;
+      }
+      return { content: [{ type: "text", text: JSON.stringify({ released }) }] };
+    },
+  );
+
+  server.registerTool(
+    "list_workers",
+    {
+      description: `List the '${POOL_SERVICE}' pool with per-worker free/busy state.`,
+      inputSchema: {},
+    },
+    async () => {
+      const workers = [...roster.entries()].map(([peer, e]) => ({ peer_id: peer, tool: e.tool, free: e.leasedUntil <= now() }));
+      return { content: [{ type: "text", text: JSON.stringify(workers) }] };
+    },
+  );
+
+  return server;
+}
 
 const app = express();
 app.use(express.json());
 app.post("/mcp", async (req, res) => {
+  const server = newServer();
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-  res.on("close", () => { transport.close(); });
-  await server.connect(transport);
-  await transport.handleRequest(req, res, req.body);
+  res.on("close", () => { transport.close(); server.close(); });
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: String(err?.message ?? err) }, id: null });
+    }
+  }
 });
 
 app.listen(PORT, "0.0.0.0", async () => {
