@@ -486,7 +486,7 @@ func (s *Server) HandleJWKS(w http.ResponseWriter, r *http.Request) {
 	}
 	jwks, err := s.oidcSigner.JWKS(r.Context())
 	if err != nil {
-		logger.Errorf("Failed to build JWKS: %v", err)
+		logger.Errorw("Failed to build JWKS", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -816,13 +816,13 @@ func (s *Server) HandleRevocations(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	bannedPeers, err := s.store.ListBannedPeerIDs(ctx)
 	if err != nil {
-		logger.Errorf("Failed to retrieve banned peers for /revocations: %v", err)
+		logger.Errorw("Failed to retrieve banned peers for /revocations", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 	revocationIDs, err := s.listRevokedBiscuitIDs(ctx, bannedPeers)
 	if err != nil {
-		logger.Errorf("Failed to retrieve revoked biscuit IDs for /revocations: %v", err)
+		logger.Errorw("Failed to retrieve revoked biscuit IDs for /revocations", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -887,7 +887,7 @@ func (s *Server) HandleTokenExchange(w http.ResponseWriter, r *http.Request) {
 
 	nodePubKey, err := crypto.UnmarshalPublicKey(nodeRecord.PublicKey)
 	if err != nil {
-		logger.Errorf("Corrupted public key stored for node %s: %v", nodeRecord.PeerID, err)
+		logger.Errorw("Corrupted public key stored for node", "peer_id", nodeRecord.PeerID, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -979,7 +979,7 @@ func (s *Server) mintDelegatedBiscuitFromJWT(
 	if subjectKey != "" {
 		banned, err := s.store.IsIdentityBanned(ctx, subjectKey)
 		if err != nil {
-			logger.Errorf("Failed to check identity ban for %s: %v", subjectKey, err)
+			logger.Errorw("Failed to check identity ban", "identity", subjectKey, "error", err)
 			return nil, time.Time{}, "", nil, nil, http.StatusInternalServerError, errors.New("internal server error")
 		}
 		if banned {
@@ -998,19 +998,19 @@ func (s *Server) mintDelegatedBiscuitFromJWT(
 
 	privKey, _, err := s.store.GetCurrentKey(ctx)
 	if err != nil {
-		logger.Errorf("Failed to retrieve current signing key: %v", err)
+		logger.Errorw("Failed to retrieve current signing key", "error", err)
 		return nil, time.Time{}, "", nil, nil, http.StatusInternalServerError, errors.New("internal server error")
 	}
 
 	policyRoles, bindings, err := s.store.GetMeshPolicy(ctx)
 	if err != nil && err != storage.ErrNotFound {
-		logger.Errorf("Failed to load mesh policy for token exchange: %v", err)
+		logger.Errorw("Failed to load mesh policy for token exchange", "error", err)
 		return nil, time.Time{}, "", nil, nil, http.StatusInternalServerError, errors.New("internal server error")
 	}
 
 	attestedClaims, err := s.extractPolicyClaims(ctx, claims, bindings, subjectPrincipal)
 	if err != nil {
-		logger.Errorf("Failed to load attested claims for token exchange: %v", err)
+		logger.Errorw("Failed to load attested claims for token exchange", "error", err)
 		return nil, time.Time{}, "", nil, nil, http.StatusInternalServerError, errors.New("internal server error")
 	}
 
@@ -1103,7 +1103,7 @@ func (s *Server) HandleSTSToken(w http.ResponseWriter, r *http.Request) {
 
 	nodePubKey, err := crypto.UnmarshalPublicKey(nodeRecord.PublicKey)
 	if err != nil {
-		logger.Errorf("Corrupted public key stored for node %s: %v", nodeRecord.PeerID, err)
+		logger.Errorw("Corrupted public key stored for node", "peer_id", nodeRecord.PeerID, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -1225,7 +1225,7 @@ func (s *Server) HandleSTSToken(w http.ResponseWriter, r *http.Request) {
 
 	signedJWT, err := s.oidcSigner.SignJWT(r.Context(), jwtClaims)
 	if err != nil {
-		logger.Errorf("Failed to sign outbound STS JWT: %v", err)
+		logger.Errorw("Failed to sign outbound STS JWT", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}

@@ -369,7 +369,7 @@ func (c *meshStateCollector) refresh(now time.Time) {
 
 	snap, err := readMeshSnapshot(ctx, c.store, now)
 	if err != nil {
-		logger.Warnf("Mesh state metrics refresh failed: %v", err)
+		logger.Warnw("Mesh state metrics refresh failed", "error", err)
 		c.ok = false
 		return
 	}

@@ -341,7 +341,7 @@ func (s *Server) reloadOperatorSigningKeys() {
 		"ed25519_keys", len(keys.ed25519), "es256_keys", len(keys.es256), "signing_key_changed", changed)
 	if changed {
 		if err := s.getMeshAdapter().PublishEvent(s.ctx, api.MeshEvent_KEY_ROTATION, "", keys.currentEd25519()); err != nil {
-			logger.Warnf("Failed to publish KEY_ROTATION event to mesh: %v", err)
+			logger.Warnw("Failed to publish KEY_ROTATION event to mesh", "error", err)
 		}
 	}
 }

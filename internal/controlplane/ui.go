@@ -56,42 +56,42 @@ func (s *Server) HandleAdminStatus(w http.ResponseWriter, r *http.Request) {
 
 	routers, err := s.store.GetActiveRouters(ctx)
 	if err != nil {
-		logger.Errorf("Failed to get active routers: %v", err)
+		logger.Errorw("Failed to get active routers", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	nodes, err := s.store.ListNodes(ctx, storage.NodeFilter{States: statusNodeStates, Now: now})
 	if err != nil {
-		logger.Errorf("Failed to list nodes: %v", err)
+		logger.Errorw("Failed to list nodes", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	reqs, err := s.store.ListEnrollmentRequests(ctx)
 	if err != nil {
-		logger.Errorf("Failed to list enrollment requests: %v", err)
+		logger.Errorw("Failed to list enrollment requests", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	tokens, err := s.store.ListBootstrapTokens(ctx)
 	if err != nil {
-		logger.Errorf("Failed to list bootstrap tokens: %v", err)
+		logger.Errorw("Failed to list bootstrap tokens", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	users, err := s.store.ListUsers(ctx)
 	if err != nil {
-		logger.Errorf("Failed to list users: %v", err)
+		logger.Errorw("Failed to list users", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	policy, err := s.loadPolicyConfig(ctx)
 	if err != nil {
-		logger.Errorf("Failed to list policy: %v", err)
+		logger.Errorw("Failed to list policy", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -166,7 +166,7 @@ func (s *Server) HandleListNodes(w http.ResponseWriter, r *http.Request) {
 		Limit:   pageSize + 1,
 	})
 	if err != nil {
-		logger.Errorf("Failed to list nodes: %v", err)
+		logger.Errorw("Failed to list nodes", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}

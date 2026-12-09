@@ -402,7 +402,7 @@ func TestPruneCatalogCountsOnlyTheReportsItDrops(t *testing.T) {
 			summaries = append(summaries, line)
 		}
 	}
-	if len(summaries) != 1 || !strings.Contains(summaries[0], "Dropped 1 service reports") {
+	if len(summaries) != 1 || !strings.Contains(summaries[0], `"dropped": 1,`) {
 		t.Fatalf("sweep summary lines %q, want one that counts the 1 report the sweep dropped", summaries)
 	}
 	if n := len(srv.catalogSnapshot()); n != 0 {

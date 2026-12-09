@@ -136,26 +136,26 @@ func (s *Server) gcEnrollmentRecords(now time.Time) {
 	before := now.Add(-s.config.NodeRetention)
 	requests, err := s.store.DeleteStaleEnrollmentRequests(ctx, before, now.Add(-s.config.EphemeralNodeRetention))
 	if err != nil {
-		logger.Errorf("Failed to delete stale enrollment requests: %v", err)
+		logger.Errorw("Failed to delete stale enrollment requests", "error", err)
 	} else if requests > 0 {
 		storageRowsDeletedTotal.WithLabelValues(tableEnrollmentRequests).Add(float64(requests))
-		logger.Infof("Deleted %d enrollment requests older than the retention", requests)
+		logger.Infow("Deleted enrollment requests older than the retention", "deleted", requests)
 	}
 
 	tokens, err := s.store.DeleteExpiredBootstrapTokens(ctx, before)
 	if err != nil {
-		logger.Errorf("Failed to delete expired bootstrap tokens: %v", err)
+		logger.Errorw("Failed to delete expired bootstrap tokens", "error", err)
 	} else if tokens > 0 {
 		storageRowsDeletedTotal.WithLabelValues(tableBootstrapTokens).Add(float64(tokens))
-		logger.Infof("Deleted %d bootstrap tokens expired more than %s ago", tokens, s.config.NodeRetention)
+		logger.Infow("Deleted bootstrap tokens expired longer than the retention", "deleted", tokens, "retention", s.config.NodeRetention.String())
 	}
 
 	leases, err := s.store.DeleteExpiredRouterLeases(ctx, before)
 	if err != nil {
-		logger.Errorf("Failed to delete expired router leases: %v", err)
+		logger.Errorw("Failed to delete expired router leases", "error", err)
 	} else if leases > 0 {
 		storageRowsDeletedTotal.WithLabelValues(tableRouters).Add(float64(leases))
-		logger.Infof("Deleted %d router leases expired more than %s ago", leases, s.config.NodeRetention)
+		logger.Infow("Deleted router leases expired longer than the retention", "deleted", leases, "retention", s.config.NodeRetention.String())
 	}
 }
 
@@ -175,7 +175,7 @@ func (s *Server) pruneCatalog(now time.Time) {
 	}
 	admitted, err := s.store.ListNodes(ctx, storage.NodeFilter{States: []storage.NodeState{storage.NodeAdmitted}, Now: now})
 	if err != nil {
-		logger.Errorf("Failed to list admitted nodes to prune the service catalog: %v", err)
+		logger.Errorw("Failed to list admitted nodes to prune the service catalog", "error", err)
 		return
 	}
 	keep := make(map[string]struct{}, len(admitted))
@@ -209,7 +209,7 @@ func (s *Server) pruneCatalog(now time.Time) {
 	s.catalogMu.Unlock()
 	catalogEntries.Set(float64(remaining))
 	if dropped > 0 {
-		logger.Infof("Dropped %d service reports of nodes no longer admitted, %d remain", dropped, remaining)
+		logger.Infow("Dropped service reports of nodes no longer admitted", "dropped", dropped, "remaining", remaining)
 	}
 }
 
@@ -226,25 +226,25 @@ func (s *Server) gcExpiredNodes(now time.Time) {
 
 	deleted, err := s.store.DeleteExpiredNodes(ctx, now.Add(-s.config.NodeRetention))
 	if err != nil {
-		logger.Errorf("Failed to delete expired node records: %v", err)
+		logger.Errorw("Failed to delete expired node records", "error", err)
 		return
 	}
 	if deleted > 0 {
 		nodesDeletedTotal.WithLabelValues(deletedReasonSession).Add(float64(deleted))
-		logger.Infof("Deleted %d node records whose session expired more than %s ago", deleted, s.config.NodeRetention)
+		logger.Infow("Deleted node records whose session expired longer than the retention", "deleted", deleted, "retention", s.config.NodeRetention.String())
 	}
 
 	silent, ephemeral, err := s.store.DeleteSilentBootstrapNodes(ctx, now.Add(-s.config.NodeRetention), now.Add(-s.config.EphemeralNodeRetention))
 	if err != nil {
-		logger.Errorf("Failed to delete silent bootstrap node records: %v", err)
+		logger.Errorw("Failed to delete silent bootstrap node records", "error", err)
 		return
 	}
 	if silent > 0 {
 		nodesDeletedTotal.WithLabelValues(deletedReasonSilent).Add(float64(silent))
-		logger.Infof("Deleted %d bootstrap node records that did not refresh for %s", silent, s.config.NodeRetention)
+		logger.Infow("Deleted bootstrap node records that did not refresh within the retention", "deleted", silent, "retention", s.config.NodeRetention.String())
 	}
 	if ephemeral > 0 {
 		nodesDeletedTotal.WithLabelValues(deletedReasonEphemeral).Add(float64(ephemeral))
-		logger.Infof("Deleted %d ephemeral node records that did not refresh for %s", ephemeral, s.config.EphemeralNodeRetention)
+		logger.Infow("Deleted ephemeral node records that did not refresh within the retention", "deleted", ephemeral, "retention", s.config.EphemeralNodeRetention.String())
 	}
 }
