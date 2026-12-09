@@ -613,3 +613,110 @@ func TestStandaloneNativeTLSAndReload(t *testing.T) {
 		t.Fatalf("expiry gauge = %v, want %v", expGauge.GetGauge().GetValue(), float64(exp2.Unix()))
 	}
 }
+
+// TestPublicURLSubstitutesLoopbackForWildcardBind verifies R3-S05-04:
+// default 0.0.0.0:0 bind yields a PublicURL/IngressURL on 127.0.0.1 that
+// passes api.ValidateControlPlaneTransport (what agentmesh-node join checks).
+func TestPublicURLSubstitutesLoopbackForWildcardBind(t *testing.T) {
+	srv, err := New(Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	pub := srv.PublicURL()
+	if !strings.HasPrefix(pub, "http://127.0.0.1:") {
+		t.Fatalf("PublicURL() = %q, want http://127.0.0.1:<port>", pub)
+	}
+	if err := api.ValidateControlPlaneTransport(pub, false); err != nil {
+		t.Fatalf("ValidateControlPlaneTransport(%q) failed: %v", pub, err)
+	}
+	if got := srv.IngressURL(); got != pub+"/ingress" {
+		t.Fatalf("IngressURL() = %q, want %q", got, pub+"/ingress")
+	}
+}
+
+// TestZeroRoleAndGatewayOnlyPolicySurviveRestart verifies R3-S05-01:
+// saving a zero-role deny-all policy or a gateway_policy-only policy must not
+// re-seed the open dev policy (or wipe gateway_policy) after restart.
+func TestZeroRoleAndGatewayOnlyPolicySurviveRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  *api.PolicyConfig
+	}{
+		{
+			name: "empty deny-all policy",
+			cfg:  &api.PolicyConfig{},
+		},
+		{
+			name: "zero-role gateway_policy only",
+			cfg: &api.PolicyConfig{
+				GatewayPolicy: &api.GatewayPolicy{ForbidMeshDetach: true},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := context.Background()
+
+			// Boot 1: initial seed, then operator posts zero-role policy.
+			srv1, err := New(Options{BindAddress: "127.0.0.1:0", DataDir: dir})
+			if err != nil {
+				t.Fatalf("New 1: %v", err)
+			}
+			if err := srv1.Start(ctx); err != nil {
+				t.Fatalf("Start 1: %v", err)
+			}
+			if err := srv1.store.SavePolicyConfig(ctx, tc.cfg); err != nil {
+				_ = srv1.Close()
+				t.Fatalf("SavePolicyConfig: %v", err)
+			}
+			if err := srv1.Close(); err != nil {
+				t.Fatalf("Close 1: %v", err)
+			}
+
+			// Boot 2: restart with a fresh ephemeral DataDir against the SAME SQLite DB
+			// must still preserve the stored zero-role/gateway_policy document via the
+			// database policy_seeded marker (Defect #9).
+			ephemeralDir := t.TempDir()
+			dbPath := filepath.Join(dir, "agentmesh.db")
+			srv2, err := New(Options{
+				BindAddress: "127.0.0.1:0",
+				DataDir:     ephemeralDir,
+				DBDriver:    "sqlite",
+				DBDSN:       dbPath,
+			})
+			if err != nil {
+				t.Fatalf("New 2: %v", err)
+			}
+			if err := srv2.Start(ctx); err != nil {
+				t.Fatalf("Start 2: %v", err)
+			}
+			defer func() { _ = srv2.Close() }()
+
+			roles, _, err := srv2.store.GetMeshPolicy(ctx)
+			if err != nil {
+				t.Fatalf("GetMeshPolicy: %v", err)
+			}
+			if len(roles) != 0 {
+				t.Fatalf("after restart got %d roles (open dev policy re-seeded!), want 0", len(roles))
+			}
+			gp, err := srv2.store.GetGatewayPolicy(ctx)
+			if err != nil {
+				t.Fatalf("GetGatewayPolicy: %v", err)
+			}
+			if tc.cfg.GatewayPolicy == nil {
+				if gp != nil {
+					t.Fatalf("GatewayPolicy = %v, want nil", gp)
+				}
+			} else if !proto.Equal(gp, tc.cfg.GatewayPolicy) {
+				t.Fatalf("GatewayPolicy after restart = %v, want %v", gp, tc.cfg.GatewayPolicy)
+			}
+		})
+	}
+}

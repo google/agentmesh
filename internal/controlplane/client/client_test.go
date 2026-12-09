@@ -429,3 +429,37 @@ func (s *syncRemoteAddrs) record(addr string) {
 func (s *syncRemoteAddrs) unique() int {
 	return int(s.count.Load())
 }
+
+// TestHTTPClientRefusesCrossOriginRedirect verifies R3-S04-04: redirecting
+// a credential-bearing control-plane call to another host never forwards
+// the body or challenge headers.
+func TestHTTPClientRefusesCrossOriginRedirect(t *testing.T) {
+	var sinkHits atomic.Int32
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sinkHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sink.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, sink.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	httpClient := NewHTTPClient(5*time.Second, nil, "agentmesh-node")
+	c := New(redirector.URL, httpClient)
+
+	if _, err := c.MintSTSToken(context.Background(), []byte("caller-biscuit"), &api.STSTokenRequest{
+		Biscuit:     []byte("secret-caller-biscuit"),
+		Destination: "api.example.com",
+		Audience:    "https://api.example.com",
+	}); err == nil {
+		t.Fatal("MintSTSToken across redirect: got nil error, want refusal")
+	}
+	if _, err := c.FetchPolicy(context.Background(), []byte("caller-biscuit")); err == nil {
+		t.Fatal("FetchPolicy across redirect: got nil error, want refusal")
+	}
+	if got := sinkHits.Load(); got != 0 {
+		t.Fatalf("redirect target received %d requests, want 0", got)
+	}
+}

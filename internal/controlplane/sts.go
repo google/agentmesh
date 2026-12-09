@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -96,11 +97,12 @@ const oidcKeyCacheTTL = time.Minute
 // LocalES256Signer is the default OIDCSigner using P-256 (ES256) keys
 // with overlap grace-period support and optional SQLStore persistence.
 type LocalES256Signer struct {
-	mu       sync.RWMutex
-	store    storage.Store
-	current  es256KeyEntry
-	retired  []es256KeyEntry
-	loadedAt time.Time
+	mu         sync.RWMutex
+	store      storage.Store
+	current    es256KeyEntry
+	retired    []es256KeyEntry
+	loadedAt   time.Time
+	generation uint64
 }
 
 // NewLocalES256SignerWithStore creates a LocalES256Signer backed by store when non-nil.
@@ -269,6 +271,7 @@ func (s *LocalES256Signer) Rotate(gracePeriod time.Duration) (string, error) {
 	s.retired = kept
 	s.current = next
 	s.loadedAt = now
+	s.generation++
 	return next.kid, nil
 }
 
@@ -276,6 +279,7 @@ func (s *LocalES256Signer) Rotate(gracePeriod time.Duration) (string, error) {
 func (s *LocalES256Signer) SignJWT(ctx context.Context, claims jwt.MapClaims) (string, error) {
 	s.mu.RLock()
 	active := s.current
+	gen := s.generation
 	stale := s.store != nil && time.Since(s.loadedAt) >= oidcKeyCacheTTL
 	s.mu.RUnlock()
 
@@ -289,9 +293,16 @@ func (s *LocalES256Signer) SignJWT(ctx context.Context, claims jwt.MapClaims) (s
 				logger.Warnw("Failed to decode refreshed OIDC signing key; using cached key", "kid", cur.Kid, "error", dErr)
 			} else {
 				s.mu.Lock()
-				s.current = loaded
-				s.loadedAt = time.Now()
-				active = loaded
+				if s.generation == gen {
+					s.current = loaded
+					s.loadedAt = time.Now()
+					s.generation++
+					active = loaded
+				} else {
+					// A concurrent Reload or Rotate installed a newer key while
+					// this store read was in flight; use it instead of reverting.
+					active = s.current
+				}
 				s.mu.Unlock()
 			}
 		}
@@ -334,6 +345,7 @@ func (s *LocalES256Signer) Reload(ctx context.Context) error {
 	s.current = *current
 	s.retired = retired
 	s.loadedAt = time.Now()
+	s.generation++
 	s.mu.Unlock()
 	return nil
 }
@@ -737,6 +749,7 @@ func (s *Server) checkBiscuitRevocationAndBans(ctx context.Context, claims *iden
 		return http.StatusForbidden, errors.New("caller biscuit is revoked")
 	}
 	now := time.Now()
+	seenPeers := make(map[string]struct{}, 3)
 	for _, rawPeerID := range []string{claims.NodePeerID, claims.ActorNodePeerID, claims.ClientPeerID} {
 		if rawPeerID == "" {
 			continue
@@ -746,6 +759,10 @@ func (s *Server) checkBiscuitRevocationAndBans(ctx context.Context, claims *iden
 			return http.StatusForbidden, fmt.Errorf("invalid peer ID %q: %w", rawPeerID, err)
 		}
 		canonical := pID.String()
+		if _, dup := seenPeers[canonical]; dup {
+			continue
+		}
+		seenPeers[canonical] = struct{}{}
 		banned, err := s.store.IsNodeBanned(ctx, canonical)
 		if err != nil {
 			return http.StatusInternalServerError, fmt.Errorf("failed to check node ban: %w", err)
@@ -764,7 +781,12 @@ func (s *Server) checkBiscuitRevocationAndBans(ctx context.Context, claims *iden
 			return http.StatusForbidden, fmt.Errorf("peer %s is not admitted: %w", canonical, err)
 		}
 		if nodeRec.OwnerID != "" {
-			if owner, uErr := s.store.GetUser(ctx, nodeRec.OwnerID); uErr == nil && owner != nil && owner.Issuer != "" {
+			owner, uErr := s.store.GetUser(ctx, nodeRec.OwnerID)
+			if uErr != nil && !errors.Is(uErr, storage.ErrNotFound) {
+				logger.Errorw("Failed to load owner for biscuit ban check", "peer_id", canonical, "owner_id", nodeRec.OwnerID, "error", uErr)
+				return http.StatusInternalServerError, fmt.Errorf("failed to load owner of peer %s: %w", canonical, uErr)
+			}
+			if owner != nil && owner.Issuer != "" {
 				if ownerBanned, bErr := s.store.IsIdentityBanned(ctx, owner.IdentityKey()); bErr != nil {
 					return http.StatusInternalServerError, fmt.Errorf("failed to check owner ban: %w", bErr)
 				} else if ownerBanned {
@@ -786,7 +808,12 @@ func (s *Server) checkBiscuitRevocationAndBans(ctx context.Context, claims *iden
 		}
 	}
 	if claims.User != "" {
-		if user, err := s.store.GetUser(ctx, claims.User); err == nil && user != nil && user.Issuer != "" {
+		user, uErr := s.store.GetUser(ctx, claims.User)
+		if uErr != nil && !errors.Is(uErr, storage.ErrNotFound) {
+			logger.Errorw("Failed to load user for biscuit ban check", "user", claims.User, "error", uErr)
+			return http.StatusInternalServerError, fmt.Errorf("failed to load user %s: %w", claims.User, uErr)
+		}
+		if user != nil && user.Issuer != "" {
 			if banned, bErr := s.store.IsIdentityBanned(ctx, user.IdentityKey()); bErr != nil {
 				return http.StatusInternalServerError, fmt.Errorf("failed to check user ban: %w", bErr)
 			} else if banned {
@@ -1328,6 +1355,12 @@ var stsDestinationRules = []biscuit.Rule{
 	mustParseSTSRule(fmt.Sprintf(`%s($t, "*") <- %s($t, $n)`, api.FactHTTPPathOK, api.FactService)),
 	mustParseSTSRule(fmt.Sprintf(`%s("*", "*") <- %s($t, $n)`, api.FactHTTPMethodOK, api.FactService)),
 	mustParseSTSRule(fmt.Sprintf(`%s("*", "*") <- %s($t, $n)`, api.FactHTTPPathOK, api.FactService)),
+	mustParseSTSRule(fmt.Sprintf(`role_http_method_ok($r, $t, $k) <- %s($r), %s($t, $k)`, api.FactRole, api.FactService)),
+	mustParseSTSRule(fmt.Sprintf(`role_http_path_ok($r, $t, $k) <- %s($r), %s($t, $k)`, api.FactRole, api.FactService)),
+	mustParseSTSRule(fmt.Sprintf(`role_http_method_ok($r, $t, "*") <- %s($r), %s($t, $n)`, api.FactRole, api.FactService)),
+	mustParseSTSRule(fmt.Sprintf(`role_http_path_ok($r, $t, "*") <- %s($r), %s($t, $n)`, api.FactRole, api.FactService)),
+	mustParseSTSRule(fmt.Sprintf(`role_http_method_ok($r, "*", "*") <- %s($r), %s($t, $n)`, api.FactRole, api.FactService)),
+	mustParseSTSRule(fmt.Sprintf(`role_http_path_ok($r, "*", "*") <- %s($r), %s($t, $n)`, api.FactRole, api.FactService)),
 }
 
 func mustParseSTSRule(s string) biscuit.Rule {
@@ -1398,7 +1431,31 @@ func (s *Server) authorizeBiscuitForEgress(ctx context.Context, rawBiscuit []byt
 		Unrestricted:   true,
 		ConnectionPeer: clientPeer,
 	}
-	pol := identity.MeshPolicy{LocalRules: stsDestinationRules, MeshRules: meshRules}
+	localRules := append([]biscuit.Rule(nil), stsDestinationRules...)
+	for _, role := range roles {
+		if role == nil {
+			continue
+		}
+		for _, g := range role.GetHttp() {
+			if g == nil || g.GetService() == "" {
+				continue
+			}
+			factName, svcType, key := api.HTTPGrantKey(g.GetService())
+			if factName != api.FactHTTPGrantedServiceSuffix && factName != api.FactHTTPGrantedServicePrefix {
+				continue
+			}
+			qRole := strconv.Quote(role.GetName())
+			qType := strconv.Quote(svcType)
+			qKey := strconv.Quote(key)
+			if r, pErr := parser.FromStringRule(fmt.Sprintf(`role_http_method_ok(%s, %s, %s) <- %s(%s), %s(%s, $n)`, qRole, qType, qKey, api.FactRole, qRole, api.FactService, qType)); pErr == nil {
+				localRules = append(localRules, r)
+			}
+			if r, pErr := parser.FromStringRule(fmt.Sprintf(`role_http_path_ok(%s, %s, %s) <- %s(%s), %s(%s, $n)`, qRole, qType, qKey, api.FactRole, qRole, api.FactService, qType)); pErr == nil {
+				localRules = append(localRules, r)
+			}
+		}
+	}
+	pol := identity.MeshPolicy{LocalRules: localRules, MeshRules: meshRules}
 	if err := identity.AuthorizeMeshRequest(authorizer, meshReq, pol); err != nil {
 		return claims, http.StatusForbidden, fmt.Errorf("standing policy denied egress://%s: %w", destination, err)
 	}
@@ -1446,50 +1503,183 @@ type oauthAuthCode struct {
 	ExpiresAt     time.Time
 }
 
+const (
+	maxOAuthClientIDLen    = 256
+	maxOAuthRedirectURILen = 2048
+	maxOAuthStateLen       = 1024
+	minPKCEChallengeLen    = 43
+	maxPKCEChallengeLen    = 128
+	oauthCSRFCookieName    = "agentmesh_oauth_csrf"
+)
+
+type oauthPendingConsent struct {
+	ConsentToken  string
+	CSRFToken     string
+	SubjectKey    string
+	SubjectJWT    string
+	ClientID      string
+	RedirectURI   string
+	State         string
+	CodeChallenge string
+	ActorPeerID   peer.ID
+	TAR           *api.TaskAuthorizationRule
+	ExpiresAt     time.Time
+}
+
 var oauthConsentPageTmpl = template.Must(template.New("consent").Parse(`<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><title>Authorize Agent Task</title></head>
 <body>
   <h2>Authorize Agent Task</h2>
   <p>Client: <strong>{{.ClientID}}</strong></p>
+  {{if .RedirectURI}}<p>Redirect URI: <code>{{.RedirectURI}}</code></p>{{end}}
   {{if .TaskName}}<p>Task: <strong>{{.TaskName}}</strong></p>{{end}}
   {{if .Services}}<p>Allowed Services: <code>{{.Services}}</code></p>{{end}}
   <form method="POST" action="/oauth/authorize">
-    <input type="hidden" name="response_type" value="code">
-    <input type="hidden" name="client_id" value="{{.ClientID}}">
-    <input type="hidden" name="redirect_uri" value="{{.RedirectURI}}">
-    <input type="hidden" name="state" value="{{.State}}">
-    <input type="hidden" name="code_challenge" value="{{.CodeChallenge}}">
-    <input type="hidden" name="code_challenge_method" value="{{.CodeChallengeMethod}}">
-    <input type="hidden" name="scope" value="{{.Scope}}">
-    {{range .Resources}}<input type="hidden" name="resource" value="{{.}}">{{end}}
-    <input type="hidden" name="options" value="{{.Options}}">
-    <input type="hidden" name="actor_peer_id" value="{{.ActorPeerID}}">
-    <input type="hidden" name="id_token" value="{{.IDToken}}">
+    <input type="hidden" name="consent_token" value="{{.ConsentToken}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
     <input type="hidden" name="approve" value="true">
     <button type="submit">Approve</button>
   </form>
 </body>
 </html>`))
 
-func isValidOAuthRedirectURI(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Fragment != "" || u.Host == "" {
+func isValidPKCEChallenge(s string) bool {
+	if len(s) < minPKCEChallengeLen || len(s) > maxPKCEChallengeLen {
 		return false
 	}
-	if strings.EqualFold(u.Scheme, "https") {
-		return true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' && c != '_' {
+			return false
+		}
 	}
-	if strings.EqualFold(u.Scheme, "http") {
-		host := u.Hostname()
+	return true
+}
+
+func (s *Server) isValidOAuthRedirectURI(raw string) bool {
+	if len(raw) > maxOAuthRedirectURILen {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Fragment != "" || u.Host == "" || u.User != nil {
+		return false
+	}
+	isLoopbackHost := func(host string) bool {
 		if strings.EqualFold(host, "localhost") {
 			return true
 		}
 		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
 			return true
 		}
+		return false
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return isLoopbackHost(u.Hostname())
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		if isLoopbackHost(u.Hostname()) {
+			return true
+		}
+		origin := normalizeHTTPSHostPort(u)
+		for _, allowed := range s.config.OAuthAllowedRedirectOrigins {
+			normAllowed, aErr := normalizeHTTPSOrigin(allowed)
+			if aErr != nil {
+				continue
+			}
+			if normAllowed == origin {
+				return true
+			}
+		}
 	}
 	return false
+}
+
+func normalizeHTTPSHostPort(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" || port == "443" {
+		if strings.Contains(host, ":") {
+			return "https://[" + host + "]"
+		}
+		return "https://" + host
+	}
+	return "https://" + net.JoinHostPort(host, port)
+}
+
+func normalizeHTTPSOrigin(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("origin must not be empty")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid origin %q: %w", raw, err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return "", fmt.Errorf("origin %q must use https:// scheme", raw)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("origin %q must not contain userinfo", raw)
+	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("origin %q must include a host", raw)
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", fmt.Errorf("origin %q must not include a path (only scheme://host[:port])", raw)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("origin %q must not include query or fragment", raw)
+	}
+	return normalizeHTTPSHostPort(u), nil
+}
+
+func (s *Server) ensureOAuthCSRFKeyLocked() ([]byte, error) {
+	if len(s.oauthCSRFKey) == 0 {
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			return nil, err
+		}
+		s.oauthCSRFKey = key
+	}
+	return s.oauthCSRFKey, nil
+}
+
+func computeOAuthCSRFMAC(key []byte, consentToken, nonce, subjectKey string) string {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(consentToken))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(nonce))
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write([]byte(subjectKey))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) makeOAuthCSRFTokenLocked(consentToken, subjectKey string) (string, error) {
+	key, err := s.ensureOAuthCSRFKeyLocked()
+	if err != nil {
+		return "", err
+	}
+	nonceBytes := make([]byte, 16)
+	if _, err := rand.Read(nonceBytes); err != nil {
+		return "", err
+	}
+	nonce := base64.RawURLEncoding.EncodeToString(nonceBytes)
+	sig := computeOAuthCSRFMAC(key, consentToken, nonce, subjectKey)
+	return nonce + "." + sig, nil
+}
+
+func (s *Server) verifyOAuthCSRFTokenLocked(consentToken, subjectKey, token string) bool {
+	if len(s.oauthCSRFKey) == 0 {
+		return false
+	}
+	nonce, sig, ok := strings.Cut(token, ".")
+	if !ok || nonce == "" || sig == "" {
+		return false
+	}
+	want := computeOAuthCSRFMAC(s.oauthCSRFKey, consentToken, nonce, subjectKey)
+	return subtle.ConstantTimeCompare([]byte(sig), []byte(want)) == 1
 }
 
 func clientRateLimitKey(r *http.Request) string {
@@ -1502,6 +1692,8 @@ func clientRateLimitKey(r *http.Request) string {
 
 // HandleOAuthAuthorize serves GET and POST `/oauth/authorize` (OAuth 2.1 Authorization Code + PKCE S256).
 func (s *Server) HandleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -1516,26 +1708,38 @@ func (s *Server) HandleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Method == http.MethodPost {
+		s.handleOAuthAuthorizePost(w, r)
+		return
+	}
+	s.handleOAuthAuthorizeGet(w, r)
+}
+
+func (s *Server) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request) {
 	responseType := r.Form.Get("response_type")
 	if responseType != "" && responseType != "code" {
 		http.Error(w, "Unsupported response_type (must be code)", http.StatusBadRequest)
 		return
 	}
 	clientID := strings.TrimSpace(r.Form.Get("client_id"))
-	if clientID == "" {
-		http.Error(w, "client_id is required", http.StatusBadRequest)
+	if clientID == "" || len(clientID) > maxOAuthClientIDLen {
+		http.Error(w, "client_id is required and must be at most 256 bytes", http.StatusBadRequest)
 		return
 	}
 	redirectURI := strings.TrimSpace(r.Form.Get("redirect_uri"))
-	if redirectURI != "" && !isValidOAuthRedirectURI(redirectURI) {
-		http.Error(w, "Invalid redirect_uri: must be https or loopback http without fragment", http.StatusBadRequest)
+	if redirectURI != "" && !s.isValidOAuthRedirectURI(redirectURI) {
+		http.Error(w, "Invalid redirect_uri: must be loopback or an allowlisted https origin without fragment", http.StatusBadRequest)
 		return
 	}
 	state := r.Form.Get("state")
+	if len(state) > maxOAuthStateLen {
+		http.Error(w, "state exceeds maximum allowed length", http.StatusBadRequest)
+		return
+	}
 	codeChallenge := strings.TrimSpace(r.Form.Get("code_challenge"))
 	codeChallengeMethod := strings.TrimSpace(r.Form.Get("code_challenge_method"))
-	if codeChallenge == "" || (codeChallengeMethod != "" && codeChallengeMethod != "S256") {
-		http.Error(w, "PKCE code_challenge with code_challenge_method=S256 is required", http.StatusBadRequest)
+	if !isValidPKCEChallenge(codeChallenge) || (codeChallengeMethod != "" && codeChallengeMethod != "S256") {
+		http.Error(w, "PKCE code_challenge (43-128 base64url chars) with code_challenge_method=S256 is required", http.StatusBadRequest)
 		return
 	}
 
@@ -1553,23 +1757,47 @@ func (s *Server) HandleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify the user's OIDC JWT upfront before rendering consent or issuing a code.
+	// Verify the user's OIDC JWT upfront before rendering consent.
 	verifyCtx, cancel := context.WithTimeout(r.Context(), JWTVerificationTimeout)
 	defer cancel()
 	claims, _, err := identity.VerifyJWT(verifyCtx, subjectJWT, s.config.AllowedAudiences, s.getProviders())
 	if err != nil {
+		logger.Infow("Border Crossing",
+			"direction", "inbound",
+			"endpoint", "/oauth/authorize",
+			"decision", "deny",
+			"client_id", clientID,
+			"reason", "invalid OIDC token",
+		)
 		http.Error(w, "Invalid OIDC token: "+err.Error(), http.StatusUnauthorized)
 		return
 	}
 	if s.isWorkloadClaims(claims) {
+		logger.Infow("Border Crossing",
+			"direction", "inbound",
+			"endpoint", "/oauth/authorize",
+			"decision", "deny",
+			"client_id", clientID,
+			"subject", oidcIdentityKey(claims),
+			"reason", errWorkloadIdentity.Error(),
+		)
 		http.Error(w, errWorkloadIdentity.Error(), http.StatusForbidden)
 		return
 	}
-	if subjectKey := oidcIdentityKey(claims); subjectKey != "" {
+	subjectKey := oidcIdentityKey(claims)
+	if subjectKey != "" {
 		if banned, bErr := s.store.IsIdentityBanned(r.Context(), subjectKey); bErr != nil {
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		} else if banned {
+			logger.Infow("Border Crossing",
+				"direction", "inbound",
+				"endpoint", "/oauth/authorize",
+				"decision", "deny",
+				"client_id", clientID,
+				"subject", subjectKey,
+				"reason", "identity is banned",
+			)
 			http.Error(w, "Identity is banned", http.StatusForbidden)
 			return
 		}
@@ -1584,7 +1812,16 @@ func (s *Server) HandleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		nodeRec, err := s.store.GetNode(r.Context(), pID.String())
-		if err != nil || nodeRec == nil || nodeRec.CheckAdmission(time.Now()) != nil {
+		if err != nil || nodeRec == nil || nodeRec.CheckAdmission(time.Now()) != nil || nodeRec.Role == api.RoleRouter {
+			logger.Infow("Border Crossing",
+				"direction", "inbound",
+				"endpoint", "/oauth/authorize",
+				"decision", "deny",
+				"client_id", clientID,
+				"subject", subjectKey,
+				"actor_node", pID.String(),
+				"reason", "invalid or disallowed actor_peer_id",
+			)
 			http.Error(w, "Invalid or un-admitted actor_peer_id", http.StatusForbidden)
 			return
 		}
@@ -1603,38 +1840,196 @@ func (s *Server) HandleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Browser HTML navigations (or any GET carrying an approve query param) must
-	// always render the consent form and submit approval via POST.
-	if r.Method == http.MethodGet && (strings.Contains(r.Header.Get("Accept"), "text/html") || r.Form.Get("approve") != "") {
-		var svcList []string
-		var taskName string
-		if tarRule != nil {
-			taskName = tarRule.GetName()
-			for _, rule := range tarRule.GetRules() {
-				svcList = append(svcList, rule.GetAllowedServices()...)
-			}
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_ = oauthConsentPageTmpl.Execute(w, map[string]any{
-			"ClientID":            clientID,
-			"RedirectURI":         redirectURI,
-			"State":               state,
-			"CodeChallenge":       codeChallenge,
-			"CodeChallengeMethod": "S256",
-			"Scope":               scope,
-			"Resources":           resources,
-			"Options":             optionsParam,
-			"ActorPeerID":         actorPeerID.String(),
-			"IDToken":             subjectJWT,
-			"TaskName":            taskName,
-			"Services":            strings.Join(svcList, ", "),
-		})
+	rawConsent := make([]byte, 24)
+	if _, err := rand.Read(rawConsent); err != nil {
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
-	if r.Method == http.MethodPost && r.PostForm.Get("approve") != "true" {
+	consentToken := base64.RawURLEncoding.EncodeToString(rawConsent)
+
+	now := time.Now()
+	s.oauthCodesMu.Lock()
+	if s.oauthPendingConsents == nil {
+		s.oauthPendingConsents = make(map[string]*oauthPendingConsent)
+	}
+	for k, v := range s.oauthPendingConsents {
+		if now.After(v.ExpiresAt) {
+			delete(s.oauthPendingConsents, k)
+		}
+	}
+	if len(s.oauthPendingConsents) >= maxPendingOAuthCodes {
+		s.oauthCodesMu.Unlock()
+		http.Error(w, "Too many pending authorization requests", http.StatusTooManyRequests)
+		return
+	}
+	csrfToken, err := s.makeOAuthCSRFTokenLocked(consentToken, subjectKey)
+	if err != nil {
+		s.oauthCodesMu.Unlock()
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	s.oauthPendingConsents[consentToken] = &oauthPendingConsent{
+		ConsentToken:  consentToken,
+		CSRFToken:     csrfToken,
+		SubjectKey:    subjectKey,
+		SubjectJWT:    subjectJWT,
+		ClientID:      clientID,
+		RedirectURI:   redirectURI,
+		State:         state,
+		CodeChallenge: codeChallenge,
+		ActorPeerID:   actorPeerID,
+		TAR:           tarRule,
+		ExpiresAt:     now.Add(oauthAuthCodeTTL),
+	}
+	s.oauthCodesMu.Unlock()
+
+	var svcList []string
+	var taskName string
+	if tarRule != nil {
+		taskName = tarRule.GetName()
+		for _, rule := range tarRule.GetRules() {
+			svcList = append(svcList, rule.GetAllowedServices()...)
+		}
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthCSRFCookieName,
+		Value:    csrfToken,
+		Path:     "/oauth/authorize",
+		MaxAge:   int(oauthAuthCodeTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		SameSite: http.SameSiteLaxMode,
+	})
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+	w.WriteHeader(http.StatusOK)
+	_ = oauthConsentPageTmpl.Execute(w, map[string]any{
+		"ClientID":     clientID,
+		"RedirectURI":  redirectURI,
+		"ConsentToken": consentToken,
+		"CSRFToken":    csrfToken,
+		"TaskName":     taskName,
+		"Services":     strings.Join(svcList, ", "),
+	})
+}
+
+func (s *Server) handleOAuthAuthorizePost(w http.ResponseWriter, r *http.Request) {
+	// Reject malformed redirect_uri explicitly if supplied on a direct POST.
+	if rawRedir := strings.TrimSpace(r.PostForm.Get("redirect_uri")); rawRedir != "" && !s.isValidOAuthRedirectURI(rawRedir) {
+		http.Error(w, "Invalid redirect_uri: must be loopback or an allowlisted https origin without fragment", http.StatusBadRequest)
+		return
+	}
+	if r.PostForm.Get("approve") != "true" {
 		http.Error(w, "Consent approval required", http.StatusForbidden)
 		return
+	}
+	consentToken := strings.TrimSpace(r.PostForm.Get("consent_token"))
+	csrfToken := strings.TrimSpace(r.PostForm.Get("csrf_token"))
+	if consentToken == "" || csrfToken == "" {
+		logger.Infow("Border Crossing",
+			"direction", "inbound",
+			"endpoint", "/oauth/authorize",
+			"decision", "deny",
+			"reason", "missing consent or CSRF token",
+		)
+		http.Error(w, "Interactive consent and CSRF token are required", http.StatusForbidden)
+		return
+	}
+
+	now := time.Now()
+	s.oauthCodesMu.Lock()
+	for k, v := range s.oauthPendingConsents {
+		if now.After(v.ExpiresAt) {
+			delete(s.oauthPendingConsents, k)
+		}
+	}
+	pending, ok := s.oauthPendingConsents[consentToken]
+	if ok {
+		delete(s.oauthPendingConsents, consentToken)
+	}
+	csrfValid := ok && !now.After(pending.ExpiresAt) &&
+		subtle.ConstantTimeCompare([]byte(csrfToken), []byte(pending.CSRFToken)) == 1 &&
+		s.verifyOAuthCSRFTokenLocked(consentToken, pending.SubjectKey, csrfToken)
+	s.oauthCodesMu.Unlock()
+
+	if !ok || now.After(pending.ExpiresAt) || !csrfValid {
+		logger.Infow("Border Crossing",
+			"direction", "inbound",
+			"endpoint", "/oauth/authorize",
+			"decision", "deny",
+			"reason", "invalid or expired consent CSRF token",
+		)
+		http.Error(w, "Invalid or expired consent session", http.StatusForbidden)
+		return
+	}
+
+	// Bind consent POST to the caller: either via the HttpOnly SameSite=Lax
+	// CSRF cookie set by GET /oauth/authorize, or via an explicit Bearer OIDC
+	// Authorization header for the same subject (which cross-site HTML forms
+	// cannot attach).
+	callerBound := false
+	if c, cErr := r.Cookie(oauthCSRFCookieName); cErr == nil && c.Value != "" {
+		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(csrfToken)) == 1 {
+			callerBound = true
+		}
+	}
+	if !callerBound {
+		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+			bearer := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+			if bearer != "" {
+				verifyCtx, cancel := context.WithTimeout(r.Context(), JWTVerificationTimeout)
+				claims, _, vErr := identity.VerifyJWT(verifyCtx, bearer, s.config.AllowedAudiences, s.getProviders())
+				cancel()
+				if vErr == nil && !s.isWorkloadClaims(claims) && oidcIdentityKey(claims) == pending.SubjectKey {
+					callerBound = true
+				}
+			}
+		}
+	}
+	if !callerBound {
+		logger.Infow("Border Crossing",
+			"direction", "inbound",
+			"endpoint", "/oauth/authorize",
+			"decision", "deny",
+			"client_id", pending.ClientID,
+			"subject", pending.SubjectKey,
+			"reason", "CSRF caller binding mismatch",
+		)
+		http.Error(w, "CSRF verification failed", http.StatusForbidden)
+		return
+	}
+
+	// Clear the single-use consent CSRF cookie.
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthCSRFCookieName,
+		Value:    "",
+		Path:     "/oauth/authorize",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		SameSite: http.SameSiteLaxMode,
+	})
+
+	if pending.SubjectKey != "" {
+		if banned, bErr := s.store.IsIdentityBanned(r.Context(), pending.SubjectKey); bErr != nil {
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		} else if banned {
+			logger.Infow("Border Crossing",
+				"direction", "inbound",
+				"endpoint", "/oauth/authorize",
+				"decision", "deny",
+				"client_id", pending.ClientID,
+				"subject", pending.SubjectKey,
+				"reason", "identity is banned",
+			)
+			http.Error(w, "Identity is banned", http.StatusForbidden)
+			return
+		}
 	}
 
 	rawCode := make([]byte, 24)
@@ -1644,7 +2039,6 @@ func (s *Server) HandleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	code := base64.RawURLEncoding.EncodeToString(rawCode)
 
-	now := time.Now()
 	s.oauthCodesMu.Lock()
 	for k, v := range s.oauthCodes {
 		if now.After(v.ExpiresAt) {
@@ -1658,26 +2052,40 @@ func (s *Server) HandleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	s.oauthCodes[code] = &oauthAuthCode{
 		Code:          code,
-		ClientID:      clientID,
-		RedirectURI:   redirectURI,
-		CodeChallenge: codeChallenge,
-		SubjectJWT:    subjectJWT,
-		ActorPeerID:   actorPeerID,
-		TAR:           tarRule,
+		ClientID:      pending.ClientID,
+		RedirectURI:   pending.RedirectURI,
+		CodeChallenge: pending.CodeChallenge,
+		SubjectJWT:    pending.SubjectJWT,
+		ActorPeerID:   pending.ActorPeerID,
+		TAR:           pending.TAR,
 		ExpiresAt:     now.Add(oauthAuthCodeTTL),
 	}
 	s.oauthCodesMu.Unlock()
 
-	if redirectURI != "" {
-		u, err := url.Parse(redirectURI)
+	var taskName string
+	if pending.TAR != nil {
+		taskName = pending.TAR.GetName()
+	}
+	logger.Infow("Border Crossing",
+		"direction", "inbound",
+		"endpoint", "/oauth/authorize",
+		"decision", "allow",
+		"client_id", pending.ClientID,
+		"subject", pending.SubjectKey,
+		"actor_node", pending.ActorPeerID.String(),
+		"task", taskName,
+	)
+
+	if pending.RedirectURI != "" {
+		u, err := url.Parse(pending.RedirectURI)
 		if err != nil {
 			http.Error(w, "Invalid redirect_uri", http.StatusBadRequest)
 			return
 		}
 		q := u.Query()
 		q.Set("code", code)
-		if state != "" {
-			q.Set("state", state)
+		if pending.State != "" {
+			q.Set("state", pending.State)
 		}
 		u.RawQuery = q.Encode()
 		http.Redirect(w, r, u.String(), http.StatusFound)
@@ -1688,7 +2096,7 @@ func (s *Server) HandleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"code":  code,
-		"state": state,
+		"state": pending.State,
 	})
 }
 
@@ -1728,12 +2136,17 @@ func decodeBase64Biscuit(encoded string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(encoded)
 }
 
+var errRouterActor = errors.New("router credentials cannot exchange tokens")
+
 func (s *Server) resolveDefaultActorPeer(ctx context.Context, r *http.Request) (peer.ID, error) {
 	nodeRecord, err := s.admittedNode(r)
 	if err != nil {
 		return "", err
 	}
 	if nodeRecord != nil {
+		if nodeRecord.Role == api.RoleRouter {
+			return "", errRouterActor
+		}
 		return peer.Decode(nodeRecord.PeerID)
 	}
 	_, pub, err := s.store.GetCurrentKey(ctx)
@@ -1753,6 +2166,14 @@ func (s *Server) handleOAuthAuthCodeGrant(w http.ResponseWriter, r *http.Request
 	clientID := strings.TrimSpace(r.Form.Get("client_id"))
 	redirectURI := strings.TrimSpace(r.Form.Get("redirect_uri"))
 	if code == "" || codeVerifier == "" {
+		logger.Infow("Border Crossing",
+			"direction", "inbound",
+			"endpoint", "/oauth/token",
+			"grant", api.GrantTypeAuthorizationCode,
+			"decision", "deny",
+			"client_id", clientID,
+			"reason", "missing code or code_verifier",
+		)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "code and code_verifier are required")
 		return
 	}
@@ -1765,14 +2186,38 @@ func (s *Server) handleOAuthAuthCodeGrant(w http.ResponseWriter, r *http.Request
 	s.oauthCodesMu.Unlock()
 
 	if !ok || time.Now().After(entry.ExpiresAt) {
+		logger.Infow("Border Crossing",
+			"direction", "inbound",
+			"endpoint", "/oauth/token",
+			"grant", api.GrantTypeAuthorizationCode,
+			"decision", "deny",
+			"client_id", clientID,
+			"reason", "invalid or expired authorization code",
+		)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "Authorization code is invalid or expired")
 		return
 	}
 	if entry.ClientID != "" && clientID != entry.ClientID {
+		logger.Infow("Border Crossing",
+			"direction", "inbound",
+			"endpoint", "/oauth/token",
+			"grant", api.GrantTypeAuthorizationCode,
+			"decision", "deny",
+			"client_id", clientID,
+			"reason", "client_id mismatch",
+		)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
 		return
 	}
 	if entry.RedirectURI != "" && redirectURI != entry.RedirectURI {
+		logger.Infow("Border Crossing",
+			"direction", "inbound",
+			"endpoint", "/oauth/token",
+			"grant", api.GrantTypeAuthorizationCode,
+			"decision", "deny",
+			"client_id", clientID,
+			"reason", "redirect_uri mismatch",
+		)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "redirect_uri mismatch")
 		return
 	}
@@ -1780,6 +2225,14 @@ func (s *Server) handleOAuthAuthCodeGrant(w http.ResponseWriter, r *http.Request
 	verifierHash := sha256.Sum256([]byte(codeVerifier))
 	computedChallenge := base64.RawURLEncoding.EncodeToString(verifierHash[:])
 	if subtle.ConstantTimeCompare([]byte(computedChallenge), []byte(entry.CodeChallenge)) != 1 {
+		logger.Infow("Border Crossing",
+			"direction", "inbound",
+			"endpoint", "/oauth/token",
+			"grant", api.GrantTypeAuthorizationCode,
+			"decision", "deny",
+			"client_id", entry.ClientID,
+			"reason", "PKCE verification failed",
+		)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE code_verifier verification failed")
 		return
 	}
@@ -1789,17 +2242,63 @@ func (s *Server) handleOAuthAuthCodeGrant(w http.ResponseWriter, r *http.Request
 		var err error
 		actorPeerID, err = s.resolveDefaultActorPeer(r.Context(), r)
 		if err != nil {
+			if errors.Is(err, errRouterActor) {
+				logger.Infow("Border Crossing",
+					"direction", "inbound",
+					"endpoint", "/oauth/token",
+					"grant", api.GrantTypeAuthorizationCode,
+					"decision", "deny",
+					"client_id", entry.ClientID,
+					"reason", err.Error(),
+				)
+				writeOAuthError(w, http.StatusForbidden, "access_denied", err.Error())
+				return
+			}
+			logger.Infow("Border Crossing",
+				"direction", "inbound",
+				"endpoint", "/oauth/token",
+				"grant", api.GrantTypeAuthorizationCode,
+				"decision", "deny",
+				"client_id", entry.ClientID,
+				"reason", "could not resolve actor peer_id",
+			)
 			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Could not resolve actor node peer_id: "+err.Error())
 			return
 		}
 	}
 
 	seal := r.Form.Get("seal") == "true"
-	biscuitData, biscuitExpiry, _, _, _, status, err := s.mintDelegatedBiscuitFromJWT(r.Context(), entry.SubjectJWT, actorPeerID, entry.TAR, seal, 0, false)
+	biscuitData, biscuitExpiry, subjectID, resolvedRoles, _, status, err := s.mintDelegatedBiscuitFromJWT(r.Context(), entry.SubjectJWT, actorPeerID, entry.TAR, seal, 0, false)
 	if err != nil {
+		logger.Infow("Border Crossing",
+			"direction", "inbound",
+			"endpoint", "/oauth/token",
+			"grant", api.GrantTypeAuthorizationCode,
+			"decision", "deny",
+			"client_id", entry.ClientID,
+			"actor_node", actorPeerID.String(),
+			"reason", err.Error(),
+		)
 		writeOAuthError(w, status, "invalid_grant", err.Error())
 		return
 	}
+
+	var taskName string
+	if entry.TAR != nil {
+		taskName = entry.TAR.GetName()
+	}
+	logger.Infow("Border Crossing",
+		"direction", "inbound",
+		"endpoint", "/oauth/token",
+		"grant", api.GrantTypeAuthorizationCode,
+		"decision", "allow",
+		"client_id", entry.ClientID,
+		"actor_node", actorPeerID.String(),
+		"subject", subjectID,
+		"roles", resolvedRoles,
+		"task", taskName,
+		"expire_time", biscuitExpiry.UTC().Format(time.RFC3339),
+	)
 
 	expiresIn := int64(time.Until(biscuitExpiry).Seconds())
 	if expiresIn < 0 {
@@ -1824,6 +2323,13 @@ func (s *Server) handleOAuthTokenExchangeGrant(w http.ResponseWriter, r *http.Re
 	subjectToken := strings.TrimSpace(r.Form.Get("subject_token"))
 	subjectTokenType := strings.TrimSpace(r.Form.Get("subject_token_type"))
 	if subjectToken == "" {
+		logger.Infow("Border Crossing",
+			"direction", "inbound",
+			"endpoint", "/oauth/token",
+			"grant", api.GrantTypeTokenExchange,
+			"decision", "deny",
+			"reason", "subject_token is required",
+		)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "subject_token is required")
 		return
 	}
@@ -1847,17 +2353,36 @@ func (s *Server) handleOAuthTokenExchangeGrant(w http.ResponseWriter, r *http.Re
 		tarExpire,
 	)
 	if err != nil {
+		logger.Infow("Border Crossing",
+			"direction", "inbound",
+			"endpoint", "/oauth/token",
+			"grant", api.GrantTypeTokenExchange,
+			"decision", "deny",
+			"reason", err.Error(),
+		)
 		writeOAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
+	}
+	var taskName string
+	if tarRule != nil {
+		taskName = tarRule.GetName()
 	}
 	seal := r.Form.Get("seal") == "true"
 
 	var biscuitData []byte
 	var biscuitExpiry time.Time
+	var auditActor, auditSubject string
 
 	if subjectTokenType == api.TokenTypeBiscuit {
 		rawBiscuit, err := decodeBase64Biscuit(subjectToken)
 		if err != nil {
+			logger.Infow("Border Crossing",
+				"direction", "inbound",
+				"endpoint", "/oauth/token",
+				"grant", api.GrantTypeTokenExchange,
+				"decision", "deny",
+				"reason", "invalid biscuit encoding",
+			)
 			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Invalid biscuit subject_token")
 			return
 		}
@@ -1868,10 +2393,30 @@ func (s *Server) handleOAuthTokenExchangeGrant(w http.ResponseWriter, r *http.Re
 		}
 		claims, err := identity.InspectVerifiedBiscuit(rawBiscuit, trustedKeys, s.config.BiscuitTimeout)
 		if err != nil {
+			logger.Infow("Border Crossing",
+				"direction", "inbound",
+				"endpoint", "/oauth/token",
+				"grant", api.GrantTypeTokenExchange,
+				"decision", "deny",
+				"reason", "invalid subject biscuit",
+			)
 			writeOAuthError(w, http.StatusUnauthorized, "invalid_grant", "Invalid subject biscuit: "+err.Error())
 			return
 		}
+		auditActor = claims.ActorNodePeerID
+		if auditActor == "" {
+			auditActor = claims.NodePeerID
+		}
+		auditSubject = claims.User
 		if slices.Contains(claims.Roles, api.RoleRouter) {
+			logger.Infow("Border Crossing",
+				"direction", "inbound",
+				"endpoint", "/oauth/token",
+				"grant", api.GrantTypeTokenExchange,
+				"decision", "deny",
+				"actor_node", auditActor,
+				"reason", "router biscuit subject rejected",
+			)
 			writeOAuthError(w, http.StatusForbidden, "access_denied", "Router biscuits cannot be exchanged via /oauth/token")
 			return
 		}
@@ -1886,14 +2431,43 @@ func (s *Server) handleOAuthTokenExchangeGrant(w http.ResponseWriter, r *http.Re
 			var admittedPID peer.ID
 			var admittedDecErr error
 			if admitted != nil {
+				if admitted.Role == api.RoleRouter {
+					logger.Infow("Border Crossing",
+						"direction", "inbound",
+						"endpoint", "/oauth/token",
+						"grant", api.GrantTypeTokenExchange,
+						"decision", "deny",
+						"actor_node", admitted.PeerID,
+						"reason", errRouterActor.Error(),
+					)
+					writeOAuthError(w, http.StatusForbidden, "access_denied", errRouterActor.Error())
+					return
+				}
 				admittedPID, admittedDecErr = peer.Decode(admitted.PeerID)
 			}
 			if admitted == nil || decErr != nil || admittedDecErr != nil || admittedPID != nodePID {
+				logger.Infow("Border Crossing",
+					"direction", "inbound",
+					"endpoint", "/oauth/token",
+					"grant", api.GrantTypeTokenExchange,
+					"decision", "deny",
+					"actor_node", auditActor,
+					"reason", "standing member biscuit peer mismatch",
+				)
 				writeOAuthError(w, http.StatusForbidden, "access_denied", "Standing member biscuits require node authentication matching the biscuit peer_id")
 				return
 			}
 		}
 		if status, revErr := s.checkBiscuitRevocationAndBans(r.Context(), claims); revErr != nil {
+			logger.Infow("Border Crossing",
+				"direction", "inbound",
+				"endpoint", "/oauth/token",
+				"grant", api.GrantTypeTokenExchange,
+				"decision", "deny",
+				"actor_node", auditActor,
+				"subject", auditSubject,
+				"reason", revErr.Error(),
+			)
 			writeOAuthError(w, status, "invalid_grant", revErr.Error())
 			return
 		}
@@ -1902,6 +2476,15 @@ func (s *Server) handleOAuthTokenExchangeGrant(w http.ResponseWriter, r *http.Re
 		if tarRule != nil {
 			biscuitData, err = identity.AttenuateBiscuit(biscuitData, tarRule)
 			if err != nil {
+				logger.Infow("Border Crossing",
+					"direction", "inbound",
+					"endpoint", "/oauth/token",
+					"grant", api.GrantTypeTokenExchange,
+					"decision", "deny",
+					"actor_node", auditActor,
+					"subject", auditSubject,
+					"reason", "failed to attenuate biscuit",
+				)
 				writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Failed to attenuate biscuit: "+err.Error())
 				return
 			}
@@ -1921,18 +2504,70 @@ func (s *Server) handleOAuthTokenExchangeGrant(w http.ResponseWriter, r *http.Re
 			writeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "control plane store did not answer")
 			return
 		}
+		if admitted != nil && admitted.Role == api.RoleRouter {
+			logger.Infow("Border Crossing",
+				"direction", "inbound",
+				"endpoint", "/oauth/token",
+				"grant", api.GrantTypeTokenExchange,
+				"decision", "deny",
+				"actor_node", admitted.PeerID,
+				"reason", errRouterActor.Error(),
+			)
+			writeOAuthError(w, http.StatusForbidden, "access_denied", errRouterActor.Error())
+			return
+		}
 		actorPeerID, err := s.resolveDefaultActorPeer(r.Context(), r)
 		if err != nil {
+			if errors.Is(err, errRouterActor) {
+				logger.Infow("Border Crossing",
+					"direction", "inbound",
+					"endpoint", "/oauth/token",
+					"grant", api.GrantTypeTokenExchange,
+					"decision", "deny",
+					"reason", err.Error(),
+				)
+				writeOAuthError(w, http.StatusForbidden, "access_denied", err.Error())
+				return
+			}
+			logger.Infow("Border Crossing",
+				"direction", "inbound",
+				"endpoint", "/oauth/token",
+				"grant", api.GrantTypeTokenExchange,
+				"decision", "deny",
+				"reason", "could not resolve actor peer_id",
+			)
 			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Could not resolve actor peer_id: "+err.Error())
 			return
 		}
+		auditActor = actorPeerID.String()
 		var status int
-		biscuitData, biscuitExpiry, _, _, _, status, err = s.mintDelegatedBiscuitFromJWT(r.Context(), subjectToken, actorPeerID, tarRule, seal, reqTTL, admitted != nil)
+		var subjectID string
+		biscuitData, biscuitExpiry, subjectID, _, _, status, err = s.mintDelegatedBiscuitFromJWT(r.Context(), subjectToken, actorPeerID, tarRule, seal, reqTTL, admitted != nil)
 		if err != nil {
+			logger.Infow("Border Crossing",
+				"direction", "inbound",
+				"endpoint", "/oauth/token",
+				"grant", api.GrantTypeTokenExchange,
+				"decision", "deny",
+				"actor_node", auditActor,
+				"reason", err.Error(),
+			)
 			writeOAuthError(w, status, "invalid_grant", err.Error())
 			return
 		}
+		auditSubject = subjectID
 	}
+
+	logger.Infow("Border Crossing",
+		"direction", "inbound",
+		"endpoint", "/oauth/token",
+		"grant", api.GrantTypeTokenExchange,
+		"decision", "allow",
+		"actor_node", auditActor,
+		"subject", auditSubject,
+		"task", taskName,
+		"expire_time", biscuitExpiry.UTC().Format(time.RFC3339),
+	)
 
 	expiresIn := int64(time.Until(biscuitExpiry).Seconds())
 	if expiresIn < 0 {

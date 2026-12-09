@@ -44,6 +44,10 @@ import (
 
 type Config struct {
 	ControlPlaneURL string
+	// AllowInsecureControlPlane permits plaintext http:// URLs for non-loopback
+	// ControlPlaneURL and OIDC issuer/discovery endpoints (for private cluster
+	// networks). Off by default.
+	AllowInsecureControlPlane bool
 	// CACertPath names a PEM CA certificate bundle used to verify
 	// ControlPlaneURL over HTTPS (custom-only pool; OIDC discovery keeps system roots).
 	CACertPath string
@@ -115,6 +119,7 @@ type Server struct {
 }
 
 func NewServer(cfg Config) (*Server, error) {
+	cfg.ControlPlaneURL = strings.TrimRight(strings.TrimSpace(cfg.ControlPlaneURL), "/")
 	if cfg.ControlPlaneURL == "" {
 		return nil, fmt.Errorf("ControlPlaneURL is required")
 	}
@@ -128,19 +133,6 @@ func NewServer(cfg Config) (*Server, error) {
 	default:
 		return nil, fmt.Errorf("static assets are required: set StaticDir or StaticFS")
 	}
-
-	controlPlaneURL, err := url.Parse(cfg.ControlPlaneURL)
-	if err != nil {
-		return nil, fmt.Errorf("invalid ControlPlaneURL: %w", err)
-	}
-	if err := tlsconfig.ValidateCACertURL(cfg.CACertPath, cfg.ControlPlaneURL); err != nil {
-		return nil, err
-	}
-	cpTLSConfig, err := tlsconfig.ClientTLSConfig(cfg.CACertPath)
-	if err != nil {
-		return nil, err
-	}
-	cpTransport := cpclient.NewBaseTransport(cpTLSConfig)
 
 	var external *url.URL
 	if cfg.ExternalURL != "" {
@@ -159,10 +151,32 @@ func NewServer(cfg Config) (*Server, error) {
 		external = u
 	}
 
+	if err := api.ValidateControlPlaneTransport(cfg.ControlPlaneURL, cfg.AllowInsecureControlPlane); err != nil {
+		return nil, err
+	}
+	controlPlaneURL, err := url.Parse(cfg.ControlPlaneURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ControlPlaneURL: %w", err)
+	}
+	if err := tlsconfig.ValidateCACertURL(cfg.CACertPath, cfg.ControlPlaneURL); err != nil {
+		return nil, err
+	}
+	cpTLSConfig, err := tlsconfig.ClientTLSConfig(cfg.CACertPath)
+	if err != nil {
+		return nil, err
+	}
+	cpTransport := cpclient.NewBaseTransport(cpTLSConfig)
+
 	var provider *oidc.Provider
 	var clientID string
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	const maxControlPlaneInfoBytes = 1 << 20
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	if cpTransport != nil {
 		client.Transport = cpTransport
 	}
@@ -172,17 +186,27 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode == http.StatusOK {
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read control-plane info body: %w", err)
-		}
-		var info api.ControlPlaneInfoResponse
-		if err := proto.Unmarshal(body, &info); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal control plane info: %w", err)
-		}
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "Error: control-plane /info returned unexpected status %d\n", resp.StatusCode)
+		return nil, fmt.Errorf("control-plane /info returned unexpected status %d", resp.StatusCode)
+	}
 
-		if info.OidcIssuer != "" && info.ClientId != "" {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxControlPlaneInfoBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read control-plane info body: %w", err)
+	}
+	if len(body) > maxControlPlaneInfoBytes {
+		return nil, fmt.Errorf("control-plane /info response exceeds maximum size (%d bytes)", maxControlPlaneInfoBytes)
+	}
+	var info api.ControlPlaneInfoResponse
+	if err := proto.Unmarshal(body, &info); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal control plane info: %w", err)
+	}
+
+	if info.OidcIssuer != "" && info.ClientId != "" {
+		if err := api.ValidateControlPlaneTransport(info.OidcIssuer, cfg.AllowInsecureControlPlane); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: ignoring unsafe OIDC issuer %q: %v\n", info.OidcIssuer, err)
+		} else {
 			// Bound the discovery client so an unresponsive issuer can't hang startup.
 			oidcClient := &http.Client{Timeout: 10 * time.Second}
 			discoveryCtx := oidc.ClientContext(context.Background(), oidcClient)
@@ -190,7 +214,15 @@ func NewServer(cfg Config) (*Server, error) {
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: failed OIDC discovery on %s: %v\n", info.OidcIssuer, err)
 			} else if provider.Endpoint().AuthURL != "" && provider.Endpoint().TokenURL != "" {
-				clientID = info.ClientId
+				authErr := api.ValidateControlPlaneTransport(provider.Endpoint().AuthURL, cfg.AllowInsecureControlPlane)
+				tokenErr := api.ValidateControlPlaneTransport(provider.Endpoint().TokenURL, cfg.AllowInsecureControlPlane)
+				if authErr != nil || tokenErr != nil {
+					fmt.Fprintf(os.Stderr, "Warning: disabling OIDC for issuer %s due to unsafe endpoint URLs (auth=%q token=%q)\n",
+						info.OidcIssuer, provider.Endpoint().AuthURL, provider.Endpoint().TokenURL)
+					provider = nil
+				} else {
+					clientID = info.ClientId
+				}
 			} else {
 				fmt.Fprintf(os.Stderr, "Info: discovered issuer %s does not support authorization flow (M2M only)\n", info.OidcIssuer)
 				provider = nil // Disable console interactive endpoints
@@ -209,7 +241,10 @@ func NewServer(cfg Config) (*Server, error) {
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(controlPlaneURL)
-			r.Out.Host = r.In.Host
+			// Preserve the upstream control plane host so virtual-hosted, Cloud Run,
+			// and Kubernetes Gateway control planes route requests properly.
+			r.Out.Host = controlPlaneURL.Host
+			r.Out.URL.RawPath = ""
 			// If Authorization header is not set, inject from agentmesh_session cookie
 			if r.Out.Header.Get("Authorization") == "" {
 				if cookie, err := r.In.Cookie("agentmesh_session"); err == nil && cookie.Value != "" {
@@ -224,10 +259,15 @@ func NewServer(cfg Config) (*Server, error) {
 
 	routes := http.NewServeMux()
 
-	// Proxy all API requests to the control plane, guarding cookie-backed
-	// state-mutating calls against cross-origin form submissions (CSRF).
+	// Proxy only allowlisted operator/user/info routes to the control plane so
+	// the HttpOnly agentmesh_session cookie is never injected onto /oauth/authorize
+	// or other non-console control-plane paths.
 	apiProxy := http.StripPrefix("/api", proxy)
 	routes.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedConsoleAPIPath(r) {
+			http.NotFound(w, r)
+			return
+		}
 		if !s.checkCookieCSRF(w, r) {
 			return
 		}
@@ -245,8 +285,9 @@ func NewServer(cfg Config) (*Server, error) {
 			serveIndex(w, r, assets)
 			return
 		}
-		if _, err := fs.Stat(assets, name); err != nil {
-			// SPA fallback: return index.html for unknown paths (useful for flutter/react router)
+		if fi, err := fs.Stat(assets, name); err != nil || fi.IsDir() {
+			// SPA fallback: return index.html for unknown paths and directories
+			// (avoiding directory listings such as /vendor/).
 			serveIndex(w, r, assets)
 			return
 		}
@@ -274,23 +315,56 @@ func NewServer(cfg Config) (*Server, error) {
 	return s, nil
 }
 
-// checkCookieCSRF blocks cross-site state-mutating requests to /api/* that rely
-// on the ambient agentmesh_session cookie rather than an explicit Authorization header.
-func (s *Server) checkCookieCSRF(w http.ResponseWriter, r *http.Request) bool {
-	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
-		return true
+// isAllowedConsoleAPIPath enforces an explicit allowlist of control-plane
+// routes reachable through /api/ and rejects traversal or percent-encoded slash
+// smuggling attempts.
+func isAllowedConsoleAPIPath(r *http.Request) bool {
+	raw := r.URL.RawPath
+	if raw == "" {
+		raw = r.URL.Path
 	}
+	lowerRaw := strings.ToLower(raw)
+	if strings.Contains(lowerRaw, "%2f") || strings.Contains(lowerRaw, "%5c") || strings.Contains(lowerRaw, "%2e") || strings.Contains(raw, "\\") {
+		return false
+	}
+	if !strings.HasPrefix(r.URL.Path, "/api/") {
+		return false
+	}
+	sub := strings.TrimPrefix(r.URL.Path, "/api")
+	if strings.Contains(sub, "//") || strings.Contains(sub, "\\") {
+		return false
+	}
+	for _, seg := range strings.Split(sub, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return strings.HasPrefix(sub, "/admin/") ||
+		sub == "/users" || strings.HasPrefix(sub, "/users/") ||
+		strings.HasPrefix(sub, "/user/") ||
+		sub == "/policies" ||
+		sub == "/info"
+}
+
+// checkCookieCSRF blocks cross-site requests to /api/* that rely on the ambient
+// agentmesh_session cookie rather than an explicit Authorization header.
+func (s *Server) checkCookieCSRF(w http.ResponseWriter, r *http.Request) bool {
 	if r.Header.Get("Authorization") != "" {
 		return true
 	}
+	// Reject cross-site and same-site sibling-origin cookie requests across all
+	// methods (including GET/HEAD/OPTIONS) when the browser sends Sec-Fetch-Site.
 	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
 		http.Error(w, "cross-origin cookie request rejected", http.StatusForbidden)
 		return false
 	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		return true
+	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		u, err := url.Parse(origin)
-		_, expectedHost := s.origin(r)
-		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, expectedHost) {
+		expectedScheme, expectedHost := s.origin(r)
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Scheme, expectedScheme) || !strings.EqualFold(u.Host, expectedHost) {
 			http.Error(w, "cross-origin cookie request rejected", http.StatusForbidden)
 			return false
 		}
@@ -344,6 +418,8 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		s.mux.ServeHTTP(w, r)
 	})
 }
@@ -446,6 +522,15 @@ func (s *Server) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	exchangeCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+	// Disable HTTP redirects during OAuth2 token exchange so authorization
+	// codes and PKCE verifiers are never replayed to an unexpected host.
+	exchangeHTTPClient := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	exchangeCtx = context.WithValue(exchangeCtx, oauth2.HTTPClient, exchangeHTTPClient)
 	oauth2Token, err := oauth2Config.Exchange(exchangeCtx, code,
 		oauth2.SetAuthURLParam("code_verifier", verifierCookie.Value),
 	)

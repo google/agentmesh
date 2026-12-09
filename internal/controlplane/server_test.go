@@ -3209,6 +3209,12 @@ func TestBootstrapTokenOwnerPropagatesToNode(t *testing.T) {
 	srv.config.AutoApproveEnrollment = true
 
 	ctx := context.Background()
+	if err := store.SaveMeshPolicy(ctx,
+		[]*api.PolicyRole{{Name: api.RoleNode, AllowedServices: []string{"*"}}},
+		[]*api.PolicyBinding{{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}}},
+	); err != nil {
+		t.Fatalf("SaveMeshPolicy: %v", err)
+	}
 	client := &http.Client{Timeout: 5 * time.Second}
 
 	const ownerSub = "owner-sub-id"

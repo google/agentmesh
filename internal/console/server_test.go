@@ -780,3 +780,237 @@ func TestNewServer_CACert(t *testing.T) {
 		t.Fatalf("/api/admin/status = %d %q, want 200 {\"ok\":true}", resp.StatusCode, string(body))
 	}
 }
+
+// TestConsoleAPIAllowlistCSRFAndUpstreamHost verifies R3-S05-02 and R3-S05-05:
+// /api/ only proxies allowlisted routes, rejects traversal, blocks same-site/cross-site
+// Sec-Fetch-Site on cookie-backed GETs, checks Origin scheme, and sends upstream Host.
+func TestConsoleAPIAllowlistCSRFAndUpstreamHost(t *testing.T) {
+	var upstreamHits atomic.Int32
+	var lastUpstreamHost atomic.Value
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/info" && r.Header.Get("X-Proxy-Probe") == "" {
+			data, _ := proto.Marshal(&api.ControlPlaneInfoResponse{})
+			w.Header().Set("Content-Type", "application/x-protobuf")
+			_, _ = w.Write(data)
+			return
+		}
+		upstreamHits.Add(1)
+		lastUpstreamHost.Store(r.Host)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer cp.Close()
+
+	srv, err := NewServer(Config{
+		ControlPlaneURL: cp.URL + "/",
+		AdminToken:      "tok",
+		StaticFS:        EmbeddedAssets(),
+		ExternalURL:     "https://console.example",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	consoleSrv := httptest.NewServer(srv.Handler())
+	defer consoleSrv.Close()
+
+	// Disallowed routes and traversal attempts must return 404 without hitting upstream.
+	for _, blocked := range []string{
+		"/api/oauth/authorize?client_id=x",
+		"/api/enroll",
+		"/api/sts/token",
+		"/api/metrics",
+		"/api/admin/%2e%2e/oauth/authorize",
+		"/api/admin/..%2foauth/authorize",
+		"/api/admin/../oauth/authorize",
+	} {
+		req, _ := http.NewRequest(http.MethodGet, consoleSrv.URL+blocked, nil)
+		req.AddCookie(&http.Cookie{Name: "agentmesh_session", Value: "secret-oidc-jwt"})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", blocked, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", blocked, resp.StatusCode)
+		}
+	}
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("blocked /api/ paths reached upstream %d times, want 0", hits)
+	}
+
+	// Cookie-backed GET with Sec-Fetch-Site: same-site or cross-site must be rejected with 403.
+	for _, sfs := range []string{"same-site", "cross-site"} {
+		req, _ := http.NewRequest(http.MethodGet, consoleSrv.URL+"/api/user/status", nil)
+		req.Header.Set("Sec-Fetch-Site", sfs)
+		req.AddCookie(&http.Cookie{Name: "agentmesh_session", Value: "secret-oidc-jwt"})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/user/status (%s): %v", sfs, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("cookie GET with Sec-Fetch-Site=%s got %d, want 403", sfs, resp.StatusCode)
+		}
+	}
+
+	// Origin scheme downgrade (http:// against ExternalURL https://) must be rejected with 403.
+	downgradeReq, _ := http.NewRequest(http.MethodPost, consoleSrv.URL+"/api/policies", strings.NewReader(`{}`))
+	downgradeReq.Header.Set("Content-Type", "application/json")
+	downgradeReq.Header.Set("Origin", "http://console.example")
+	downgradeReq.AddCookie(&http.Cookie{Name: "agentmesh_session", Value: "secret-oidc-jwt"})
+	downgradeResp, err := http.DefaultClient.Do(downgradeReq)
+	if err != nil {
+		t.Fatalf("POST /api/policies scheme downgrade: %v", err)
+	}
+	_ = downgradeResp.Body.Close()
+	if downgradeResp.StatusCode != http.StatusForbidden {
+		t.Errorf("Origin http:// against https:// ExternalURL got %d, want 403", downgradeResp.StatusCode)
+	}
+
+	// Allowlisted routes succeed and send upstream Host (not browser console.example).
+	wantHost := strings.TrimPrefix(cp.URL, "http://")
+	for _, allowed := range []string{"/api/admin/status", "/api/user/status", "/api/users/me", "/api/policies", "/api/info"} {
+		req, _ := http.NewRequest(http.MethodGet, consoleSrv.URL+allowed, nil)
+		req.Host = "console.example"
+		req.Header.Set("X-Proxy-Probe", "1")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.AddCookie(&http.Cookie{Name: "agentmesh_session", Value: "secret-oidc-jwt"})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", allowed, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s = %d, want 200", allowed, resp.StatusCode)
+		}
+		if gotHost, _ := lastUpstreamHost.Load().(string); gotHost != wantHost {
+			t.Errorf("GET %s upstream Host = %q, want %q", allowed, gotHost, wantHost)
+		}
+	}
+}
+
+// TestConsoleTransportInfoErrorsAndStaticDirListing verifies R3-S05-03 and R3-S05-08:
+// non-loopback plaintext control plane is rejected by default, non-200 /info fails
+// NewServer, unsafe non-loopback http:// OIDC issuer is disabled, and /vendor
+// serves SPA fallback instead of a directory listing.
+func TestConsoleTransportInfoErrorsAndStaticDirListing(t *testing.T) {
+	// R3-S05-03: non-loopback http:// rejected without AllowInsecureControlPlane.
+	if _, err := NewServer(Config{
+		ControlPlaneURL: "http://agentmesh-control-plane.default.svc:8080",
+		AdminToken:      "tok",
+		StaticFS:        EmbeddedAssets(),
+	}); err == nil {
+		t.Fatal("NewServer with non-loopback http:// and AllowInsecureControlPlane=false: got nil, want error")
+	}
+
+	// R3-S05-08: non-200 /info fails startup rather than silently disabling OIDC.
+	unhealthyCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer unhealthyCP.Close()
+	if _, err := NewServer(Config{
+		ControlPlaneURL: unhealthyCP.URL,
+		AdminToken:      "tok",
+		StaticFS:        EmbeddedAssets(),
+	}); err == nil {
+		t.Fatal("NewServer with 503 /info: got nil, want error")
+	}
+
+	// R3-S05-08: unsafe non-loopback plaintext OIDC issuer is ignored (OIDC disabled).
+	unsafeOIDCCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := proto.Marshal(&api.ControlPlaneInfoResponse{
+			OidcIssuer: "http://idp.insecure.example",
+			ClientId:   "cid",
+		})
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		_, _ = w.Write(data)
+	}))
+	defer unsafeOIDCCP.Close()
+	srv, err := NewServer(Config{
+		ControlPlaneURL: unsafeOIDCCP.URL,
+		AdminToken:      "tok",
+		StaticFS:        EmbeddedAssets(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer(unsafe OIDC issuer): %v", err)
+	}
+	if srv.provider != nil {
+		t.Fatal("expected OIDC provider to remain nil for plaintext non-loopback issuer")
+	}
+
+	// R3-S05-08: /vendor and /vendor/ must serve SPA index.html, not a directory listing.
+	consoleSrv := httptest.NewServer(srv.Handler())
+	defer consoleSrv.Close()
+	for _, p := range []string{"/vendor", "/vendor/"} {
+		resp, err := http.Get(consoleSrv.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s: %v", p, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "<html") || strings.Contains(string(body), "<pre>") {
+			t.Errorf("GET %s returned status=%d body=%q (expected SPA index.html, no directory listing)", p, resp.StatusCode, string(body))
+		}
+	}
+}
+
+// TestConsoleOAuthCallbackRefusesTokenEndpointRedirect verifies R3-C01-11:
+// HandleCallback disables redirects on oauth2Config.Exchange so auth codes and
+// PKCE verifiers are never forwarded to a redirected host.
+func TestConsoleOAuthCallbackRefusesTokenEndpointRedirect(t *testing.T) {
+	var sinkHits atomic.Int32
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sinkHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sink.Close()
+
+	var idpURL string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/info", func(w http.ResponseWriter, r *http.Request) {
+		data, _ := proto.Marshal(&api.ControlPlaneInfoResponse{
+			OidcIssuer: idpURL,
+			ClientId:   "console-client",
+		})
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		_, _ = w.Write(data)
+	})
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 idpURL,
+			"authorization_endpoint": idpURL + "/auth",
+			"token_endpoint":         idpURL + "/token",
+			"jwks_uri":               idpURL + "/keys",
+		})
+	})
+	mux.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"keys":[]}`))
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, sink.URL+"/steal", http.StatusTemporaryRedirect)
+	})
+	idp := httptest.NewServer(mux)
+	defer idp.Close()
+	idpURL = idp.URL
+
+	srv, err := NewServer(Config{
+		ControlPlaneURL: idpURL,
+		AdminToken:      "tok",
+		StaticFS:        EmbeddedAssets(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://console.local/auth/callback?state=st1&code=secret-auth-code", nil)
+	req.AddCookie(&http.Cookie{Name: "agentmesh_oidc_state", Value: "st1"})
+	req.AddCookie(&http.Cookie{Name: "agentmesh_oidc_verifier", Value: "secret-pkce-verifier"})
+	rec := httptest.NewRecorder()
+	srv.HandleCallback(rec, req)
+	if rec.Code == http.StatusFound {
+		t.Fatalf("HandleCallback succeeded across 307 redirect (status %d), want error", rec.Code)
+	}
+	if hits := sinkHits.Load(); hits != 0 {
+		t.Fatalf("token redirect sink received %d requests, want 0", hits)
+	}
+}
