@@ -2332,7 +2332,7 @@ func (s *Server) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 		s.writeEnrollError(w, api.EnrollmentStatus_ENROLLMENT_STATUS_REJECTED, "Invalid bootstrap token")
 		return
 	} else if err != nil {
-		logger.Errorf("Failed to retrieve bootstrap token: %v", err)
+		logger.Errorw("Failed to retrieve bootstrap token", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -2357,7 +2357,7 @@ func (s *Server) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 
 	// A token is only as welcome as the identity that minted it.
 	if banned, err := s.tokenOwnerBanned(ctx, tokenRecord); err != nil {
-		logger.Errorf("Failed to check token owner ban: %v", err)
+		logger.Errorw("Failed to check token owner ban", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	} else if banned {
@@ -2417,7 +2417,7 @@ func (s *Server) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 	// still applies, and before the existing-request lookup: a banned node
 	// must not replay its old approved enrollment either.
 	if banned, err := s.store.IsNodeBanned(ctx, canonical); err != nil {
-		logger.Errorf("Failed to check node ban for %s: %v", canonical, err)
+		logger.Errorw("Failed to check node ban", "peer_id", canonical, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	} else if banned {
@@ -2439,13 +2439,13 @@ func (s *Server) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 					s.writeEnrollError(w, api.EnrollmentStatus_ENROLLMENT_STATUS_REJECTED, "Enrollment no longer valid: "+refreshErr.Error())
 					return
 				}
-				logger.Errorf("Failed to re-mint approved enrollment biscuit: %v", refreshErr)
+				logger.Errorw("Failed to re-mint approved enrollment biscuit", "error", refreshErr)
 				http.Error(w, "Internal server error", http.StatusInternalServerError)
 				return
 			}
 			resp, err = s.buildApprovedBootstrapEnrollResponse(ctx, biscuitToken, resolvedAt)
 			if err != nil {
-				logger.Errorf("Failed to build approved response: %v", err)
+				logger.Errorw("Failed to build approved response", "error", err)
 				http.Error(w, "Internal server error", http.StatusInternalServerError)
 				return
 			}
@@ -2458,7 +2458,7 @@ func (s *Server) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 		s.writeEnrollResponse(w, resp)
 		return
 	} else if err != storage.ErrNotFound {
-		logger.Errorf("Failed to query enrollment request: %v", err)
+		logger.Errorw("Failed to query enrollment request", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -2479,7 +2479,7 @@ func (s *Server) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 	// Fetch current signing private key
 	privKey, _, err := s.store.GetCurrentKey(ctx)
 	if err != nil {
-		logger.Errorf("Failed to retrieve signing key: %v", err)
+		logger.Errorw("Failed to retrieve signing key", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -2488,7 +2488,7 @@ func (s *Server) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 		// Mode A: Auto-Approve
 		policyRoles, _, err := s.store.GetMeshPolicy(ctx)
 		if err != nil && err != storage.ErrNotFound {
-			logger.Errorf("Failed to retrieve mesh policy: %v", err)
+			logger.Errorw("Failed to retrieve mesh policy", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -2508,13 +2508,13 @@ func (s *Server) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 				s.writeEnrollError(w, api.EnrollmentStatus_ENROLLMENT_STATUS_REJECTED, "Bootstrap token expired, revoked or exhausted")
 				return
 			}
-			logger.Errorf("Failed to consume token usage: %v", err)
+			logger.Errorw("Failed to consume token usage", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 		biscuitBytes, err := identity.MintBootstrapBiscuitToken(privKey, pID, tokenRecord.Role, time.Now().Add(s.config.BiscuitTTL), s.mintRoles(ctx, policyRoles, []string{tokenRecord.Role}, req.Labels), req.Labels)
 		if err != nil {
-			logger.Errorf("Failed to mint bootstrap biscuit: %v", err)
+			logger.Errorw("Failed to mint bootstrap biscuit", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -2541,20 +2541,20 @@ func (s *Server) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 			Ephemeral:          tokenRecord.Ephemeral,
 		}
 		if err := s.store.EnrollNode(ctx, nodeRecord); err != nil {
-			logger.Errorf("Failed to enroll active bootstrap node: %v", err)
+			logger.Errorw("Failed to enroll active bootstrap node", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 
 		if err := s.store.CreateEnrollmentRequest(ctx, enrollReq); err != nil {
-			logger.Errorf("Failed to save enrollment request: %v", err)
+			logger.Errorw("Failed to save enrollment request", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 
 		resp, err := s.buildApprovedBootstrapEnrollResponse(ctx, biscuitBytes, enrollReq.ResolvedAt)
 		if err != nil {
-			logger.Errorf("Failed to build approved response: %v", err)
+			logger.Errorw("Failed to build approved response", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -2564,7 +2564,7 @@ func (s *Server) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 
 	// Mode B: Manual approval queue
 	if err := s.store.CreateEnrollmentRequest(ctx, enrollReq); err != nil {
-		logger.Errorf("Failed to save pending enrollment request: %v", err)
+		logger.Errorw("Failed to save pending enrollment request", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -2675,14 +2675,14 @@ func (s *Server) HandleEnrollStatus(w http.ResponseWriter, r *http.Request) {
 		writeChallengeError(w, "Unauthorized")
 		return
 	} else if err != nil {
-		logger.Errorf("Failed to retrieve enrollment status: %v", err)
+		logger.Errorw("Failed to retrieve enrollment status", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	pubKey, err := crypto.UnmarshalPublicKey(enrollReq.PublicKey)
 	if err != nil {
-		logger.Errorf("Corrupted public key stored for enrollment %s: %v", canonical, err)
+		logger.Errorw("Corrupted public key stored for enrollment", "peer_id", canonical, "error", err)
 		writeChallengeError(w, "Unauthorized")
 		return
 	}
@@ -2704,7 +2704,7 @@ func (s *Server) HandleEnrollStatus(w http.ResponseWriter, r *http.Request) {
 		// the operator's lever - see remintApprovedBootstrapBiscuit.
 		resp, err = s.buildApprovedBootstrapEnrollResponse(ctx, enrollReq.BiscuitToken, enrollReq.ResolvedAt)
 		if err != nil {
-			logger.Errorf("Failed to build approved response: %v", err)
+			logger.Errorw("Failed to build approved response", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -2764,7 +2764,7 @@ func (s *Server) authenticateUser(r *http.Request) (*storage.User, error) {
 	ctx := r.Context()
 	claims, _, err := identity.VerifyJWT(ctx, tokenStr, s.config.AllowedAudiences, s.getProviders())
 	if err != nil {
-		logger.Errorf("OIDC token verification failed: %v", err)
+		logger.Errorw("OIDC token verification failed", "error", err)
 		return nil, fmt.Errorf("failed to verify OIDC token: %w", err)
 	}
 
@@ -2850,7 +2850,7 @@ func (s *Server) requireUser(w http.ResponseWriter, r *http.Request) (*storage.U
 		http.Error(w, "Forbidden: workload tokens are not permitted on user endpoints", http.StatusForbidden)
 		return nil, false
 	}
-	logger.Debugf("User authentication failed: %v", err)
+	logger.Debugw("User authentication failed", "error", err)
 	http.Error(w, "Unauthorized", http.StatusUnauthorized)
 	return nil, false
 }
@@ -2876,7 +2876,7 @@ func (s *Server) HandleAdminBootstrapTokens(w http.ResponseWriter, r *http.Reque
 	if r.Method == http.MethodGet {
 		list, err := s.store.ListBootstrapTokens(r.Context())
 		if err != nil {
-			logger.Errorf("Failed to list bootstrap tokens: %v", err)
+			logger.Errorw("Failed to list bootstrap tokens", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -2929,7 +2929,7 @@ func (s *Server) HandleAdminBootstrapTokens(w http.ResponseWriter, r *http.Reque
 	}
 
 	if err := s.store.SaveBootstrapToken(r.Context(), tokenRecord); err != nil {
-		logger.Errorf("Failed to save bootstrap token: %v", err)
+		logger.Errorw("Failed to save bootstrap token", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -2966,13 +2966,13 @@ func (s *Server) HandleAdminBootstrapTokenAction(w http.ResponseWriter, r *http.
 		http.Error(w, "Bootstrap token not found", http.StatusNotFound)
 		return
 	} else if err != nil {
-		logger.Errorf("Failed to look up bootstrap token %s: %v", id, err)
+		logger.Errorw("Failed to look up bootstrap token", "token_id", id, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	if err := s.store.RevokeBootstrapToken(ctx, id); err != nil {
-		logger.Errorf("Failed to revoke bootstrap token %s: %v", id, err)
+		logger.Errorw("Failed to revoke bootstrap token", "token_id", id, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -2992,7 +2992,7 @@ func (s *Server) HandleAdminEnrollments(w http.ResponseWriter, r *http.Request) 
 
 	list, err := s.store.ListEnrollmentRequests(r.Context())
 	if err != nil {
-		logger.Errorf("Failed to list enrollment requests: %v", err)
+		logger.Errorw("Failed to list enrollment requests", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -3025,7 +3025,7 @@ func (s *Server) HandleAdminEnrollmentAction(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "Enrollment request not found", http.StatusNotFound)
 		return
 	} else if err != nil {
-		logger.Errorf("Failed to query enrollment request: %v", err)
+		logger.Errorw("Failed to query enrollment request", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -3044,7 +3044,7 @@ func (s *Server) HandleAdminEnrollmentAction(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		if err != nil {
-			logger.Errorf("Failed to reject enrollment: %v", err)
+			logger.Errorw("Failed to reject enrollment", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -3056,7 +3056,7 @@ func (s *Server) HandleAdminEnrollmentAction(w http.ResponseWriter, r *http.Requ
 	if action == "approve" {
 		tokenRecord, err := s.store.GetBootstrapToken(ctx, enrollReq.TokenID)
 		if err != nil {
-			logger.Errorf("Failed to retrieve token for request: %v", err)
+			logger.Errorw("Failed to retrieve token for request", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -3076,7 +3076,7 @@ func (s *Server) HandleAdminEnrollmentAction(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		if banned, err := s.tokenOwnerBanned(ctx, tokenRecord); err != nil {
-			logger.Errorf("Failed to check token owner ban: %v", err)
+			logger.Errorw("Failed to check token owner ban", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		} else if banned {
@@ -3093,14 +3093,14 @@ func (s *Server) HandleAdminEnrollmentAction(w http.ResponseWriter, r *http.Requ
 
 		privKey, _, err := s.store.GetCurrentKey(ctx)
 		if err != nil {
-			logger.Errorf("Failed to retrieve signing key: %v", err)
+			logger.Errorw("Failed to retrieve signing key", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 
 		policyRoles, _, err := s.store.GetMeshPolicy(ctx)
 		if err != nil && err != storage.ErrNotFound {
-			logger.Errorf("Failed to retrieve mesh policy: %v", err)
+			logger.Errorw("Failed to retrieve mesh policy", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -3121,14 +3121,14 @@ func (s *Server) HandleAdminEnrollmentAction(w http.ResponseWriter, r *http.Requ
 				http.Error(w, "Bootstrap token expired, revoked or exhausted", http.StatusGone)
 				return
 			}
-			logger.Errorf("Failed to consume token usage: %v", err)
+			logger.Errorw("Failed to consume token usage", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 
 		biscuitBytes, err := identity.MintBootstrapBiscuitToken(privKey, pID, tokenRecord.Role, time.Now().Add(s.config.BiscuitTTL), s.mintRoles(ctx, policyRoles, []string{tokenRecord.Role}, enrollReq.Labels), enrollReq.Labels)
 		if err != nil {
-			logger.Errorf("Failed to mint bootstrap biscuit: %v", err)
+			logger.Errorw("Failed to mint bootstrap biscuit", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -3152,7 +3152,7 @@ func (s *Server) HandleAdminEnrollmentAction(w http.ResponseWriter, r *http.Requ
 			Ephemeral:          tokenRecord.Ephemeral,
 		}
 		if err := s.store.EnrollNode(ctx, nodeRecord); err != nil {
-			logger.Errorf("Failed to enroll active bootstrap node: %v", err)
+			logger.Errorw("Failed to enroll active bootstrap node", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -3163,7 +3163,7 @@ func (s *Server) HandleAdminEnrollmentAction(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		if err != nil {
-			logger.Errorf("Failed to approve enrollment request in DB: %v", err)
+			logger.Errorw("Failed to approve enrollment request in DB", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -3213,12 +3213,12 @@ func (s *Server) HandleAdminNodeAction(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Node not found", http.StatusNotFound)
 			return
 		} else if err != nil {
-			logger.Errorf("Failed to retrieve node %s: %v", canonical, err)
+			logger.Errorw("Failed to retrieve node", "peer_id", canonical, "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
 		if err := SetNodeBan(r.Context(), s.store, node, false); err != nil {
-			logger.Errorf("Failed to unban node %s: %v", canonical, err)
+			logger.Errorw("Failed to unban node", "peer_id", canonical, "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -3247,7 +3247,7 @@ func (s *Server) HandleAdminNodeAction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Node not found", http.StatusNotFound)
 		return
 	} else if err != nil {
-		logger.Errorf("Failed to set autonomous recovery for node %s: %v", canonical, err)
+		logger.Errorw("Failed to set autonomous recovery for node", "peer_id", canonical, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -3307,19 +3307,19 @@ func (s *Server) HandleAdminRevoke(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Node not found", http.StatusNotFound)
 		return
 	} else if err != nil {
-		logger.Errorf("Failed to retrieve node record for revocation: %v", err)
+		logger.Errorw("Failed to retrieve node record for revocation", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	if err := s.banNode(ctx, node); err != nil {
-		logger.Errorf("Failed to ban/revoke node %s: %v", canonical, err)
+		logger.Errorw("Failed to ban/revoke node", "peer_id", canonical, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	if err := s.getMeshAdapter().PublishEvent(ctx, api.MeshEvent_BANNED, node.PeerID, nil); err != nil {
-		logger.Warnf("Failed to publish BANNED event for node %s to mesh: %v", node.PeerID, err)
+		logger.Warnw("Failed to publish BANNED event for node to mesh", "peer_id", node.PeerID, "error", err)
 	}
 
 	resp := &api.TokenRevokeResponse{
@@ -3492,7 +3492,7 @@ func (s *Server) HandleUserStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	allNodes, err := s.store.ListNodes(ctx, filter)
 	if err != nil {
-		logger.Errorf("Failed to list nodes: %v", err)
+		logger.Errorw("Failed to list nodes", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -3503,7 +3503,7 @@ func (s *Server) HandleUserStatus(w http.ResponseWriter, r *http.Request) {
 
 	allTokens, err := s.store.ListBootstrapTokens(ctx)
 	if err != nil {
-		logger.Errorf("Failed to list bootstrap tokens: %v", err)
+		logger.Errorw("Failed to list bootstrap tokens", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -3525,7 +3525,7 @@ func (s *Server) HandleUserStatus(w http.ResponseWriter, r *http.Request) {
 	if isAdmin {
 		routers, err := s.store.GetActiveRouters(ctx)
 		if err != nil {
-			logger.Errorf("Failed to get active routers: %v", err)
+			logger.Errorw("Failed to get active routers", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -3533,7 +3533,7 @@ func (s *Server) HandleUserStatus(w http.ResponseWriter, r *http.Request) {
 
 		policy, err := s.loadPolicyConfig(ctx)
 		if err != nil {
-			logger.Errorf("Failed to list policy: %v", err)
+			logger.Errorw("Failed to list policy", "error", err)
 			http.Error(w, "Internal server error", http.StatusInternalServerError)
 			return
 		}
@@ -3678,7 +3678,7 @@ func (s *Server) HandleUserBootstrapTokens(w http.ResponseWriter, r *http.Reques
 	}
 
 	if err := s.store.SaveBootstrapToken(r.Context(), tokenRecord); err != nil {
-		logger.Errorf("Failed to save bootstrap token: %v", err)
+		logger.Errorw("Failed to save bootstrap token", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -3746,7 +3746,7 @@ func (s *Server) HandleUserRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		logger.Errorf("Failed to check node owner: %v", err)
+		logger.Errorw("Failed to check node owner", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
@@ -3757,13 +3757,13 @@ func (s *Server) HandleUserRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.banNode(ctx, node); err != nil {
-		logger.Errorf("Failed to revoke node: %v", err)
+		logger.Errorw("Failed to revoke node", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	if err := s.getMeshAdapter().PublishEvent(ctx, api.MeshEvent_BANNED, node.PeerID, nil); err != nil {
-		logger.Warnf("Failed to publish BANNED event for node %s to mesh: %v", node.PeerID, err)
+		logger.Warnw("Failed to publish BANNED event for node to mesh", "peer_id", node.PeerID, "error", err)
 	}
 
 	w.WriteHeader(http.StatusOK)
