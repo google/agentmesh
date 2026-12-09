@@ -277,7 +277,7 @@ func applyEgressTransforms(req *http.Request, body []byte, transforms []*api.Egr
 
 		for k, v := range tr.GetSetHeaders() {
 			if isProtectedTransformHeader(k) {
-				logger.Warnf("[Egress] %s: refusing to set protected header %q in transform", vars.Destination, k)
+				logger.Warnw("[Egress] Refusing to set protected header in transform", "destination", vars.Destination, "header", k)
 				continue
 			}
 			expanded, err := expandEgressTransformTemplate(v, vars)
@@ -288,7 +288,7 @@ func applyEgressTransforms(req *http.Request, body []byte, transforms []*api.Egr
 		}
 		for k, v := range tr.GetDefaultHeaders() {
 			if isProtectedTransformHeader(k) {
-				logger.Warnf("[Egress] %s: refusing to set protected default header %q in transform", vars.Destination, k)
+				logger.Warnw("[Egress] Refusing to set protected default header in transform", "destination", vars.Destination, "header", k)
 				continue
 			}
 			if isHeaderBlank(req.Header, k) {

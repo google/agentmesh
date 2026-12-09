@@ -226,7 +226,7 @@ func evaluateExtAuthz(ctx context.Context, node *AgentMeshNode, in extAuthzCheck
 			if mcpSvc, ok := svc.(*MCPService); ok {
 				if bt, ok := mcpSvc.targetBackend(); ok && bt.auth != "" {
 					if !in.TrustedTransport {
-						logger.Warnf("[ExtAuthz] Check for %s by %s refused: %s", target, claims.Principal(), upstreamCredentialTransportRule)
+						logger.Warnw("[ExtAuthz] Check refused", "target", target, "principal", claims.Principal(), "reason", upstreamCredentialTransportRule)
 						return extAuthzCheckResult{
 							Allowed:    false,
 							HTTPStatus: http.StatusForbidden,
@@ -258,7 +258,7 @@ func evaluateExtAuthz(ctx context.Context, node *AgentMeshNode, in extAuthzCheck
 				// An application on the same host can send this check too.
 				// Only the transport tells it from the gateway.
 				if !in.TrustedTransport {
-					logger.Warnf("[ExtAuthz] Check for %s by %s refused: %s", target, claims.Principal(), upstreamCredentialTransportRule)
+					logger.Warnw("[ExtAuthz] Check refused", "target", target, "principal", claims.Principal(), "reason", upstreamCredentialTransportRule)
 					return extAuthzCheckResult{
 						Allowed:    false,
 						HTTPStatus: http.StatusForbidden,
@@ -454,7 +454,7 @@ func resolveExtAuthzTarget(node *AgentMeshNode, in extAuthzCheckInput) (target, 
 			}
 			mcpName, ambiguous := node.services.ResolveMCPByHostPath(normHost, path)
 			if ambiguous {
-				logger.Warnf("[ExtAuthz] ambiguous MCP host/path match for host=%q path=%q; denying fail-closed", normHost, path)
+				logger.Warnw("[ExtAuthz] Ambiguous MCP host/path match; denying fail-closed", "host", normHost, "path", path)
 				return "", path
 			}
 			if mcpName != "" {

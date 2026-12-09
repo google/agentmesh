@@ -474,7 +474,7 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 			continue
 		}
 		if err := node.VerifyProvider(r.Context(), targetPeer, requiredLabels, service); err != nil {
-			logger.Warnf("[Egress] CONNECT label gate refused egress to %s: %v", targetPeer, err)
+			logger.Warnw("[Egress] CONNECT label gate refused egress", "peer_id", targetPeer.String(), "error", err)
 			refusals = append(refusals, err)
 			continue
 		}
@@ -534,7 +534,7 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 	meshConn, err := gostream.Dial(dialCtx, node.Host, targetPeer, "/libp2p-http")
 	cancel()
 	if err != nil {
-		logger.Warnf("[Egress] CONNECT dial to peer %s for %s:%d failed: %v", targetPeer, host, port, err)
+		logger.Warnw("[Egress] CONNECT dial to peer failed", "peer_id", targetPeer.String(), "host", host, "port", port, "error", err)
 		refuse(w, http.StatusBadGateway, fmt.Sprintf("failed to dial egress peer: %v", err), proxyStatusConfigurationError)
 		return
 	}
@@ -555,7 +555,7 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 		base64.StdEncoding.EncodeToString(biscuitBytes),
 	)
 	if _, err := io.WriteString(meshConn, reqLine); err != nil {
-		logger.Warnf("[Egress] CONNECT send to peer %s for %s:%d failed: %v", targetPeer, host, port, err)
+		logger.Warnw("[Egress] CONNECT send to peer failed", "peer_id", targetPeer.String(), "host", host, "port", port, "error", err)
 		refuse(w, http.StatusBadGateway, "failed to send tunnel request to egress peer", proxyStatusConfigurationError)
 		return
 	}
@@ -563,7 +563,7 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 	meshBuf := bufio.NewReader(meshConn)
 	resp, err := http.ReadResponse(meshBuf, r)
 	if err != nil {
-		logger.Warnf("[Egress] CONNECT read response from peer %s for %s:%d failed: %v", targetPeer, host, port, err)
+		logger.Warnw("[Egress] CONNECT read response from peer failed", "peer_id", targetPeer.String(), "host", host, "port", port, "error", err)
 		refuse(w, http.StatusBadGateway, "failed to read tunnel response from egress peer", proxyStatusConfigurationError)
 		return
 	}
