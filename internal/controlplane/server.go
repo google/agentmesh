@@ -346,7 +346,7 @@ func (s *Server) Start() error {
 		go func() {
 			defer s.wg.Done()
 			if err := s.httpServer.ServeTLS(l, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logger.Errorf("HTTPS Server error: %v", err)
+				logger.Errorw("HTTPS Server error", "error", err)
 			}
 		}()
 		return nil
@@ -355,9 +355,9 @@ func (s *Server) Start() error {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		logger.Infof("Agent Mesh Control Plane listening on http://%s", s.config.ListenAddr)
+		logger.Infow("Agent Mesh Control Plane listening", "url", "http://"+s.config.ListenAddr)
 		if err := s.httpServer.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Errorf("HTTP Server error: %v", err)
+			logger.Errorw("HTTP Server error", "error", err)
 		}
 	}()
 
@@ -430,7 +430,7 @@ func (s *Server) Init() error {
 			return fmt.Errorf("failed to schedule the first key rotation: %w", err)
 		}
 		if scheduled {
-			logger.Infof("First key rotation scheduled at %s", first.UTC().Format(time.RFC3339))
+			logger.Infow("First key rotation scheduled", "first_rotation", first.UTC().Format(time.RFC3339))
 		}
 	}
 
@@ -759,7 +759,7 @@ func discoverProviderWithRetry(ctx context.Context, issuer string, maxAttempts i
 			return provider, nil
 		}
 		lastErr = err
-		logger.Warnf("OIDC discovery attempt %d/%d for %s failed: %v", attempt+1, maxAttempts, issuer, err)
+		logger.Warnw("OIDC discovery attempt failed", "issuer", issuer, "attempt", attempt+1, "max_attempts", maxAttempts, "error", err)
 	}
 	return nil, lastErr
 }
@@ -814,7 +814,7 @@ func (s *Server) rotateKeysIfDue(now time.Time) {
 	interval := s.config.KeyRotationInterval
 	claimed, err := s.store.ClaimKeyRotation(s.ctx, now, interval)
 	if err != nil {
-		logger.Errorf("Failed to claim key rotation window: %v", err)
+		logger.Errorw("Failed to claim key rotation window", "error", err)
 		return
 	}
 	if !claimed {
@@ -824,28 +824,28 @@ func (s *Server) rotateKeysIfDue(now time.Time) {
 	logger.Info("Rotating Biscuit signing keys...")
 	newPub, newPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		logger.Errorf("Failed to generate key pair for rotation: %v", err)
+		logger.Errorw("Failed to generate key pair for rotation", "error", err)
 		// Give up the window so a retry isn't stuck waiting a full interval.
 		if relErr := s.store.ReleaseKeyRotationClaim(s.ctx, now, interval); relErr != nil {
-			logger.Errorf("Failed to release key rotation claim: %v", relErr)
+			logger.Errorw("Failed to release key rotation claim", "error", relErr)
 		}
 		return
 	}
 	if err := s.store.RotateKeys(s.ctx, newPriv, newPub, s.config.KeyGracePeriod); err != nil {
-		logger.Errorf("Failed to rotate keyring: %v", err)
+		logger.Errorw("Failed to rotate keyring", "error", err)
 		// Same as above: don't let a failed rotation strand the mesh
 		// on unrotated keys until the next full interval.
 		if relErr := s.store.ReleaseKeyRotationClaim(s.ctx, now, interval); relErr != nil {
-			logger.Errorf("Failed to release key rotation claim: %v", relErr)
+			logger.Errorw("Failed to release key rotation claim", "error", relErr)
 		}
 		return
 	}
-	logger.Infof("Key rotation committed. New current public key: %s; next rotation at %s", hex.EncodeToString(newPub), now.Add(interval).UTC().Format(time.RFC3339))
+	logger.Infow("Key rotation committed", "public_key", hex.EncodeToString(newPub), "next_rotation", now.Add(interval).UTC().Format(time.RFC3339))
 	if _, oidcErr := s.RotateOIDCKey(s.config.KeyGracePeriod); oidcErr != nil {
-		logger.Warnf("Failed to rotate OIDC signing key: %v", oidcErr)
+		logger.Warnw("Failed to rotate OIDC signing key", "error", oidcErr)
 	}
 	if err := s.getMeshAdapter().PublishEvent(s.ctx, api.MeshEvent_KEY_ROTATION, "", newPub); err != nil {
-		logger.Warnf("Failed to publish KEY_ROTATION event to mesh: %v", err)
+		logger.Warnw("Failed to publish KEY_ROTATION event to mesh", "error", err)
 	}
 }
 
@@ -870,7 +870,7 @@ func (s *Server) HandleReadyz(w http.ResponseWriter, r *http.Request) {
 		if err := s.store.Ping(r.Context()); err != nil {
 			// The DSN, host names and driver errors are operator material; the
 			// probe is unauthenticated.
-			logger.Errorf("Readiness probe: database unreachable: %v", err)
+			logger.Errorw("Readiness probe: database unreachable", "error", err)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`{"status":"error","message":"database unavailable"}`))
