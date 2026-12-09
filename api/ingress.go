@@ -304,7 +304,7 @@ func MatchIngressAllow(allow []string, claims map[string][]string) bool {
 			return true
 		}
 		prefix, pattern, ok := strings.Cut(entry, ":")
-		if !ok {
+		if !ok || !slices.Contains(BindingMemberPrefixes(), prefix) {
 			continue
 		}
 		if prefix == FactNode {

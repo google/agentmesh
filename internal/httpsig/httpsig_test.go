@@ -242,6 +242,33 @@ func TestLoadPEMBundleRotation(t *testing.T) {
 	if keys[0].KID != k1.KID || keys[1].KID != k2.KID {
 		t.Fatalf("loaded KIDs = [%s, %s], want [%s, %s]", keys[0].KID, keys[1].KID, k1.KID, k2.KID)
 	}
+
+	// Comments before and between PEM blocks must continue to load cleanly.
+	commented := append([]byte("# active key\n"), pem1...)
+	commented = append(commented, []byte("\n# retiring key\n")...)
+	commented = append(commented, pem2...)
+	commented = append(commented, []byte("\n  \n")...)
+	if got, err := ParsePEMBundle(commented); err != nil || len(got) != 2 {
+		t.Fatalf("ParsePEMBundle(commented) = (len=%d, err=%v), want (2, nil)", len(got), err)
+	}
+
+	// Damaged trailing block, trailing garbage, or damaged sandwiched block must fail closed.
+	corruptEnd := []byte(strings.Replace(string(pem2), "END PRIVATE KEY", "END CORRUPT", 1))
+	unclosed := []byte("-----BEGIN " + "PRIVATE KEY-----\nAAAA\n")
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"valid key + damaged END line", append(append([]byte(nil), pem1...), corruptEnd...)},
+		{"valid key + trailing garbage", append(append([]byte(nil), pem1...), []byte("not a pem block\n")...)},
+		{"damaged block sandwiched between valid keys", append(append(append([]byte(nil), pem1...), unclosed...), pem2...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParsePEMBundle(tc.raw); err == nil {
+				t.Fatalf("ParsePEMBundle(%s) = nil, want fail-closed error", tc.name)
+			}
+		})
+	}
 }
 
 func TestSignAndVerifyDirectoryResponse(t *testing.T) {

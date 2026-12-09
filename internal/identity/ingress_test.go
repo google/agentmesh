@@ -15,6 +15,7 @@
 package identity
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -354,4 +355,36 @@ func TestConcurrentSharedBiscuitAuthorizerNoRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestDecodeBase64BiscuitAllEncodings(t *testing.T) {
+	// Payload chosen so encoded form uses both '+'/'-' and '/'/'_' and '=' padding.
+	want := []byte{0xfb, 0xff, 0xfe, 0x01}
+	encodings := []struct {
+		name    string
+		encoded string
+	}{
+		{"StdEncoding (padded)", base64.StdEncoding.EncodeToString(want)},
+		{"URLEncoding (padded, canonical Biscuit CLI)", base64.URLEncoding.EncodeToString(want)},
+		{"RawStdEncoding (unpadded)", base64.RawStdEncoding.EncodeToString(want)},
+		{"RawURLEncoding (unpadded)", base64.RawURLEncoding.EncodeToString(want)},
+		{"URLEncoding with surrounding whitespace", "  " + base64.URLEncoding.EncodeToString(want) + "\n"},
+	}
+	for _, tc := range encodings {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := DecodeBase64Biscuit(tc.encoded)
+			if err != nil {
+				t.Fatalf("DecodeBase64Biscuit(%q) unexpected error: %v", tc.encoded, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("DecodeBase64Biscuit(%q) = %x, want %x", tc.encoded, got, want)
+			}
+		})
+	}
+
+	for _, bad := range []string{"", "   ", "+__-AQ==", "not!valid@base64"} {
+		if _, err := DecodeBase64Biscuit(bad); err == nil {
+			t.Errorf("DecodeBase64Biscuit(%q) = nil, want error", bad)
+		}
+	}
 }

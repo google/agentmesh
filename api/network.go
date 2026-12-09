@@ -435,11 +435,13 @@ var (
 	//   (#(.*))?          - Group 8 & 9: Fragment (optional)
 	rfc3986URIRegex = regexp.MustCompile(`^(([^:/?#]+):)?(//([^/?#]*))?([^?#]*)(\?([^#]*))?(#(.*))?`)
 
-	// dnsNameRegex is adapted from govalidator's DNSName pattern.
-	// Reference: https://github.com/asaskevich/govalidator/blob/3dd3875e2b081a20d6eed935913a482fea14ecd0/patterns.go#L29
-	// It is adapted to allow underscores and asterisks (wildcards).
-	// The asterisk '*' can only be at the very beginning (e.g., "*.example.com") or at the very end (e.g., "example.*").
-	dnsNameRegex = regexp.MustCompile(`^(\*\.)?([a-zA-Z0-9_]{1}[a-zA-Z0-9_-]{0,62}){1}(\.[a-zA-Z0-9_]{1}[a-zA-Z0-9_-]{0,62})*(\.\*)?[\._]?$`)
+	// dnsNameRegex validates a service name or hostname pattern: labels of 1..63
+	// characters of [a-zA-Z0-9_-] starting and ending with [a-zA-Z0-9_] (RFC 1035
+	// label boundaries with underscores permitted for service names), optionally
+	// anchored with a single leading "*." or a single trailing ".*" (never both,
+	// and never a trailing dot). Aligned with sdk/js/src/tar.ts and
+	// sdk/python/src/agent_mesh/tar.py.
+	dnsNameRegex = regexp.MustCompile(`^(?:\*\.[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?(?:\.[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?)*|[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?(?:\.[a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9_])?)*(?:\.\*)?)$`)
 )
 
 // ParseServiceTarget parses a service target string into its type (scheme) and name components.

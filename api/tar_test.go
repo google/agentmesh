@@ -449,3 +449,96 @@ func TestBuildTARFromOAuthParamsHardening(t *testing.T) {
 		t.Fatalf("EffectiveTARExpiration with epoch expire_time = %v, want %v", got, now)
 	}
 }
+
+func TestValidateTARServicePatternCrossLanguageParity(t *testing.T) {
+	valid := []string{
+		"*",
+		"mcp://*",
+		"mcp://calc",
+		"mcp://foo_",
+		"mcp://" + strings.Repeat("a", 63),
+		"a2a://echo",
+		"inference://gemini.*",
+		"egress://*.googleapis.com",
+		"acp://devbox-01",
+		"system://mesh.catalog",
+		"http://service.local",
+	}
+	for _, svc := range valid {
+		if err := ValidateTARServicePattern(svc); err != nil {
+			t.Errorf("ValidateTARServicePattern(%q) unexpected error: %v", svc, err)
+		}
+	}
+
+	invalid := []string{
+		"mcp://foo-",
+		"mcp://-foo",
+		"mcp://a-.b",
+		"egress://foo-.example.com",
+		"mcp://foo.",
+		"mcp://foo.*.",
+		"mcp://foo.*_",
+		"mcp://*.example.*",
+		"mcp://" + strings.Repeat("a", 63) + "_",
+		"MCP://calc",
+		"evil://calc",
+		"foo+bar://calc",
+		`foo"bar://calc`,
+		"mcp://foo\n",
+	}
+	for _, svc := range invalid {
+		if err := ValidateTARServicePattern(svc); err == nil {
+			t.Errorf("ValidateTARServicePattern(%q) = nil, want error", svc)
+		}
+	}
+}
+
+func TestIsSafeRequestHTTPPath_EncodedSegmentsAndTraversal(t *testing.T) {
+	valid := []string{
+		"/",
+		"/v1/items",
+		"/@scope%2Fpkg",
+		"/storage/v1/b/my-bucket/o/dir%2Fsub%2Ffile%2Etxt",
+		"/a/b.c/d%2Ee",
+		"/packages/%40org%2Fname/1.0.0",
+	}
+	for _, p := range valid {
+		if !IsSafeRequestHTTPPath(p) {
+			t.Errorf("IsSafeRequestHTTPPath(%q) = false, want true", p)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"relative/path",
+		"/a?b=c",
+		"/a#frag",
+		"/a/../b",
+		"/a/./b",
+		"/%2e%2e/secret",
+		"/a/%2E%2e/secret",
+		"/a/%2e%2e%2fb",
+		"/a/..%2fb",
+		"/a/%2e/",
+		"/a//b",
+		"/%2fadmin",
+		"/a/%2f/b",
+		"/a%2f%2fb",
+		`/a\b`,
+		"/a%5cb",
+		"/a%5Cb",
+		"/a%00b",
+		"/a%0d%0ab",
+		"/a%1fb",
+		"/a%7fb",
+		"/a%22b",
+		"/a/%2",
+		"/a/%zz",
+		"/a%",
+	}
+	for _, p := range invalid {
+		if IsSafeRequestHTTPPath(p) {
+			t.Errorf("IsSafeRequestHTTPPath(%q) = true, want false", p)
+		}
+	}
+}

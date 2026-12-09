@@ -15,6 +15,7 @@
 package api
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -29,6 +30,8 @@ func TestValidateServiceFormat(t *testing.T) {
 		{"valid suffix wildcard", "mcp://service.*", false},
 		{"valid just wildcard", "mcp://*", false},
 		{"valid subdomains", "mcp://a.b.c.d", false},
+		{"valid system catalog", "system://mesh.catalog", false},
+		{"valid 63-char label", "mcp://" + strings.Repeat("a", 63), false},
 		{"invalid no type", "://my-service", true},
 		{"invalid fallback", "mcp-service", true},
 		{"invalid consecutive dots", "mcp://my..service", true},
@@ -40,13 +43,32 @@ func TestValidateServiceFormat(t *testing.T) {
 		{"invalid with query", "mcp://my-service?query=1", true},
 		{"invalid with fragment", "mcp://my-service#fragment", true},
 		{"invalid with query and fragment", "mcp://my-service?query=1#fragment", true},
+		{"invalid quote in path", `mcp://calc/a"b`, true},
+		{"invalid backslash in path", `mcp://calc/a\b`, true},
+		{"invalid control char in path", "mcp://calc/a\nb", true},
+		{"invalid nul in path", "mcp://calc/a\x00b", true},
+		{"invalid quote in scheme", `foo"bar://calc`, true},
+		{"invalid quote in scheme wildcard", `foo"bar://*`, true},
+		{"invalid digit-leading scheme", "123://calc", true},
+		{"invalid double wildcard", "mcp://*.example.*", true},
+		{"invalid egress double wildcard", "egress://*.example.*", true},
+		{"invalid trailing hyphen", "mcp://foo-", true},
+		{"invalid interior label trailing hyphen", "mcp://a-.b", true},
+		{"invalid trailing dot", "mcp://foo.", true},
+		{"invalid malformed wildcard trailing dot", "mcp://foo.*.", true},
+		{"invalid malformed wildcard trailing underscore", "mcp://foo.*_", true},
+		{"invalid 64-char label", "mcp://" + strings.Repeat("a", 63) + "_", true},
+		{"invalid empty trailing slash path", "mcp://calc/", true},
+		{"invalid dot segment in path", "mcp://calc/../other", true},
+		{"invalid space in path", "mcp://calc/a b", true},
+		{"invalid wildcard host with path", "mcp://calc.*/tool", true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := ValidateServiceFormat(tt.svc)
 			if (err != nil) != tt.wantErr {
-				t.Errorf("ValidateServiceFormat() error = %v, wantErr %v", err, tt.wantErr)
+				t.Errorf("ValidateServiceFormat(%q) error = %v, wantErr %v", tt.svc, err, tt.wantErr)
 			}
 		})
 	}
@@ -63,6 +85,8 @@ func TestValidateTargetFormat(t *testing.T) {
 		{"valid wildcard", "*", false},
 		{"wildcard fact and value", "*:*", false},
 		{"wildcard value for one fact", "group:*", false},
+		{"invalid wildcard fact with concrete value", "*:backend", true},
+		{"invalid wildcard fact with prefix value", "*:back*", true},
 		{"invalid no colon", "group-backend", true},
 		{"invalid empty fact", ":backend", true},
 		{"invalid empty value", "group:", true},
@@ -76,7 +100,7 @@ func TestValidateTargetFormat(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			err := ValidateTargetFormat(tt.target)
 			if (err != nil) != tt.wantErr {
-				t.Errorf("ValidateTargetFormat() error = %v, wantErr %v", err, tt.wantErr)
+				t.Errorf("ValidateTargetFormat(%q) error = %v, wantErr %v", tt.target, err, tt.wantErr)
 			}
 		})
 	}

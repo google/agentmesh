@@ -96,6 +96,21 @@ func hasASCIIControl(s string) bool {
 	return false
 }
 
+func isValidTARServiceType(svcType string) bool {
+	switch svcType {
+	case ServiceTypeStringMCP,
+		ServiceTypeStringA2A,
+		ServiceTypeStringInference,
+		ServiceTypeStringEgress,
+		ServiceTypeStringACP,
+		"http",
+		"system":
+		return true
+	default:
+		return false
+	}
+}
+
 // ValidateTARServicePattern validates an entry in TaskRule.allowed_services
 // using the same dot-anchored service grammar as PolicyRole.allowed_services
 // ("*", "<type>://*", "<type>://*.<suffix>", "<type>://<prefix>.*",
@@ -116,7 +131,10 @@ func ValidateTARServicePattern(svc string) error {
 	if svc == "*" {
 		return nil
 	}
-	_, svcName := ParseServiceTarget(svc)
+	svcType, svcName := ParseServiceTarget(svc)
+	if !isValidTARServiceType(svcType) {
+		return fmt.Errorf("invalid service type %q in %q", svcType, svc)
+	}
 	if strings.Contains(svcName, "/") {
 		return fmt.Errorf("invalid service format %q: path segments are not allowed in allowed_services (use allowed_paths)", svc)
 	}
@@ -361,18 +379,75 @@ func MatchServicePattern(pattern, reqType, reqName string) bool {
 }
 
 // IsSafeRequestHTTPPath reports whether reqPath is a normalized, leading-slash
-// HTTP path free of dot segments ("." or ".."), URL-encoded dot/slash/backslash
-// traversal sequences, query/fragment delimiters, and ASCII control characters.
+// HTTP path free of dot segments ("." or "..", including %2e/%2f variants),
+// consecutive/encoded double slashes ("//", "/%2f", "%2f%2f"), malformed
+// percent-escapes, backslash/quote/NUL/control characters (raw or encoded),
+// and query/fragment delimiters. It allows encoded slashes (%2F) and dots (%2E)
+// inside non-traversal path segments (such as npm scoped packages or GCS object
+// names).
 func IsSafeRequestHTTPPath(reqPath string) bool {
-	if !strings.HasPrefix(reqPath, "/") || strings.ContainsAny(reqPath, "?#") || hasEncodedPathTraversal(reqPath) {
+	if !strings.HasPrefix(reqPath, "/") || strings.ContainsAny(reqPath, "?#") {
 		return false
 	}
-	for _, seg := range strings.Split(reqPath, "/") {
+	var b strings.Builder
+	b.Grow(len(reqPath))
+	for i := 0; i < len(reqPath); i++ {
+		c := reqPath[i]
+		if c < 0x20 || c == 0x7f || c == '\\' || c == '"' {
+			return false
+		}
+		if c == '%' {
+			if i+2 >= len(reqPath) {
+				return false
+			}
+			hi, ok1 := unhexByte(reqPath[i+1])
+			lo, ok2 := unhexByte(reqPath[i+2])
+			if !ok1 || !ok2 {
+				return false
+			}
+			v := (hi << 4) | lo
+			if v < 0x20 || v == 0x7f || v == '\\' || v == '"' {
+				return false
+			}
+			if v == '/' {
+				b.WriteByte('/')
+				i += 2
+				continue
+			}
+			if v == '.' {
+				b.WriteByte('.')
+				i += 2
+				continue
+			}
+			b.WriteString(reqPath[i : i+3])
+			i += 2
+			continue
+		}
+		b.WriteByte(c)
+	}
+	normalized := b.String()
+	if strings.Contains(normalized, "//") {
+		return false
+	}
+	for _, seg := range strings.Split(normalized, "/") {
 		if seg == "." || seg == ".." {
 			return false
 		}
 	}
 	return true
+}
+
+func unhexByte(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 // MatchHTTPPath reports whether a path pattern from TaskOperation.allowed_paths

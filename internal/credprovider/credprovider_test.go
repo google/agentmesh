@@ -425,3 +425,277 @@ func TestCompileAWSSessionPolicyValidationAndBrokerCacheKey(t *testing.T) {
 		t.Fatalf("expected distinct brokerCacheKey for different TAR rules, both got %q", keyA)
 	}
 }
+
+func TestCompileAWSSessionPolicyPreservesStatementsAndAvoidsCrossProduct(t *testing.T) {
+	template := `{
+		"Version": "2012-10-17",
+		"Statement": [
+			{"Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::public/*"},
+			{"Effect": "Allow", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::uploads/*", "Condition": {"StringEquals": {"s3:x-amz-server-side-encryption": "aws:kms"}}},
+			{"Effect": "Deny", "Action": "s3:*", "Resource": "arn:aws:s3:::public/secret/*"}
+		]
+	}`
+
+	type policyDoc struct {
+		Version   string           `json:"Version"`
+		Statement []map[string]any `json:"Statement"`
+	}
+	decodeDoc := func(t *testing.T, raw string) policyDoc {
+		t.Helper()
+		var doc policyDoc
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Fatalf("json.Unmarshal(%s): %v", raw, err)
+		}
+		return doc
+	}
+
+	t.Run("no TAR preserves all 3 statements including Deny and Condition", func(t *testing.T) {
+		compiled, err := CompileAWSSessionPolicy(template, "s3.amazonaws.com", nil)
+		if err != nil {
+			t.Fatalf("CompileAWSSessionPolicy(no TAR): %v", err)
+		}
+		doc := decodeDoc(t, compiled)
+		if len(doc.Statement) != 3 {
+			t.Fatalf("statements len = %d, want 3: %s", len(doc.Statement), compiled)
+		}
+		if doc.Statement[1]["Condition"] == nil {
+			t.Fatalf("Condition dropped from Allow statement: %s", compiled)
+		}
+		if doc.Statement[2]["Effect"] != "Deny" {
+			t.Fatalf("Deny statement dropped or altered: %s", compiled)
+		}
+	})
+
+	t.Run("TAR for s3:GetObject drops PutObject statement and keeps Deny", func(t *testing.T) {
+		tar := &api.TaskAuthorizationRule{
+			Name: "read-only",
+			Rules: []*api.TaskRule{{
+				AllowedServices: []string{"egress://s3.amazonaws.com"},
+				Operation:       &api.TaskOperation{AllowedPermissions: []string{"s3:GetObject"}},
+			}},
+		}
+		compiled, err := CompileAWSSessionPolicy(template, "s3.amazonaws.com", []*api.TaskAuthorizationRule{tar})
+		if err != nil {
+			t.Fatalf("CompileAWSSessionPolicy(GetObject): %v", err)
+		}
+		doc := decodeDoc(t, compiled)
+		if len(doc.Statement) != 2 {
+			t.Fatalf("statements len = %d, want 2 (1 Allow + 1 Deny): %s", len(doc.Statement), compiled)
+		}
+		if strings.Contains(compiled, "s3:PutObject") {
+			t.Fatalf("PutObject leaked into compiled policy: %s", compiled)
+		}
+		if doc.Statement[0]["Effect"] != "Allow" || doc.Statement[1]["Effect"] != "Deny" {
+			t.Fatalf("unexpected statement effects: %s", compiled)
+		}
+	})
+
+	t.Run("TAR for s3:PutObject preserves Condition and Deny", func(t *testing.T) {
+		tar := &api.TaskAuthorizationRule{
+			Name: "put-only",
+			Rules: []*api.TaskRule{{
+				AllowedServices: []string{"egress://s3.amazonaws.com"},
+				Operation:       &api.TaskOperation{AllowedPermissions: []string{"s3:PutObject"}},
+			}},
+		}
+		compiled, err := CompileAWSSessionPolicy(template, "s3.amazonaws.com", []*api.TaskAuthorizationRule{tar})
+		if err != nil {
+			t.Fatalf("CompileAWSSessionPolicy(PutObject): %v", err)
+		}
+		doc := decodeDoc(t, compiled)
+		if len(doc.Statement) != 2 {
+			t.Fatalf("statements len = %d, want 2: %s", len(doc.Statement), compiled)
+		}
+		if doc.Statement[0]["Condition"] == nil {
+			t.Fatalf("Condition dropped on narrowed PutObject statement: %s", compiled)
+		}
+		if strings.Contains(compiled, "s3:GetObject") {
+			t.Fatalf("GetObject leaked into PutObject policy: %s", compiled)
+		}
+		if doc.Statement[1]["Effect"] != "Deny" {
+			t.Fatalf("Deny dropped: %s", compiled)
+		}
+	})
+
+	t.Run("2-rule TAR emits separate statements without Action x Resource cross product", func(t *testing.T) {
+		tar := &api.TaskAuthorizationRule{
+			Name: "two-rules",
+			Rules: []*api.TaskRule{
+				{
+					AllowedServices:  []string{"egress://s3.amazonaws.com"},
+					Operation:        &api.TaskOperation{AllowedPermissions: []string{"s3:GetObject"}},
+					AllowedResources: []string{"arn:aws:s3:::a/*"},
+				},
+				{
+					AllowedServices:  []string{"egress://s3.amazonaws.com"},
+					Operation:        &api.TaskOperation{AllowedPermissions: []string{"s3:PutObject"}},
+					AllowedResources: []string{"arn:aws:s3:::b/*"},
+				},
+			},
+		}
+		compiled, err := CompileAWSSessionPolicy("", "s3.amazonaws.com", []*api.TaskAuthorizationRule{tar})
+		if err != nil {
+			t.Fatalf("CompileAWSSessionPolicy(2-rule TAR): %v", err)
+		}
+		doc := decodeDoc(t, compiled)
+		if len(doc.Statement) != 2 {
+			t.Fatalf("statements len = %d, want 2 separate statements: %s", len(doc.Statement), compiled)
+		}
+		for _, st := range doc.Statement {
+			acts, _ := parseAWSStringOrSlice(st["Action"])
+			ress, _ := parseAWSStringOrSlice(st["Resource"])
+			if slices.Contains(acts, "s3:PutObject") && slices.Contains(ress, "arn:aws:s3:::a/*") {
+				t.Fatalf("cross-product granted PutObject on a/*: %s", compiled)
+			}
+			if slices.Contains(acts, "s3:GetObject") && slices.Contains(ress, "arn:aws:s3:::b/*") {
+				t.Fatalf("cross-product granted GetObject on b/*: %s", compiled)
+			}
+		}
+	})
+
+	t.Run("rejects NotAction, NotResource, and Deny-only templates", func(t *testing.T) {
+		for _, bad := range []string{
+			`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","NotAction":"iam:*","Resource":"*"}]}`,
+			`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","NotResource":"arn:aws:s3:::secret/*"}]}`,
+			`{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"s3:*","Resource":"*"}]}`,
+			`{"Version":"2012-10-17","Statement":[]}`,
+		} {
+			if _, err := CompileAWSSessionPolicy(bad, "s3.amazonaws.com", nil); err == nil {
+				t.Errorf("CompileAWSSessionPolicy(%s) = nil, want fail-closed error", bad)
+			}
+		}
+	})
+}
+
+func TestBrokerServiceMatchingParityWithPEP(t *testing.T) {
+	const dest = "bigquery.googleapis.com"
+	policyScopes := []string{"https://www.googleapis.com/auth/bigquery.readonly"}
+	now := time.Now()
+
+	cases := []struct {
+		name      string
+		pattern   string
+		wantAllow bool
+	}{
+		{"global wildcard", "*", true},
+		{"egress type wildcard", "egress://*", true},
+		{"suffix wildcard", "egress://*.googleapis.com", true},
+		{"prefix wildcard", "egress://bigquery.*", true},
+		{"exact match", "egress://bigquery.googleapis.com", true},
+		{"non-matching suffix", "egress://*.amazonaws.com", false},
+		{"non-matching exact", "egress://storage.googleapis.com", false},
+		{"wrong scheme", "mcp://*", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tar := &api.TaskAuthorizationRule{
+				Name: "t",
+				Rules: []*api.TaskRule{{
+					AllowedServices: []string{tc.pattern},
+				}},
+			}
+			pepErr := api.EvaluateTaskRulesForDestination([]*api.TaskAuthorizationRule{tar}, api.ServiceTypeStringEgress, dest, now)
+			if (pepErr == nil) != tc.wantAllow {
+				t.Fatalf("PEP EvaluateTaskRulesForDestination(%q) err=%v, wantAllow=%v", tc.pattern, pepErr, tc.wantAllow)
+			}
+			_, oidcErr := NarrowOIDCScopes(policyScopes, dest, []*api.TaskAuthorizationRule{tar})
+			if (oidcErr == nil) != tc.wantAllow {
+				t.Errorf("NarrowOIDCScopes(%q) err=%v, wantAllow=%v (diverged from PEP)", tc.pattern, oidcErr, tc.wantAllow)
+			}
+			_, _, intErr := IntersectTaskPermissionsAndResources(dest, []*api.TaskAuthorizationRule{tar})
+			if (intErr == nil) != tc.wantAllow {
+				t.Errorf("IntersectTaskPermissionsAndResources(%q) err=%v, wantAllow=%v (diverged from PEP)", tc.pattern, intErr, tc.wantAllow)
+			}
+			_, awsErr := CompileAWSSessionPolicy("", dest, []*api.TaskAuthorizationRule{tar})
+			if (awsErr == nil) != tc.wantAllow {
+				t.Errorf("CompileAWSSessionPolicy(%q) err=%v, wantAllow=%v (diverged from PEP)", tc.pattern, awsErr, tc.wantAllow)
+			}
+		})
+	}
+}
+
+func TestExchangersRefuseRedirectsAndTruncateErrorBodies(t *testing.T) {
+	var sinkHits atomic.Int32
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sinkHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sink.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, sink.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	hugeErrBody := strings.Repeat("E", 64*1024)
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(hugeErrBody))
+	}))
+	defer errSrv.Close()
+
+	mintFn := func(_ context.Context, _, _ string) (string, time.Time, error) {
+		return "secret-border-jwt", time.Now().Add(5 * time.Minute), nil
+	}
+
+	// 1. All three exchangers must refuse 307 redirects without contacting the sink.
+	oidcRedir := NewOIDCFederationExchanger("bigquery.googleapis.com", &api.OIDCFederation{
+		TokenEndpoint: redirector.URL,
+		Audience:      "aud",
+	}, mintFn, redirector.Client())
+	if _, _, err := oidcRedir.Exchange(context.Background(), "alice", nil); err == nil {
+		t.Fatal("OIDCFederationExchanger followed 307 redirect, want error")
+	}
+
+	awsRedir := NewAWSAssumeRoleExchanger("s3.amazonaws.com", &api.AWSAssumeRole{
+		RoleArn: "arn:aws:iam::123456789012:role/r",
+	}, mintFn, redirector.Client())
+	awsRedir.stsEndpoint = redirector.URL
+	if _, _, err := awsRedir.Exchange(context.Background(), "alice", nil); err == nil {
+		t.Fatal("AWSAssumeRoleExchanger followed 307 redirect, want error")
+	}
+
+	platRedir := NewPlatformIdentityExchanger("bigquery.googleapis.com", &api.PlatformIdentity{}, redirector.Client())
+	platRedir.metadataEndpoint = redirector.URL
+	if _, _, err := platRedir.Exchange(context.Background(), "alice", nil); err == nil {
+		t.Fatal("PlatformIdentityExchanger followed 307 redirect, want error")
+	}
+
+	if hits := sinkHits.Load(); hits != 0 {
+		t.Fatalf("redirect target received %d request(s), want 0", hits)
+	}
+
+	// 2. All three exchangers must truncate oversized upstream error bodies.
+	checkTruncated := func(t *testing.T, name string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: got nil error, want error", name)
+		}
+		if !strings.Contains(err.Error(), "... (truncated)") {
+			t.Errorf("%s: error missing truncation marker: len=%d", name, len(err.Error()))
+		}
+		if len(err.Error()) > maxSTSErrorSnippetBytes+256 {
+			t.Errorf("%s: error length %d exceeds bounded cap", name, len(err.Error()))
+		}
+	}
+
+	oidcErr := NewOIDCFederationExchanger("bigquery.googleapis.com", &api.OIDCFederation{
+		TokenEndpoint: errSrv.URL,
+		Audience:      "aud",
+	}, mintFn, errSrv.Client())
+	_, _, err := oidcErr.Exchange(context.Background(), "alice", nil)
+	checkTruncated(t, "OIDC", err)
+
+	awsErr := NewAWSAssumeRoleExchanger("s3.amazonaws.com", &api.AWSAssumeRole{
+		RoleArn: "arn:aws:iam::123456789012:role/r",
+	}, mintFn, errSrv.Client())
+	awsErr.stsEndpoint = errSrv.URL
+	_, _, err = awsErr.Exchange(context.Background(), "alice", nil)
+	checkTruncated(t, "AWS", err)
+
+	platErr := NewPlatformIdentityExchanger("bigquery.googleapis.com", &api.PlatformIdentity{}, errSrv.Client())
+	platErr.metadataEndpoint = errSrv.URL
+	_, _, err = platErr.Exchange(context.Background(), "alice", nil)
+	checkTruncated(t, "Platform", err)
+}

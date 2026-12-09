@@ -22,14 +22,17 @@ import (
 	"time"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2"
+	"github.com/eclipse-biscuit/biscuit-go/v2/datalog"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/agentmesh/api"
 )
 
 // TestMintNarrowedGrant pins what a role with PolicyRole.http mints: the
-// narrowed entry appears as its http_granted_service_* fact with its method
-// and path facts, and not as a plain grant; the other entries are unchanged.
+// narrowed entry appears as role-scoped Block 0 authority rules
+// (role_http_method_ok, role_http_path_ok, granted_service_exact), and not as
+// an unconditional plain grant; the other entries are unchanged.
 func TestMintNarrowedGrant(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,23 +57,121 @@ func TestMintNarrowedGrant(t *testing.T) {
 	}
 	code := b.String()
 
-	// Biscuit.String prints Set terms as symbol references, so the set facts
-	// are matched on their name and key only.
 	for _, want := range []string{
 		`granted_service_set("mcp", [`,
-		`http_granted_service_exact("egress", "mam.internal.example.com")`,
-		`granted_method("egress", "mam.internal.example.com", [`,
-		`granted_path_prefix("egress", "mam.internal.example.com", "/v2/public/")`,
+		`role_http_method_ok("contractor", "egress", "mam.internal.example.com")`,
+		`role_http_path_ok("contractor", "egress", "mam.internal.example.com")`,
+		`granted_service_exact("egress", "mam.internal.example.com") <-`,
 	} {
 		if !strings.Contains(code, want) {
 			t.Errorf("token lacks %s; authority block:\n%s", want, code)
 		}
 	}
-	// The facts line lists them space-separated; a plain egress grant would
-	// start a token there, http_granted_service_exact would not.
-	for _, tok := range strings.Fields(code) {
-		if strings.HasPrefix(tok, `granted_service_exact("egress"`) || strings.HasPrefix(tok, `granted_service_set("egress"`) {
-			t.Errorf("narrowed entry minted as a plain grant: %s", tok)
+	// Verify the minted token authorizes GET /v2/public/ok and denies POST /v2/public/ok
+	// and GET /v2/private/secret using only its Block 0 authority rules (no MeshRules).
+	check := func(method, path string) error {
+		auth, aErr := b.Authorizer(pub, biscuit.WithWorldOptions(datalog.WithMaxDuration(5*time.Second)))
+		if aErr != nil {
+			t.Fatalf("Authorizer: %v", aErr)
 		}
+		return AuthorizeMeshRequest(auth, MeshRequest{
+			ConnectionPeer: peerID,
+			ServiceType:    "egress",
+			ServiceName:    "mam.internal.example.com",
+			HasHTTP:        true,
+			Method:         method,
+			Path:           path,
+		}, MeshPolicy{
+			TargetFacts: []biscuit.Fact{api.MarkerFact(api.FactTargetUnrestricted)},
+		})
+	}
+	if err := check("GET", "/v2/public/ok"); err != nil {
+		t.Errorf("GET /v2/public/ok denied: %v", err)
+	}
+	if err := check("POST", "/v2/public/ok"); err == nil {
+		t.Error("POST /v2/public/ok allowed, want deny")
+	}
+	if err := check("GET", "/v2/private/secret"); err == nil {
+		t.Error("GET /v2/private/secret allowed, want deny")
+	}
+}
+
+// TestMintedCrossRoleHTTPGrantsNoCartesianProduct verifies that a token minted
+// with two roles narrowing the same HTTP service (contractor: GET /public/*,
+// developer: POST /issues/*) never combines their methods and paths into a
+// cross product when authorized via AuthorizeMeshRequest.
+func TestMintedCrossRoleHTTPGrantsNoCartesianProduct(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerID := newTestPeer(t)
+
+	roles := []*api.PolicyRole{
+		{
+			Name:            "contractor",
+			AllowedServices: []string{"egress://api.github.com"},
+			Http: []*api.HTTPGrant{{
+				Service: "egress://api.github.com",
+				Methods: []string{"GET"},
+				Paths:   []string{"/public/*"},
+			}},
+		},
+		{
+			Name:            "developer",
+			AllowedServices: []string{"egress://api.github.com"},
+			Http: []*api.HTTPGrant{{
+				Service: "egress://api.github.com",
+				Methods: []string{"POST"},
+				Paths:   []string{"/issues/*"},
+			}},
+		},
+	}
+	token, _, err := MintBiscuitToken(
+		priv,
+		jwt.MapClaims{"sub": "alice", "email": "alice@example.com"},
+		nil,
+		peerID,
+		time.Now().Add(time.Hour),
+		[]string{"contractor", "developer"},
+		roles,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("MintBiscuitToken: %v", err)
+	}
+	b, err := biscuit.Unmarshal(token)
+	if err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+
+	check := func(method, path string) error {
+		auth, aErr := b.Authorizer(pub, biscuit.WithWorldOptions(datalog.WithMaxDuration(5*time.Second)))
+		if aErr != nil {
+			t.Fatalf("Authorizer: %v", aErr)
+		}
+		return AuthorizeMeshRequest(auth, MeshRequest{
+			ConnectionPeer: peerID,
+			ServiceType:    "egress",
+			ServiceName:    "api.github.com",
+			HasHTTP:        true,
+			Method:         method,
+			Path:           path,
+		}, MeshPolicy{
+			TargetFacts: []biscuit.Fact{api.MarkerFact(api.FactTargetUnrestricted)},
+		})
+	}
+
+	if err := check("GET", "/public/readme"); err != nil {
+		t.Errorf("GET /public/readme denied for contractor+developer token: %v", err)
+	}
+	if err := check("POST", "/issues/42"); err != nil {
+		t.Errorf("POST /issues/42 denied for contractor+developer token: %v", err)
+	}
+	if err := check("POST", "/public/readme"); err == nil {
+		t.Error("POST /public/readme allowed for contractor+developer token: cross-role Cartesian product!")
+	}
+	if err := check("GET", "/issues/42"); err == nil {
+		t.Error("GET /issues/42 allowed for contractor+developer token: cross-role Cartesian product!")
 	}
 }
