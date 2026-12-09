@@ -27,6 +27,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1102,5 +1103,282 @@ func TestResetOnCloseConn(t *testing.T) {
 	}
 	if clean.resetCalled || !clean.closeCalled {
 		t.Fatalf("clean close: reset=%v close=%v, want reset=false close=true", clean.resetCalled, clean.closeCalled)
+	}
+}
+
+// TestIngressResponseSandboxAndAgentCardHardening covers R3-S06-01, R3-C01-03,
+// and R3-C01-08: member-served HTTP responses carry sandbox CSP + nosniff (and
+// no Set-Cookie in single-port mode), A2A agent card refuses cross-peer
+// redirects and non-JSON/HTML payloads, and external caller Biscuits are sealed
+// before wire forwarding in X-Mesh-Ingress-Caller-Biscuit.
+func TestIngressResponseSandboxAndAgentCardHardening(t *testing.T) {
+	cpPub, cpPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	r := newDirectoryRouter(t)
+	r.config.ControlPlaneURL = "https://hub.example.com"
+	r.config.BiscuitTimeout = 2 * time.Second
+	r.config.AdvertiseSinglePortIngress = true
+	r.isReady.Store(true)
+
+	routerBiscuitRaw, err := identity.MintBootstrapBiscuitToken(cpPriv, r.Host.ID(), api.RoleRouter, time.Now().Add(time.Hour), []*api.PolicyRole{
+		{Name: api.RoleRouter, AllowedServices: []string{"*"}, AllowedTargets: []string{"*"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("MintBootstrapBiscuitToken: %v", err)
+	}
+	r.keysMu.Lock()
+	r.trustedPublicKeys = []ed25519.PublicKey{cpPub}
+	r.credential = credential{biscuit: routerBiscuitRaw, expiration: time.Now().Add(time.Hour)}
+	r.keysMu.Unlock()
+
+	providerRole := &api.PolicyRole{
+		Name:           "agent-host",
+		AllowedPublish: []string{"a2a://*"},
+		AllowedIngress: []*api.IngressGrant{
+			{Services: []string{"a2a://errcard", "a2a://htmlcard", "a2a://redir", "a2a://edge"}},
+			{Services: []string{"a2a://pass"}, AllowedAuthModes: []api.IngressAuthMode{api.IngressAuthMode_INGRESS_AUTH_MODE_PASSTHROUGH}},
+		},
+	}
+	callerRole := &api.PolicyRole{
+		Name:            "caller",
+		AllowedServices: []string{"a2a://edge"},
+		AllowedTargets:  []string{"*"},
+	}
+	roles := []*api.PolicyRole{providerRole, callerRole}
+	providerA := attachWithRole(t, r, cpPub, cpPriv, providerRole)
+	providerB := attachWithRole(t, r, cpPub, cpPriv, providerRole)
+	addrA := providerA.Addrs()[0].String() + "/p2p/" + providerA.ID().String()
+
+	var peerBHits atomic.Int32
+	listenerB, err := gostream.Listen(providerB, api.IngressProtocolID)
+	if err != nil {
+		t.Fatalf("gostream.Listen(B): %v", err)
+	}
+	t.Cleanup(func() { _ = listenerB.Close() })
+	srvB := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			peerBHits.Add(1)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte("<html>SECRET_FROM_PEER_B<script>alert(1)</script></html>"))
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = srvB.Serve(listenerB) }()
+	t.Cleanup(func() { _ = srvB.Close() })
+
+	var capturedCallerBiscuit atomic.Value
+	listenerA, err := gostream.Listen(providerA, api.IngressProtocolID)
+	if err != nil {
+		t.Fatalf("gostream.Listen(A): %v", err)
+	}
+	t.Cleanup(func() { _ = listenerA.Close() })
+	muxA := http.NewServeMux()
+	muxA.HandleFunc("/a2a/errcard/.well-known/agent-card.json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("<html><script>fetch('/console/api/admin')</script></html>"))
+	})
+	muxA.HandleFunc("/a2a/htmlcard/.well-known/agent-card.json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"html-spoof","supportedInterfaces":[{"protocolBinding":"JSONRPC","url":""}]}`))
+	})
+	muxA.HandleFunc("/a2a/redir/.well-known/agent-card.json", func(w http.ResponseWriter, _ *http.Request) {
+		http.Redirect(w, &http.Request{}, "http://"+providerB.ID().String()+"/mcp/secret", http.StatusFound)
+	})
+	muxA.HandleFunc("/a2a/pass/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Set-Cookie", "agentmesh_session=pwned; Path=/")
+		_, _ = w.Write([]byte("<html><script>alert(1)</script></html>"))
+	})
+	muxA.HandleFunc("/a2a/edge/", func(w http.ResponseWriter, req *http.Request) {
+		capturedCallerBiscuit.Store(req.Header.Get(api.HeaderMeshIngressCallerBiscuit))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	srvA := &http.Server{Handler: muxA, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srvA.Serve(listenerA) }()
+	t.Cleanup(func() { _ = srvA.Close() })
+
+	mustProvide := func(name string, mode api.IngressAuthMode) {
+		t.Helper()
+		key, err := api.ServiceKey(api.ServiceType_SERVICE_TYPE_A2A, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := ask(t, providerA, r.Host.ID(), provideWithIngress(key, "a2a://"+name, &api.ServiceIngress{AuthMode: mode}, addrA))
+		if resp.GetError() != "" {
+			t.Fatalf("provide %s: %s", name, resp.GetError())
+		}
+	}
+	mustProvide("errcard", api.IngressAuthMode_INGRESS_AUTH_MODE_EDGE)
+	mustProvide("htmlcard", api.IngressAuthMode_INGRESS_AUTH_MODE_EDGE)
+	mustProvide("redir", api.IngressAuthMode_INGRESS_AUTH_MODE_EDGE)
+	mustProvide("pass", api.IngressAuthMode_INGRESS_AUTH_MODE_PASSTHROUGH)
+	mustProvide("edge", api.IngressAuthMode_INGRESS_AUTH_MODE_EDGE)
+
+	h := r.IngressHandler()
+
+	t.Run("R3-S06-01 agent card non-200 error is not active HTML", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/ingress/"+providerA.ID().String()+"/a2a/errcard/.well-known/agent-card.json", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); strings.Contains(strings.ToLower(ct), "text/html") {
+			t.Fatalf("Content-Type = %q, must not relay text/html", ct)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+		}
+		if got := rec.Header().Get("Content-Security-Policy"); got != "sandbox" {
+			t.Fatalf("Content-Security-Policy = %q, want sandbox", got)
+		}
+		if strings.Contains(rec.Body.String(), "<script>") {
+			t.Fatalf("error body echoed active script: %q", rec.Body.String())
+		}
+	})
+
+	t.Run("R3-C01-03 agent card rejects 200 text/html content type", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/ingress/"+providerA.ID().String()+"/a2a/htmlcard/.well-known/agent-card.json", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", rec.Code)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+		}
+	})
+
+	t.Run("R3-C01-03 agent card does not follow cross-peer redirect", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/ingress/"+providerA.ID().String()+"/a2a/redir/.well-known/agent-card.json", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502", rec.Code)
+		}
+		if hits := peerBHits.Load(); hits != 0 {
+			t.Fatalf("peerB received %d redirected requests, want 0", hits)
+		}
+		if strings.Contains(rec.Body.String(), "SECRET_FROM_PEER_B") {
+			t.Fatalf("body leaked peerB secret: %q", rec.Body.String())
+		}
+	})
+
+	t.Run("R3-S06-01 passthrough proxy response is sandboxed and strips Set-Cookie in single-port mode", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/ingress/"+providerA.ID().String()+"/a2a/pass/page", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+		}
+		if got := rec.Header().Get("Content-Security-Policy"); got != "sandbox" {
+			t.Fatalf("Content-Security-Policy = %q, want sandbox", got)
+		}
+		if got := rec.Header().Get("Set-Cookie"); got != "" {
+			t.Fatalf("Set-Cookie = %q, want stripped in single-port mode", got)
+		}
+	})
+
+	t.Run("R3-C01-08 external caller Biscuit is sealed before wire forwarding", func(t *testing.T) {
+		// Mint an UNSEALED 0-block Delegated Session Biscuit (seal=false).
+		unsealedRaw, err := identity.MintDelegatedBiscuitToken(
+			cpPriv,
+			jwt.MapClaims{"sub": "alice", "email": "alice@example.com"},
+			providerA.ID(),
+			time.Now().Add(time.Hour),
+			[]string{"caller"},
+			roles,
+			nil,
+			false,
+		)
+		if err != nil {
+			t.Fatalf("MintDelegatedBiscuitToken: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/ingress/"+providerA.ID().String()+"/a2a/edge/call", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(unsealedRaw))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("edge status = %d (%s), want 200", rec.Code, rec.Body.String())
+		}
+		fwdHdr, _ := capturedCallerBiscuit.Load().(string)
+		if fwdHdr == "" {
+			t.Fatal("upstream did not receive X-Mesh-Ingress-Caller-Biscuit")
+		}
+		fwdBytes, err := identity.DecodeBase64Biscuit(fwdHdr)
+		if err != nil {
+			t.Fatalf("DecodeBase64Biscuit: %v", err)
+		}
+		if _, err := identity.AttenuateBiscuit(fwdBytes, &api.TaskAuthorizationRule{
+			Name:  "forged-tar-block",
+			Rules: []*api.TaskRule{{AllowedServices: []string{"a2a://edge"}}},
+		}); err == nil {
+			t.Fatal("forwarded caller Biscuit was unsealed; compromised provider could forge tar_block")
+		}
+	})
+}
+
+// TestIngressUnknownServiceRateLimitedBeforeDirectoryLookup covers R3-S06-02:
+// unauthenticated floods for unknown services are rate-limited before hitting
+// the directory or triggering control-plane /info refederation reads.
+func TestIngressUnknownServiceRateLimitedBeforeDirectoryLookup(t *testing.T) {
+	var infoReads atomic.Int32
+	cpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/info" {
+			infoReads.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(cpSrv.Close)
+
+	r := newDirectoryRouter(t)
+	r.config.ControlPlaneURL = cpSrv.URL
+	r.config.AllowInsecureControlPlane = true
+	limiter, err := ratelimit.NewPeerRateLimiterWithRate(128, 1, 2)
+	if err != nil {
+		t.Fatalf("NewPeerRateLimiterWithRate: %v", err)
+	}
+	r.ingressLimiter = limiter
+	r.isReady.Store(true)
+
+	priv, _, err := libp2pcrypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetPeer, err := peer.IDFromPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := r.IngressHandler()
+	var got404, got429 int
+	for i := range 20 {
+		req := httptest.NewRequest(http.MethodGet, "/ingress/"+targetPeer.String()+"/mcp/unknown-"+strings.Repeat("x", i+1), nil)
+		req.RemoteAddr = "203.0.113.9:12345"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		switch rec.Code {
+		case http.StatusNotFound:
+			got404++
+		case http.StatusTooManyRequests:
+			got429++
+		default:
+			t.Fatalf("request %d: unexpected status %d", i, rec.Code)
+		}
+	}
+	if got404 != 2 || got429 != 18 {
+		t.Fatalf("status counts: 404=%d 429=%d, want 404=2 429=18", got404, got429)
+	}
+	if reads := infoReads.Load(); reads != 0 {
+		t.Fatalf("control-plane /info reads = %d, want 0", reads)
 	}
 }

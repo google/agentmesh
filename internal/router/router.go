@@ -200,6 +200,10 @@ func (r *Router) isPeerAuthenticated(p peer.ID) bool {
 	switch exp := v.(type) {
 	case time.Time:
 		if !time.Now().Before(exp) {
+			if _, loaded := r.authenticatedPeers.LoadAndDelete(p); loaded {
+				admissionsLapsedTotal.Inc()
+				logger.Infof("[AuthN] Peer %s admission lapsed: credential expired at %s", p, exp.UTC().Format(time.RFC3339))
+			}
 			r.forgetPeer(p)
 			return false
 		}
@@ -209,6 +213,26 @@ func (r *Router) isPeerAuthenticated(p peer.ID) bool {
 	default:
 		return false
 	}
+}
+
+// activeAuthenticatedPeerCount returns the number of entries in
+// authenticatedPeers whose admission has not lapsed as of now.
+func (r *Router) activeAuthenticatedPeerCount(now time.Time) int {
+	n := 0
+	r.authenticatedPeers.Range(func(_, v any) bool {
+		switch exp := v.(type) {
+		case time.Time:
+			if now.Before(exp) {
+				n++
+			}
+		case bool:
+			if exp {
+				n++
+			}
+		}
+		return true
+	})
+	return n
 }
 
 // admitPeer records that p proved membership until expiry and tags its
@@ -401,6 +425,27 @@ type Router struct {
 	docMissMu    sync.Mutex
 	docMissCache map[peer.ID]time.Time
 
+	// svcMissCache briefly negative-caches missing (peer, service key) pairs on
+	// /ingress/<peer_id>/<type>/<name> lookups to bound peer-router fanout.
+	svcMissMu    sync.Mutex
+	svcMissCache map[svcMissKey]time.Time
+
+	// seenMeshEvents deduplicates replayed signed control-plane GossipSub events
+	// at the handler layer across 2*meshEventFreshness so replays cannot trigger
+	// repeated control-plane sync passes or re-apply stale bans.
+	seenMeshEventsMu sync.Mutex
+	seenMeshEvents   map[string]time.Time
+
+	// banOrderMu guards per-peer ban event watermarks and unban reconciliation
+	// timestamps so a replayed BANNED event cannot undo a newer unban.
+	banOrderMu       sync.Mutex
+	lastBanEventTime map[peer.ID]time.Time
+	unbannedAt       map[peer.ID]time.Time
+
+	// eventSyncFloor is the minimum interval between consecutive event-triggered
+	// control-plane sync passes (defaults to defaultEventSyncFloor when <= 0).
+	eventSyncFloor time.Duration
+
 	// trustedPublicKeys is what the control plane signs with now, the set
 	// every peer credential is verified against; credential is this
 	// router's own. Both are guarded by keysMu.
@@ -430,9 +475,11 @@ type Router struct {
 	cpTLSConfig *tls.Config
 	cpTransport *http.Transport
 
-	ingressServer  *http.Server
-	ingressAddr    net.Addr
-	ingressLimiter *ratelimit.PeerRateLimiter
+	ingressServer       *http.Server
+	ingressAddr         net.Addr
+	ingressLimiter      *ratelimit.PeerRateLimiter
+	ingressTransportsMu sync.Mutex
+	ingressTransports   []*http.Transport
 
 	revokedTokens revocationSet
 
@@ -1070,7 +1117,11 @@ func (r *Router) verifyEvent(event *api.MeshEvent) bool {
 
 // meshEventFreshness bounds how far an event's timestamp may be from now
 // before it is treated as a replay (or a clock the router cannot trust).
-const meshEventFreshness = 5 * time.Minute
+const (
+	meshEventFreshness    = 5 * time.Minute
+	maxSeenMeshEvents     = 16384
+	defaultEventSyncFloor = 5 * time.Second
+)
 
 // validateMeshEvent is the GossipSub validator for api.GossipEvents: reject
 // (drop and do not forward) anything undecodable or not signed by a trusted
@@ -1097,6 +1148,118 @@ func (r *Router) validateMeshEvent(_ context.Context, from peer.ID, msg *pubsub.
 	return pubsub.ValidationAccept
 }
 
+// markMeshEventSeen records eventSig in the handler-level replay deduplication
+// set for 2*meshEventFreshness and returns true if it was already processed.
+func (r *Router) markMeshEventSeen(eventSig []byte, now time.Time) bool {
+	if len(eventSig) == 0 {
+		return false
+	}
+	key := string(eventSig)
+	r.seenMeshEventsMu.Lock()
+	defer r.seenMeshEventsMu.Unlock()
+	if r.seenMeshEvents == nil {
+		r.seenMeshEvents = make(map[string]time.Time)
+	}
+	if exp, ok := r.seenMeshEvents[key]; ok && now.Before(exp) {
+		return true
+	}
+	if len(r.seenMeshEvents) >= maxSeenMeshEvents {
+		for k, exp := range r.seenMeshEvents {
+			if !now.Before(exp) {
+				delete(r.seenMeshEvents, k)
+			}
+		}
+		if len(r.seenMeshEvents) >= maxSeenMeshEvents {
+			clear(r.seenMeshEvents)
+		}
+	}
+	r.seenMeshEvents[key] = now.Add(2 * meshEventFreshness)
+	return false
+}
+
+// acceptBanEvent enforces monotonic ordering for BANNED events against both
+// prior applied BANNED events and unban reconciliations from /info.
+func (r *Router) acceptBanEvent(p peer.ID, eventTime time.Time) bool {
+	r.banOrderMu.Lock()
+	defer r.banOrderMu.Unlock()
+	if !eventTime.IsZero() {
+		if last, ok := r.lastBanEventTime[p]; ok && !eventTime.After(last) {
+			return false
+		}
+		if unbanned, ok := r.unbannedAt[p]; ok && !eventTime.After(unbanned) {
+			return false
+		}
+		if r.lastBanEventTime == nil {
+			r.lastBanEventTime = make(map[peer.ID]time.Time)
+		}
+		r.lastBanEventTime[p] = eventTime
+		delete(r.unbannedAt, p)
+	}
+	return true
+}
+
+func (r *Router) recordUnbannedPeer(p peer.ID, fetchedAt time.Time) {
+	r.banOrderMu.Lock()
+	defer r.banOrderMu.Unlock()
+	if r.unbannedAt == nil {
+		r.unbannedAt = make(map[peer.ID]time.Time)
+	}
+	cutoff := fetchedAt.Add(-2 * meshEventFreshness)
+	if len(r.unbannedAt) >= maxSeenMeshEvents {
+		for k, ts := range r.unbannedAt {
+			if ts.Before(cutoff) {
+				delete(r.unbannedAt, k)
+			}
+		}
+	}
+	if prev, ok := r.unbannedAt[p]; !ok || fetchedAt.After(prev) {
+		r.unbannedAt[p] = fetchedAt
+	}
+}
+
+func (r *Router) handleMeshEvent(event *api.MeshEvent) {
+	if event == nil {
+		return
+	}
+	now := time.Now()
+	if r.markMeshEventSeen(event.GetSignature(), now) {
+		logger.Debugf("[Router Event] Ignoring replayed %s event", event.GetType())
+		return
+	}
+
+	switch event.Type {
+	case api.MeshEvent_BANNED:
+		if event.PeerId != "" {
+			if bannedPeer, err := peer.Decode(event.PeerId); err == nil {
+				var eventTime time.Time
+				if event.EventTime != nil {
+					eventTime = event.EventTime.AsTime()
+				}
+				if !r.acceptBanEvent(bannedPeer, eventTime) {
+					logger.Debugf("[Router Event] Ignoring stale BANNED event for peer %s (event_time=%s)", bannedPeer, eventTime.UTC().Format(time.RFC3339Nano))
+					return
+				}
+				logger.Infof("[Router Event] Received BANNED event for peer %s, evicting from authenticated peers and adding to blocklist", bannedPeer)
+				r.forgetPeer(bannedPeer)
+				r.records.removePeer(bannedPeer)
+				// The timestamp is what stops an /info answer that was
+				// already in flight from undoing this (see
+				// reconcileBannedPeers).
+				r.bannedPeers.Store(bannedPeer, now)
+				if r.Host != nil {
+					_ = r.Host.Network().ClosePeer(bannedPeer)
+				}
+			}
+		}
+	case api.MeshEvent_KEY_ROTATION:
+		logger.Infof("[Router Event] Received KEY_ROTATION event, triggering control plane sync")
+		r.triggerSync()
+	case api.MeshEvent_POLICY_UPDATE:
+		logger.Infof("[Router Event] Received POLICY_UPDATE event, triggering control plane sync")
+		r.triggerSync()
+	}
+}
+
 func (r *Router) listenForControlPlaneEvents(ctx context.Context) {
 	defer r.wg.Done()
 	if r.EventTopic == nil {
@@ -1121,30 +1284,7 @@ func (r *Router) listenForControlPlaneEvents(ctx context.Context) {
 			logger.Errorf("[Router Event] Failed to unmarshal event from %s: %v", msg.ReceivedFrom, err)
 			continue
 		}
-
-		switch event.Type {
-		case api.MeshEvent_BANNED:
-			if event.PeerId != "" {
-				if bannedPeer, err := peer.Decode(event.PeerId); err == nil {
-					logger.Infof("[Router Event] Received BANNED event for peer %s, evicting from authenticated peers and adding to blocklist", bannedPeer)
-					r.forgetPeer(bannedPeer)
-					r.records.removePeer(bannedPeer)
-					// The timestamp is what stops an /info answer that was
-					// already in flight from undoing this (see
-					// reconcileBannedPeers).
-					r.bannedPeers.Store(bannedPeer, time.Now())
-					if r.Host != nil {
-						_ = r.Host.Network().ClosePeer(bannedPeer)
-					}
-				}
-			}
-		case api.MeshEvent_KEY_ROTATION:
-			logger.Infof("[Router Event] Received KEY_ROTATION event, triggering control plane sync")
-			r.triggerSync()
-		case api.MeshEvent_POLICY_UPDATE:
-			logger.Infof("[Router Event] Received POLICY_UPDATE event, triggering control plane sync")
-			r.triggerSync()
-		}
+		r.handleMeshEvent(&event)
 	}
 }
 
@@ -1156,7 +1296,8 @@ func (r *Router) triggerSync() {
 }
 
 // runControlPlaneSyncLoop is the router's one conversation with the control
-// plane. Every ControlPlaneSyncInterval, and at once on a mesh event, a pass
+// plane. Every ControlPlaneSyncInterval, and at once on a mesh event (bounded
+// by eventSyncFloor between consecutive event-triggered passes), a pass
 // re-reads /keys, renews the lease, re-reads /info (the routers to federate
 // with and the ban set), re-reads /policies and refreshes the router's own
 // credential when it nears expiry. Between passes, while a listed router is
@@ -1167,13 +1308,19 @@ func (r *Router) runControlPlaneSyncLoop() {
 	defer r.wg.Done()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	floor := r.eventSyncFloor
+	if floor <= 0 {
+		floor = defaultEventSyncFloor
+	}
 	var lastPass time.Time
+	var lastEventPass time.Time
+	eventPending := false
 	for {
-		now := false
+		triggered := false
 		select {
 		case <-timer.C:
 		case <-r.syncTrigger:
-			now = true
+			triggered = true
 			if !timer.Stop() {
 				select {
 				case <-timer.C:
@@ -1183,13 +1330,28 @@ func (r *Router) runControlPlaneSyncLoop() {
 		case <-r.ctx.Done():
 			return
 		}
-		if now || time.Since(lastPass) >= r.config.ControlPlaneSyncInterval {
+		if triggered {
+			eventPending = true
+		}
+		shouldRunEventPass := eventPending && (lastEventPass.IsZero() || time.Since(lastEventPass) >= floor)
+		if shouldRunEventPass || lastPass.IsZero() || time.Since(lastPass) >= r.config.ControlPlaneSyncInterval {
 			r.syncControlPlane()
-			lastPass = time.Now()
-		} else {
+			completed := time.Now()
+			lastPass = completed
+			if eventPending {
+				lastEventPass = completed
+				eventPending = false
+			}
+		} else if !triggered {
 			r.connectBootstrapRouters()
 		}
 		next := r.config.ControlPlaneSyncInterval - time.Since(lastPass)
+		if eventPending {
+			untilFloor := floor - time.Since(lastEventPass)
+			if untilFloor < next {
+				next = untilFloor
+			}
+		}
 		if listed, authenticated := r.peerRouterCounts(); authenticated < listed && federationCatchUp < next {
 			next = federationCatchUp
 		}
@@ -1235,25 +1397,105 @@ func (r *Router) syncRevocations() error {
 	for _, revID := range resp.GetRevocationIds() {
 		r.recordRevokedBiscuitID(revID, expiry)
 	}
+	r.evictRevokedCredentials()
+	if len(resp.GetBannedPeerIds()) > 0 {
+		r.reconcileBannedPeers(resp.GetBannedPeerIds(), fetchedAt)
+	}
+	return nil
+}
+
+// evictRevokedCredentials removes any admitted peer (member or peer router)
+// whose stored Biscuit appears in revokedTokens and withdraws any directory
+// replicas placed on peer routers for that peer.
+func (r *Router) evictRevokedCredentials() {
+	type revokedPeerKeys struct {
+		pid  peer.ID
+		keys [][]byte
+	}
+	var toWithdraw []revokedPeerKeys
 	r.credentials.Range(func(k, v any) bool {
 		pid, ok := k.(peer.ID)
 		cred, credOK := v.(memberCredential)
 		if ok && credOK && r.isBiscuitRevoked(cred.biscuit) {
 			logger.Infof("[Revocations] Evicting peer %s with revoked biscuit", pid)
-			r.forgetPeer(pid)
+			var keys [][]byte
 			if r.records != nil {
+				keys = r.records.keysOf(pid)
 				r.records.removePeer(pid)
 			}
+			r.forgetPeer(pid)
 			if r.Host != nil {
 				_ = r.Host.Network().ClosePeer(pid)
+			}
+			if len(keys) > 0 {
+				toWithdraw = append(toWithdraw, revokedPeerKeys{pid: pid, keys: keys})
 			}
 		}
 		return true
 	})
-	if len(resp.GetBannedPeerIds()) > 0 {
-		r.reconcileBannedPeers(resp.GetBannedPeerIds(), fetchedAt)
+	for _, item := range toWithdraw {
+		r.withdrawPeerReplicas(item.pid, item.keys)
 	}
-	return nil
+}
+
+func (r *Router) replicaOpContext() (context.Context, context.CancelFunc) {
+	parent := r.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	return context.WithTimeout(parent, 5*time.Second)
+}
+
+func (r *Router) withdrawPeerReplicas(pid peer.ID, keys [][]byte) {
+	if r.Host == nil || r.DHT == nil || r.gated == nil || len(keys) == 0 {
+		return
+	}
+	ctx, cancel := r.replicaOpContext()
+	defer cancel()
+	const maxConcurrent = 8
+	sem := make(chan struct{}, maxConcurrent)
+	var wg sync.WaitGroup
+	for _, key := range keys {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(k []byte) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			r.placeRecord(ctx, pid, &api.DirectoryRequest{
+				Request: &api.DirectoryRequest_Withdraw{
+					Withdraw: &api.DirectoryWithdraw{
+						Key:      k,
+						Provider: pid.String(),
+					},
+				},
+			})
+		}(key)
+	}
+	wg.Wait()
+}
+
+func (r *Router) replacePeerWithoutDocuments(pid peer.ID, addrs []multiaddr.Multiaddr) {
+	if r.Host == nil || r.DHT == nil || r.gated == nil {
+		return
+	}
+	rawAddrs := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		if _, p := peer.SplitAddr(a); p == "" {
+			a = a.Encapsulate(multiaddr.StringCast("/p2p/" + pid.String()))
+		}
+		rawAddrs = append(rawAddrs, a.String())
+	}
+	ctx, cancel := r.replicaOpContext()
+	defer cancel()
+	r.placeRecord(ctx, pid, &api.DirectoryRequest{
+		Request: &api.DirectoryRequest_Provide{
+			Provide: &api.DirectoryProvide{
+				Key:      api.PeerKey(pid),
+				Addrs:    rawAddrs,
+				Provider: pid.String(),
+			},
+		},
+	})
 }
 
 const revokedPruneMin = 64
@@ -1421,24 +1663,34 @@ func (r *Router) syncPolicy() error {
 	return nil
 }
 
-// sweepRevokedIngressDocuments clears locally cached ingress documents for any
-// attached peer whose credential no longer satisfies current mesh policy.
+// sweepRevokedIngressDocuments clears locally cached ingress documents and
+// purges placed peer-router copies for any attached peer whose credential no
+// longer satisfies current mesh policy.
 func (r *Router) sweepRevokedIngressDocuments() {
 	if r.records == nil {
 		return
 	}
+	type clearedPeer struct {
+		pid   peer.ID
+		addrs []multiaddr.Multiaddr
+	}
+	var cleared []clearedPeer
 	r.credentials.Range(func(key, _ any) bool {
 		pid, ok := key.(peer.ID)
 		if !ok {
 			return true
 		}
 		if err := r.requireIngressDocuments(pid); err != nil {
-			if r.records.clearPeerDocuments(pid) {
+			if addrs, ok := r.records.clearPeerDocuments(pid); ok {
 				logger.Infof("[Directory] Cleared cached ingress documents for %s after policy change: %v", pid, err)
+				cleared = append(cleared, clearedPeer{pid: pid, addrs: addrs})
 			}
 		}
 		return true
 	})
+	for _, item := range cleared {
+		r.replacePeerWithoutDocuments(item.pid, item.addrs)
+	}
 }
 
 // meshPolicy is one synced rendering of the mesh policy: the rules the
@@ -1681,6 +1933,7 @@ func (r *Router) reconcileBannedPeers(peerIDs []string, fetchedAt time.Time) {
 		}
 		logger.Infof("[Federation] Peer %s is no longer banned, removing from blocklist", p)
 		r.bannedPeers.Delete(p)
+		r.recordUnbannedPeer(p, fetchedAt)
 		return true
 	})
 
@@ -2072,6 +2325,7 @@ func (r *Router) performMutualAuth(s network.Stream) error {
 	}
 
 	r.admitPeer(remotePeer, expiry)
+	r.credentials.Store(remotePeer, memberCredential{biscuit: b, key: verifyingKey})
 	r.admitPeerRouter(remotePeer)
 	return nil
 }
@@ -2084,7 +2338,9 @@ func (r *Router) Close() error {
 	r.shutdown.Store(true)
 	r.withdrawLease()
 	r.drainMembers()
-	r.cancel()
+	if r.cancel != nil {
+		r.cancel()
+	}
 
 	var errs []error
 	if r.ingressServer != nil {
@@ -2116,6 +2372,13 @@ func (r *Router) Close() error {
 	r.wg.Wait()
 	if r.cpTransport != nil {
 		r.cpTransport.CloseIdleConnections()
+	}
+	r.ingressTransportsMu.Lock()
+	ingressTransports := r.ingressTransports
+	r.ingressTransports = nil
+	r.ingressTransportsMu.Unlock()
+	for _, tr := range ingressTransports {
+		tr.CloseIdleConnections()
 	}
 	return errors.Join(errs...)
 }

@@ -19,6 +19,7 @@ import (
 	"crypto/ed25519"
 	"crypto/x509"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -136,6 +137,8 @@ func handleIdentityEvidenceNotFound(w http.ResponseWriter, _ *http.Request) {
 	writeEvidenceError(w, http.StatusNotFound, "Not found")
 }
 
+var errLocalIdentityRevoked = errors.New("local identity is revoked")
+
 func handleIdentityEvidence(n *AgentMeshNode, w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
@@ -152,6 +155,10 @@ func handleIdentityEvidence(n *AgentMeshNode, w http.ResponseWriter, r *http.Req
 	}
 	response, err := n.buildIdentityEvidence(time.Now().UTC())
 	if err != nil {
+		if errors.Is(err, errLocalIdentityRevoked) {
+			writeEvidenceError(w, http.StatusForbidden, "Local identity is revoked")
+			return
+		}
 		logger.Warnf("[IdentityEvidence] Local identity unavailable: %v", err)
 		writeEvidenceError(w, http.StatusServiceUnavailable, "Identity evidence unavailable")
 		return
@@ -235,8 +242,12 @@ func (n *AgentMeshNode) buildIdentityEvidence(checkedAt time.Time) (*api.Identit
 	if err != nil {
 		return nil, err
 	}
-	if claims.PeerID != n.Host.ID().String() || n.peerIsRevoked(n.Host.ID()) || !n.stillTrustsKey(selected) {
-		return nil, fmt.Errorf("local peer binding, revocation, or trust state changed during verification")
+	claimsPID, decErr := peer.Decode(claims.PeerID)
+	if decErr != nil || claimsPID != n.Host.ID() || !n.stillTrustsKey(selected) {
+		return nil, fmt.Errorf("local peer binding or trust state changed during verification")
+	}
+	if n.peerIsRevoked(n.Host.ID()) || n.IsBiscuitRevoked(b) {
+		return nil, errLocalIdentityRevoked
 	}
 	controlPlaneURL, err := n.Store.LoadControlPlaneURL()
 	if err != nil {

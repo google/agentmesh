@@ -190,7 +190,7 @@ func (n *AgentMeshNode) WithBiscuitAuth(next func(network.Stream, RequestContext
 		verified, err := n.verifyBiscuitTokenDetailed(authFrame.Biscuit, reqCtx)
 		if err != nil {
 			logger.Warnf("[Auth] AuthZ Denied %s: %v", remotePeer, err)
-			resp := &api.AuthResponse{Success: false, Error: err.Error()}
+			resp := &api.AuthResponse{Success: false, Error: wireAuthError(err)}
 			respBytes, _ := proto.Marshal(resp)
 			_ = writer.WriteMsg(respBytes)
 			return
@@ -281,6 +281,18 @@ func (n *AgentMeshNode) verifyBiscuitTokenWithRules(biscuitBytes []byte, reqCtx 
 	return res.taskRules, nil
 }
 
+var errPeerRevoked = errors.New("peer is revoked")
+
+// wireAuthError maps internal authorization failures to a fixed wire message so
+// local Datalog check expressions and policy internals are never leaked to
+// denied remote peers in AuthResponse.Error (R3-C01-15).
+func wireAuthError(err error) string {
+	if errors.Is(err, errPeerRevoked) {
+		return errPeerRevoked.Error()
+	}
+	return "authorization denied"
+}
+
 func (n *AgentMeshNode) verifyBiscuitTokenDetailed(biscuitBytes []byte, reqCtx RequestContext) (*verifiedStreamAuth, error) {
 	remotePeer := reqCtx.PeerID
 
@@ -288,7 +300,7 @@ func (n *AgentMeshNode) verifyBiscuitTokenDetailed(biscuitBytes []byte, reqCtx R
 	if n.revokedPeers != nil {
 		if _, isRevoked := n.revokedPeers.Get(remotePeer.String()); isRevoked {
 			logger.Warnf("[Auth] Peer %s is revoked", remotePeer)
-			return nil, fmt.Errorf("peer is revoked")
+			return nil, errPeerRevoked
 		}
 	}
 

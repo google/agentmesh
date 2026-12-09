@@ -19,6 +19,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/p2plimits"
+	libp2phttp "github.com/libp2p/go-libp2p-http"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/connmgr"
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
@@ -44,6 +45,8 @@ func TestNodeLimitsFollowTheConnectionBudget(t *testing.T) {
 	want("auth protocol inbound streams", cfg.Protocol[api.AuthProtocolID].StreamsInbound, ConnHighWaterMark)
 	// A caller holds its MCP, DHT and gossip streams for as long as it stays.
 	want("mcp protocol inbound streams", cfg.Protocol[api.MCPProtocolID].StreamsInbound, 8*ConnHighWaterMark)
+	want("libp2p-http protocol inbound streams", cfg.Protocol[libp2phttp.DefaultP2PProtocol].StreamsInbound, 8*ConnHighWaterMark)
+	want("libp2p-http protocol per-peer inbound streams", cfg.ProtocolPeer[libp2phttp.DefaultP2PProtocol].StreamsInbound, ConnHighWaterMark)
 	want("dht protocol inbound streams", cfg.Protocol[api.DHTProtocolID].StreamsInbound, ConnHighWaterMark)
 	for _, p := range pubsub.GossipSubDefaultProtocols {
 		want("gossip protocol "+string(p)+" inbound streams", cfg.Protocol[p].StreamsInbound, ConnHighWaterMark)

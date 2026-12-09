@@ -1651,3 +1651,196 @@ func TestEgressInspectRefusesMultiHeaderContentEncodingSmuggling(t *testing.T) {
 		t.Fatalf("duplicate upstream response Content-Encoding status = %d, want 502", rec2.Code)
 	}
 }
+
+func TestModelArmorRequestHardening(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	var armorRedirects atomic.Int32
+	redirectSink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		armorRedirects.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectSink.Close()
+
+	var redirectArmor atomic.Bool
+	armor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if redirectArmor.Load() {
+			http.Redirect(w, r, redirectSink.URL, http.StatusTemporaryRedirect)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(raw), "EVIL") {
+			_, _ = w.Write([]byte(`{"sanitizationResult":{"filterMatchState":"MATCH_FOUND","invocationResult":"SUCCESS"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"sanitizationResult":{"filterMatchState":"NO_MATCH_FOUND","invocationResult":"SUCCESS"}}`))
+	}))
+	defer armor.Close()
+
+	svc, err := newEgressService(&api.EgressDestination{
+		Name:      "inspect.example",
+		TargetUrl: upstream.URL,
+		Inspection: &api.Inspection{
+			Inspectors: []*api.Inspector{{
+				Kind: &api.Inspector_ModelArmor{
+					ModelArmor: &api.ModelArmor{
+						Template: "projects/p/locations/l/templates/t",
+					},
+				},
+			}},
+		},
+	}, t.TempDir())
+	if err != nil {
+		t.Fatalf("newEgressService: %v", err)
+	}
+	svc.modelArmorBaseURL = armor.URL
+	svc.SetExchanger(exchangerFunc(func(_ context.Context, _ string, _ []*api.TaskAuthorizationRule) (string, time.Time, error) {
+		return "tok", time.Now().Add(time.Minute), nil
+	}))
+	if err := svc.Init(context.Background()); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Teardown() })
+
+	// R3-S09-01: trailing SSE line after JSON object must inspect full body.
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("{\"messages\":[{\"role\":\"user\",\"content\":\"EVIL\"}]}\ndata: {\"delta\":\"hello\"}\n"))
+	rec1 := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusForbidden {
+		t.Fatalf("trailing SSE request status = %d, want 403", rec1.Code)
+	}
+
+	// R3-S09-01: case-variant key must be inspected.
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"prompt":"hi","Messages":[{"role":"user","content":"EVIL"}]}`))
+	rec2 := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("case-variant key request status = %d, want 403", rec2.Code)
+	}
+
+	// R3-S09-02: duplicate JSON keys must be rejected with 400.
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"messages":[{"role":"user","content":"EVIL"}],"messages":[{"role":"user","content":"hi"}]}`))
+	rec3 := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusBadRequest {
+		t.Fatalf("duplicate JSON key request status = %d, want 400", rec3.Code)
+	}
+
+	// R3-C01-11: Model Armor 307 redirect must fail closed without replaying prompt.
+	redirectArmor.Store(true)
+	req4 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"messages":[{"role":"user","content":"SECRET"}]}`))
+	rec4 := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec4, req4)
+	if rec4.Code != http.StatusBadGateway {
+		t.Fatalf("Model Armor 307 redirect status = %d, want 502", rec4.Code)
+	}
+	if armorRedirects.Load() != 0 {
+		t.Fatalf("Model Armor followed redirect %d times, want 0", armorRedirects.Load())
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("upstream called %d times, want 0", upstreamCalls.Load())
+	}
+}
+
+func TestEvaluateModelArmorResponse_FailsClosedOnPartialOrEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"empty object", `{}`},
+		{"invocation failure", `{"sanitizationResult":{"filterMatchState":"FILTER_MATCH_STATE_UNSPECIFIED","invocationResult":"FAILURE"}}`},
+		{"partial invocation", `{"sanitizationResult":{"filterMatchState":"NO_MATCH_FOUND","invocationResult":"PARTIAL"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := evaluateModelArmorResponse([]byte(tc.body)); err == nil {
+				t.Fatalf("evaluateModelArmorResponse(%s) = nil error, want error", tc.body)
+			}
+		})
+	}
+}
+
+func TestBufferedResponseInspection_1xxAndOverflow(t *testing.T) {
+	var sendOverflow atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sendOverflow.Load() {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(strings.Repeat("x", 2<<20)))
+			return
+		}
+		if strings.Contains(r.Header.Get("Expect"), "100-continue") {
+			w.WriteHeader(http.StatusContinue)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+	}))
+	defer upstream.Close()
+
+	armor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"sanitizationResult":{"filterMatchState":"NO_MATCH_FOUND","invocationResult":"SUCCESS"}}`))
+	}))
+	defer armor.Close()
+
+	svc, err := newEgressService(&api.EgressDestination{
+		Name:      "resp.example",
+		TargetUrl: upstream.URL,
+		Inspection: &api.Inspection{
+			Inspectors: []*api.Inspector{{
+				Kind: &api.Inspector_ModelArmor{
+					ModelArmor: &api.ModelArmor{
+						Template: "projects/p/locations/l/templates/t",
+						Response: api.ResponseInspection_RESPONSE_INSPECTION_BUFFERED,
+					},
+				},
+			}},
+		},
+	}, t.TempDir())
+	if err != nil {
+		t.Fatalf("newEgressService: %v", err)
+	}
+	svc.modelArmorBaseURL = armor.URL
+	svc.SetExchanger(exchangerFunc(func(_ context.Context, _ string, _ []*api.TaskAuthorizationRule) (string, time.Time, error) {
+		return "tok", time.Now().Add(time.Minute), nil
+	}))
+	if err := svc.Init(context.Background()); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() { _ = svc.Teardown() })
+
+	proxySrv := httptest.NewServer(svc.Handler())
+	defer proxySrv.Close()
+
+	// R3-S09-03: Expect: 100-continue must not turn upstream 429 into 200.
+	req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/chat/completions", strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Expect", "100-continue")
+	resp, err := proxySrv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("Do(100-continue): %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status after 100 Continue = %d, want 429", resp.StatusCode)
+	}
+
+	// R3-S09-04: response exceeding max_buffered_bytes must return 502 with Proxy-Status.
+	sendOverflow.Store(true)
+	req2, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1/chat/completions", strings.NewReader(`{"messages":[{"role":"user","content":"hi"}]}`))
+	resp2, err := proxySrv.Client().Do(req2)
+	if err != nil {
+		t.Fatalf("Do(overflow): %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadGateway {
+		t.Fatalf("overflow status = %d, want 502", resp2.StatusCode)
+	}
+	if ps := resp2.Header.Get("Proxy-Status"); ps == "" {
+		t.Fatal("expected Proxy-Status header on overflow 502")
+	}
+}

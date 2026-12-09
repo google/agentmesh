@@ -16,6 +16,7 @@ package node
 
 import (
 	"context"
+	"strings"
 
 	"github.com/libp2p/go-libp2p/core/connmgr"
 	"github.com/libp2p/go-libp2p/core/control"
@@ -74,9 +75,13 @@ func (g *nodeConnGate) InterceptSecured(dir network.Direction, p peer.ID, n netw
 // or serves the internal MCP catalog if the TargetService is empty/catalog.
 func (n *AgentMeshNode) HandleMCPStream(s network.Stream, reqCtx RequestContext) {
 	// If the TargetService is for a registered local backend, dumb-pipe proxy to it.
+	// Restrict the built-in catalog MCP server to an empty target or the explicit
+	// system://mesh.catalog target so grants like mcp://* cannot bypass the
+	// system://mesh.catalog requirement (R3-S07-05).
 	target := reqCtx.Target
 	targetType, targetName := api.ParseServiceTarget(target)
-	if target != "" && targetName != api.CatalogTarget {
+	isCatalogTarget := target == "" || (strings.EqualFold(targetType, "system") && targetName == api.CatalogTarget)
+	if !isCatalogTarget {
 		if n.services == nil {
 			logger.Errorf("[MCP] Service registry is not initialized")
 			_ = s.Reset()
@@ -106,6 +111,11 @@ func (n *AgentMeshNode) HandleMCPStream(s network.Stream, reqCtx RequestContext)
 
 	transport := NewStreamTransport(s)
 	ctx := context.Background()
+	if !reqCtx.EffectiveExp.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, reqCtx.EffectiveExp)
+		defer cancel()
+	}
 	if err := n.catalogServer().Run(ctx, transport); err != nil {
 		logger.Errorf("[MCP] Catalog server error on stream from %s: %v", s.Conn().RemotePeer(), err)
 	}

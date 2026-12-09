@@ -206,7 +206,7 @@ func (n *AgentMeshNode) meshInfo() (*meshInfoResponse, error) {
 		PeerID:          n.Host.ID().String(),
 		ConnectedPeers:  connectedPeers,
 		AttachedRouters: attachedRouters,
-		RouterPeerID:    n.RouterPeerID.String(),
+		RouterPeerID:    n.routerPeerID().String(),
 		IngressURLs:     n.routerIngressURLs(),
 		LocalAPISocket:  n.BoundSocketPath,
 	}, nil
@@ -262,9 +262,9 @@ func (n *AgentMeshNode) connectivityStats(ctx context.Context, peerIDStr string)
 			stats.PingError = &failed
 			stats.PingErrorMsg = "invalid peer id"
 		}
-	} else if n.RouterPeerID != "" {
+	} else if routerID := n.routerPeerID(); routerID != "" {
 		start := time.Now()
-		err := n.Host.Connect(ctx, peer.AddrInfo{ID: n.RouterPeerID})
+		err := n.Host.Connect(ctx, peer.AddrInfo{ID: routerID})
 		latency := time.Since(start).Milliseconds()
 		failed := err != nil
 		stats.RouterLatencyMS = &latency

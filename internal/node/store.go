@@ -348,10 +348,15 @@ func (s *Store) SaveKey(key []byte) error {
 
 func (s *Store) LoadKey() ([]byte, error) {
 	var val []byte
-	_ = s.db.View(func(tx *bbolt.Tx) error {
-		val = append([]byte(nil), tx.Bucket([]byte(bucketIdentity)).Get([]byte(keyPrivKey))...)
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		if b := tx.Bucket([]byte(bucketIdentity)); b != nil {
+			val = append([]byte(nil), b.Get([]byte(keyPrivKey))...)
+		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
 	return val, nil
 }
 
