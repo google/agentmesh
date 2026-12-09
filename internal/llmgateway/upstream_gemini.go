@@ -520,6 +520,14 @@ func mapGeminiFinishReason(r genai.FinishReason) StopReason {
 	switch r {
 	case genai.FinishReasonMaxTokens:
 		return StopMaxTokens
+	case genai.FinishReasonContinuation:
+		// CONTINUATION is MAX_TOKENS with a way back: the response hit the
+		// per-request token limit and Gemini returns a continuation_token to
+		// resume it. Either way the turn is cut short rather than finished,
+		// which is what StopMaxTokens says to the other dialects. The gateway
+		// does not carry the continuation token, so a client told "end_turn"
+		// here would treat a half-written answer as the whole of it.
+		return StopMaxTokens
 	case genai.FinishReasonSafety, genai.FinishReasonRecitation,
 		genai.FinishReasonBlocklist, genai.FinishReasonProhibitedContent,
 		genai.FinishReasonSPII, genai.FinishReasonModelArmor,
