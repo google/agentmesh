@@ -314,7 +314,7 @@ type sdkMember struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	lines  *bufio.Scanner
-	stderr *bytes.Buffer
+	stderr *safeBuffer
 }
 
 // sdkJoinReport is the first line a runner prints once on the mesh.
@@ -1114,7 +1114,7 @@ func launchSDKRunner(t *testing.T, name string, cmd *exec.Cmd, root, baseURL str
 		"AGENTMESH_SDK_STATE_DIR="+filepath.Join(t.TempDir(), "state"),
 	), env...)
 	cmd.Dir = root
-	m := &sdkMember{name: name, cmd: cmd, stderr: &bytes.Buffer{}}
+	m := &sdkMember{name: name, cmd: cmd, stderr: &safeBuffer{}}
 	cmd.Stderr = m.stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

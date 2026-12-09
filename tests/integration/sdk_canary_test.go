@@ -18,10 +18,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -231,36 +233,75 @@ func runCanaryScript(t *testing.T, script, dir, canary, discover, call string, e
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	done := make(chan struct{})
+	var wg sync.WaitGroup
 	t.Cleanup(func() {
+		close(done)
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
+		wg.Wait()
 	})
 	verdicts := make(chan canaryVerdict)
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		defer close(verdicts)
 		scanner := bufio.NewScanner(stdout)
 		for scanner.Scan() {
 			var v canaryVerdict
 			if err := json.Unmarshal(scanner.Bytes(), &v); err != nil {
-				t.Errorf("canary line %q is not JSON: %v", scanner.Text(), err)
+				select {
+				case verdicts <- canaryVerdict{
+					Canary: canary,
+					Error:  fmt.Sprintf("canary line %q is not JSON: %v", scanner.Text(), err),
+				}:
+				case <-done:
+				}
 				return
 			}
-			verdicts <- v
+			select {
+			case verdicts <- v:
+			case <-done:
+				return
+			}
 		}
 		_ = scanner.Err()
 	}()
 	out := make(chan canaryVerdict)
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		defer close(out)
+		timer := time.NewTimer(30 * time.Second)
+		defer timer.Stop()
 		for {
 			select {
 			case v, ok := <-verdicts:
 				if !ok {
 					return
 				}
-				out <- v
-			case <-time.After(30 * time.Second):
-				t.Errorf("%s: no verdict within 30s", canary)
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(30 * time.Second)
+				select {
+				case out <- v:
+				case <-done:
+					return
+				}
+			case <-timer.C:
+				select {
+				case out <- canaryVerdict{
+					Canary: canary,
+					Error:  fmt.Sprintf("%s: no verdict within 30s", canary),
+				}:
+				case <-done:
+				}
+				return
+			case <-done:
 				return
 			}
 		}

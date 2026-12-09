@@ -328,11 +328,47 @@ egress:
 		if err != nil {
 			t.Fatalf("GET /oauth/authorize: %v", err)
 		}
+		consentHTML, _ := io.ReadAll(authResp.Body)
 		_ = authResp.Body.Close()
-		if authResp.StatusCode != http.StatusFound {
-			t.Fatalf("/oauth/authorize status = %d, want 302", authResp.StatusCode)
+		if authResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /oauth/authorize status = %d, want 200 consent page", authResp.StatusCode)
 		}
-		loc, err := url.Parse(authResp.Header.Get("Location"))
+		extractHiddenInput := func(htmlBody, field string) string {
+			marker := fmt.Sprintf(`name="%s" value="`, field)
+			idx := strings.Index(htmlBody, marker)
+			if idx < 0 {
+				return ""
+			}
+			rest := htmlBody[idx+len(marker):]
+			end := strings.IndexByte(rest, '"')
+			if end < 0 {
+				return ""
+			}
+			return rest[:end]
+		}
+		consentToken := extractHiddenInput(string(consentHTML), "consent_token")
+		csrfToken := extractHiddenInput(string(consentHTML), "csrf_token")
+		if consentToken == "" || csrfToken == "" {
+			t.Fatalf("missing consent_token/csrf_token in /oauth/authorize consent page")
+		}
+		consentForm := url.Values{}
+		consentForm.Set("approve", "true")
+		consentForm.Set("consent_token", consentToken)
+		consentForm.Set("csrf_token", csrfToken)
+		consentReq, _ := http.NewRequest(http.MethodPost, controlPlane+"/oauth/authorize", strings.NewReader(consentForm.Encode()))
+		consentReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		for _, ck := range authResp.Cookies() {
+			consentReq.AddCookie(ck)
+		}
+		consentResp, err := client.Do(consentReq)
+		if err != nil {
+			t.Fatalf("POST /oauth/authorize: %v", err)
+		}
+		_ = consentResp.Body.Close()
+		if consentResp.StatusCode != http.StatusFound {
+			t.Fatalf("POST /oauth/authorize status = %d, want 302", consentResp.StatusCode)
+		}
+		loc, err := url.Parse(consentResp.Header.Get("Location"))
 		if err != nil {
 			t.Fatalf("parse redirect Location: %v", err)
 		}
@@ -815,8 +851,8 @@ egress:
 		if egressResp.StatusCode != http.StatusOK {
 			t.Fatalf("gateway ext_proc egress status = %d, want 200: %s", egressResp.StatusCode, string(egressBody))
 		}
-		if !strings.Contains(string(egressBody), `"auth":"Bearer ghp_upstream_secret"`) || !strings.Contains(string(egressBody), `"roles":"contractor"`) {
-			t.Fatalf("expected upstream to receive injected secret and contractor role, got %s", string(egressBody))
+		if !strings.Contains(string(egressBody), `"auth":"Bearer ghp_upstream_secret"`) || !strings.Contains(string(egressBody), `"roles":""`) {
+			t.Fatalf("expected upstream to receive injected secret and stripped X-Mesh-Roles, got %s", string(egressBody))
 		}
 
 		// 2. MCP tools/call datapath over Gateway ext_proc AND across the libp2p mesh:
