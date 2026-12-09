@@ -297,10 +297,12 @@ func (s *OTLPSink) Close(ctx context.Context) error {
 	select {
 	case <-s.done:
 		s.exportCancel()
+		s.client.CloseIdleConnections()
 		return nil
 	case <-ctx.Done():
 		s.exportCancel()
 		<-s.done
+		s.client.CloseIdleConnections()
 		return ctx.Err()
 	}
 }
@@ -395,6 +397,7 @@ func (s *OTLPSink) sendBatch(batch []Record) {
 			backoff *= 2
 		}
 	}
+	gatewayUsageDroppedTotal.WithLabelValues("otlp").Add(float64(len(batch)))
 	logger.Warnw("[Usage/OTLP] failed to export private usage records", "records", len(batch), "endpoint", s.logEndpoint, "status", lastStatus, "error", sanitizeOTLPError(lastErr, s.logEndpoint))
 }
 

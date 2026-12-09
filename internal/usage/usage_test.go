@@ -31,8 +31,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/agentmesh/api"
+	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/protobuf/proto"
 )
 
 // chunkedReader yields tiny chunks to verify SSE line reassembly across split reads.
@@ -856,5 +859,164 @@ func TestPrometheusSinkBoundsEgressAndModelCardinality(t *testing.T) {
 	}
 	if got := sink.prometheusModelLabel(Record{ServedModel: "gpt-4o"}); got != "gpt-4o" {
 		t.Fatalf("previously tracked model = %q, want gpt-4o", got)
+	}
+}
+
+func TestPrometheusSinkInvalidUTF8AndRuneBoundary(t *testing.T) {
+	sink := NewPrometheusSink()
+
+	// 63 ASCII bytes + 2-byte UTF-8 rune crosses the 64-byte boundary.
+	crossBoundary := strings.Repeat("a", 63) + "é"
+	lbl := sink.boundModelLabel(crossBoundary)
+	if !utf8.ValidString(lbl) {
+		t.Fatalf("boundModelLabel(%q) produced invalid UTF-8: %q", crossBoundary, lbl)
+	}
+	if len(lbl) > maxGatewayModelLabelLen {
+		t.Fatalf("boundModelLabel length = %d, want <= %d", len(lbl), maxGatewayModelLabelLen)
+	}
+
+	// Must not panic when recording either cross-boundary or raw invalid UTF-8.
+	sink.Record(Record{
+		TrustZone:   api.TrustZonePublic,
+		Provider:    "gemini",
+		ServedModel: crossBoundary,
+		HTTPStatus:  200,
+		Decision:    "allow",
+	})
+	sink.Record(Record{
+		TrustZone:      api.TrustZonePublic,
+		Provider:       "gemini",
+		RequestedModel: "gemini-\xff",
+		ServedModel:    "gemini-\xff",
+		HTTPStatus:     404,
+		Decision:       "error",
+	})
+}
+
+func TestRecordSanitizeUTF8AndTokenUpperBound(t *testing.T) {
+	rec := Record{
+		TrustZone:        api.TrustZonePublic,
+		Provider:         "gemini",
+		RequestedModel:   "gemini-\xff",
+		ServedModel:      "gemini-\xff",
+		IngressProtocol:  "gemini",
+		UpstreamProtocol: "gemini",
+		MeshRoles:        []string{"role-\xff"},
+		Usage: TokenUsage{
+			InputTokens:  math.MaxInt64,
+			OutputTokens: math.MaxInt64,
+		},
+	}
+	rec.Sanitize()
+
+	if !utf8.ValidString(rec.RequestedModel) || !utf8.ValidString(rec.ServedModel) || !utf8.ValidString(rec.MeshRoles[0]) {
+		t.Fatalf("Sanitize left invalid UTF-8 in record: %+v", rec)
+	}
+	if _, err := proto.Marshal(&api.GatewayRecentEvent{
+		RequestedModel: rec.RequestedModel,
+		ServedModel:    rec.ServedModel,
+	}); err != nil {
+		t.Fatalf("proto.Marshal(GatewayRecentEvent) after Sanitize failed: %v", err)
+	}
+	if total := rec.Usage.Total(); total <= 0 || total > 5*maxSanitizedTokenCount {
+		t.Fatalf("Usage.Total() = %d, want positive bounded value <= %d", total, 5*maxSanitizedTokenCount)
+	}
+}
+
+func TestStreamTapMultiLineSSEPerformanceAndErrorTTFT(t *testing.T) {
+	// 40,000-line multi-line SSE event must not exhibit quadratic slowdown.
+	var sb strings.Builder
+	sb.WriteString("data: [\n")
+	for range 39998 {
+		sb.WriteString("data: 1,\n")
+	}
+	sb.WriteString("data: 1]\n\n")
+	payload := sb.String()
+
+	start := time.Now()
+	tap := NewStreamTap(io.NopCloser(strings.NewReader(payload)), api.GatewayProtocolOpenAIChat, true, nil, nil)
+	_, err := io.Copy(io.Discard, tap)
+	if err != nil {
+		t.Fatalf("io.Copy(tap): %v", err)
+	}
+	_ = tap.Close()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("40k-line multi-line SSE took %v, expected < 2s (no quadratic scan)", elapsed)
+	}
+
+	// Normal multi-line SSE event must still extract usage on blank line flush.
+	multiLine := "data: {\"model\":\"gpt-4o\",\ndata: \"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8}}\n\n"
+	var gotModel string
+	var gotUsage TokenUsage
+	tap2 := NewStreamTap(io.NopCloser(strings.NewReader(multiLine)), api.GatewayProtocolOpenAIChat, true, nil, func(m string, u TokenUsage) {
+		gotModel = m
+		gotUsage = u
+	})
+	_, _ = io.Copy(io.Discard, tap2)
+	_ = tap2.Close()
+	if gotModel != "gpt-4o" || gotUsage.InputTokens != 12 || gotUsage.OutputTokens != 8 {
+		t.Fatalf("multi-line SSE usage = (%q, %+v), want (gpt-4o, 12/8)", gotModel, gotUsage)
+	}
+
+	// Non-SSE JSON error body (no output tokens) must not record TTFT.
+	var ttftCalled atomic.Bool
+	errBody := `{"error":{"message":"rate limited","type":"rate_limit_error"}}`
+	tap3 := NewStreamTap(io.NopCloser(strings.NewReader(errBody)), api.GatewayProtocolAnthropic, false, func() {
+		ttftCalled.Store(true)
+	}, nil)
+	_, _ = io.Copy(io.Discard, tap3)
+	_ = tap3.Close()
+	if ttftCalled.Load() {
+		t.Fatalf("onFirstToken was called for non-SSE JSON error body with 0 output tokens")
+	}
+}
+
+func TestOTLPSinkDroppedCounterAndCloseIdle(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	readDroppedOTLP := func() float64 {
+		mfs, err := prometheus.DefaultGatherer.Gather()
+		if err != nil {
+			t.Fatalf("Gather: %v", err)
+		}
+		for _, mf := range mfs {
+			if mf.GetName() != "agentmesh_gateway_usage_dropped_total" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				for _, lp := range m.GetLabel() {
+					if lp.GetName() == "sink" && lp.GetValue() == "otlp" {
+						return m.GetCounter().GetValue()
+					}
+				}
+			}
+		}
+		return 0
+	}
+
+	before := readDroppedOTLP()
+	sink := NewOTLPSink(srv.URL, nil, srv.Client())
+	if sink == nil {
+		t.Fatal("NewOTLPSink returned nil")
+	}
+	sink.Record(Record{
+		EventTime:  time.Now().UTC(),
+		TrustZone:  api.TrustZonePrivate,
+		Provider:   "vllm",
+		Usage:      TokenUsage{InputTokens: 10, OutputTokens: 5},
+		HTTPStatus: 200,
+		Decision:   "allow",
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := sink.Close(ctx); err != nil {
+		t.Fatalf("sink.Close: %v", err)
+	}
+	after := readDroppedOTLP()
+	if after <= before {
+		t.Fatalf("gatewayUsageDroppedTotal[otlp] = %v -> %v, want increment on 400 drop", before, after)
 	}
 }

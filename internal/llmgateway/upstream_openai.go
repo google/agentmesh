@@ -75,7 +75,13 @@ func buildOpenAIClient(cfg api.GatewayProviderConfig, apiKey string, httpClient 
 			opts = append(opts, option.WithAPIKey("agentmesh-no-key"), option.WithHeaderDel("Authorization"))
 		}
 	}
-	return openai.NewClient(opts...)
+	// Construct Chat and Responses services directly instead of openai.NewClient,
+	// which reads ambient OPENAI_CUSTOM_HEADERS / OPENAI_BASE_URL / OPENAI_API_KEY.
+	return openai.Client{
+		Options:   opts,
+		Chat:      openai.NewChatService(opts...),
+		Responses: responses.NewResponseService(opts...),
+	}
 }
 
 func invokeOpenAIChat(ctx context.Context, client openai.Client, req *CanonicalRequest) (*CanonicalResponse, UpstreamStream, error) {
@@ -690,13 +696,26 @@ func (s *openAIResponsesStream) Next() bool {
 				Usage:      &u,
 			}
 			return true
+		case "response.failed":
+			code := firstNonEmptyStr(string(ev.Response.Error.Code), "upstream_error")
+			msg := scrubErrorMessage(firstNonEmptyStr(ev.Response.Error.Message, "upstream response failed"))
+			s.current = StreamEvent{
+				Type: EventError,
+				Err: &CanonicalError{
+					StatusCode: http.StatusBadGateway,
+					Code:       code,
+					Message:    msg,
+					Retryable:  code == "server_error" || code == "rate_limit_exceeded",
+				},
+			}
+			return true
 		case "error":
 			s.current = StreamEvent{
 				Type: EventError,
 				Err: &CanonicalError{
 					StatusCode: http.StatusBadGateway,
 					Code:       ev.Code,
-					Message:    ev.Message,
+					Message:    scrubErrorMessage(ev.Message),
 					Retryable:  ev.Code == "rate_limit_exceeded" || ev.Code == "server_error",
 				},
 			}
@@ -756,7 +775,7 @@ func fallbackMediaType(m string) string {
 	return m
 }
 
-var secretRedactionRe = regexp.MustCompile(`(?i)(bearer\s+[a-z0-9._\-+/=]+|sk-[a-z0-9_\-]{8,}|AIza[0-9A-Za-z\-_]{16,}|amw_(?:llm|proxy)_[a-z0-9]+|[?&](?:key|api_key|token)=[^&\s"']+)`)
+var secretRedactionRe = regexp.MustCompile(`(?i)(bearer\s+[a-z0-9._\-+/=]+|sk-[a-z0-9_\-]{8,}|AIza[0-9A-Za-z\-_]{16,}|ya29\.[0-9A-Za-z_\-.]+|amw_(?:llm|proxy)_[a-z0-9]+|[?&](?:key|api_key|token)=[^&\s"']+)`)
 
 func scrubErrorMessage(msg string) string {
 	msg = secretRedactionRe.ReplaceAllString(msg, "[redacted]")

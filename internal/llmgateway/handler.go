@@ -300,8 +300,9 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 				WriteError(w, ingressProtocol, ce.StatusCode, ce.Code, ce.Message)
 				return
 			}
-			res := serveNativePassthrough(r.Context(), w, r, ingressProtocol, target, body, meta.PassthroughAuth, httpClient, gcpCreds, start)
-			if res.retryable && !res.committed && i+1 < maxAttempts {
+			lastAttempt := i+1 >= maxAttempts
+			res := serveNativePassthrough(r.Context(), w, r, ingressProtocol, target, body, meta.PassthroughAuth, httpClient, gcpCreds, start, lastAttempt)
+			if res.retryable && !res.committed && !lastAttempt {
 				failovers++
 				logger.Warnw("[Gateway] passthrough upstream returned a retryable status; failing over within trust zone", "request_id", meta.RequestID, "actor_node", meta.ActorNode, "provider", target.name, "status", res.status, "trust_zone", target.trustZone)
 				continue
@@ -453,7 +454,7 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 		if !canReq.Stream {
 			setTraceHeaders(w.Header(), target, true, ingressProtocol)
 			_ = WriteResponse(w, ingressProtocol, resp)
-			if ingressProtocol == api.GatewayProtocolOpenAIResponses {
+			if ingressProtocol == api.GatewayProtocolOpenAIResponses && (canReq.Store == nil || *canReq.Store) {
 				history := append(cloneMessages(canReq.Messages), Message{Role: "assistant", Content: resp.Content})
 				g.cache.PutResponseHistory(meta.SessionID, target.trustZone, resp.ID, history)
 			}
@@ -615,7 +616,7 @@ func (g *Gateway) handleInference(w http.ResponseWriter, r *http.Request, ingres
 			}
 		}
 
-		if streamErr == nil && writeErr == nil && ingressProtocol == api.GatewayProtocolOpenAIResponses {
+		if streamErr == nil && writeErr == nil && ingressProtocol == api.GatewayProtocolOpenAIResponses && (canReq.Store == nil || *canReq.Store) {
 			if content := enc.AssistantContent(); len(content) > 0 {
 				history := append(cloneMessages(canReq.Messages), Message{
 					Role:    "assistant",
@@ -743,7 +744,11 @@ func vertexBorderDestination(cfg api.GatewayProviderConfig) string {
 			return strings.ToLower(u.Hostname())
 		}
 	}
-	if loc := strings.ToLower(strings.TrimSpace(cfg.Location)); loc != "" && loc != "global" {
+	loc := strings.ToLower(strings.TrimSpace(cfg.Location))
+	if loc == "" && cfg.Protocol == api.GatewayProtocolGemini {
+		loc = "us-central1"
+	}
+	if loc != "" && loc != "global" {
 		return loc + "-aiplatform.googleapis.com"
 	}
 	return "aiplatform.googleapis.com"

@@ -199,32 +199,74 @@ func (c *CorrelationCache) EvictSession(sessionID string) {
 	}
 }
 
+const maxCachedBlockDepth = 16
+
+func cloneContentBlockForCache(b ContentBlock, depth int) (ContentBlock, int) {
+	if depth >= maxCachedBlockDepth {
+		cp := ContentBlock{Type: ContentText, Text: "[nested content omitted from cached history]"}
+		return cp, len(cp.Text) + 64
+	}
+	if b.Type == ContentImage && len(b.ImageData) > maxCachedImageBytes {
+		// Replace huge historical images with a lightweight placeholder so
+		// multi-turn Responses caches do not grow quadratically in memory.
+		cp := ContentBlock{Type: ContentText, Text: "[image omitted from cached history]"}
+		return cp, len(cp.Text) + 64
+	}
+	cp := b
+	if len(b.ImageData) > 0 {
+		cp.ImageData = append([]byte(nil), b.ImageData...)
+	}
+	if len(b.ThoughtSignature) > 0 {
+		cp.ThoughtSignature = append([]byte(nil), b.ThoughtSignature...)
+	}
+	if len(b.ToolInput) > 0 {
+		cp.ToolInput = append([]byte(nil), b.ToolInput...)
+	}
+	total := len(cp.Text) + len(cp.Thinking) + len(cp.Signature) + len(cp.ImageData) + len(cp.ThoughtSignature) + len(cp.ToolInput) + len(cp.ToolID) + len(cp.ToolName) + 64
+	if len(b.Parts) > 0 {
+		cp.Parts = make([]ContentBlock, 0, len(b.Parts))
+		for _, p := range b.Parts {
+			clonedPart, partBytes := cloneContentBlockForCache(p, depth+1)
+			cp.Parts = append(cp.Parts, clonedPart)
+			total += partBytes
+		}
+	}
+	return cp, total
+}
+
+func cloneContentBlock(b ContentBlock, depth int) ContentBlock {
+	if depth >= maxCachedBlockDepth {
+		cp := b
+		cp.Parts = nil
+		return cp
+	}
+	cp := b
+	if len(b.ImageData) > 0 {
+		cp.ImageData = append([]byte(nil), b.ImageData...)
+	}
+	if len(b.ThoughtSignature) > 0 {
+		cp.ThoughtSignature = append([]byte(nil), b.ThoughtSignature...)
+	}
+	if len(b.ToolInput) > 0 {
+		cp.ToolInput = append([]byte(nil), b.ToolInput...)
+	}
+	if len(b.Parts) > 0 {
+		cp.Parts = make([]ContentBlock, len(b.Parts))
+		for i, p := range b.Parts {
+			cp.Parts[i] = cloneContentBlock(p, depth+1)
+		}
+	}
+	return cp
+}
+
 func cloneMessagesForCache(in []Message) ([]Message, int) {
 	out := make([]Message, len(in))
 	total := 0
 	for i, m := range in {
 		blocks := make([]ContentBlock, 0, len(m.Content))
 		for _, b := range m.Content {
-			cp := b
-			if b.Type == ContentImage && len(b.ImageData) > maxCachedImageBytes {
-				// Replace huge historical images with a lightweight placeholder so
-				// multi-turn Responses caches do not grow quadratically in memory.
-				cp = ContentBlock{Type: ContentText, Text: "[image omitted from cached history]"}
-			} else {
-				if len(b.ImageData) > 0 {
-					cp.ImageData = append([]byte(nil), b.ImageData...)
-				}
-				if len(b.ThoughtSignature) > 0 {
-					cp.ThoughtSignature = append([]byte(nil), b.ThoughtSignature...)
-				}
-				if len(b.ToolInput) > 0 {
-					cp.ToolInput = append([]byte(nil), b.ToolInput...)
-				}
-				if len(b.Parts) > 0 {
-					cp.Parts = append([]ContentBlock(nil), b.Parts...)
-				}
-			}
-			total += len(cp.Text) + len(cp.Thinking) + len(cp.Signature) + len(cp.ImageData) + len(cp.ThoughtSignature) + len(cp.ToolInput) + len(cp.ToolID) + len(cp.ToolName) + 64
+			cp, blockBytes := cloneContentBlockForCache(b, 0)
+			total += blockBytes
 			blocks = append(blocks, cp)
 		}
 		out[i] = Message{Role: m.Role, Content: blocks}
@@ -237,20 +279,7 @@ func cloneMessages(in []Message) []Message {
 	for i, m := range in {
 		blocks := make([]ContentBlock, len(m.Content))
 		for j, b := range m.Content {
-			cp := b
-			if len(b.ImageData) > 0 {
-				cp.ImageData = append([]byte(nil), b.ImageData...)
-			}
-			if len(b.ThoughtSignature) > 0 {
-				cp.ThoughtSignature = append([]byte(nil), b.ThoughtSignature...)
-			}
-			if len(b.ToolInput) > 0 {
-				cp.ToolInput = append([]byte(nil), b.ToolInput...)
-			}
-			if len(b.Parts) > 0 {
-				cp.Parts = append([]ContentBlock(nil), b.Parts...)
-			}
-			blocks[j] = cp
+			blocks[j] = cloneContentBlock(b, 0)
 		}
 		out[i] = Message{Role: m.Role, Content: blocks}
 	}

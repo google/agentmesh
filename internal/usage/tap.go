@@ -155,7 +155,9 @@ func (t *StreamTap) finish() {
 				t.model = m
 			}
 			t.usage = parsed
-			firstToken = true
+			if parsed.OutputTokens > 0 || parsed.ReasoningTokens > 0 {
+				firstToken = true
+			}
 			t.buf = bytes.Buffer{}
 		}
 		model = t.model
@@ -189,12 +191,14 @@ func (t *StreamTap) consumeSSELineLocked(line string) bool {
 		t.sseData.Reset()
 		return false
 	}
-	if t.sseData.Len() > 0 {
+	wasEmpty := t.sseData.Len() == 0
+	if !wasEmpty {
 		t.sseData.WriteByte('\n')
 	}
 	t.sseData.WriteString(payload)
 	// Fast path: most LLM SSE events carry a complete JSON object on one data: line.
-	if json.Valid([]byte(t.sseData.String())) {
+	// Multi-line data: events wait for the blank line to avoid O(n^2) re-validation.
+	if wasEmpty && json.Valid([]byte(t.sseData.String())) {
 		return t.flushSSEEventLocked()
 	}
 	return false

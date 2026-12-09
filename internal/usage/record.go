@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -34,27 +35,29 @@ type TokenUsage struct {
 	ReasoningTokens     int64
 }
 
-// Sanitize clamps any negative token counts to zero so malformed upstream
-// responses cannot subtract from totals or poison metering sinks.
+const maxSanitizedTokenCount int64 = 1 << 40
+
+func clampTokenCount(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	if v > maxSanitizedTokenCount {
+		return maxSanitizedTokenCount
+	}
+	return v
+}
+
+// Sanitize clamps negative or overflow-risk token counts so malformed upstream
+// responses cannot subtract from totals, wrap int64 sums, or poison metering sinks.
 func (u *TokenUsage) Sanitize() {
 	if u == nil {
 		return
 	}
-	if u.InputTokens < 0 {
-		u.InputTokens = 0
-	}
-	if u.OutputTokens < 0 {
-		u.OutputTokens = 0
-	}
-	if u.CacheReadTokens < 0 {
-		u.CacheReadTokens = 0
-	}
-	if u.CacheCreationTokens < 0 {
-		u.CacheCreationTokens = 0
-	}
-	if u.ReasoningTokens < 0 {
-		u.ReasoningTokens = 0
-	}
+	u.InputTokens = clampTokenCount(u.InputTokens)
+	u.OutputTokens = clampTokenCount(u.OutputTokens)
+	u.CacheReadTokens = clampTokenCount(u.CacheReadTokens)
+	u.CacheCreationTokens = clampTokenCount(u.CacheCreationTokens)
+	u.ReasoningTokens = clampTokenCount(u.ReasoningTokens)
 }
 
 // Total returns total billed/accounted tokens across all categories.
@@ -84,6 +87,24 @@ func (r *Record) Sanitize() {
 	}
 	if r.Failovers < 0 {
 		r.Failovers = 0
+	}
+	r.RequestID = strings.ToValidUTF8(r.RequestID, "\uFFFD")
+	r.SessionID = strings.ToValidUTF8(r.SessionID, "\uFFFD")
+	r.Client = strings.ToValidUTF8(r.Client, "\uFFFD")
+	r.Principal = strings.ToValidUTF8(r.Principal, "\uFFFD")
+	r.ActorNode = strings.ToValidUTF8(r.ActorNode, "\uFFFD")
+	r.MeshTask = strings.ToValidUTF8(r.MeshTask, "\uFFFD")
+	r.TrustZone = strings.ToValidUTF8(r.TrustZone, "\uFFFD")
+	r.RouteKind = strings.ToValidUTF8(r.RouteKind, "\uFFFD")
+	r.Provider = strings.ToValidUTF8(r.Provider, "\uFFFD")
+	r.RequestedModel = strings.ToValidUTF8(r.RequestedModel, "\uFFFD")
+	r.ServedModel = strings.ToValidUTF8(r.ServedModel, "\uFFFD")
+	r.IngressProtocol = strings.ToValidUTF8(r.IngressProtocol, "\uFFFD")
+	r.UpstreamProtocol = strings.ToValidUTF8(r.UpstreamProtocol, "\uFFFD")
+	r.Decision = strings.ToValidUTF8(r.Decision, "\uFFFD")
+	r.ErrorCode = strings.ToValidUTF8(r.ErrorCode, "\uFFFD")
+	for i := range r.MeshRoles {
+		r.MeshRoles[i] = strings.ToValidUTF8(r.MeshRoles[i], "\uFFFD")
 	}
 }
 

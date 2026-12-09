@@ -457,6 +457,7 @@ func (l *Ledger) writerLoop() {
 			return
 		}
 		if err := l.insertBatch(l.workerCtx, batch); err != nil {
+			gatewayUsageDroppedTotal.WithLabelValues("ledger").Add(float64(len(batch)))
 			logger.Warnw("[Usage] failed to persist usage records", "records", len(batch), "error", err)
 		}
 		batch = batch[:0]
