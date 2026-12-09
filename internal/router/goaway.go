@@ -59,14 +59,14 @@ func (r *Router) sendGoAway(ctx context.Context, p peer.ID, msg *api.RouterGoAwa
 	reason := msg.GetReason().String()
 	s, err := r.Host.NewStream(ctx, p, api.GoAwayProtocolID)
 	if err != nil {
-		logger.Debugf("[GoAway] %s does not take a go-away, closing instead: %v", p, err)
+		logger.Debugw("[GoAway] Peer does not take a go-away; closing instead", "peer_id", p.String(), "error", err)
 		goAwaySentTotal.WithLabelValues(reason, goAwayUnsupported).Inc()
 		return
 	}
 	_ = s.SetDeadline(time.Now().Add(goAwayTimeout))
 	data, _ := proto.Marshal(msg)
 	if err := msgio.NewVarintWriter(s).WriteMsg(data); err != nil {
-		logger.Debugf("[GoAway] Writing to %s: %v", p, err)
+		logger.Debugw("[GoAway] Go-away not written", "peer_id", p.String(), "error", err)
 		_ = s.Reset()
 		goAwaySentTotal.WithLabelValues(reason, goAwayFailed).Inc()
 		return
@@ -143,7 +143,7 @@ func (r *Router) drainMembers() {
 	if retryAfter <= 0 {
 		retryAfter = DefaultShutdownLeaseTTL
 	}
-	logger.Infof("[GoAway] Draining: sending %d members away for %s", len(members), retryAfter)
+	logger.Infow("[GoAway] Draining: sending members away", "members", len(members), "retry_after", retryAfter.String())
 	ctx, cancel := context.WithTimeout(context.Background(), retryAfter)
 	defer cancel()
 	r.goAwayAll(ctx, members, &api.RouterGoAway{
@@ -182,7 +182,7 @@ func (r *Router) enforceAuthDeadline(c network.Conn) {
 		if _, isRouter := r.peerRouters.Load(p); isRouter {
 			return
 		}
-		logger.Debugf("[AuthN] Closing connection from %s: no handshake within %s", p, r.config.AuthDeadline)
+		logger.Debugw("[AuthN] Closing connection: no handshake before the deadline", "peer_id", p.String(), "deadline", r.config.AuthDeadline.String())
 		unauthenticatedClosedTotal.Inc()
 		_ = c.Close()
 	})
@@ -206,7 +206,7 @@ func (r *Router) shedIfOverloaded(ctx context.Context) int {
 	}
 	rand.Shuffle(len(members), func(i, j int) { members[i], members[j] = members[j], members[i] })
 	shed := members[:excess]
-	logger.Warnf("[GoAway] %d members, high watermark %d: sending %d away for %s", len(members), r.config.HighWaterMark, len(shed), DefaultOverloadRetryAfter)
+	logger.Warnw("[GoAway] Over the high watermark: sending members away", "members", len(members), "high_watermark", r.config.HighWaterMark, "shed", len(shed), "retry_after", DefaultOverloadRetryAfter.String())
 	r.goAwayAll(ctx, shed, &api.RouterGoAway{
 		Reason:     api.RouterGoAway_OVERLOADED,
 		RetryAfter: durationpb.New(DefaultOverloadRetryAfter),

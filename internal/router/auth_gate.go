@@ -78,7 +78,7 @@ func (r *Router) requireAuthenticated(next network.StreamHandler) network.Stream
 		p := s.Conn().RemotePeer()
 		if err := r.awaitAuthenticated(r.lifetime(), p); err != nil {
 			streamsRefusedTotal.WithLabelValues(streamScopeUnauthenticated, string(s.Protocol())).Inc()
-			logger.Debugf("[AuthZ] Refusing %s stream from %s: %v", s.Protocol(), p, err)
+			logger.Debugw("[AuthZ] Refusing stream", "protocol", string(s.Protocol()), "peer_id", p.String(), "error", err)
 			_ = s.Reset()
 			return
 		}

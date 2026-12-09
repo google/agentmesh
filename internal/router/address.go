@@ -162,9 +162,9 @@ func (r *Router) resolveExternalAddrs(ctx context.Context) {
 		if err != nil {
 			// An outage lasts many leases: one warning, then the count at debug.
 			if failures := r.externalAddrLookupFailures.Add(1); failures == 1 {
-				logger.Warnf("Cannot resolve --external-addr %s, its WebTransport addresses stay as they are: %v", ma, err)
+				logger.Warnw("Cannot resolve --external-addr; its WebTransport addresses stay as they are", "address", ma.String(), "error", err)
 			} else {
-				logger.Debugf("Cannot resolve --external-addr %s, %d lookups failed in a row: %v", ma, failures, err)
+				logger.Debugw("Cannot resolve --external-addr; lookups keep failing", "address", ma.String(), "failures", failures, "error", err)
 			}
 			return
 		}
@@ -178,13 +178,13 @@ func (r *Router) resolveExternalAddrs(ctx context.Context) {
 		return
 	}
 	if failures := r.externalAddrLookupFailures.Swap(0); failures > 0 {
-		logger.Infof("--external-addr resolves again after %d failed lookup(s)", failures)
+		logger.Infow("--external-addr resolves again", "failures", failures)
 	}
 	// A DNS server may rotate its answer: the order is no change.
 	slices.SortFunc(own, multiaddr.Multiaddr.Compare)
 	last := r.resolvedExternalAddrs.Swap(&own)
 	if last == nil || !slices.EqualFunc(*last, own, multiaddr.Multiaddr.Equal) {
-		logger.Infof("--external-addr resolves to %d address(es) of this router: %v", len(own), own)
+		logger.Infow("--external-addr resolves to addresses of this router", "addresses", own)
 		r.warnAddrsWithoutWebTransport(own)
 	}
 }
@@ -205,7 +205,7 @@ func (r *Router) warnAddrsWithoutWebTransport(external []multiaddr.Multiaddr) {
 		transport := addr[len(addr)-1].Code()
 		hostProtocol := addr[0].Code()
 		if transport == multiaddr.P_QUIC_V1 && webTransportSuffix(listen, hostProtocol) == nil {
-			logger.Warnf("No WebTransport address for the external address %s: the router does not listen on WebTransport on its IP version", addr)
+			logger.Warnw("No WebTransport address for the external address: the router does not listen on WebTransport on its IP version", "address", addr.String())
 		}
 	}
 }
