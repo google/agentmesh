@@ -62,6 +62,8 @@ var (
 	ErrMeshAttachNotConfigured = errors.New("mesh attach is not configured on this daemon")
 	// ErrMeshAttachForbidden indicates current mesh policy forbids replacing or detaching the mesh.
 	ErrMeshAttachForbidden = errors.New("mesh operation is forbidden by mesh policy")
+	// ErrGatewayClosed indicates the GatewayRuntime has already been closed.
+	ErrGatewayClosed = errors.New("gateway runtime is closed")
 
 	gatewayAuthRejectionsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "agentmesh_gateway_auth_rejections_total",
@@ -132,9 +134,11 @@ type GatewayRuntime struct {
 
 	attachFn func(ctx context.Context, req *api.GatewayMeshAttachRequest) (*AgentMeshNode, error)
 
-	attachMu sync.Mutex
-	meshMu   sync.RWMutex
-	mesh     *meshSession
+	attachMu   sync.Mutex
+	closed     bool
+	meshMu     sync.RWMutex
+	mesh       *meshSession
+	teardownWG sync.WaitGroup
 
 	sessMu        sync.RWMutex
 	sessions      map[string]*wrapSession
@@ -379,6 +383,21 @@ func (rt *GatewayRuntime) SetManagedPolicy(mp *api.ManagedPolicy) {
 	}
 }
 
+func dialableLocalAddr(addr string) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return addr
+	}
+	switch host {
+	case "", "0.0.0.0":
+		return net.JoinHostPort("127.0.0.1", port)
+	case "::":
+		return net.JoinHostPort("::1", port)
+	default:
+		return addr
+	}
+}
+
 func (rt *GatewayRuntime) uiBaseURL() string {
 	if rt.BoundHTTPAddr == "" {
 		return ""
@@ -387,7 +406,7 @@ func (rt *GatewayRuntime) uiBaseURL() string {
 	if rt.BoundTLS {
 		scheme = "https"
 	}
-	return scheme + "://" + rt.BoundHTTPAddr + "/ui"
+	return scheme + "://" + dialableLocalAddr(rt.BoundHTTPAddr) + "/ui"
 }
 
 // EffectivePolicy merges managed OS policy and synced control-plane GatewayPolicy.
@@ -468,7 +487,11 @@ func (rt *GatewayRuntime) attachNodeWithCancel(n *AgentMeshNode, initialMode api
 	rt.meshMu.Unlock()
 
 	if old != nil {
-		go rt.drainAndTeardown(old)
+		rt.teardownWG.Add(1)
+		go func(prev *meshSession) {
+			defer rt.teardownWG.Done()
+			rt.drainAndTeardown(prev)
+		}(old)
 	}
 
 	eff := api.EffectiveGatewayPolicy(rt.getManagedPolicy(), n.GatewayPolicy())
@@ -501,6 +524,10 @@ func (rt *GatewayRuntime) HotAttach(reqCtx context.Context, req *api.GatewayMesh
 	}
 	rt.attachMu.Lock()
 	defer rt.attachMu.Unlock()
+
+	if rt.closed {
+		return ErrGatewayClosed
+	}
 
 	if rt.IsAttached() {
 		if eff := rt.EffectivePolicy(); eff.GetForbidMeshDetach() {
@@ -556,6 +583,10 @@ func (rt *GatewayRuntime) DetachMesh(_ context.Context) error {
 	rt.attachMu.Lock()
 	defer rt.attachMu.Unlock()
 
+	if rt.closed {
+		return ErrGatewayClosed
+	}
+
 	if eff := rt.EffectivePolicy(); eff.GetForbidMeshDetach() {
 		return fmt.Errorf("%w: mesh detach is forbidden by mesh policy", ErrMeshAttachForbidden)
 	}
@@ -606,6 +637,7 @@ func (rt *GatewayRuntime) Close(ctx context.Context) error {
 		_ = ctrl.Close()
 	}
 	rt.attachMu.Lock()
+	rt.closed = true
 	rt.meshMu.Lock()
 	old := rt.mesh
 	rt.mesh = nil
@@ -614,6 +646,7 @@ func (rt *GatewayRuntime) Close(ctx context.Context) error {
 	if old != nil {
 		rt.drainAndTeardown(old)
 	}
+	rt.teardownWG.Wait()
 	if rt.forwardTransport != nil {
 		rt.forwardTransport.CloseIdleConnections()
 	}
@@ -708,10 +741,6 @@ func (rt *GatewayRuntime) ResolveTargets(ctx context.Context, model string, requ
 	for _, p := range ranked {
 		if p.peerID == "" {
 			// Local mesh inference service.
-			if err := ms.facade.authorizeLocal(reqCtx, p.service, http.MethodPost, "/v1/chat/completions"); err != nil {
-				logger.Warnw("Gateway Skipped Unauthorized Local Mesh Inference Service", "service", p.service, "model", model, "error", err.Error())
-				continue
-			}
 			svc, ok := ms.node.services.Get(p.service)
 			if !ok || svc.Handler() == nil {
 				logger.Warnw("Gateway Skipped Unavailable Local Mesh Inference Service", "service", p.service, "model", model)
@@ -724,12 +753,16 @@ func (rt *GatewayRuntime) ResolveTargets(ctx context.Context, model string, requ
 			out = append(out, llmgateway.MeshTarget{
 				ServiceName: p.service,
 				BaseURL:     "http://local-mesh",
-				Labels:      ms.node.labels(),
+				Labels:      ms.node.attestedLabels(),
 				Client: &http.Client{
 					Transport: &localHandlerRoundTripper{
-						rt:          rt,
-						serviceName: p.service,
-						peerID:      localPID,
+						rt:            rt,
+						serviceName:   p.service,
+						peerID:        localPID,
+						callerBiscuit: callerBiscuit,
+					},
+					CheckRedirect: func(*http.Request, []*http.Request) error {
+						return http.ErrUseLastResponse
 					},
 				},
 			})
@@ -759,6 +792,9 @@ func (rt *GatewayRuntime) ResolveTargets(ctx context.Context, model string, requ
 					rt:      rt,
 					pid:     pid,
 					biscuit: identity,
+				},
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
 				},
 			},
 		})
@@ -887,6 +923,14 @@ func (m *meshPeerRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 		}
 		return nil, errors.New("mesh detached before remote inference request")
 	}
+	if req.URL == nil || req.URL.Host != m.pid.String() {
+		m.rt.releaseMesh(ms)
+		host := ""
+		if req.URL != nil {
+			host = req.URL.Host
+		}
+		return nil, fmt.Errorf("refusing cross-peer request to %q (expected %s)", host, m.pid.String())
+	}
 	ctx := network.WithAllowLimitedConn(req.Context(), "gateway-mesh-inference")
 	if cond := ms.node.Host.Network().Connectedness(m.pid); cond != network.Connected && cond != network.Limited {
 		ms.node.preparePeerAddrs(ctx, m.pid)
@@ -905,9 +949,10 @@ func (m *meshPeerRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 }
 
 type localHandlerRoundTripper struct {
-	rt          *GatewayRuntime
-	serviceName string
-	peerID      string
+	rt            *GatewayRuntime
+	serviceName   string
+	peerID        string
+	callerBiscuit []byte
 }
 
 func (l *localHandlerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -917,6 +962,18 @@ func (l *localHandlerRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 			l.rt.releaseMesh(ms)
 		}
 		return nil, errors.New("mesh detached before local inference call")
+	}
+	if ms.facade == nil || ms.facade.authorizeLocal == nil {
+		l.rt.releaseMesh(ms)
+		return nil, fmt.Errorf("local mesh service %q authorization unavailable", l.serviceName)
+	}
+	authCtx := req.Context()
+	if len(l.callerBiscuit) > 0 {
+		authCtx = WithCallerBiscuit(authCtx, l.callerBiscuit)
+	}
+	if err := ms.facade.authorizeLocal(authCtx, l.serviceName, req.Method, req.URL.Path); err != nil {
+		l.rt.releaseMesh(ms)
+		return nil, fmt.Errorf("local mesh service %q unauthorized for %s %s: %w", l.serviceName, req.Method, req.URL.Path, err)
 	}
 	svc, ok := ms.node.services.Get(l.serviceName)
 	if !ok || svc.Handler() == nil {
@@ -1053,7 +1110,7 @@ func (rt *GatewayRuntime) GatewayBaseURL() string {
 	if rt.BoundTLS {
 		scheme = "https"
 	}
-	return scheme + "://" + rt.BoundHTTPAddr
+	return scheme + "://" + dialableLocalAddr(rt.BoundHTTPAddr)
 }
 
 // DataDir returns the runtime's local state directory.

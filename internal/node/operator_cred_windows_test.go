@@ -165,3 +165,26 @@ func TestWindowsOperatorSocketPeerCredsAndGuard(t *testing.T) {
 		t.Fatalf("GET /gateway/status after revoke = %d, want 200", code)
 	}
 }
+
+func TestWindowsPeerCredsNonUnixConn(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("net.Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	srvConn, err := ln.Accept()
+	if err != nil {
+		t.Fatalf("ln.Accept: %v", err)
+	}
+	t.Cleanup(func() { _ = srvConn.Close() })
+
+	uid, pid, ok := peerCredsFromConn(srvConn)
+	if ok || uid != 0 || pid != 0 {
+		t.Fatalf("peerCredsFromConn(TCPConn) = (%d, %d, %v), want (0, 0, false)", uid, pid, ok)
+	}
+}

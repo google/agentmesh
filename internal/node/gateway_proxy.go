@@ -59,14 +59,17 @@ func withGatewayProxy(rt *GatewayRuntime, staticToken string, next http.Handler)
 		}
 
 		// Authenticate proxy caller: accept non-wrapped Unix socket, amw_proxy_ Basic/Bearer,
-		// static token Basic/Bearer, or mesh Biscuit. Reject amw_llm_ tokens!
-		wsSnap, hasWrap, ok := authenticateProxyRequest(rt, staticToken, r)
+		// static token Basic/Bearer, or mesh Biscuit/JWT. Reject amw_llm_ tokens!
+		wsSnap, hasWrap, callerBiscuit, ok := authenticateProxyRequest(rt, staticToken, r)
 		if !ok {
 			w.Header().Set("Proxy-Authenticate", `Basic realm="agentmesh"`)
 			refuse(w, http.StatusProxyAuthRequired, "Proxy Authentication Required", proxyStatusDenied)
 			return
 		}
 		r.Header.Del("Proxy-Authorization")
+		if len(callerBiscuit) > 0 {
+			r = r.WithContext(WithCallerBiscuit(r.Context(), callerBiscuit))
+		}
 
 		var sessMode api.GatewayMode
 		sessionID := ""
@@ -75,8 +78,29 @@ func withGatewayProxy(rt *GatewayRuntime, staticToken string, next http.Handler)
 			sessMode = wsSnap.mode
 			sessionID = wsSnap.id
 			clientName = wsSnap.client
+		} else if len(callerBiscuit) > 0 {
+			if rt.gateway == nil || !api.ModeAllowsTrustZone(rt.gateway.Mode(), api.TrustZonePrivate) {
+				gatewayAuthRejectionsTotal.WithLabelValues("proxy", "mesh_cred_mode_blocked").Inc()
+				logger.Warnw("Gateway Proxy Rejected Mesh-Only Credential Under Daemon Mode", "method", r.Method, "host", r.Host)
+				refuse(w, http.StatusForbidden, "mesh mode is not permitted by gateway mode", proxyStatusDenied)
+				return
+			}
+			sessMode = api.GatewayMode_GATEWAY_MODE_MESH
 		}
 		effMode := rt.EffectiveModeForCaller(sessMode)
+		if !hasWrap && len(callerBiscuit) > 0 {
+			var allowedModes []string
+			if mp := rt.getManagedPolicy(); mp != nil {
+				allowedModes = mp.AllowedModes
+			}
+			if !api.ModeAllowsTrustZone(effMode, api.TrustZonePrivate) ||
+				(len(allowedModes) > 0 && !api.ModeAllowedByManagedModes(api.GatewayMode_GATEWAY_MODE_MESH, allowedModes)) {
+				gatewayAuthRejectionsTotal.WithLabelValues("proxy", "mesh_cred_mode_blocked").Inc()
+				logger.Warnw("Gateway Proxy Rejected Mesh-Only Credential Under Policy Mode", "method", r.Method, "host", r.Host, "effective_mode", api.GatewayModeString(effMode))
+				refuse(w, http.StatusForbidden, "mesh mode is not permitted by gateway policy", proxyStatusDenied)
+				return
+			}
+		}
 
 		if isConnect {
 			rt.handleGatewayConnect(w, r, effMode, sessionID, clientName)
@@ -86,42 +110,39 @@ func withGatewayProxy(rt *GatewayRuntime, staticToken string, next http.Handler)
 	})
 }
 
-func authenticateProxyRequest(rt *GatewayRuntime, staticToken string, r *http.Request) (wrapSessionSnapshot, bool, bool) {
-	if fromLocalSocket(r) && !rt.isWrappedAgentRequest(r) {
-		return wrapSessionSnapshot{}, false, true
-	}
-
+func authenticateProxyRequest(rt *GatewayRuntime, staticToken string, r *http.Request) (wrapSessionSnapshot, bool, []byte, bool) {
 	rawCred := extractProxyCredential(r)
 	if rawCred == "" {
+		if fromLocalSocket(r) && !rt.isWrappedAgentRequest(r) {
+			return wrapSessionSnapshot{}, false, nil, true
+		}
 		gatewayAuthRejectionsTotal.WithLabelValues("proxy", "missing_credential").Inc()
 		logger.Warnw("Gateway Proxy Rejected Unauthenticated Request", "method", r.Method, "host", r.Host)
-		return wrapSessionSnapshot{}, false, false
+		return wrapSessionSnapshot{}, false, nil, false
 	}
 	// Capability isolation: LLM tokens (amw_llm_) are strictly refused on proxy routes.
 	if strings.HasPrefix(rawCred, wrapTokenPrefixLLM) {
 		gatewayAuthRejectionsTotal.WithLabelValues("proxy", "llm_token_on_proxy").Inc()
 		logger.Warnw("Gateway Proxy Rejected LLM Token", "method", r.Method, "host", r.Host)
-		return wrapSessionSnapshot{}, false, false
+		return wrapSessionSnapshot{}, false, nil, false
 	}
 	if ws, ok := rt.lookupProxyToken(rawCred); ok {
-		return ws, true, true
+		return ws, true, nil, true
 	}
 	if staticToken != "" && constantTimeEqual(rawCred, staticToken) {
-		return wrapSessionSnapshot{}, false, true
+		return wrapSessionSnapshot{}, false, nil, true
 	}
-	// Check if rawCred is a verified Mesh Biscuit when mesh is attached.
 	if ms := rt.acquireMesh(); ms != nil {
 		defer rt.releaseMesh(ms)
 		if ms.node != nil {
-			if biscuitBytes, isMesh, err := ms.node.resolveCallerCredential(r.Context(), rawCred); isMesh && err == nil {
-				*r = *r.WithContext(WithCallerBiscuit(r.Context(), biscuitBytes))
-				return wrapSessionSnapshot{}, false, true
+			if biscuitBytes, isMeshCred, err := ms.node.resolveCallerCredential(r.Context(), rawCred); isMeshCred && err == nil {
+				return wrapSessionSnapshot{}, false, biscuitBytes, true
 			}
 		}
 	}
 	gatewayAuthRejectionsTotal.WithLabelValues("proxy", "invalid_credential").Inc()
 	logger.Warnw("Gateway Proxy Rejected Invalid Credential", "method", r.Method, "host", r.Host)
-	return wrapSessionSnapshot{}, false, false
+	return wrapSessionSnapshot{}, false, nil, false
 }
 
 func extractProxyCredential(r *http.Request) string {
@@ -331,7 +352,11 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
 
 	if effMode == api.GatewayMode_GATEWAY_MODE_OFFLINE || effMode == api.GatewayMode_GATEWAY_MODE_MESH {
-		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusForbidden, "deny", "mode_blocked")
+		zone := api.TrustZonePrivate
+		if effMode == api.GatewayMode_GATEWAY_MODE_OFFLINE {
+			zone = api.TrustZoneOnDevice
+		}
+		rt.recordEgressAudit(start, sessionID, clientName, zone, hostPort, http.StatusForbidden, "deny", "mode_blocked")
 		refuse(w, http.StatusForbidden, "plain HTTP forward proxy is forbidden in "+api.GatewayModeString(effMode)+" mode", proxyStatusDenied)
 		return
 	}

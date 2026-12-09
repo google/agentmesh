@@ -27,6 +27,7 @@
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
   .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
   .kpi-val { font-size: 26px; font-weight: 700; margin-top: 4px; }
+  .kpi-val.sm { font-size: 18px; }
   .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
   h2 { font-size: 14px; margin: 0 0 10px 0; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -76,7 +77,7 @@
     </div>
     <div class="card">
       <div class="kpi-label">Last Served Backend</div>
-      <div class="kpi-val" style="font-size:18px" id="kpiLast">—</div>
+      <div class="kpi-val sm" id="kpiLast">—</div>
       <div class="kpi-sub" id="kpiLastModel">no calls yet</div>
     </div>
   </div>
@@ -119,6 +120,7 @@
 const esc = s => !s ? "" : String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
 const modeLabel = { GATEWAY_MODE_MESH: "mesh", GATEWAY_MODE_PUBLIC: "public", GATEWAY_MODE_BOTH: "both", GATEWAY_MODE_OFFLINE: "offline" };
 const zoneClass = z => (z === "private" || z === "public" || z === "on-device") ? z : "";
+const num = v => Number(v) || 0;
 function fmtTok(n) { if (!n) return "0"; if (n >= 1e6) return (n/1e6).toFixed(2)+"M"; if (n >= 1e3) return (n/1e3).toFixed(1)+"k"; return String(n); }
 function showErr(msg) { const b = document.getElementById("errBanner"); b.textContent = msg; b.style.display = msg ? "block" : "none"; }
 
@@ -152,7 +154,7 @@ async function refresh() {
       const m = btn.dataset.mode;
       let allowed = true;
       if (status.org_locked && lockedMode && lockedMode !== "GATEWAY_MODE_UNSPECIFIED") {
-        allowed = (m === lockedMode || m === "GATEWAY_MODE_OFFLINE" || lockedMode === "GATEWAY_MODE_BOTH");
+        allowed = (m === lockedMode || m === "GATEWAY_MODE_OFFLINE" || (lockedMode === "GATEWAY_MODE_BOTH" && m !== "GATEWAY_MODE_PUBLIC"));
       }
       btn.disabled = !allowed;
     });
@@ -164,13 +166,13 @@ async function refresh() {
     const tot = stats.totals || {};
 
     document.getElementById("kpiPubCost").textContent = "$" + (pub.estimated_cost_usd || 0).toFixed(2);
-    document.getElementById("kpiPubTok").textContent = fmtTok((pub.input_tokens||0)+(pub.output_tokens||0)+(pub.cache_read_tokens||0)) + " tokens";
+    document.getElementById("kpiPubTok").textContent = fmtTok(num(pub.input_tokens)+num(pub.output_tokens)+num(pub.cache_read_tokens)) + " tokens";
     const saved = (priv.estimated_saved_usd || 0) + (ondev.estimated_saved_usd || 0);
     document.getElementById("kpiSaved").textContent = "$" + saved.toFixed(2);
-    const savedTok = (priv.input_tokens||0)+(priv.output_tokens||0)+(ondev.input_tokens||0)+(ondev.output_tokens||0);
+    const savedTok = num(priv.input_tokens)+num(priv.output_tokens)+num(ondev.input_tokens)+num(ondev.output_tokens);
     document.getElementById("kpiEntTok").textContent = fmtTok(savedTok) + " mesh/on-device tokens";
-    document.getElementById("kpiReqs").textContent = String(tot.requests || 0);
-    document.getElementById("kpiBlocked").textContent = (tot.blocked||0) + " blocked · " + (tot.translations||0) + " translated · " + (tot.failovers||0) + " failovers";
+    document.getElementById("kpiReqs").textContent = String(num(tot.requests));
+    document.getElementById("kpiBlocked").textContent = num(tot.blocked) + " blocked · " + num(tot.translations) + " translated · " + num(tot.failovers) + " failovers";
     document.getElementById("kpiLast").textContent = status.last_served_backend || "—";
     document.getElementById("kpiLastModel").textContent = (status.last_served_model || "no calls yet") + (status.last_remapped ? " (remapped)" : "") + (status.last_translated ? " (translated)" : "");
 
@@ -202,7 +204,7 @@ async function refresh() {
     eb.innerHTML = "";
     (events.events || []).forEach(ev => {
       const t = ev.event_time ? new Date(ev.event_time).toLocaleTimeString() : "";
-      const tok = (ev.input_tokens||0) + (ev.output_tokens||0);
+      const tok = num(ev.input_tokens) + num(ev.output_tokens);
       const costStr = ev.estimated_saved_usd > 0 ? ("saved $" + ev.estimated_saved_usd.toFixed(4)) : ("$" + (ev.estimated_cost_usd||0).toFixed(4));
       const wire = ev.translated ? `${ev.ingress_protocol}->${ev.upstream_protocol}` : (ev.ingress_protocol||"");
       const vCls = ev.decision === "allow" ? "ok" : "deny";

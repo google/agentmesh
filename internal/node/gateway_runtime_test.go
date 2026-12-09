@@ -33,7 +33,10 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/mcpbridge"
+	"github.com/google/agentmesh/internal/usage"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -811,4 +814,221 @@ func TestGatewayMCPStdioBridgeEndToEnd(t *testing.T) {
 			t.Errorf("mcp-stdio bridge output missing %q:\n%s", want, out)
 		}
 	}
+}
+
+func TestGatewayUIHardeningAndProtoJSONStats(t *testing.T) {
+	html := string(gatewayUIHTML)
+	if strings.Contains(html, " style=") {
+		t.Fatal("gateway UI index.html must not contain inline style= attributes under nonce-only CSP")
+	}
+	if !strings.Contains(html, `lockedMode === "GATEWAY_MODE_BOTH" && m !== "GATEWAY_MODE_PUBLIC"`) {
+		t.Fatal("gateway UI index.html must disable Public button when locked_mode is GATEWAY_MODE_BOTH")
+	}
+	if !strings.Contains(html, "const num = v => Number(v) || 0;") {
+		t.Fatal("gateway UI index.html must coerce protojson int64 strings with Number()")
+	}
+
+	rec := httptest.NewRecorder()
+	writeProtoJSONResponse(rec, &api.GatewayStatsResponse{
+		Totals: &api.GatewayUsageBucket{
+			InputTokens:  1200,
+			OutputTokens: 300,
+		},
+	})
+	body := rec.Body.String()
+	if !strings.Contains(body, `"input_tokens":"1200"`) || !strings.Contains(body, `"output_tokens":"300"`) {
+		t.Fatalf("expected protojson int64 string encoding, got %s", body)
+	}
+}
+
+func TestDialableLocalAddrAndBaseURLs(t *testing.T) {
+	cases := []struct {
+		bound string
+		tls   bool
+		want  string
+	}{
+		{bound: "0.0.0.0:8080", want: "http://127.0.0.1:8080"},
+		{bound: "[::]:8080", want: "http://[::1]:8080"},
+		{bound: ":8080", want: "http://127.0.0.1:8080"},
+		{bound: "127.0.0.1:9090", tls: true, want: "https://127.0.0.1:9090"},
+		{bound: "192.0.2.1:8080", want: "http://192.0.2.1:8080"},
+	}
+	for _, tc := range cases {
+		rt := &GatewayRuntime{BoundHTTPAddr: tc.bound, BoundTLS: tc.tls}
+		if got := rt.GatewayBaseURL(); got != tc.want {
+			t.Errorf("GatewayBaseURL(%q) = %q, want %q", tc.bound, got, tc.want)
+		}
+		if got := rt.uiBaseURL(); got != tc.want+"/ui" {
+			t.Errorf("uiBaseURL(%q) = %q, want %q", tc.bound, got, tc.want+"/ui")
+		}
+	}
+}
+
+type recordingUsageSink struct {
+	records []usage.Record
+}
+
+func (s *recordingUsageSink) Record(rec usage.Record) {
+	s.records = append(s.records, rec)
+}
+
+func (s *recordingUsageSink) Close(context.Context) error { return nil }
+
+func TestForwardHTTPBlockedAuditTrustZone(t *testing.T) {
+	sink := &recordingUsageSink{}
+	rt, err := NewGatewayRuntime(t.Context(), GatewayRuntimeOptions{
+		DataDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+	rt.sink = sink
+
+	for _, tc := range []struct {
+		mode     api.GatewayMode
+		wantZone string
+	}{
+		{mode: api.GatewayMode_GATEWAY_MODE_OFFLINE, wantZone: api.TrustZoneOnDevice},
+		{mode: api.GatewayMode_GATEWAY_MODE_MESH, wantZone: api.TrustZonePrivate},
+	} {
+		sink.records = nil
+		req := httptest.NewRequest(http.MethodGet, "http://internal.example/path", nil)
+		rec := httptest.NewRecorder()
+		rt.handleGatewayForwardHTTP(rec, req, tc.mode, "ws_1", "claude")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("mode %v status = %d, want 403", tc.mode, rec.Code)
+		}
+		if len(sink.records) != 1 || sink.records[0].TrustZone != tc.wantZone {
+			t.Fatalf("mode %v recorded %+v, want TrustZone=%q", tc.mode, sink.records, tc.wantZone)
+		}
+	}
+}
+
+func TestGatewayRuntimeCloseRejectsLateHotAttach(t *testing.T) {
+	attachCalls := 0
+	rt, err := NewGatewayRuntime(t.Context(), GatewayRuntimeOptions{
+		DataDir: t.TempDir(),
+		AttachFn: func(context.Context, *api.GatewayMeshAttachRequest) (*AgentMeshNode, error) {
+			attachCalls++
+			return &AgentMeshNode{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayRuntime: %v", err)
+	}
+	if err := rt.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	err = rt.HotAttach(context.Background(), &api.GatewayMeshAttachRequest{
+		ControlPlaneUrl: "https://cp.example.com",
+		BootstrapToken:  "tok",
+	})
+	if err != ErrGatewayClosed {
+		t.Fatalf("HotAttach after Close = %v, want ErrGatewayClosed", err)
+	}
+	if attachCalls != 0 || rt.IsAttached() {
+		t.Fatalf("attachCalls=%d IsAttached=%v after Close, want 0/false", attachCalls, rt.IsAttached())
+	}
+}
+
+func TestGatewayRuntimeResolveTargetsRedirectsAndAttestedLabels(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	n, cleanupNode := startBareNode(t, ctx)
+	defer cleanupNode()
+	enrollUnderRoot(t, n, n)
+	rNode, cleanupR := startBareNode(t, ctx)
+	defer cleanupR()
+	if err := n.Host.Connect(ctx, peer.AddrInfo{ID: rNode.Host.ID(), Addrs: rNode.Host.Addrs()}); err != nil {
+		t.Fatalf("Connect mock router: %v", err)
+	}
+	n.mu.Lock()
+	n.authenticatedRouters[rNode.Host.ID()] = true
+	n.mu.Unlock()
+	n.nodeConfig = &NodeConfigComplete{Labels: map[string]string{"compliance": "hipaa"}}
+	svc := newFakeModelService("local-llm", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), "m1")
+	if err := n.services.Register(ctx, svc); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	remotePeer, err := peer.Decode("12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN")
+	if err != nil {
+		t.Fatalf("peer.Decode: %v", err)
+	}
+
+	rt := &GatewayRuntime{
+		mesh: &meshSession{
+			node: n,
+			facade: &openAIFacade{
+				localServices: func() []Service { return nil },
+				discover:      func(context.Context) ([]*api.DiscoveredProvider, error) { return nil, nil },
+				viewProviders: func(string) []modelProvider {
+					return []modelProvider{
+						{peerID: "", service: "local-llm"},
+						{peerID: remotePeer.String(), service: "remote-llm"},
+					}
+				},
+				verifyPeerLabels: func(context.Context, string, string, map[string]string) error { return nil },
+				authorizeLocal:   func(context.Context, string, string, string) error { return nil },
+			},
+			transport: http.DefaultTransport,
+		},
+	}
+
+	// Standing identity (no caller biscuit).
+	targets, err := rt.ResolveTargets(ctx, "m1", nil, nil)
+	if err != nil {
+		t.Fatalf("ResolveTargets: %v", err)
+	}
+	if len(targets) != 2 {
+		t.Fatalf("got %d targets, want 2", len(targets))
+	}
+	if len(targets[0].Labels) != 0 {
+		t.Fatalf("local target labels = %v, want empty attested labels (not user-editable config labels)", targets[0].Labels)
+	}
+	for i, tgt := range targets {
+		if tgt.Client.CheckRedirect == nil {
+			t.Fatalf("target[%d].Client.CheckRedirect is nil", i)
+		}
+		if err := tgt.Client.CheckRedirect(nil, nil); err != http.ErrUseLastResponse {
+			t.Fatalf("target[%d].Client.CheckRedirect = %v, want http.ErrUseLastResponse", i, err)
+		}
+	}
+
+	// meshPeerRoundTripper must refuse cross-peer URL hosts.
+	mpr := targets[1].Client.Transport.(*meshPeerRoundTripper)
+	badReq := httptest.NewRequest(http.MethodPost, "libp2p://12D3KooWOtherPeer/inference/x/v1/chat/completions", nil)
+	if _, err := mpr.RoundTrip(badReq); err == nil || !strings.Contains(err.Error(), "cross-peer") {
+		t.Fatalf("meshPeerRoundTripper cross-peer = %v, want cross-peer refusal", err)
+	}
+
+	// localHandlerRoundTripper must authorize against actual req.Method and req.URL.Path (R1-M27/T6-07).
+	lhr := targets[0].Client.Transport.(*localHandlerRoundTripper)
+	var seenPath string
+	rt.mesh.facade.authorizeLocal = func(_ context.Context, _, _, path string) error {
+		seenPath = path
+		if path != "/v1/messages" {
+			return fmt.Errorf("denied path %s", path)
+		}
+		return nil
+	}
+	if _, err := lhr.RoundTrip(httptest.NewRequest(http.MethodPost, "http://local-mesh/v1/chat/completions", nil)); err == nil {
+		t.Fatal("expected /v1/chat/completions to be denied when authorizeLocal only allows /v1/messages")
+	}
+	if seenPath != "/v1/chat/completions" {
+		t.Fatalf("authorizeLocal saw path %q, want /v1/chat/completions", seenPath)
+	}
+	resp, err := lhr.RoundTrip(httptest.NewRequest(http.MethodPost, "http://local-mesh/v1/messages", nil))
+	if err != nil {
+		t.Fatalf("expected /v1/messages to succeed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if seenPath != "/v1/messages" {
+		t.Fatalf("authorizeLocal saw path %q, want /v1/messages", seenPath)
+	}
+	_ = identity.SealBiscuitForWire
 }

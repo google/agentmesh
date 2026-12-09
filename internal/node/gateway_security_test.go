@@ -35,6 +35,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/envoy"
+	"github.com/google/agentmesh/internal/identity"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -1001,5 +1002,188 @@ func TestGatewayMCPPropagatesRequiredLabelsAndMDMFloor(t *testing.T) {
 	floor, fErr := caller.effectiveEgressFloor()
 	if fErr != nil || floor["residency"] != "eu" {
 		t.Fatalf("attached node effectiveEgressFloor = (%v, %v), want residency=eu", floor, fErr)
+	}
+}
+
+func TestGatewayRejectsMeshBiscuitBypassForLocalRoutesAndProxy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Paid local provider that must NEVER be reached using a foreign mcp:// Biscuit.
+	localPaidHit := false
+	paidSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		localPaidHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer paidSrv.Close()
+
+	t.Setenv("TEST_PAID_LOCAL_KEY", "sk-operator-paid-secret")
+	rt, _, tcpBase, _ := startTestGatewayServer(t, GatewayRuntimeOptions{
+		DataDir: t.TempDir(),
+		NodeConfig: &NodeConfigComplete{
+			Gateway: api.GatewayConfig{
+				Mode: "both",
+				Providers: []api.GatewayProviderConfig{
+					{
+						Name:      "paid-local",
+						Protocol:  "openai-chat",
+						TrustZone: "public",
+						BaseURL:   paidSrv.URL,
+						APIKeyEnv: "TEST_PAID_LOCAL_KEY",
+						Models:    []string{"gpt-4o"},
+					},
+				},
+				EgressProxy: api.GatewayEgressProxyConfig{
+					Enabled:    true,
+					AllowHosts: []string{"allowed.example.com:443"},
+				},
+			},
+		},
+	})
+
+	node, cleanupNode := startBareNode(t, ctx)
+	defer cleanupNode()
+	enrollUnderRoot(t, node, node)
+	rt.AttachNode(node, api.GatewayMode_GATEWAY_MODE_BOTH)
+
+	nodeTok, err := node.Store.LoadIdentity()
+	if err != nil {
+		t.Fatalf("LoadIdentity: %v", err)
+	}
+	foreignBiscuit, err := identity.AttenuateBiscuit(nodeTok, &api.TaskAuthorizationRule{
+		Name:  "mcp-only",
+		Rules: []*api.TaskRule{{AllowedServices: []string{"mcp://unrelated-echo"}}},
+	})
+	if err != nil {
+		t.Fatalf("AttenuateBiscuit: %v", err)
+	}
+	foreignB64 := base64.StdEncoding.EncodeToString(foreignBiscuit)
+
+	// 1. /gateway/session-stats must reject mesh-only Biscuit (403).
+	statsReq, _ := http.NewRequest(http.MethodGet, tcpBase+"/gateway/session-stats", nil)
+	statsReq.Header.Set(api.HeaderMeshBiscuit, foreignB64)
+	statsResp, err := http.DefaultClient.Do(statsReq)
+	if err != nil {
+		t.Fatalf("GET /gateway/session-stats: %v", err)
+	}
+	_ = statsResp.Body.Close()
+	if statsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("/gateway/session-stats with foreign Biscuit = %d, want 403", statsResp.StatusCode)
+	}
+
+	// 2. /mcp must accept a valid mesh Biscuit (reached MCP handler rather than 403 auth refusal).
+	mcpReq, _ := http.NewRequest(http.MethodPost, tcpBase+"/mcp", strings.NewReader(`{}`))
+	mcpReq.Header.Set(api.HeaderMeshBiscuit, foreignB64)
+	mcpResp, err := http.DefaultClient.Do(mcpReq)
+	if err != nil {
+		t.Fatalf("POST /mcp: %v", err)
+	}
+	_ = mcpResp.Body.Close()
+	if mcpResp.StatusCode == http.StatusUnauthorized || mcpResp.StatusCode == http.StatusForbidden {
+		t.Fatalf("POST /mcp with valid Biscuit = %d, want non-401/403 (mesh Biscuit must be accepted on /mcp)", mcpResp.StatusCode)
+	}
+
+	// 3. Forward proxy CONNECT with an unrelated mcp-only Biscuit must be refused (403),
+	// while an unrecognized token gets 407 Proxy Authentication Required.
+	tcpHost := strings.TrimPrefix(tcpBase, "http://")
+	conn, err := net.DialTimeout("tcp", tcpHost, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Dial tcpBase: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	_, _ = fmt.Fprintf(conn, "CONNECT allowed.example.com:443 HTTP/1.1\r\nHost: allowed.example.com:443\r\nProxy-Authorization: Bearer %s\r\n\r\n", foreignB64)
+	statusLine, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		t.Fatalf("Read proxy response: %v", err)
+	}
+	if !strings.Contains(statusLine, "403") && !strings.Contains(statusLine, "404") {
+		t.Fatalf("CONNECT with mcp-only Biscuit = %q, want 403 or 404", statusLine)
+	}
+
+	conn2, err := net.DialTimeout("tcp", tcpHost, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Dial tcpBase: %v", err)
+	}
+	defer func() { _ = conn2.Close() }()
+	_, _ = fmt.Fprintf(conn2, "CONNECT allowed.example.com:443 HTTP/1.1\r\nHost: allowed.example.com:443\r\nProxy-Authorization: Bearer invalid-token\r\n\r\n")
+	statusLine2, err := bufio.NewReader(conn2).ReadString('\n')
+	if err != nil {
+		t.Fatalf("Read proxy response 2: %v", err)
+	}
+	if !strings.Contains(statusLine2, "407") {
+		t.Fatalf("CONNECT with invalid token = %q, want 407", statusLine2)
+	}
+
+	// 4. /v1/chat/completions with mesh-only Biscuit must force MESH mode and never hit local paid provider.
+	llmReq, _ := http.NewRequest(http.MethodPost, tcpBase+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	llmReq.Header.Set("Content-Type", "application/json")
+	llmReq.Header.Set(api.HeaderMeshBiscuit, foreignB64)
+	llmResp, err := http.DefaultClient.Do(llmReq)
+	if err != nil {
+		t.Fatalf("POST /v1/chat/completions: %v", err)
+	}
+	_ = llmResp.Body.Close()
+	if llmResp.StatusCode == http.StatusOK || localPaidHit {
+		t.Fatalf("mesh-only Biscuit reached local paid provider (status=%d, localPaidHit=%v)", llmResp.StatusCode, localPaidHit)
+	}
+
+	// 5. Unmatched path must return 404 rather than falling through to MCP handler.
+	notFoundReq, _ := http.NewRequest(http.MethodPost, tcpBase+"/anything-unmatched", strings.NewReader(`{}`))
+	notFoundReq.Header.Set(api.HeaderMeshBiscuit, foreignB64)
+	notFoundResp, err := http.DefaultClient.Do(notFoundReq)
+	if err != nil {
+		t.Fatalf("POST /anything-unmatched: %v", err)
+	}
+	_ = notFoundResp.Body.Close()
+	if notFoundResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("POST /anything-unmatched = %d, want 404", notFoundResp.StatusCode)
+	}
+
+	// 6. Switching daemon to OFFLINE or PUBLIC mode must reject mesh-only Biscuit
+	// on /mcp, /v1/*, and CONNECT (consistent with /mesh/*; Defect #10).
+	for _, blockedMode := range []api.GatewayMode{
+		api.GatewayMode_GATEWAY_MODE_OFFLINE,
+		api.GatewayMode_GATEWAY_MODE_PUBLIC,
+	} {
+		modeName := api.GatewayModeString(blockedMode)
+		if err := rt.gateway.SetRoute(&api.SetGatewayRouteRequest{Mode: blockedMode}); err != nil {
+			t.Fatalf("SetRoute(%s): %v", modeName, err)
+		}
+		modeLLMReq, _ := http.NewRequest(http.MethodPost, tcpBase+"/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+		modeLLMReq.Header.Set("Content-Type", "application/json")
+		modeLLMReq.Header.Set(api.HeaderMeshBiscuit, foreignB64)
+		modeLLMResp, err := http.DefaultClient.Do(modeLLMReq)
+		if err != nil {
+			t.Fatalf("POST /v1/chat/completions (%s): %v", modeName, err)
+		}
+		_ = modeLLMResp.Body.Close()
+		if modeLLMResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("POST /v1/chat/completions in %s mode with mesh Biscuit = %d, want 403", modeName, modeLLMResp.StatusCode)
+		}
+
+		modeMCPReq, _ := http.NewRequest(http.MethodPost, tcpBase+"/mcp", strings.NewReader(`{}`))
+		modeMCPReq.Header.Set(api.HeaderMeshBiscuit, foreignB64)
+		modeMCPResp, err := http.DefaultClient.Do(modeMCPReq)
+		if err != nil {
+			t.Fatalf("POST /mcp (%s): %v", modeName, err)
+		}
+		_ = modeMCPResp.Body.Close()
+		if modeMCPResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("POST /mcp in %s mode with mesh Biscuit = %d, want 403", modeName, modeMCPResp.StatusCode)
+		}
+
+		connMode, err := net.DialTimeout("tcp", tcpHost, 2*time.Second)
+		if err != nil {
+			t.Fatalf("Dial tcpBase (%s): %v", modeName, err)
+		}
+		_, _ = fmt.Fprintf(connMode, "CONNECT allowed.example.com:443 HTTP/1.1\r\nHost: allowed.example.com:443\r\nProxy-Authorization: Bearer %s\r\n\r\n", foreignB64)
+		statusLineMode, err := bufio.NewReader(connMode).ReadString('\n')
+		_ = connMode.Close()
+		if err != nil {
+			t.Fatalf("Read proxy response (%s): %v", modeName, err)
+		}
+		if !strings.Contains(statusLineMode, "403") {
+			t.Fatalf("CONNECT in %s mode with mesh Biscuit = %q, want 403", modeName, statusLineMode)
+		}
 	}
 }

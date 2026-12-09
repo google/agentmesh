@@ -88,6 +88,10 @@ func newWrapCmd() *cobra.Command {
 			if err := operatorProtoJSON(cmd.Context(), opSock, http.MethodGet, "/gateway/status", nil, &st, 5*time.Second); err != nil {
 				return err
 			}
+			gwURL, err := gatewayBaseURLFromStatus(&st)
+			if err != nil {
+				return err
+			}
 
 			cwd, _ := os.Getwd()
 			clientName := detectClientName(args[0])
@@ -132,8 +136,6 @@ func newWrapCmd() *cobra.Command {
 				})
 			}
 			defer cleanup()
-
-			gwURL := gatewayBaseURLFromStatus(&st)
 
 			if !noBannerFlag {
 				useColor := os.Getenv("NO_COLOR") == "" && isInteractiveTerminal()

@@ -17,6 +17,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -29,6 +30,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/internal/node"
+	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/spf13/cobra"
 )
 
@@ -66,9 +68,10 @@ func newForwardCmd() *cobra.Command {
 
 			var dialNode func(context.Context) (net.Conn, error)
 			if apiAddr != "" {
-				dialAddr := strings.TrimPrefix(strings.TrimPrefix(apiAddr, "http://"), "https://")
-				dialNode = func(ctx context.Context) (net.Conn, error) {
-					return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", dialAddr)
+				var dialErr error
+				dialNode, dialErr = buildForwardDialer(apiAddr, caCertFlag, cmd.ErrOrStderr())
+				if dialErr != nil {
+					return dialErr
 				}
 			} else {
 				sock := strings.TrimSpace(forwardSocketPath)
@@ -92,6 +95,73 @@ func newForwardCmd() *cobra.Command {
 	cmd.Flags().StringVar(&forwardAPITokenPath, "api-token-path", "", "Path to file containing Bearer token for sidecar authentication (or env AGENTMESH_TASK_TOKEN / AGENTMESH_API_TOKEN)")
 
 	return cmd
+}
+
+func buildForwardDialer(apiAddr, caCertPath string, warnOut io.Writer) (func(context.Context) (net.Conn, error), error) {
+	trimmed := strings.TrimSpace(apiAddr)
+	if strings.HasPrefix(trimmed, "https://") {
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" {
+			return nil, fmt.Errorf("invalid --api-addr %q: %w", apiAddr, err)
+		}
+		host := u.Hostname()
+		port := u.Port()
+		if port == "" {
+			port = "443"
+		}
+		dialAddr := net.JoinHostPort(host, port)
+		tlsCfg, err := tlsconfig.ClientTLSConfig(caCertPath)
+		if err != nil {
+			return nil, fmt.Errorf("configuring TLS for --api-addr %q: %w", apiAddr, err)
+		}
+		if tlsCfg == nil {
+			tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		if tlsCfg.ServerName == "" {
+			tlsCfg.ServerName = host
+		}
+		return func(ctx context.Context) (net.Conn, error) {
+			return (&tls.Dialer{
+				NetDialer: &net.Dialer{Timeout: 10 * time.Second},
+				Config:    tlsCfg,
+			}).DialContext(ctx, "tcp", dialAddr)
+		}, nil
+	}
+
+	dialAddr := trimmed
+	if strings.HasPrefix(trimmed, "http://") {
+		if err := tlsconfig.ValidateCACertURL(caCertPath, trimmed); err != nil {
+			return nil, fmt.Errorf("invalid --ca-cert for --api-addr %q: %w", apiAddr, err)
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" {
+			return nil, fmt.Errorf("invalid --api-addr %q: %w", apiAddr, err)
+		}
+		host := u.Hostname()
+		port := u.Port()
+		if port == "" {
+			port = "80"
+		}
+		dialAddr = net.JoinHostPort(host, port)
+	}
+	host, _, splitErr := net.SplitHostPort(dialAddr)
+	if splitErr != nil {
+		host = dialAddr
+	}
+	if !isLoopbackHost(host) && warnOut != nil {
+		_, _ = fmt.Fprintf(warnOut, "WARNING: --api-addr %q uses plaintext TCP to a non-loopback host; bearer token will be sent unencrypted (use https://)\n", apiAddr)
+	}
+	return func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", dialAddr)
+	}, nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 func parseForwardTarget(raw string) (string, error) {

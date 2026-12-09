@@ -109,4 +109,21 @@ func TestBuildWrapEnvWithExtraScrub(t *testing.T) {
 			t.Fatalf("duplicate lowercase http_proxy must not be emitted in case-insensitive mode")
 		}
 	})
+
+	t.Run("scrubs OPENROUTER_API_KEY, preserves CLAUDE_CODE_OAUTH_TOKEN on passthrough, and preserves https proxy scheme", func(t *testing.T) {
+		envWithOpenRouter := append(append([]string(nil), base...), "OPENROUTER_API_KEY=sk-or-secret")
+		got := envToMap(BuildWrapEnvWithExtraScrub(envWithOpenRouter, "claude", "https://127.0.0.1:9443", "ws_tls", "amw_llm_tls", "amw_proxy_tls", true, nil))
+		if _, ok := got["OPENROUTER_API_KEY"]; ok {
+			t.Fatalf("OPENROUTER_API_KEY must be scrubbed when gateway URL is active, got %q", got["OPENROUTER_API_KEY"])
+		}
+		if got["CLAUDE_CODE_OAUTH_TOKEN"] != "oauth-claude" {
+			t.Fatalf("CLAUDE_CODE_OAUTH_TOKEN must be preserved for claude --oauth-passthrough, got %q", got["CLAUDE_CODE_OAUTH_TOKEN"])
+		}
+		if got["HTTPS_PROXY"] != "https://agentmesh:amw_proxy_tls@127.0.0.1:9443" {
+			t.Fatalf("HTTPS_PROXY = %q, want https scheme", got["HTTPS_PROXY"])
+		}
+		if got["HTTP_PROXY"] != "https://agentmesh:amw_proxy_tls@127.0.0.1:9443" {
+			t.Fatalf("HTTP_PROXY = %q, want https scheme", got["HTTP_PROXY"])
+		}
+	})
 }

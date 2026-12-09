@@ -17,7 +17,9 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 
+	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/node"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -85,6 +87,10 @@ func newStateCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			managedPolicy, mpErr := node.LoadManagedPolicy(node.DefaultManagedPolicyPath)
+			if mpErr != nil {
+				return fmt.Errorf("OS managed policy load failed: %w", mpErr)
+			}
 			id, err := peerIDOf(privKey)
 			if err != nil {
 				return err
@@ -94,6 +100,10 @@ func newStateCmd() *cobra.Command {
 				return err
 			}
 			defer func() { _ = store.Close() }()
+			storedCP, _ := store.LoadControlPlaneURL()
+			if err := checkManagedStateImportAllowed(managedPolicy, storedCP, credential.GetControlPlaneUrl()); err != nil {
+				return err
+			}
 			if existing, _ := store.LoadKey(); len(existing) > 0 && !assumeYesFlag {
 				existingID, err := peerIDOf(existing)
 				if err != nil {
@@ -115,6 +125,19 @@ func newStateCmd() *cobra.Command {
 
 	stateCmd.AddCommand(exportCmd, importCmd)
 	return stateCmd
+}
+
+func checkManagedStateImportAllowed(mp *api.ManagedPolicy, storedCP, importedCP string) error {
+	if mp == nil {
+		return nil
+	}
+	if err := checkManagedControlPlane(mp, importedCP); err != nil {
+		return err
+	}
+	if strings.TrimSpace(storedCP) != "" {
+		return checkManagedMeshSwitchAllowed(mp, storedCP, importedCP)
+	}
+	return nil
 }
 
 func openStoreForState() (*node.Store, error) {

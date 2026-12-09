@@ -251,15 +251,32 @@ func parseRouterAddrs(addrs []string) []multiaddr.Multiaddr {
 
 // interactiveJoin discovers a control plane's OIDC settings and completes an
 // interactive browser/device-code login against it. Shared by "join" and
-// "run --join"; targetControlPlane must already be a normalized URL. store is
-// used to persist the OIDC refresh token when --offline-access is set.
-func interactiveJoin(ctx context.Context, store *node.Store, targetControlPlane string) (string, *api.ControlPlaneInfoResponse, error) {
-	dummyNode := &node.AgentMeshNode{Store: store}
+// "run --join"; targetControlPlane must already be a normalized URL. When store
+// is nil and --offline-access is requested, a temporary store captures the
+// refresh token so daemon-assisted join can pass it to the running daemon.
+func interactiveJoin(ctx context.Context, store *node.Store, targetControlPlane string) (string, *api.ControlPlaneInfoResponse, string, error) {
+	loginStore := store
+	var tmpStore *node.Store
+	if loginStore == nil && offlineAccessFlag {
+		tmpDir, mkErr := os.MkdirTemp("", "agentmesh-join-*")
+		if mkErr != nil {
+			return "", nil, "", fmt.Errorf("creating temporary login store: %w", mkErr)
+		}
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+		var openErr error
+		tmpStore, openErr = node.NewStore(tmpDir)
+		if openErr != nil {
+			return "", nil, "", fmt.Errorf("opening temporary login store: %w", openErr)
+		}
+		defer func() { _ = tmpStore.Close() }()
+		loginStore = tmpStore
+	}
+	dummyNode := &node.AgentMeshNode{Store: loginStore}
 
 	fmt.Printf("Discovering control plane info from %s...\n", targetControlPlane)
 	info, err := node.FetchControlPlaneInfo(ctx, targetControlPlane)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to discover control plane info: %w", err)
+		return "", nil, "", fmt.Errorf("failed to discover control plane info: %w", err)
 	}
 
 	fmt.Printf("OIDC Issuer discovered: %s\n", info.OidcIssuer)
@@ -268,7 +285,7 @@ func interactiveJoin(ctx context.Context, store *node.Store, targetControlPlane 
 	logger.Info("Discovering OIDC endpoints...")
 	endpoints, err := dummyNode.DiscoverEndpointsWithDevice(ctx, info.OidcIssuer)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to discover OIDC endpoints: %w", err)
+		return "", nil, "", fmt.Errorf("failed to discover OIDC endpoints: %w", err)
 	}
 	deviceAuthURL := endpoints.DeviceAuthURL
 	if deviceAuthURLFlag != "" {
@@ -277,14 +294,18 @@ func interactiveJoin(ctx context.Context, store *node.Store, targetControlPlane 
 
 	mode, err := node.ParseAuthMode(authModeFlag)
 	if err != nil {
-		return "", nil, fmt.Errorf("invalid --auth-mode: %w", err)
+		return "", nil, "", fmt.Errorf("invalid --auth-mode: %w", err)
 	}
 
 	jwtStr, err := dummyNode.InteractiveLoginWithMode(ctx, endpoints.AuthURL, endpoints.TokenURL, deviceAuthURL, info.ClientId, info.Audience, offlineAccessFlag, headlessFlag, mode)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to get token: %w", err)
+		return "", nil, "", fmt.Errorf("failed to get token: %w", err)
 	}
-	return jwtStr, info, nil
+	var refreshTok string
+	if loginStore != nil {
+		refreshTok, _ = loginStore.LoadRefreshToken()
+	}
+	return jwtStr, info, refreshTok, nil
 }
 
 func main() {
@@ -467,7 +488,7 @@ func main() {
 					if err := tlsconfig.ValidateCACertURL(caCertFlag, targetControlPlane); err != nil {
 						logger.Fatalf("Invalid --ca-cert configuration: %v", err)
 					}
-					jwtStr, controlPlaneInfo, err = interactiveJoin(ctx, store, targetControlPlane)
+					jwtStr, controlPlaneInfo, _, err = interactiveJoin(ctx, store, targetControlPlane)
 					if err != nil {
 						logger.Fatalf("Failed to join: %v", err)
 					}
@@ -572,7 +593,7 @@ func main() {
 				if req.GetBootstrapToken() != "" {
 					err = enrollNode.EnrollBootstrap(enrollCtx, targetCP, req.GetBootstrapToken())
 				} else if req.GetJwt() != "" {
-					err = enrollNode.Enroll(enrollCtx, targetCP, req.GetJwt())
+					err = enrollNode.EnrollWithRecovery(enrollCtx, targetCP, req.GetJwt())
 				} else {
 					err = fmt.Errorf("either jwt or bootstrap_token is required")
 				}
@@ -584,11 +605,7 @@ func main() {
 				if err := store.SaveControlPlaneURL(targetCP); err != nil {
 					logger.Warnw("Failed to persist control plane URL after attach", "error", err)
 				}
-				if oidc := req.GetOidcSession(); oidc != nil && oidc.GetIssuer() != "" {
-					if err := store.SaveOIDCConfig(oidc.GetIssuer(), oidc.GetClientId(), oidc.GetAudience()); err != nil {
-						logger.Warnw("Failed to persist OIDC config after attach", "error", err)
-					}
-				}
+				persistAttachOIDCSession(store, req.GetOidcSession())
 				cpPub, addrs, err := store.LoadMeshConfig()
 				if err != nil {
 					return nil, fmt.Errorf("loading mesh config after enrollment: %w", err)
@@ -773,7 +790,7 @@ func main() {
 				if bootstrapTokenFlag != "" {
 					err = meshNode.EnrollBootstrap(enrollCtx, controlPlaneAddr, bootstrapTokenFlag)
 				} else {
-					err = meshNode.Enroll(enrollCtx, controlPlaneAddr, jwtStr)
+					err = meshNode.EnrollWithRecovery(enrollCtx, controlPlaneAddr, jwtStr)
 				}
 				if err != nil {
 					if teardownErr := meshNode.Teardown(); teardownErr != nil {
@@ -954,11 +971,11 @@ func main() {
 			// collision and running coding agents switch to mesh mode live.
 			opSock := resolveOperatorSocketPath(cmd)
 			if operatorSocketAlive(opSock) {
-				var jwtStr string
+				var jwtStr, refreshTok string
 				var cpInfo *api.ControlPlaneInfoResponse
 				if bootstrapTokenFlag == "" {
 					var loginErr error
-					jwtStr, cpInfo, loginErr = interactiveJoin(ctx, nil, targetControlPlane)
+					jwtStr, cpInfo, refreshTok, loginErr = interactiveJoin(ctx, nil, targetControlPlane)
 					if loginErr != nil {
 						logger.Fatalf("Failed to join: %v", loginErr)
 					}
@@ -979,9 +996,10 @@ func main() {
 				}
 				if cpInfo != nil {
 					attachReq.OidcSession = &api.OIDCSession{
-						Issuer:   cpInfo.GetOidcIssuer(),
-						ClientId: cpInfo.GetClientId(),
-						Audience: cpInfo.GetAudience(),
+						Issuer:       cpInfo.GetOidcIssuer(),
+						ClientId:     cpInfo.GetClientId(),
+						Audience:     cpInfo.GetAudience(),
+						RefreshToken: refreshTok,
 					}
 				}
 				var st api.GatewayStatusResponse
@@ -1017,7 +1035,7 @@ func main() {
 			var jwtStr string
 			var controlPlaneInfo *api.ControlPlaneInfoResponse
 			if bootstrapTokenFlag == "" {
-				jwtStr, controlPlaneInfo, err = interactiveJoin(ctx, store, targetControlPlane)
+				jwtStr, controlPlaneInfo, _, err = interactiveJoin(ctx, store, targetControlPlane)
 				if err != nil {
 					logger.Fatalf("Failed to join: %v", err)
 				}
@@ -1091,7 +1109,7 @@ func main() {
 			if bootstrapTokenFlag != "" {
 				err = meshNode.EnrollBootstrap(ctx, targetControlPlane, bootstrapTokenFlag)
 			} else {
-				err = meshNode.Enroll(ctx, targetControlPlane, jwtStr)
+				err = meshNode.EnrollWithRecovery(ctx, targetControlPlane, jwtStr)
 			}
 			if err != nil {
 				logger.Fatalf("Enrollment failed: %v", err)
@@ -1295,6 +1313,22 @@ func resolveSocketPath(cmd *cobra.Command) string {
 		return socketPathFlag
 	}
 	return filepath.Join(resolveDataDir(), node.DefaultSocketName)
+}
+
+func persistAttachOIDCSession(store *node.Store, oidc *api.OIDCSession) {
+	if store == nil || oidc == nil {
+		return
+	}
+	if oidc.GetIssuer() != "" {
+		if err := store.SaveOIDCConfig(oidc.GetIssuer(), oidc.GetClientId(), oidc.GetAudience()); err != nil {
+			logger.Warnw("Failed to persist OIDC config after attach", "error", err)
+		}
+	}
+	if oidc.GetRefreshToken() != "" {
+		if err := store.SaveRefreshToken(oidc.GetRefreshToken()); err != nil {
+			logger.Warnw("Failed to persist OIDC refresh token after attach", "error", err)
+		}
+	}
 }
 
 func checkManagedControlPlane(mp *api.ManagedPolicy, targetURL string) error {

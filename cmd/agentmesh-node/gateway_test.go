@@ -466,6 +466,18 @@ func TestManagedPolicyCLIGuards(t *testing.T) {
 	if err := checkManagedResetAllowed(nil); err != nil {
 		t.Fatalf("expected nil managed policy to allow reset: %v", err)
 	}
+	if err := checkManagedStateImportAllowed(mp, "", "https://corp.example.com"); err != nil {
+		t.Fatalf("expected matching import control plane to pass: %v", err)
+	}
+	if err := checkManagedStateImportAllowed(mp, "", "https://rogue.example.com"); err == nil {
+		t.Fatalf("expected rogue import control plane to be rejected")
+	}
+	if err := checkManagedStateImportAllowed(&api.ManagedPolicy{ForbidMeshDetach: true}, "https://corp.example.com", "https://other.example.com"); err == nil {
+		t.Fatalf("expected import mesh switch to be rejected under forbid_mesh_detach")
+	}
+	if err := checkManagedStateImportAllowed(nil, "https://corp.example.com", "https://other.example.com"); err != nil {
+		t.Fatalf("expected nil managed policy to allow import: %v", err)
+	}
 }
 
 func TestBuildMCPBridgeTransportSecurity(t *testing.T) {
@@ -554,5 +566,43 @@ func TestBuildServiceConfigPreservesSymlinkPath(t *testing.T) {
 	}
 	if cfg.BinaryPath != symlinkBin {
 		t.Fatalf("BinaryPath = %q, want preserved symlink path %q", cfg.BinaryPath, symlinkBin)
+	}
+}
+
+func TestGatewayBaseURLFromStatus(t *testing.T) {
+	if _, err := gatewayBaseURLFromStatus(&api.GatewayStatusResponse{}); err == nil {
+		t.Fatal("expected empty UiUrl to return error")
+	}
+	got, err := gatewayBaseURLFromStatus(&api.GatewayStatusResponse{UiUrl: "http://127.0.0.1:9999/ui"})
+	if err != nil {
+		t.Fatalf("gatewayBaseURLFromStatus: %v", err)
+	}
+	if got != "http://127.0.0.1:9999" {
+		t.Fatalf("got %q, want http://127.0.0.1:9999", got)
+	}
+}
+
+func TestSessionProtoJSONDoesNotFollowRedirects(t *testing.T) {
+	leaked := false
+	sinkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(api.HeaderMeshAuthentication) != "" {
+			leaked = true
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sinkSrv.Close()
+
+	gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, sinkSrv.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer gwSrv.Close()
+
+	var st api.GatewayStatusResponse
+	err := sessionProtoJSON(context.Background(), gwSrv.URL, "amw_llm_secret", "/gateway/session-status", &st, 2*time.Second)
+	if err == nil {
+		t.Fatal("expected 307 redirect to return an error")
+	}
+	if leaked {
+		t.Fatal("sessionProtoJSON followed redirect and leaked X-Mesh-Authentication")
 	}
 }

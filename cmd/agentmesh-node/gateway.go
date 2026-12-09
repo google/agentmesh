@@ -154,17 +154,17 @@ func ensureGatewayDaemonRunning(dataDir, opSock string) error {
 	return fmt.Errorf("gateway daemon started but operator socket %s did not become ready", opSock)
 }
 
-func gatewayBaseURLFromStatus(st *api.GatewayStatusResponse) string {
+func gatewayBaseURLFromStatus(st *api.GatewayStatusResponse) (string, error) {
 	if st != nil && st.GetUiUrl() != "" {
 		if u, err := url.Parse(st.GetUiUrl()); err == nil && u.Host != "" {
 			scheme := u.Scheme
 			if scheme != "http" && scheme != "https" {
 				scheme = "http"
 			}
-			return scheme + "://" + u.Host
+			return scheme + "://" + u.Host, nil
 		}
 	}
-	return "http://" + localProbeAddr(bindAddrFlag)
+	return "", errors.New("gateway TCP listener is disabled; start agentmesh-node with --bind-addr to use wrap")
 }
 
 func sessionProtoJSON(ctx context.Context, gwURL, sessToken, path string, respMsg proto.Message, timeout time.Duration) error {
@@ -173,7 +173,12 @@ func sessionProtoJSON(ctx context.Context, gwURL, sessToken, path string, respMs
 		return err
 	}
 	req.Header.Set(api.HeaderMeshAuthentication, "Bearer "+sessToken)
-	client := &http.Client{Timeout: timeout}
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
