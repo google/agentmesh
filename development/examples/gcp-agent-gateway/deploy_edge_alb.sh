@@ -93,7 +93,7 @@ gcloud run deploy "${MCP_SERVICE}" \
   --region="${REGION}" \
   --platform=managed \
   --allow-unauthenticated \
-  --ingress=all \
+  --ingress=internal-and-cloud-load-balancing \
   --min-instances=1 \
   --max-instances=2 \
   --project="${PROJECT_ID}"

@@ -122,6 +122,8 @@ func (s Series) Key() string {
 	return b.String()
 }
 
+var scrapeClient = &http.Client{Timeout: 10 * time.Second}
+
 // Scrape reads one process's metrics endpoint.
 func Scrape(ctx context.Context, url string) (*Snapshot, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -129,7 +131,7 @@ func Scrape(ctx context.Context, url string) (*Snapshot, error) {
 		return nil, err
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := scrapeClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("scrape %s: %w", url, err)
 	}

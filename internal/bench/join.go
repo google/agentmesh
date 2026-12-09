@@ -23,6 +23,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -545,8 +546,8 @@ func unixClient(socket string) *http.Client {
 func discover(ctx context.Context, client *http.Client, service string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	url := "http://localhost/mesh/service/discover?type=mcp&name=" + service + "&timeout=20s"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	u := "http://localhost/mesh/service/discover?type=mcp&name=" + url.QueryEscape(service) + "&timeout=20s"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -582,8 +583,8 @@ func discover(ctx context.Context, client *http.Client, service string) ([]strin
 func initialize(ctx context.Context, client *http.Client, peer, service string) error {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	url := "http://localhost/mesh/" + peer + "/mcp/" + service
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(mcpInitialize))
+	u := "http://localhost/mesh/" + url.PathEscape(peer) + "/mcp/" + url.PathEscape(service)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader(mcpInitialize))
 	if err != nil {
 		return err
 	}
@@ -793,6 +794,9 @@ func teardown(members []*member) {
 			<-m.exited
 		}
 		_ = m.logFile.Close()
+		if m.client != nil {
+			m.client.CloseIdleConnections()
+		}
 	}
 }
 

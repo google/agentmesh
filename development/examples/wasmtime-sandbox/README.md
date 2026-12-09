@@ -34,4 +34,4 @@ persistent background daemon:
 
 `run/` holds generated tokens, rendered node configurations, and downloaded
 release binaries (if `agentmesh-one` and `agentmesh-node` are not already in
-`../../bin` or `PATH`) and is not committed.
+`../../../bin` or `PATH`) and is not committed.

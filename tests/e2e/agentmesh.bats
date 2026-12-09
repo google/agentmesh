@@ -15,13 +15,24 @@ setup() {
   export HOME="$TEST_TMPDIR/home"
   export XDG_CONFIG_HOME="$HOME/.config"
   mkdir -p "$XDG_CONFIG_HOME"
-
-
+  NODE_PIDS=()
 }
 
 teardown() {
+  local pid
+  for pid in "${NODE_PIDS[@]:-}"; do
+    if [[ -n "$pid" ]]; then
+      kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
+  NODE_PIDS=()
   chmod -R +w "$TEST_TMPDIR" || true
   rm -rf "$TEST_TMPDIR"
+}
+
+free_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
 }
 
 # socket_get issues a plain HTTP request over a Unix socket, with no token, and
@@ -64,15 +75,16 @@ wait_for_socket() {
 
 
 @test "agentmesh-node run without identity starts unauthenticated sidecar and serves mcp" {
-  # Start agentmesh-node in background with a specific port to avoid conflicts
-  "$AGENTMESH_NODE_BINARY" run --bind-addr "127.0.0.1:8085" > "$TEST_TMPDIR/unauth-node.log" 2>&1 &
+  local port
+  port="$(free_port)"
+  "$AGENTMESH_NODE_BINARY" run --bind-addr "127.0.0.1:${port}" > "$TEST_TMPDIR/unauth-node.log" 2>&1 3>&- &
   local node_pid=$!
+  NODE_PIDS+=("$node_pid")
 
-  # Give it a moment to start
-  sleep 2
+  wait_for_socket "$XDG_CONFIG_HOME/agentmesh/agentmesh.sock"
 
   # Call get_login_instructions using mcp-client
-  run "$MCP_CLIENT_BINARY" -url "http://127.0.0.1:8085/mcp" -tool "get_login_instructions" -args "{}"
+  run "$MCP_CLIENT_BINARY" -url "http://127.0.0.1:${port}/mcp" -tool "get_login_instructions" -args "{}"
   
   # Clean up
   kill "$node_pid" || true
@@ -93,8 +105,9 @@ wait_for_socket() {
   local data_dir="$TEST_TMPDIR/socket-node"
   local socket="$data_dir/agentmesh.sock"
 
-  "$AGENTMESH_NODE_BINARY" run --data-dir "$data_dir" --bind-addr "127.0.0.1:8087" > "$TEST_TMPDIR/socket-node.log" 2>&1 &
+  "$AGENTMESH_NODE_BINARY" run --data-dir "$data_dir" --bind-addr "127.0.0.1:0" > "$TEST_TMPDIR/socket-node.log" 2>&1 3>&- &
   local node_pid=$!
+  NODE_PIDS+=("$node_pid")
 
   run wait_for_socket "$socket"
   [[ "$status" -eq 0 ]]
@@ -117,8 +130,9 @@ wait_for_socket() {
   local data_dir="$TEST_TMPDIR/socket-only"
   local socket="$TEST_TMPDIR/custom.sock"
 
-  "$AGENTMESH_NODE_BINARY" run --data-dir "$data_dir" --bind-addr "" --socket-path "$socket" > "$TEST_TMPDIR/socket-only.log" 2>&1 &
+  "$AGENTMESH_NODE_BINARY" run --data-dir "$data_dir" --bind-addr "" --socket-path "$socket" > "$TEST_TMPDIR/socket-only.log" 2>&1 3>&- &
   local node_pid=$!
+  NODE_PIDS+=("$node_pid")
 
   run wait_for_socket "$socket"
   [[ "$status" -eq 0 ]]
@@ -142,8 +156,9 @@ wait_for_socket() {
 @test "agentmesh-node run --socket-path \"\" leaves no socket behind" {
   local data_dir="$TEST_TMPDIR/no-socket"
 
-  "$AGENTMESH_NODE_BINARY" run --data-dir "$data_dir" --bind-addr "127.0.0.1:8088" --socket-path "" > "$TEST_TMPDIR/no-socket.log" 2>&1 &
+  "$AGENTMESH_NODE_BINARY" run --data-dir "$data_dir" --bind-addr "127.0.0.1:0" --socket-path "" > "$TEST_TMPDIR/no-socket.log" 2>&1 3>&- &
   local node_pid=$!
+  NODE_PIDS+=("$node_pid")
 
   local log_output=""
   for _ in $(seq 1 50); do
@@ -177,7 +192,7 @@ wait_for_socket() {
 }
 
 @test "agentmesh-node run --daemonize without an identity points at join instead of backgrounding" {
-  run "$AGENTMESH_NODE_BINARY" run --daemonize --bind-addr "127.0.0.1:8086"
+  run "$AGENTMESH_NODE_BINARY" run --daemonize --bind-addr "127.0.0.1:0"
   [[ "$status" -eq 1 ]]
   [[ "$output" == *"not enrolled yet"* ]]
   [[ "$output" == *"agentmesh-node join --headless"* ]]
@@ -190,7 +205,7 @@ wait_for_socket() {
   # No control plane is reachable here, so the backgrounded node exits during
   # startup: the parent must notice, surface the child's log, and fail.
   run "$AGENTMESH_NODE_BINARY" run --daemonize \
-    --bind-addr "127.0.0.1:8086" \
+    --bind-addr "127.0.0.1:0" \
     --router-connect-timeout 2s \
     --listen /ip4/127.0.0.1/udp/0/quic-v1 --listen /ip4/127.0.0.1/tcp/0
   [[ "$status" -eq 1 ]]

@@ -655,14 +655,15 @@ async function main() {
     const oneArgs = [
       "--data-dir", oneDataDir,
       "--policy-file", path.join(EXAMPLE_DIR, "policy.json"),
+      "--bind-address", "127.0.0.1",
+      "--port", "0",
       "--enroll-qr=false",
       "--log-level", "warn",
     ];
     if (USE_TUNNEL) {
       oneArgs.push("--tunnel", "cloudflare", "--tunnel-install");
-      termLine("cmd", "$ agentmesh-one --tunnel cloudflare --tunnel-install --policy-file policy.json");
+      termLine("cmd", "$ agentmesh-one --bind-address 127.0.0.1 --port 0 --tunnel cloudflare --tunnel-install --policy-file policy.json");
     } else {
-      oneArgs.push("--bind-address", "127.0.0.1", "--port", "0");
       termLine("cmd", "$ agentmesh-one --bind-address 127.0.0.1 --port 0 --policy-file policy.json");
     }
 
@@ -829,14 +830,15 @@ async function main() {
     // Load Browser ACP app inside the right-hand iframe.
     const qs = new URLSearchParams({
       controlPlaneUrl: apiURL,
-      bootstrapToken: joinToken,
       peerId: devboxPeerId,
       service: "devbox",
-      allowInsecure: USE_TUNNEL ? "false" : "true",
+    });
+    const hash = new URLSearchParams({
+      bootstrapToken: joinToken,
     });
     emit({
       type: "load_iframe",
-      url: `/acp/index.html?${qs.toString()}`,
+      url: `/acp/index.html?${qs.toString()}#${hash.toString()}`,
       displayUrl: `${USE_TUNNEL ? apiURL : "https://browser-acp.local"}/browser-acp  (@agentmesh-p2p/sdk · no local daemon)`,
     });
     await waitFor(() => cdp.evalInIframe(`return Boolean(doc?.getElementById("btn-join"))`), 15000, 200, "browser-acp iframe");

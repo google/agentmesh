@@ -116,10 +116,11 @@ openshell:
 	# The chart's client mTLS bundle is the CLI's transport credential over a
 	# port-forward; the server certificate names 127.0.0.1.
 	mkdir -p run/mtls
-	for f in ca.crt tls.crt tls.key; do
+	umask 077 && for f in ca.crt tls.crt tls.key; do
 	  $(K) -n openshell get secret openshell-client-tls -o jsonpath="{.data.$${f//./\\.}}" | base64 -d > run/mtls/$$f
 	done
-	mkdir -p ~/.config/openshell/gateways/$(OPENSHELL_GATEWAY)/mtls && cp run/mtls/* ~/.config/openshell/gateways/$(OPENSHELL_GATEWAY)/mtls/
+	chmod 600 run/mtls/tls.key
+	mkdir -p ~/.config/openshell/gateways/$(OPENSHELL_GATEWAY)/mtls && umask 077 && cp run/mtls/* ~/.config/openshell/gateways/$(OPENSHELL_GATEWAY)/mtls/ && chmod 600 ~/.config/openshell/gateways/$(OPENSHELL_GATEWAY)/mtls/tls.key
 	EDGE_NODE_IP=$$($(K) -n agentmesh get svc edge-node -o jsonpath='{.spec.clusterIP}') \
 	  envsubst '$$EDGE_NODE_IP' < openshell/provider-profile.yaml.tmpl > run/provider-profile.yaml
 	$(MAKE) --no-print-directory _with-gateway-port-forward CMD='\

@@ -103,6 +103,7 @@ CP_URL="http://127.0.0.1:${CP_PORT}"
 echo "2) Starting Private Control Plane & Mesh Router (agentmesh-one on ${CP_URL})..."
 "${AGENTMESH_ONE}" \
   --data-dir "${WORK_DIR}/one" \
+  --bind-address 127.0.0.1 \
   --port "${CP_PORT}" \
   --policy-file "${SCRIPT_DIR}/policy.json" \
   --no-join-token \

@@ -15,6 +15,7 @@ const REVIEW_PROMPT =
 // invariant holds even if a manager lease race hands this worker out twice.
 const POOL_BUSY = "POOL_BUSY";
 const POOL_SECRET = process.env.AGENTMESH_POOL_SECRET ?? "sam-dev-pool-secret"; // shared dev secret; enforcement always on
+const PEER_ID = process.env.AGENTMESH_PEER_ID ?? "";
 const NO_LEASE = "NO_LEASE";
 let busy = false;
 
@@ -55,7 +56,8 @@ function newServer() {
       },
     },
     async ({ code, token }) => {
-      if (!verifyToken(POOL_SECRET, token, Date.now()).valid) {
+      const verified = verifyToken(POOL_SECRET, token, Date.now());
+      if (!verified.valid || !verified.peerId || (PEER_ID && verified.peerId !== PEER_ID)) {
         return { content: [{ type: "text", text: NO_LEASE }], isError: true };
       }
       if (busy) return { content: [{ type: "text", text: POOL_BUSY }], isError: true };

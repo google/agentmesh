@@ -19,7 +19,7 @@ teardown() {
 
   local console_name="${MESH_PREFIX}-console"
   
-  # Admin token used by control plane test setup is "admin-secret-token"
+  # Admin token used by control plane test setup is "super-secret-admin-token"
   docker run -d \
     --name "${console_name}" \
     --network "${MESH_NETWORK}" \
@@ -27,20 +27,21 @@ teardown() {
     -e AGENTMESH_ADMIN_TOKEN="super-secret-admin-token" \
     "agentmesh-console:local" \
     --control-plane "http://agentmesh-control-plane:8080" \
+    --insecure-control-plane \
     --bind-addr ":8081"
     
   MESH_CONTAINERS+=("${console_name}")
 
   # Wait for console to be ready
-  sleep 3
+  mesh_wait_for_http "http://${console_name}:8081/"
 
   # Test static index.html is served
-  run docker run --rm --network "${MESH_NETWORK}" curlimages/curl -s "http://${console_name}:8081/"
+  run docker run --rm --network "${MESH_NETWORK}" "${MESH_RUNTIME_IMAGE}" curl -s "http://${console_name}:8081/"
   [[ "$status" -eq 0 ]]
   [[ "$output" == *"<title>Agent Mesh Console</title>"* ]]
 
   # Test proxy to control plane /admin/status (mapped under /api/)
-  run docker run --rm --network "${MESH_NETWORK}" curlimages/curl -s -f -H "Authorization: Bearer super-secret-admin-token" "http://${console_name}:8081/api/admin/status"
+  run docker run --rm --network "${MESH_NETWORK}" "${MESH_RUNTIME_IMAGE}" curl -s -f -H "Authorization: Bearer super-secret-admin-token" "http://${console_name}:8081/api/admin/status"
   [[ "$status" -eq 0 ]]
   [[ "$output" == *"active_routers"* ]]
 }

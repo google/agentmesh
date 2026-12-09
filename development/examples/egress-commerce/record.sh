@@ -36,7 +36,7 @@ CAPTION_CPS=${CAPTION_CPS:-26}
 CAPTION_FILE=/tmp/samsignedegress-caption.txt
 CAPTIONS=$OUT/captions.tsv
 SRT=$OUT/demo.srt
-WORK_DIR=/tmp/sam-record-signed-egress
+WORK_DIR="$(mktemp -d /tmp/sam-record-signed-egress.XXXXXX)"
 HUB_PORT=${HUB_PORT:-28280}
 NODE_PORT=${NODE_PORT:-28281}
 
@@ -143,17 +143,18 @@ cleanup() {
 trap cleanup EXIT
 
 cleanup
-mkdir -p "$WORK_DIR/one" "$WORK_DIR/node" "$WORK_DIR/secrets"
+(
+  umask 077
+  mkdir -p "$WORK_DIR/one" "$WORK_DIR/node" "$WORK_DIR/secrets"
 
-# Prepare operator P-256 signing key in --secrets-dir and local API token.
-openssl ecparam -name prime256v1 -genkey -noout \
-  | openssl pkcs8 -topk8 -nocrypt -out "$WORK_DIR/secrets/commerce-operator.pem"
-chmod 600 "$WORK_DIR/secrets/commerce-operator.pem"
+  # Prepare operator P-256 signing key in --secrets-dir and local API token.
+  openssl ecparam -name prime256v1 -genkey -noout \
+    | openssl pkcs8 -topk8 -nocrypt -out "$WORK_DIR/secrets/commerce-operator.pem"
 
-API_TOKEN="demo-local-api-token"
-printf '%s\n' "$API_TOKEN" > "$WORK_DIR/api-token"
-chmod 600 "$WORK_DIR/api-token"
-printf 'noproxy = "127.0.0.1,localhost"\n' > "$WORK_DIR/.curlrc"
+  API_TOKEN="demo-local-api-token"
+  printf '%s\n' "$API_TOKEN" > "$WORK_DIR/api-token"
+  printf 'noproxy = "127.0.0.1,localhost"\n' > "$WORK_DIR/.curlrc"
+)
 
 # Start agentmesh-one with Cloudflare HTTPS tunnel BEFORE recording so viewers
 # see live HTTPS immediately without tunnel-install delay.

@@ -99,6 +99,8 @@ class MeshEnvironment:
             subprocess.Popen(
                 [
                     self.agentmesh_one,
+                    "--bind-address",
+                    "127.0.0.1",
                     "--port",
                     str(CP_PORT),
                     "--data-dir",

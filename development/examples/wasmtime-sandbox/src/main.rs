@@ -1340,7 +1340,7 @@ fn locate_agentmesh_binaries() -> Option<(PathBuf, PathBuf)> {
         }
     }
     dirs.push(manifest_dir.join("run").join("bin"));
-    dirs.push(manifest_dir.join("../../bin"));
+    dirs.push(manifest_dir.join("../../../bin"));
     if let Some(path_os) = env::var_os("PATH") {
         dirs.extend(env::split_paths(&path_os));
     }

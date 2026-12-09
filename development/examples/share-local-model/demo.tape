@@ -73,7 +73,7 @@ Type@1ms `run-shell "bash #{@ctl} go cp; bash #{@ctl} cap 3"`
 Enter
 Show
 Sleep 4s
-Type@25ms "agentmesh-one --data-dir ~/data/one --port 9000 --policy-file mesh-policy.json --admin-token-path ~/data/admin-token --no-join-token --enroll-qr=false --log-level warn"
+Type@25ms "agentmesh-one --data-dir ~/data/one --bind-address 127.0.0.1 --port 9000 --policy-file mesh-policy.json --admin-token-path ~/data/admin-token --no-join-token --enroll-qr=false --log-level warn"
 Enter
 Wait+Screen@60s /mesh is ready/
 Sleep 3s

@@ -9,7 +9,7 @@
 name: agentmesh-agentgateway
 
 x-agentmesh-node: &agentmesh-node
-  image: ${AGENTMESH_REGISTRY:-ghcr.io/google}/agentmesh-node:${AGENTMESH_TAG:-8de8bd76ddfa5c52957c02722b6bce2eac21ec72}
+  image: ${AGENTMESH_REGISTRY:-ghcr.io/google}/agentmesh-node:${AGENTMESH_TAG:-v0.4.0}
   depends_on:
     - router
   volumes:
@@ -38,7 +38,7 @@ services:
       start_period: 20s
 
   control-plane:
-    image: ${AGENTMESH_REGISTRY:-ghcr.io/google}/agentmesh-control-plane:${AGENTMESH_TAG:-8de8bd76ddfa5c52957c02722b6bce2eac21ec72}
+    image: ${AGENTMESH_REGISTRY:-ghcr.io/google}/agentmesh-control-plane:${AGENTMESH_TAG:-v0.4.0}
     command:
       - --issuer=http://keycloak:8080/realms/mesh
       - --allowed-audiences=agentmesh
@@ -55,7 +55,7 @@ services:
         condition: service_healthy
 
   router:
-    image: ${AGENTMESH_REGISTRY:-ghcr.io/google}/agentmesh-router:${AGENTMESH_TAG:-8de8bd76ddfa5c52957c02722b6bce2eac21ec72}
+    image: ${AGENTMESH_REGISTRY:-ghcr.io/google}/agentmesh-router:${AGENTMESH_TAG:-v0.4.0}
     command:
       - --control-plane=http://control-plane:8080
       - --insecure-control-plane

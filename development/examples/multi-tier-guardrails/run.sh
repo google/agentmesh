@@ -116,6 +116,7 @@ CP_PORT=18090
 CP_URL="http://127.0.0.1:${CP_PORT}"
 "${AGENTMESH_ONE}" \
   --data-dir "${WORK_DIR}/one" \
+  --bind-address 127.0.0.1 \
   --port "${CP_PORT}" \
   --policy-file "${SCRIPT_DIR}/policy.json" \
   --no-join-token \
@@ -131,11 +132,13 @@ for _ in $(seq 1 80); do
 done
 ADMIN_TOKEN="$(cat "${WORK_DIR}/one/admin-token")"
 
-echo "caller-secret" > "${WORK_DIR}/caller-api.token"
-echo "dev-secret" > "${WORK_DIR}/dev-api.token"
-echo "dev2-secret" > "${WORK_DIR}/dev2-api.token"
-echo "contractor-secret" > "${WORK_DIR}/contractor-api.token"
-chmod 600 "${WORK_DIR}"/*.token
+(
+  umask 077
+  echo "caller-secret" > "${WORK_DIR}/caller-api.token"
+  echo "dev-secret" > "${WORK_DIR}/dev-api.token"
+  echo "dev2-secret" > "${WORK_DIR}/dev2-api.token"
+  echo "contractor-secret" > "${WORK_DIR}/contractor-api.token"
+)
 
 create_bootstrap_token() {
   local desc="$1"
@@ -388,7 +391,7 @@ CONTRACTOR_PEER="$(awk '/PeerID:/ {print $2; exit}' "${WORK_DIR}/node-contractor
 set +e
 CONTRACTOR_OUT="$("${MCP_CLIENT}" \
   -url "http://127.0.0.1:19004/mcp" \
-  -token "contractor-secret" \
+  -token-path "${WORK_DIR}/contractor-api.token" \
   -tool "call_remote_tool" \
   -args "{\"peer_id\":\"${V1_PEER}\",\"tool_name\":\"mcp://orders-db/get_order_status\",\"arguments\":{\"order_id\":\"1042\"}}" 2>&1)"
 set -e
@@ -406,12 +409,13 @@ TOKEN_RESP="$(curl -sf -X POST "http://127.0.0.1:19002/oauth/token" \
   --data-urlencode "scope=tool:get_order_status" \
   --data-urlencode "seal=true")"
 TASK_BISCUIT="$(echo "${TOKEN_RESP}" | jq -r '.access_token')"
+(umask 077 && printf '%s\n' "${TASK_BISCUIT}" > "${WORK_DIR}/task-biscuit.token")
 echo "    Issued Sealed Task Biscuit (first 36 chars): ${TASK_BISCUIT:0:36}..."
 
 echo "    1) Legitimate SQLite MCP tool call (get_order_status) using the narrowed Task Biscuit:"
 ALLOW_TOOL_OUT="$("${MCP_CLIENT}" \
   -url "http://127.0.0.1:19002/mcp" \
-  -token "${TASK_BISCUIT}" \
+  -token-path "${WORK_DIR}/task-biscuit.token" \
   -tool "call_remote_tool" \
   -args "{\"peer_id\":\"${V1_PEER}\",\"tool_name\":\"mcp://orders-db/get_order_status\",\"arguments\":{\"order_id\":\"1042\"}}" 2>&1)"
 echo "       $(echo "${ALLOW_TOOL_OUT}" | tr '\n' ' ')"
@@ -420,7 +424,7 @@ echo "    2) Prompt-Injection Exploit attempt (calling issue_refund for \$5,000)
 set +e
 DENY_TOOL_OUT="$("${MCP_CLIENT}" \
   -url "http://127.0.0.1:19002/mcp" \
-  -token "${TASK_BISCUIT}" \
+  -token-path "${WORK_DIR}/task-biscuit.token" \
   -tool "call_remote_tool" \
   -args "{\"peer_id\":\"${V1_PEER}\",\"tool_name\":\"mcp://orders-db/issue_refund\",\"arguments\":{\"order_id\":\"1042\",\"amount_dollars\":5000}}" 2>&1)"
 set -e

@@ -174,8 +174,11 @@ admin_api() {
   local port
   port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
   if [[ ! -s "$OUT/admin-header" ]]; then
-    $KUBECTL get secret "agentmesh-control-plane-secret-${ENV_NAME}" -n "$NS" -o jsonpath='{.data.admin-token}' \
-      | base64 -d | sed 's/^/Authorization: Bearer /' > "$OUT/admin-header"
+    (
+      umask 077
+      $KUBECTL get secret "agentmesh-control-plane-secret-${ENV_NAME}" -n "$NS" -o jsonpath='{.data.admin-token}' \
+        | base64 -d | sed 's/^/Authorization: Bearer /' > "$OUT/admin-header"
+    )
     chmod 600 "$OUT/admin-header"
   fi
   $KUBECTL port-forward "deployment/agentmesh-control-plane-${ENV_NAME}" -n "$NS" "${port}:8080" >/dev/null 2>&1 &
@@ -195,10 +198,16 @@ admin_api() {
 # remembers its id so the run can revoke it on the way out.
 mint_token() {
   local uses=$(( COUNT + 2 * LATE + 5 ))
-  admin_api POST /admin/bootstrap-tokens -H 'Content-Type: application/json' \
-    -d "{\"role\":\"mesh:role:node\",\"max_usages\":${uses},\"ttl_hours\":48,\"ephemeral\":true,\"description\":\"member-journey ${COUNT}+${LATE} from $(hostname)\"}" \
-    > "$OUT/token.json" || fail "minting a bootstrap token failed"
-  python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$OUT/token.json" > "$OUT/bootstrap-token"
+  (
+    umask 077
+    admin_api POST /admin/bootstrap-tokens -H 'Content-Type: application/json' \
+      -d "{\"role\":\"mesh:role:node\",\"max_usages\":${uses},\"ttl_hours\":48,\"ephemeral\":true,\"description\":\"member-journey ${COUNT}+${LATE} from $(hostname)\"}" \
+      > "$OUT/token.json"
+  ) || fail "minting a bootstrap token failed"
+  (
+    umask 077
+    python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$OUT/token.json" > "$OUT/bootstrap-token"
+  )
   TOKEN_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$OUT/token.json")
   rm -f "$OUT/token.json"
   chmod 600 "$OUT/bootstrap-token"

@@ -111,8 +111,11 @@ admin_api() {
   local port
   port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
   if [[ ! -s "$OUT/admin-header" ]]; then
-    $KUBECTL get secret "agentmesh-control-plane-secret-${ENV_NAME}" -n "$NS" -o json \
-      | python3 -c 'import json,sys,base64,os; d=json.load(sys.stdin)["data"]["admin-token"]; p=sys.argv[1]; open(p,"w").write("Authorization: Bearer "+base64.b64decode(d).decode()+"\n"); os.chmod(p,0o600)' "$OUT/admin-header"
+    (
+      umask 077
+      $KUBECTL get secret "agentmesh-control-plane-secret-${ENV_NAME}" -n "$NS" -o json \
+        | python3 -c 'import json,sys,base64,os; d=json.load(sys.stdin)["data"]["admin-token"]; p=sys.argv[1]; open(p,"w").write("Authorization: Bearer "+base64.b64decode(d).decode()+"\n"); os.chmod(p,0o600)' "$OUT/admin-header"
+    )
   fi
   $KUBECTL port-forward "deployment/agentmesh-control-plane-${ENV_NAME}" -n "$NS" "${port}:8080" >/dev/null 2>&1 &
   PF_PID=$!
@@ -175,9 +178,15 @@ summarize() {
 
 # One token for the whole ladder.
 uses=$(( TOTAL + TOTAL / 10 + 20 ))
-admin_api POST /admin/bootstrap-tokens -H 'Content-Type: application/json' \
-  -d "{\"role\":\"mesh:role:node\",\"max_usages\":${uses},\"ttl_hours\":48,\"ephemeral\":true,\"description\":\"member-ladder ${TOTAL} from ${#ALL_MINIONS[@]} minions\"}" > "$OUT/token.json" || fail "minting the bootstrap token failed"
-python3 -c 'import json,sys; t=json.load(open(sys.argv[1])); open(sys.argv[2],"w").write(t["token"])' "$OUT/token.json" "$OUT/bootstrap-token"
+(
+  umask 077
+  admin_api POST /admin/bootstrap-tokens -H 'Content-Type: application/json' \
+    -d "{\"role\":\"mesh:role:node\",\"max_usages\":${uses},\"ttl_hours\":48,\"ephemeral\":true,\"description\":\"member-ladder ${TOTAL} from ${#ALL_MINIONS[@]} minions\"}" > "$OUT/token.json"
+) || fail "minting the bootstrap token failed"
+(
+  umask 077
+  python3 -c 'import json,sys; t=json.load(open(sys.argv[1])); open(sys.argv[2],"w").write(t["token"])' "$OUT/token.json" "$OUT/bootstrap-token"
+)
 TOKEN_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$OUT/token.json")
 rm -f "$OUT/token.json"; chmod 600 "$OUT/bootstrap-token"
 log "minted bootstrap token ${TOKEN_ID} for ${uses} enrollments"
@@ -185,8 +194,7 @@ log "minted bootstrap token ${TOKEN_ID} for ${uses} enrollments"
 log "placing the token on ${#ALL_MINIONS[@]} minions"
 for m in "${ALL_MINIONS[@]}"; do
   rssh "$m" "test -x /usr/local/bin/agentmesh-bench && test -x /usr/local/bin/agentmesh-node" || fail "$m has no binaries yet (startup script still running?)"
-  rscp_to "$OUT/bootstrap-token" "$m" /tmp/bootstrap-token
-  rssh "$m" "sudo install -m 0644 /tmp/bootstrap-token ${REMOTE_TOKEN_PATH} && rm -f /tmp/bootstrap-token" || fail "could not place the token on $m"
+  rssh "$m" "sudo rm -f '${REMOTE_TOKEN_PATH}' && sudo sh -c 'umask 077 && cat > \"\$1\"' _ '${REMOTE_TOKEN_PATH}' && sudo chown \"\$(id -u):\$(id -g)\" '${REMOTE_TOKEN_PATH}'" < "$OUT/bootstrap-token" || fail "could not place the token on $m"
 done
 
 : > "$OUT/events.jsonl"

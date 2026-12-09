@@ -78,6 +78,16 @@ func main() {
 		},
 	}
 
+	gitOwner := os.Getenv("GITHUB_OWNER")
+	if gitOwner == "" {
+		gitOwner = "google"
+	}
+	gitRepo := os.Getenv("GITHUB_REPO")
+	if gitRepo == "" {
+		gitRepo = "agentmesh"
+	}
+	allowedGitPrefix := fmt.Sprintf("/%s/%s.git", gitOwner, gitRepo)
+
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -91,7 +101,7 @@ func main() {
 		handleMCP(w, r, httpClient)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, ".git/") || strings.HasSuffix(r.URL.Path, ".git") {
+		if r.URL.Path == allowedGitPrefix || strings.HasPrefix(r.URL.Path, allowedGitPrefix+"/") {
 			gitProxy.ServeHTTP(w, r)
 			return
 		}
@@ -293,7 +303,10 @@ func stringArg(args map[string]any, key, fallback string) string {
 }
 
 func isSafeSlug(s string) bool {
-	if s == "" || len(s) > 100 {
+	if s == "" || len(s) > 100 || s == "." || s == ".." {
+		return false
+	}
+	if strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") {
 		return false
 	}
 	for _, r := range s {

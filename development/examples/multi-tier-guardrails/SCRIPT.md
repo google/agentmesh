@@ -67,16 +67,16 @@ curl -i -s -X POST -H 'X-Mesh-Authentication: Bearer caller-secret' \
 
 # Layer 2 — Department Lead (Label Point 2b — Egress Node Positive Check)
 cat node-contractor.yaml
-mcp-client -url http://127.0.0.1:19104/mcp -token contractor-secret -tool call_remote_tool \
+mcp-client -url http://127.0.0.1:19104/mcp -token-path "$WORK_DIR/contractor-api.token" -tool call_remote_tool \
   -args '{"peer_id":"'$V1_PEER'","tool_name":"mcp://orders-db/get_order_status","arguments":{"order_id":"1042"}}'
 
 # Layer 3 — Individual End-User (RFC 8693 Task Biscuit tar_block)
-TASK_BISCUIT=$(curl -s -X POST http://127.0.0.1:19102/oauth/token \
+(umask 077 && curl -s -X POST http://127.0.0.1:19102/oauth/token \
   -H 'Authorization: Bearer caller-secret' \
-  -d 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange&resource=mcp://orders-db&scope=tool:get_order_status&seal=true' | jq -r .access_token)
-mcp-client -url http://127.0.0.1:19102/mcp -token $TASK_BISCUIT -tool call_remote_tool \
+  -d 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange&resource=mcp://orders-db&scope=tool:get_order_status&seal=true' | jq -r .access_token > "$WORK_DIR/task-biscuit.token")
+mcp-client -url http://127.0.0.1:19102/mcp -token-path "$WORK_DIR/task-biscuit.token" -tool call_remote_tool \
   -args '{"peer_id":"'$V1_PEER'","tool_name":"mcp://orders-db/get_order_status","arguments":{"order_id":"1042"}}'
-mcp-client -url http://127.0.0.1:19102/mcp -token $TASK_BISCUIT -tool call_remote_tool \
+mcp-client -url http://127.0.0.1:19102/mcp -token-path "$WORK_DIR/task-biscuit.token" -tool call_remote_tool \
   -args '{"peer_id":"'$V1_PEER'","tool_name":"mcp://orders-db/issue_refund","arguments":{"order_id":"1042","amount_dollars":5000}}'
 ```
 

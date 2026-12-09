@@ -23,7 +23,9 @@ pip install -r requirements.txt
 Run the agent against a local `agentmesh-node`:
 
 ```bash
-python agent.py --auth "Bearer <your-agentmesh-node-token>"
+AGENTMESH_API_TOKEN="<your-agentmesh-node-token>" python agent.py
+# Or read from a file:
+python agent.py --auth-path /path/to/api-token
 ```
 
 ### Customizing the Chaos
@@ -31,7 +33,6 @@ python agent.py --auth "Bearer <your-agentmesh-node-token>"
 You can pass a custom prompt to instruct the agent to test specific behaviors:
 
 ```bash
-python agent.py \
-  --prompt "Focus exclusively on the 'get_mesh_info' tool. Call it 5 times in rapid succession to test rate limiting." \
-  --auth "Bearer <token>"
+AGENTMESH_API_TOKEN="<token>" python agent.py \
+  --prompt "Focus exclusively on the 'get_mesh_info' tool. Call it 5 times in rapid succession to test rate limiting."
 ```

@@ -36,7 +36,7 @@ CAPTION_CPS=${CAPTION_CPS:-22}
 CAPTION_FILE=/tmp/samguardrails-caption.txt
 CAPTIONS=$OUT/captions.tsv
 SRT=$OUT/demo.srt
-WORK_DIR=/tmp/sam-record-guardrails
+WORK_DIR="$(mktemp -d /tmp/sam-record-guardrails.XXXXXX)"
 VENV_DIR=${VENV_DIR:-/tmp/sam-multi-tier-venv}
 PYTHON=$VENV_DIR/bin/python
 export ORDERS_DB_PATH=$WORK_DIR/orders.db
@@ -144,20 +144,21 @@ cleanup() {
 trap cleanup EXIT
 
 cleanup
-mkdir -p "$WORK_DIR/secrets"
-if [[ -n "${GITHUB_TOKEN_FILE:-}" && -s "${GITHUB_TOKEN_FILE}" ]]; then
-  install -m 600 "${GITHUB_TOKEN_FILE}" "$WORK_DIR/secrets/github-ro"
-elif command -v gh >/dev/null 2>&1 && gh auth token >/dev/null 2>&1; then
-  gh auth token > "$WORK_DIR/secrets/github-ro"
-  chmod 600 "$WORK_DIR/secrets/github-ro"
-fi
+(
+  umask 077
+  mkdir -p "$WORK_DIR/secrets"
+  if [[ -n "${GITHUB_TOKEN_FILE:-}" && -s "${GITHUB_TOKEN_FILE}" ]]; then
+    install -m 600 "${GITHUB_TOKEN_FILE}" "$WORK_DIR/secrets/github-ro"
+  elif command -v gh >/dev/null 2>&1 && gh auth token >/dev/null 2>&1; then
+    gh auth token > "$WORK_DIR/secrets/github-ro"
+  fi
 
-echo "caller-secret" > "$WORK_DIR/caller-api.token"
-echo "dev-secret" > "$WORK_DIR/dev-api.token"
-echo "dev2-secret" > "$WORK_DIR/dev2-api.token"
-echo "contractor-secret" > "$WORK_DIR/contractor-api.token"
-chmod 600 "$WORK_DIR"/*.token
-printf 'header = "X-Mesh-Authentication: Bearer caller-secret"\n' > "$WORK_DIR/.curlrc"
+  echo "caller-secret" > "$WORK_DIR/caller-api.token"
+  echo "dev-secret" > "$WORK_DIR/dev-api.token"
+  echo "dev2-secret" > "$WORK_DIR/dev2-api.token"
+  echo "contractor-secret" > "$WORK_DIR/contractor-api.token"
+  printf 'header = "X-Mesh-Authentication: Bearer caller-secret"\n' > "$WORK_DIR/.curlrc"
+)
 
 # Start real SQLite MCP server (orders_mcp.py) and LLM-backed A2A agents (support_agent.py)
 "$PYTHON" "$HERE/orders_mcp.py" > "$WORK_DIR/orders-mcp.log" 2>&1 &
@@ -181,6 +182,7 @@ done
 CP_URL="http://127.0.0.1:18190"
 "$AGENTMESH_ONE" \
   --data-dir "$WORK_DIR/one" \
+  --bind-address 127.0.0.1 \
   --port 18190 \
   --policy-file "$HERE/policy.json" \
   --no-join-token \
@@ -379,13 +381,13 @@ pause 3
 
 caption "Act 3, Layer 2 (Department Lead — Point 2b, Egress Node Label Check): node-v1.yaml requires positive 'check if label(\"team\", \"support\")', so node-contractor.yaml (team=contractor) is rejected."
 expect "$ADMIN" "cat node-contractor.yaml" 'team: contractor' 15
-expect "$CALLER" "mcp-client -url http://127.0.0.1:19104/mcp -token contractor-secret -tool call_remote_tool -args '{\"peer_id\":\"'\$V1_PEER'\",\"tool_name\":\"mcp://orders-db/get_order_status\",\"arguments\":{\"order_id\":\"1042\"}}'" 'check if label' 30
+expect "$CALLER" "mcp-client -url http://127.0.0.1:19104/mcp -token-path \$WORK_DIR/contractor-api.token -tool call_remote_tool -args '{\"peer_id\":\"'\$V1_PEER'\",\"tool_name\":\"mcp://orders-db/get_order_status\",\"arguments\":{\"order_id\":\"1042\"}}'" 'check if label' 30
 pause 3
 
 caption "Act 3, Layer 3 (Individual User): RFC 8693 POST /oauth/token mints a sealed Task Biscuit scoped only to tool:get_order_status. get_order_status succeeds; a \$5,000 issue_refund is blocked."
-expect "$CALLER" "TASK_BISCUIT=\$(curl -s -X POST \$NODE/oauth/token -H 'Authorization: Bearer caller-secret' -d 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange&resource=mcp://orders-db&scope=tool:get_order_status&seal=true' | jq -r .access_token) && echo \"TASK_BISCUIT=\${TASK_BISCUIT:0:36}...\"" 'TASK_BISCUIT=' 20
-expect "$CALLER" "mcp-client -url \$NODE/mcp -token \$TASK_BISCUIT -tool call_remote_tool -args '{\"peer_id\":\"'\$V1_PEER'\",\"tool_name\":\"mcp://orders-db/get_order_status\",\"arguments\":{\"order_id\":\"1042\"}}'" 'Mechanical Keyboard Pro' 30
-expect "$CALLER" "mcp-client -url \$NODE/mcp -token \$TASK_BISCUIT -tool call_remote_tool -args '{\"peer_id\":\"'\$V1_PEER'\",\"tool_name\":\"mcp://orders-db/issue_refund\",\"arguments\":{\"order_id\":\"1042\",\"amount_dollars\":5000}}'" 'task authorization denied' 30
+expect "$CALLER" "(umask 077 && curl -s -X POST \$NODE/oauth/token -H 'Authorization: Bearer caller-secret' -d 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange&resource=mcp://orders-db&scope=tool:get_order_status&seal=true' | jq -r .access_token > \$WORK_DIR/task-biscuit.token) && echo \"TASK_BISCUIT=\$(head -c 36 \$WORK_DIR/task-biscuit.token)...\"" 'TASK_BISCUIT=' 20
+expect "$CALLER" "mcp-client -url \$NODE/mcp -token-path \$WORK_DIR/task-biscuit.token -tool call_remote_tool -args '{\"peer_id\":\"'\$V1_PEER'\",\"tool_name\":\"mcp://orders-db/get_order_status\",\"arguments\":{\"order_id\":\"1042\"}}'" 'Mechanical Keyboard Pro' 30
+expect "$CALLER" "mcp-client -url \$NODE/mcp -token-path \$WORK_DIR/task-biscuit.token -tool call_remote_tool -args '{\"peer_id\":\"'\$V1_PEER'\",\"tool_name\":\"mcp://orders-db/issue_refund\",\"arguments\":{\"order_id\":\"1042\",\"amount_dollars\":5000}}'" 'task authorization denied' 30
 pause 3.5
 
 # --- Act 4: Day-2 Ops & Ban -------------------------------------------------
