@@ -68,7 +68,7 @@ func (n *AgentMeshNode) GetOutboundRequestIdentity(ctx context.Context) []byte {
 			if errors.Is(err, identity.ErrNotABiscuit) {
 				return b
 			}
-			logger.Errorf("[AuthN] Failed to seal caller biscuit for wire transmission: %v", err)
+			logger.Errorw("[AuthN] Failed to seal caller biscuit for wire transmission", "error", err)
 			return nil
 		}
 		return sealed
@@ -408,7 +408,7 @@ func (n *AgentMeshNode) resolveCallerCredential(ctx context.Context, bearer stri
 // execute under the caller's narrowed authority.
 func withCallerOrTokenAuth(node *AgentMeshNode, token string, allowAuthorizationFallback bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		logger.Debugf("[SidecarAuth] Incoming request: %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
+		logger.Debugw("[SidecarAuth] Incoming request", "method", r.Method, "path", r.URL.Path, "remote_addr", r.RemoteAddr)
 
 		// Extract optional X-Mesh-Authentication, X-Mesh-Biscuit (injected by an
 		// upstream Envoy ext_authz / ext_proc filter), or Authorization bearer value.
@@ -469,7 +469,7 @@ func withCallerOrTokenAuth(node *AgentMeshNode, token string, allowAuthorization
 			if allowAuthorizationFallback {
 				accepted += ` or "Authorization"`
 			}
-			logger.Warnf("[SidecarAuth] Request %s %s rejected: missing %s header", r.Method, r.URL.Path, accepted)
+			logger.Warnw("[SidecarAuth] Request rejected: missing authentication header", "method", r.Method, "path", r.URL.Path, "header", accepted)
 			http.Error(w, fmt.Sprintf("Unauthorized: missing %s header, e.g. %q: \"Bearer <api-token>\"", accepted, api.HeaderMeshAuthentication), http.StatusUnauthorized)
 			return
 		}
@@ -581,7 +581,7 @@ func handleNodeOAuthToken(node *AgentMeshNode, sidecarToken string, w http.Respo
 	// same host can send this request too, and only the transport tells it
 	// from the gateway. Refuse before any exchange with the control plane.
 	if requestedTokenType == api.TokenTypeJWT && !fromTrustedTransport(r) {
-		logger.Warnf("[OAuth] Border JWT for %q refused: %s", truncateForLog(strings.Join(resources, ",")), borderJWTTransportRule)
+		logger.Warnw("[OAuth] Border JWT refused", "resources", truncateForLog(strings.Join(resources, ",")), "reason", borderJWTTransportRule)
 		writeNodeOAuthError(w, http.StatusForbidden, "access_denied", borderJWTTransportRule)
 		return
 	}
