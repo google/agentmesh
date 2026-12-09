@@ -113,6 +113,12 @@ func TestBootstrapTokenOwnership(t *testing.T) {
 		aliceSub = "alice-subject-id"
 		bobSub   = "bob-subject-id"
 	)
+	if err := store.SaveMeshPolicy(ctx,
+		[]*api.PolicyRole{{Name: api.RoleNode, AllowedServices: []string{"*"}}},
+		[]*api.PolicyBinding{{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}}},
+	); err != nil {
+		t.Fatalf("SaveMeshPolicy: %v", err)
+	}
 	aliceJWT := mintToken(map[string]interface{}{"sub": aliceSub, "email": "alice@example.com"})
 	bobJWT := mintToken(map[string]interface{}{"sub": bobSub, "email": "bob@example.com"})
 

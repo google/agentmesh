@@ -159,6 +159,9 @@ services:
     name: "test-role"
     command: ["echo", "test-role"]
   - type: "mcp"
+    name: "test-unbound"
+    command: ["echo", "test-unbound"]
+  - type: "mcp"
     name: "test-node"
     command: ["echo", "test-node"]
 `
@@ -297,6 +300,13 @@ services:
 				} else {
 					if !failed {
 						t.Errorf("expected failure, got success: %s", resp)
+					}
+					errMsg := resp
+					if callErr != nil {
+						errMsg = callErr.Error()
+					}
+					if !strings.Contains(errMsg, "Authorization failed") && !strings.Contains(errMsg, "token lacks") && !strings.Contains(errMsg, "denied") && !strings.Contains(errMsg, "403") {
+						t.Errorf("expected explicit authorization denial, got: %s", errMsg)
 					}
 				}
 			})

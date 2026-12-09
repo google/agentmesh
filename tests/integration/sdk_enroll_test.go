@@ -162,7 +162,7 @@ func TestNativeSDKs(t *testing.T) {
 			}
 			stateDir := filepath.Join(t.TempDir(), "state")
 
-			var stdout, stderr bytes.Buffer
+			var stdout, stderr safeBuffer
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
 			cmd.Dir = root
@@ -175,7 +175,17 @@ func TestNativeSDKs(t *testing.T) {
 				t.Fatalf("failed to start %s runner: %v", runner.name, err)
 			}
 			done := make(chan error, 1)
-			go func() { done <- cmd.Wait() }()
+			go func() {
+				done <- cmd.Wait()
+				close(done)
+			}()
+			t.Cleanup(func() {
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				for range done {
+				}
+			})
 
 			// The runner is now polling /enroll/status with signed challenges.
 			// Approve it the way an operator would.
@@ -188,11 +198,12 @@ func TestNativeSDKs(t *testing.T) {
 				}
 			case <-time.After(8 * time.Second):
 				_ = cmd.Process.Kill()
+				<-done
 				t.Fatalf("%s runner did not finish after approval\nstdout:\n%s\nstderr:\n%s", runner.name, stdout.String(), stderr.String())
 			}
 
 			var report sdkConformanceReport
-			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+			if err := json.Unmarshal([]byte(stdout.String()), &report); err != nil {
 				t.Fatalf("%s runner printed no report: %v\nstdout:\n%s\nstderr:\n%s", runner.name, err, stdout.String(), stderr.String())
 			}
 			verifySDKReport(t, ctx, store, cpPub, peerID, routerAddr, &report)
@@ -295,8 +306,44 @@ func verifySDKReport(t *testing.T, ctx context.Context, store storage.Store, cpP
 	if err := proto.Unmarshal(decodeB64(t, "auth_frame", report.AuthFrame), &frame); err != nil {
 		t.Fatalf("auth_frame is not an AuthFrame: %v", err)
 	}
-	if !bytes.Equal(frame.Biscuit, refreshed) {
-		t.Error("auth_frame does not carry the refreshed biscuit")
+	frameExp, err := identity.VerifyBiscuitAndGetExpiry(frame.Biscuit, peerID, []ed25519.PublicKey{cpPub}, biscuitTimeout)
+	if err != nil {
+		t.Errorf("auth_frame biscuit does not verify for %s under the control plane key: %v", peerID, err)
+	}
+	refreshedExp, rErr := identity.VerifyBiscuitAndGetExpiry(refreshed, peerID, []ed25519.PublicKey{cpPub}, biscuitTimeout)
+	if err == nil && rErr == nil && !frameExp.Equal(refreshedExp) {
+		t.Errorf("auth_frame biscuit expiry %v != refreshed biscuit expiry %v", frameExp, refreshedExp)
+	}
+	if err := identity.VerifyBiscuitRole(frame.Biscuit, cpPub, api.RoleNode, biscuitTimeout); err != nil {
+		t.Errorf("auth_frame biscuit lacks role %s: %v", api.RoleNode, err)
+	}
+	if bytes.Equal(frame.Biscuit, biscuit) {
+		t.Error("auth_frame still carries the initial unrefreshed biscuit")
+	}
+	// Compare block-0 revocation IDs so even a sealed copy of the initial biscuit
+	// minted within the same second cannot satisfy this assertion.
+	frameB, _, fErr := identity.UnmarshalInbound(frame.Biscuit)
+	refreshedB, _, refErr := identity.UnmarshalInbound(refreshed)
+	initialB, _, initErr := identity.UnmarshalInbound(biscuit)
+	if fErr != nil || refErr != nil || initErr != nil {
+		t.Errorf("unmarshal biscuits for revocation ID check: frame=%v refreshed=%v initial=%v", fErr, refErr, initErr)
+	} else {
+		frameRev := frameB.RevocationIds()
+		refRev := refreshedB.RevocationIds()
+		initRev := initialB.RevocationIds()
+		if len(frameRev) == 0 || len(refRev) == 0 || len(initRev) == 0 {
+			t.Errorf("empty revocation identifiers: frame=%d refreshed=%d initial=%d", len(frameRev), len(refRev), len(initRev))
+		} else {
+			if !bytes.Equal(frameRev[0], refRev[0]) {
+				t.Error("auth_frame biscuit block-0 revocation ID does not match refreshed biscuit")
+			}
+			if bytes.Equal(frameRev[0], initRev[0]) {
+				t.Error("auth_frame biscuit block-0 revocation ID still matches initial unrefreshed biscuit")
+			}
+		}
+	}
+	if _, err := identity.AttenuateBiscuit(frame.Biscuit, &api.TaskAuthorizationRule{}); err == nil {
+		t.Error("auth_frame biscuit should be sealed on the wire, but attenuation succeeded")
 	}
 	if frame.TargetService != "mcp://echo" {
 		t.Errorf("auth_frame target = %q", frame.TargetService)
