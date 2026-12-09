@@ -77,7 +77,7 @@ func NewNopMeshAdapter() *NopMeshAdapter {
 }
 
 func (n *NopMeshAdapter) PublishEvent(ctx context.Context, eventType api.MeshEvent_Type, peerID string, payload []byte) error {
-	logger.Debugf("[NopMeshAdapter] PublishEvent skipped (P2P disabled): type=%v, peerID=%s", eventType, peerID)
+	logger.Debugw("[NopMeshAdapter] PublishEvent skipped (P2P disabled)", "event", eventType.String(), "peer_id", peerID)
 	return nil
 }
 
@@ -186,7 +186,7 @@ func NewMeshPublisher(ctx context.Context, store storage.Store, reconnect time.D
 			delete(p.admittedUntil, c.RemotePeer())
 			p.admittedMu.Unlock()
 			if wasAdmitted {
-				logger.Infof("[Mesh] Disconnected from router %s", c.RemotePeer())
+				logger.Infow("[Mesh] Disconnected from router", "router_peer_id", c.RemotePeer().String())
 			}
 		},
 	})
@@ -202,7 +202,7 @@ func NewMeshPublisher(ctx context.Context, store storage.Store, reconnect time.D
 		_ = topic.Close()
 		return h.Close()
 	}
-	logger.Infof("[Mesh] Publishing control plane events as %s", h.ID())
+	logger.Infow("[Mesh] Publishing control plane events", "peer_id", h.ID().String())
 	return p, nil
 }
 
@@ -233,13 +233,13 @@ func (p *P2PMeshAdapter) keepRoutersConnected(ctx context.Context, interval time
 func (p *P2PMeshAdapter) connectRouters(ctx context.Context) {
 	routers, err := p.store.GetActiveRouters(ctx)
 	if err != nil {
-		logger.Warnf("[Mesh] Cannot list routers to publish to: %v", err)
+		logger.Warnw("[Mesh] Cannot list routers to publish to", "error", err)
 		return
 	}
 	for _, r := range routers {
 		info, err := routerAddrInfo(r)
 		if err != nil {
-			logger.Warnf("[Mesh] Skipping router lease %q: %v", r.PeerID, err)
+			logger.Warnw("[Mesh] Skipping router lease", "router_peer_id", r.PeerID, "error", err)
 			continue
 		}
 		if p.host.Network().Connectedness(info.ID) != network.Connected {
@@ -247,10 +247,10 @@ func (p *P2PMeshAdapter) connectRouters(ctx context.Context) {
 			err = p.host.Connect(dialCtx, info)
 			cancel()
 			if err != nil {
-				logger.Warnf("[Mesh] Router %s unreachable for event publishing: %v", info.ID, err)
+				logger.Warnw("[Mesh] Router unreachable for event publishing", "router_peer_id", info.ID.String(), "error", err)
 				continue
 			}
-			logger.Infof("[Mesh] Connected to router %s", info.ID)
+			logger.Infow("[Mesh] Connected to router", "router_peer_id", info.ID.String())
 		}
 		p.admittedMu.Lock()
 		until, admitted := p.admittedUntil[info.ID]
@@ -259,7 +259,7 @@ func (p *P2PMeshAdapter) connectRouters(ctx context.Context) {
 			continue
 		}
 		if err := p.authenticate(ctx, info.ID); err != nil {
-			logger.Warnf("[Mesh] Router %s did not admit the publisher; it will close the connection: %v", info.ID, err)
+			logger.Warnw("[Mesh] Router did not admit the publisher; it will close the connection", "router_peer_id", info.ID.String(), "error", err)
 		}
 	}
 }
@@ -310,7 +310,7 @@ func (p *P2PMeshAdapter) authenticate(ctx context.Context, router peer.ID) error
 	p.admittedMu.Lock()
 	p.admittedUntil[router] = expiry
 	p.admittedMu.Unlock()
-	logger.Infof("[Mesh] Router %s admitted the publisher", router)
+	logger.Infow("[Mesh] Router admitted the publisher", "router_peer_id", router.String())
 	return nil
 }
 
@@ -388,7 +388,7 @@ func (p *P2PMeshAdapter) PublishEvent(ctx context.Context, eventType api.MeshEve
 		return fmt.Errorf("failed to publish mesh event to topic %s: %w", api.GossipEvents, err)
 	}
 
-	logger.Infof("[P2PMeshAdapter] Published MeshEvent %v to topic %s (peerID: %s)", eventType, api.GossipEvents, peerID)
+	logger.Infow("[P2PMeshAdapter] Published MeshEvent", "event", eventType.String(), "topic", api.GossipEvents, "peer_id", peerID)
 	return nil
 }
 
