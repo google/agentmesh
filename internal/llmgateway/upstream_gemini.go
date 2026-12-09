@@ -520,7 +520,19 @@ func mapGeminiFinishReason(r genai.FinishReason) StopReason {
 	switch r {
 	case genai.FinishReasonMaxTokens:
 		return StopMaxTokens
-	case genai.FinishReasonSafety, genai.FinishReasonRecitation:
+	case genai.FinishReasonSafety, genai.FinishReasonRecitation,
+		genai.FinishReasonBlocklist, genai.FinishReasonProhibitedContent,
+		genai.FinishReasonSPII, genai.FinishReasonModelArmor,
+		genai.FinishReasonImageSafety, genai.FinishReasonImageProhibitedContent,
+		genai.FinishReasonImageRecitation:
+		// Each of these is Gemini refusing to return what it generated: a
+		// blocklist term, prohibited content, sensitive personal information,
+		// a Model Armor block, or the image equivalents of safety, prohibited
+		// content and recitation. They are the same termination the IR already
+		// models for SAFETY and RECITATION, and that the other dialects spell
+		// "content_filter" (OpenAI) and "refusal" (Anthropic). Leaving them in
+		// the default arm tells a cross-protocol client the answer completed
+		// normally, which is the defect fixed for Anthropic in #1021.
 		return StopContentFilter
 	default:
 		return StopEndTurn
