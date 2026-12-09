@@ -258,3 +258,79 @@ func TestStore_ServiceNameIsolation(t *testing.T) {
 		t.Fatal("EventsAfterPage(MaxUint64) succeeded, want error")
 	}
 }
+
+func TestStore_EventsAfterPageByteBudgetAndDeletePairedPeers(t *testing.T) {
+	st, err := OpenStore(t.TempDir(), 100)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.UpsertSession(&SessionSummary{
+		SessionID:   "acp_big",
+		ServiceName: "svc-big",
+		AgentID:     "claude",
+		CWD:         "/repo",
+		Status:      SessionStatusRunning,
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+
+	payload := make([]byte, 1024*1024)
+	for i := range payload {
+		payload[i] = 'a'
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := st.AppendEvent(&Event{
+			SessionID:      "acp_big",
+			Kind:           EventKindSessionUpdate,
+			JSONRPCPayload: payload,
+		}); err != nil {
+			t.Fatalf("AppendEvent %d: %v", i, err)
+		}
+	}
+
+	origBudget := defaultReplayByteBudget
+	defaultReplayByteBudget = 2 * 1024 * 1024
+	t.Cleanup(func() { defaultReplayByteBudget = origBudget })
+
+	var gotSeqs []uint64
+	var cursor uint64
+	for pages := 0; pages < 10; pages++ {
+		evs, hasMore, err := st.EventsAfterPage("acp_big", cursor, 1000)
+		if err != nil {
+			t.Fatalf("EventsAfterPage(cursor=%d): %v", cursor, err)
+		}
+		if len(evs) > 2 {
+			t.Fatalf("page returned %d events, want <= 2 under 2 MiB budget", len(evs))
+		}
+		for _, ev := range evs {
+			gotSeqs = append(gotSeqs, ev.Seq)
+			cursor = ev.Seq
+		}
+		if !hasMore {
+			break
+		}
+	}
+	if len(gotSeqs) != 5 {
+		t.Fatalf("paged %d events, want 5 (%v)", len(gotSeqs), gotSeqs)
+	}
+
+	// Verify DeletePairedPeersForService removes only the target service's grants.
+	exp := time.Now().UTC().Add(time.Hour)
+	if err := st.RecordPairedPeer("svc-a", "peer-1", "email:a@example.com", "", exp); err != nil {
+		t.Fatalf("RecordPairedPeer svc-a: %v", err)
+	}
+	if err := st.RecordPairedPeer("svc-b", "peer-1", "email:a@example.com", "", exp); err != nil {
+		t.Fatalf("RecordPairedPeer svc-b: %v", err)
+	}
+	if err := st.DeletePairedPeersForService("svc-a"); err != nil {
+		t.Fatalf("DeletePairedPeersForService: %v", err)
+	}
+	if st.IsPeerPaired("svc-a", "peer-1", "email:a@example.com", "") {
+		t.Fatal("svc-a paired grant still present after DeletePairedPeersForService")
+	}
+	if !st.IsPeerPaired("svc-b", "peer-1", "email:a@example.com", "") {
+		t.Fatal("svc-b paired grant was unexpectedly deleted")
+	}
+}

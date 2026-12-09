@@ -72,8 +72,8 @@ func NewClient(operatorSocket, agentSocket, apiTokenPath, tcpBaseURL string) *Cl
 		agentSocket:    agentSocket,
 		apiTokenPath:   apiTokenPath,
 		tcpBaseURL:     strings.TrimRight(tcpBaseURL, "/"),
-		opHTTP:         unixHTTPClient(operatorSocket, defaultRequestTimeout),
-		agentHTTP:      unixHTTPClient(agentSocket, defaultRequestTimeout),
+		opHTTP:         unixHTTPClient(operatorSocket, 0, defaultRequestTimeout),
+		agentHTTP:      unixHTTPClient(agentSocket, defaultRequestTimeout, defaultRequestTimeout),
 		tcpHTTP: &http.Client{
 			Timeout: defaultRequestTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -140,13 +140,13 @@ func DefaultClient(dataDir string) *Client {
 	)
 }
 
-func unixHTTPClient(sockPath string, timeout time.Duration) *http.Client {
+func unixHTTPClient(sockPath string, timeout, dialTimeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
 			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{Timeout: timeout}).DialContext(ctx, "unix", sockPath)
+				return (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "unix", sockPath)
 			},
 		},
 	}

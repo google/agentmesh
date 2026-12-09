@@ -531,3 +531,96 @@ func TestCallChild_PromptKeepsInflightWhenCallerCancelsAfterEnqueue(t *testing.T
 		t.Fatal("timed out waiting for EventKindPromptResult after caller cancelled mid-write")
 	}
 }
+
+func TestSupervisedSession_SlowSubscriberClosedSoReplayFillsGap(t *testing.T) {
+	store, err := OpenStore(t.TempDir(), 5000)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	sess := &SupervisedSession{
+		sessionID:   "acp_slow_sub",
+		serviceName: "devbox",
+		store:       store,
+		status:      SessionStatusRunning,
+		subscribers: make(map[uint64]chan *Event),
+		doneCh:      make(chan struct{}),
+	}
+	if err := store.UpsertSession(&SessionSummary{
+		SessionID:   sess.sessionID,
+		ServiceName: sess.serviceName,
+		AgentID:     "claude",
+		CWD:         t.TempDir(),
+		Status:      SessionStatusRunning,
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+
+	_, _, liveCh, unsub, err := sess.Subscribe(0, 100)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer unsub()
+
+	totalEvents := subscriberBufferSize + 5
+	for i := 0; i < totalEvents; i++ {
+		sess.recordEvent(&Event{
+			SessionID:      sess.sessionID,
+			Kind:           EventKindSessionUpdate,
+			JSONRPCPayload: []byte(`{"jsonrpc":"2.0","method":"session/update"}`),
+		})
+	}
+
+	drained := 0
+	for range liveCh {
+		drained++
+	}
+	if drained != subscriberBufferSize {
+		t.Fatalf("drained %d events before channel close, want %d", drained, subscriberBufferSize)
+	}
+	if got := sess.SubscriberCount(); got != 0 {
+		t.Fatalf("SubscriberCount = %d, want 0 after slow subscriber eviction", got)
+	}
+
+	replayed, hasMore, err := store.EventsAfterPage(sess.sessionID, uint64(drained), 100)
+	if err != nil {
+		t.Fatalf("EventsAfterPage: %v", err)
+	}
+	if hasMore {
+		t.Fatalf("hasMore = true, want false")
+	}
+	if len(replayed) != totalEvents-drained {
+		t.Fatalf("replayed %d events, want %d", len(replayed), totalEvents-drained)
+	}
+}
+
+func TestSupervisedSession_SetStatusIgnoresAfterExitAndPromptRequiresID(t *testing.T) {
+	sess := &SupervisedSession{
+		sessionID:   "acp_terminal",
+		serviceName: "devbox",
+		status:      SessionStatusExited,
+		closed:      true,
+		subscribers: make(map[uint64]chan *Event),
+		doneCh:      make(chan struct{}),
+	}
+	sess.setStatus(SessionStatusIdle, "")
+	if sess.Summary().Status != SessionStatusExited {
+		t.Fatalf("status = %v, want exited", sess.Summary().Status)
+	}
+
+	liveSess := &SupervisedSession{
+		sessionID:   "acp_live_notif",
+		serviceName: "devbox",
+		status:      SessionStatusIdle,
+		subscribers: make(map[uint64]chan *Event),
+		doneCh:      make(chan struct{}),
+	}
+	_, err := liveSess.SendRPC(context.Background(), []byte(`{"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[]}}`))
+	if err == nil {
+		t.Fatal("SendRPC(session/prompt without id) succeeded, want error")
+	}
+	if liveSess.Summary().Status != SessionStatusIdle {
+		t.Fatalf("status = %v, want idle", liveSess.Summary().Status)
+	}
+}

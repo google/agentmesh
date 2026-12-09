@@ -327,6 +327,7 @@ func (s *ACPService) HandleStreamPassThrough(stream network.Stream, reqCtx Reque
 	}()
 
 	waitForChildExit := func(alreadyExited bool) {
+		defer reapACPChildGroup(cmd)
 		if alreadyExited {
 			return
 		}

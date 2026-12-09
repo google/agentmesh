@@ -815,3 +815,206 @@ func TestSupervisorOperatorInfoAndPairDeepLink(t *testing.T) {
 		t.Fatalf("unexpected detected agents: %v", opInfo.GetDetectedAgents())
 	}
 }
+
+func TestSupervisorAuthorization_SessionScopedPairCodeFallbackAndMultiSession(t *testing.T) {
+	sup, err := NewSupervisor(SupervisorOptions{
+		ServiceName: "devbox",
+		OwnerEmail:  "alice@example.com",
+		Config: api.ACPConfig{
+			RequirePairCode: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSupervisor: %v", err)
+	}
+	defer func() { _ = sup.Close() }()
+
+	caller := CallerIdentity{PeerID: "12D3KooWAliceAttach", Email: "alice@example.com"}
+
+	// 1. Redeem session-scoped code1 for session c1.
+	code1, _, err := sup.MintPairCode("acp_c1", time.Minute)
+	if err != nil {
+		t.Fatalf("MintPairCode(c1): %v", err)
+	}
+	if err := sup.AuthorizeCaller(caller, code1, "acp_c1", false); err != nil {
+		t.Fatalf("AuthorizeCaller(c1, code1): %v", err)
+	}
+
+	// 2. Repeated service-level calls (e.g. acp attach sending used code1 on session/list)
+	// must succeed and must NOT trigger rate-limit lockout after >10 calls (R3-S14-04).
+	for i := 0; i < 15; i++ {
+		if err := sup.AuthorizeCaller(caller, code1, "", false); err != nil {
+			t.Fatalf("service-level call %d with used code1 failed: %v", i, err)
+		}
+	}
+
+	// 3. Multi-session QR pairing (R3-C03-05): mint code2 for c2, send initialize (targetSessionID=="")
+	// with code2, then call session/load(c2) with no pairCode. code2 must have been redeemed!
+	code2, _, err := sup.MintPairCode("acp_c2", time.Minute)
+	if err != nil {
+		t.Fatalf("MintPairCode(c2): %v", err)
+	}
+	if err := sup.AuthorizeCaller(caller, code2, "", false); err != nil {
+		t.Fatalf("initialize with code2 failed: %v", err)
+	}
+	if err := sup.AuthorizeCaller(caller, "", "acp_c2", false); err != nil {
+		t.Fatalf("session/load(acp_c2) without pairCode failed (code2 was not redeemed): %v", err)
+	}
+}
+
+func TestSupervisorAuthorization_RateLimitIsolatedByPrincipal(t *testing.T) {
+	sup, err := NewSupervisor(SupervisorOptions{
+		ServiceName: "shared-proxy-box",
+		OwnerEmail:  "alice@example.com",
+		Config: api.ACPConfig{
+			AllowedPrincipals: []string{"email:alice@example.com"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSupervisor: %v", err)
+	}
+	defer func() { _ = sup.Close() }()
+
+	sharedPeer := "12D3KooWSharedGateway"
+	mallory := CallerIdentity{PeerID: sharedPeer, Email: "mallory@example.com"}
+	alice := CallerIdentity{PeerID: sharedPeer, Email: "alice@example.com"}
+
+	for i := 0; i < maxAuthFailsPerMin+2; i++ {
+		if err := sup.AuthorizeCaller(mallory, "", "", false); !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("mallory attempt %d: got %v, want ErrUnauthorized", i, err)
+		}
+	}
+
+	if err := sup.AuthorizeCaller(alice, "", "", false); err != nil {
+		t.Fatalf("alice on shared proxy peer was locked out by mallory: %v", err)
+	}
+}
+
+func TestSupervisor_FastExitDoesNotWedgeMaxSessions(t *testing.T) {
+	workspaceDir := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(workspaceDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(t.TempDir(), "fast-exit-agent.sh")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fast_1"}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	autoDetect := false
+	sup, err := NewSupervisor(SupervisorOptions{
+		ServiceName: "fastexit",
+		OwnerEmail:  "alice@example.com",
+		Config: api.ACPConfig{
+			Enabled:          true,
+			MaxSessions:      1,
+			AllowedRoots:     []string{workspaceDir},
+			AutoDetectAgents: &autoDetect,
+			Agents: []api.ACPAgentConfig{{
+				ID:      "claude",
+				Name:    "Fast Exit Agent",
+				Command: []string{"/bin/sh", scriptPath},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSupervisor: %v", err)
+	}
+	defer func() { _ = sup.Close() }()
+
+	for i := 0; i < 4; i++ {
+		created, err := sup.CreateSession(context.Background(), CreateSessionParams{AgentID: "claude", CWD: workspaceDir})
+		if err != nil {
+			t.Fatalf("CreateSession %d: %v", i, err)
+		}
+		// Wait for reapProcess to finish.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sum, gErr := sup.GetSessionSummary(created.Session.SessionID)
+			if gErr == nil && (sum.Status == SessionStatusExited || sum.Status == SessionStatusError) {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		sum, err := sup.GetSessionSummary(created.Session.SessionID)
+		if err != nil {
+			t.Fatalf("GetSessionSummary %d: %v", i, err)
+		}
+		if sum.Status != SessionStatusExited && sum.Status != SessionStatusError {
+			t.Fatalf("session %d status = %v, want exited/error", i, sum.Status)
+		}
+	}
+}
+
+func TestSupervisor_CloseWaitsForInFlightCreateSession(t *testing.T) {
+	workspaceDir := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(workspaceDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	startedFile := filepath.Join(t.TempDir(), "started")
+	scriptPath := filepath.Join(t.TempDir(), "slow-init-agent.sh")
+	script := `#!/bin/sh
+touch "` + startedFile + `"
+sleep 30
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	autoDetect := false
+	sup, err := NewSupervisor(SupervisorOptions{
+		ServiceName: "closewait",
+		DataDir:     t.TempDir(),
+		OwnerEmail:  "alice@example.com",
+		Config: api.ACPConfig{
+			Enabled:          true,
+			AllowedRoots:     []string{workspaceDir},
+			AutoDetectAgents: &autoDetect,
+			Agents: []api.ACPAgentConfig{{
+				ID:      "claude",
+				Name:    "Slow Init Agent",
+				Command: []string{"/bin/sh", scriptPath},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSupervisor: %v", err)
+	}
+
+	createDone := make(chan error, 1)
+	go func() {
+		_, cErr := sup.CreateSession(context.Background(), CreateSessionParams{AgentID: "claude", CWD: workspaceDir})
+		createDone <- cErr
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Stat(startedFile); statErr == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if err := sup.Close(); err != nil {
+		t.Fatalf("Supervisor.Close: %v", err)
+	}
+	select {
+	case cErr := <-createDone:
+		if cErr == nil {
+			t.Fatal("CreateSession succeeded after Supervisor.Close, want error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CreateSession did not exit before/with Supervisor.Close")
+	}
+}

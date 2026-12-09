@@ -256,7 +256,7 @@ func (a *trayApp) watchActions() {
 			cancel()
 			a.triggerRefresh()
 		case <-a.reconnectItem.ClickedCh:
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			if _, err := a.client.AttachStoredMesh(ctx, api.GatewayMode_GATEWAY_MODE_MESH); err != nil {
 				log.Printf("agentmesh-tray: reconnect mesh failed: %v", err)
 			}

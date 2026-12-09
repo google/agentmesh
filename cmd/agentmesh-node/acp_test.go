@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -627,5 +628,216 @@ func TestACPStdioAttachBridge_CWDOverrideAndSingleRootRemap(t *testing.T) {
 				t.Fatalf("expected remap log on stderr, got %q", errBuf.String())
 			}
 		})
+	}
+}
+
+func TestACPAttachBridge_SSEReconnectsWithAfterSeq(t *testing.T) {
+	var sseCalls atomic.Int32
+	var secondAfterSeq atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		call := sseCalls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if call == 1 {
+			_, _ = fmt.Fprint(w, "id: 7\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"n\":1}}\n\n")
+			return
+		}
+		secondAfterSeq.Store(r.URL.Query().Get("afterSeq"))
+		_, _ = fmt.Fprint(w, "id: 8\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"n\":2}}\n\n")
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	outR, outW := io.Pipe()
+	defer func() { _ = outR.Close(); _ = outW.Close() }()
+	var errBuf bytes.Buffer
+	bridge := &acpStdioAttachBridge{
+		client:         srv.Client(),
+		remoteEndpoint: srv.URL + "/acp",
+		out:            outW,
+		errOut:         &errBuf,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bridge.startSSE(ctx, "acp_reconn_1", 0)
+
+	got := make([]string, 0, 2)
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		sc := bufio.NewScanner(outR)
+		for sc.Scan() {
+			got = append(got, sc.Text())
+			if len(got) >= 2 {
+				cancel()
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-scanDone:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for reconnected SSE event (got=%v, stderr=%s)", got, errBuf.String())
+	}
+	bridge.wg.Wait()
+
+	if seq, _ := secondAfterSeq.Load().(string); seq != "7" {
+		t.Fatalf("second SSE GET afterSeq = %q, want \"7\"", seq)
+	}
+	if len(got) != 2 || !strings.Contains(got[1], `"n":2`) {
+		t.Fatalf("unexpected stdout events: %v", got)
+	}
+}
+
+func TestACPAttachBridge_DropsOversizedLines(t *testing.T) {
+	var postCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			postCount.Add(1)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":1}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		oversizedSSE := "data: " + strings.Repeat("b", maxAttachBodyBytes+16) + "\n\n"
+		_, _ = io.WriteString(w, oversizedSSE)
+		_, _ = io.WriteString(w, "id: 1\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"ok\":true}}\n\n")
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	oversizedStdin := strings.Repeat("a", maxAttachBodyBytes+16) + "\n"
+	validStdin := `{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":1}}` + "\n"
+
+	var outBuf, errBuf bytes.Buffer
+	bridge := &acpStdioAttachBridge{
+		client:         srv.Client(),
+		remoteEndpoint: srv.URL + "/acp",
+		in:             strings.NewReader(oversizedStdin + validStdin),
+		out:            &outBuf,
+		errOut:         &errBuf,
+	}
+	if err := bridge.Run(context.Background()); err != nil {
+		t.Fatalf("bridge.Run: %v", err)
+	}
+	if postCount.Load() != 1 {
+		t.Fatalf("postCount = %d, want 1 (oversized stdin line must be dropped)", postCount.Load())
+	}
+	if !strings.Contains(outBuf.String(), `"id":2`) {
+		t.Fatalf("expected valid initialize response in stdout, got %q", outBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "dropped oversized stdin line") {
+		t.Fatalf("expected oversized stdin warning in stderr, got %q", errBuf.String())
+	}
+
+	// Also verify SSE oversized line is dropped without halting subsequent valid SSE events.
+	outR, outW := io.Pipe()
+	defer func() { _ = outR.Close(); _ = outW.Close() }()
+	var sseErr bytes.Buffer
+	sseBridge := &acpStdioAttachBridge{
+		client:         srv.Client(),
+		remoteEndpoint: srv.URL + "/acp",
+		out:            outW,
+		errOut:         &sseErr,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sseBridge.startSSE(ctx, "acp_big_sse", 0)
+	lineCh := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(outR)
+		if sc.Scan() {
+			lineCh <- sc.Text()
+		}
+	}()
+	select {
+	case line := <-lineCh:
+		cancel()
+		if !strings.Contains(line, `"ok":true`) {
+			t.Fatalf("unexpected SSE output: %q", line)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for valid SSE line after oversized frame (stderr=%s)", sseErr.String())
+	}
+	sseBridge.wg.Wait()
+	if !strings.Contains(sseErr.String(), "dropped oversized SSE line") {
+		t.Fatalf("expected oversized SSE warning in stderr, got %q", sseErr.String())
+	}
+}
+
+func TestNewLocalSidecarHTTPClient_RejectsRedirectsAndNonLoopbackHTTP(t *testing.T) {
+	if _, _, err := newLocalSidecarHTTPClient(nil, "", "http://remote.example.com:8080"); err == nil {
+		t.Fatal("expected non-loopback http:// --api-addr to be rejected")
+	}
+
+	var redirectSinkHit atomic.Int32
+	sinkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectSinkHit.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sinkSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, sinkSrv.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirSrv.Close()
+
+	client, baseURL, err := newLocalSidecarHTTPClient(nil, "", redirSrv.URL)
+	if err != nil {
+		t.Fatalf("newLocalSidecarHTTPClient: %v", err)
+	}
+	bridge := &acpStdioAttachBridge{
+		client:         client,
+		remoteEndpoint: baseURL + "/acp",
+		apiToken:       "secret-api-tok",
+		pairCode:       "pair-123",
+	}
+	status, _, err := bridge.postRPC(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
+	if err != nil {
+		t.Fatalf("postRPC: %v", err)
+	}
+	if status != http.StatusTemporaryRedirect {
+		t.Fatalf("status = %d, want 307 (redirect must not be followed)", status)
+	}
+	if redirectSinkHit.Load() != 0 {
+		t.Fatalf("redirectSinkHit = %d, want 0", redirectSinkHit.Load())
+	}
+}
+
+func TestACPController_UnregisterDeletesPairedPeers(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := acp.OpenStore(dataDir, 100)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	exp := time.Now().UTC().Add(time.Hour)
+	if err := st.RecordPairedPeer("ephemeral-svc", "peer-1", "email:alice@example.com", "", exp); err != nil {
+		t.Fatalf("RecordPairedPeer: %v", err)
+	}
+
+	ctrl := &acpController{
+		store: st,
+		services: map[string]*managedACPService{
+			"ephemeral-svc": {svc: node.NewInProcessACPService("ephemeral-svc", "", http.NewServeMux(), nil)},
+		},
+		order: []string{"ephemeral-svc"},
+	}
+	if err := ctrl.Unregister(context.Background(), "ephemeral-svc"); err != nil {
+		t.Fatalf("Unregister: %v", err)
+	}
+	if st.IsPeerPaired("ephemeral-svc", "peer-1", "email:alice@example.com", "") {
+		t.Fatal("paired grant survived acpController.Unregister")
 	}
 }
