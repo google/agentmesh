@@ -366,8 +366,11 @@ def test_wss_is_dialed_with_certificate_verification():
     host = create_mesh_host(Identity.generate())
     transports = host.get_network().transport_manager.get_transports()  # type: ignore[attr-defined]
     ws = next(t for t in transports if isinstance(t, WebsocketTransport))
-    assert not ws._config.insecure_skip_verify  # noqa: SLF001 - py-libp2p offers no getter
-    context = ws._config.tls_client_config or ws._default_client_ssl_context()  # noqa: SLF001
+    config = ws._config  # noqa: SLF001 - py-libp2p offers no getter
+    # A client dial takes tls_config, then tls_client_config, then the default.
+    assert config.tls_config is None
+    assert not config.insecure_skip_verify
+    context = config.tls_client_config or ws._default_client_ssl_context()  # noqa: SLF001
     assert context.verify_mode == ssl.CERT_REQUIRED
     assert context.check_hostname
 
