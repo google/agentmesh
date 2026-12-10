@@ -28,6 +28,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	"github.com/multiformats/go-multiaddr"
 )
@@ -70,33 +71,47 @@ func TestNoiseOnlyPeer(t *testing.T) {
 	}
 
 	nodeID := mesh.samNode.peerID
-	// The node reserved on a router of its choosing; a relayed connection
-	// reports no security protocol in its ConnState, so that this peer, which
-	// has Noise alone, gets one at all is the check. The peer must have passed
-	// the handshake with the router it dials through.
-	var relayErrs []string
-	connected := false
+	// A relayed connection reports no security protocol in its ConnState, so
+	// that this peer, which has Noise alone, gets one at all is the check. The
+	// peer must have passed the handshake with the router it dials through, so
+	// it runs it with every router first. The node reserves on a router of its
+	// choosing a moment after it starts, and until then the router refuses a
+	// circuit to it with NO_RESERVATION: the peer dials through each router in
+	// turn until one carries the circuit, as a member reaching a peer that has
+	// just joined would.
 	for _, routerAddr := range mesh.routerAddrs {
 		via, err := peer.AddrInfoFromString(routerAddr)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if via.ID != router.ID {
-			if err := h.Connect(ctx, *via); err != nil {
-				t.Fatalf("noise-only peer could not connect to router %s: %v", routerAddr, err)
-			}
-			authHandshake(t, ctx, h, via.ID, biscuit)
-		}
-		relayed := multiaddr.StringCast(routerAddr + "/p2p-circuit/p2p/" + nodeID.String())
-		if err := h.Connect(network.WithAllowLimitedConn(ctx, "test"), peer.AddrInfo{ID: nodeID, Addrs: []multiaddr.Multiaddr{relayed}}); err != nil {
-			relayErrs = append(relayErrs, fmt.Sprintf("%s: %v", routerAddr, err))
+		if via.ID == router.ID {
 			continue
 		}
-		connected = true
-		break
+		if err := h.Connect(ctx, *via); err != nil {
+			t.Fatalf("noise-only peer could not connect to router %s: %v", routerAddr, err)
+		}
+		authHandshake(t, ctx, h, via.ID, biscuit)
 	}
-	if !connected {
-		t.Fatalf("noise-only peer could not reach the node through any router:\n  %s", strings.Join(relayErrs, "\n  "))
+	var relayErrs []string
+	deadline := time.Now().Add(10 * time.Second)
+dial:
+	for {
+		relayErrs = relayErrs[:0]
+		for _, routerAddr := range mesh.routerAddrs {
+			relayed := multiaddr.StringCast(routerAddr + "/p2p-circuit/p2p/" + nodeID.String())
+			if err := h.Connect(network.WithAllowLimitedConn(ctx, "test"), peer.AddrInfo{ID: nodeID, Addrs: []multiaddr.Multiaddr{relayed}}); err != nil {
+				relayErrs = append(relayErrs, fmt.Sprintf("%s: %v", routerAddr, err))
+				continue
+			}
+			break dial
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("noise-only peer could not reach the node through any router within 10s:\n  %s", strings.Join(relayErrs, "\n  "))
+		}
+		// A failed dial puts the node's circuit addresses in backoff, which
+		// would refuse the next attempt without asking the router.
+		h.Network().(*swarm.Swarm).Backoff().Clear(nodeID)
+		time.Sleep(200 * time.Millisecond)
 	}
 	nodeBiscuit := authHandshake(t, ctx, h, nodeID, biscuit)
 	if err := identity.VerifyBiscuitRole(nodeBiscuit, mesh.cpPriv.Public().(ed25519.PublicKey), api.RoleNode, 5*time.Second); err != nil {
