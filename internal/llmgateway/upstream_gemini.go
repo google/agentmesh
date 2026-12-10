@@ -301,8 +301,8 @@ func convertGeminiResponse(resp *genai.GenerateContentResponse, reqModel string,
 		out.Usage = convertGeminiUsage(resp.UsageMetadata)
 	}
 	callIdx := 0
-	sawToolCall := false
 	if len(resp.Candidates) > 0 && resp.Candidates[0] != nil {
+		sawToolCall := false
 		cand := resp.Candidates[0]
 		out.StopReason = mapGeminiFinishReason(cand.FinishReason)
 		if cand.Content != nil {
