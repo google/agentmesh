@@ -120,9 +120,9 @@ def test_a_concrete_address_passes_through():
 def test_a_websocket_address_is_dialed_by_its_name():
     """A TLS-terminating edge in front of the router (agentmesh-one behind a tunnel)
     selects the origin by the name in the TLS SNI and the Host header.
-    py-libp2p resolves the name first and sends the IP (libp2p/py-libp2p#1549
-    not yet released); the host sends the name. Pinned on the Host header of
-    the upgrade request, the SNI is the same string."""
+    py-libp2p before 0.8.1 resolved the name first and sent the IP
+    (libp2p/py-libp2p#1549); the host sends the name. Pinned on the Host header
+    of the upgrade request, the SNI is the same string."""
     seen: dict[str, str] = {}
 
     async def record(stream):
