@@ -1074,17 +1074,11 @@ func TestCrossProtocolGeminiContinuationSurfacesAsTruncated(t *testing.T) {
 	// more to say, offering a continuation_token the gateway does not carry.
 	// The client has to be told the turn was cut short, not that it ended.
 	gemServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body := `{
-			"modelVersion": "gemini-2.5-pro",
-			"candidates": [{
-				"content": {"role": "model", "parts": [{"text": "The first half of the ans"}]},
-				"finishReason": "CONTINUATION"
-			}],
-			"usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 6}
-		}`
+		// One line, so the streaming branch can send it as a single SSE frame.
+		body := `{"modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"The first half of the ans"}]},"finishReason":"CONTINUATION"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":6}}`
 		if strings.Contains(r.URL.Path, "streamGenerateContent") {
 			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", strings.Join(strings.Fields(body), " "))
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", body)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -1131,6 +1125,12 @@ func TestCrossProtocolGeminiContinuationSurfacesAsTruncated(t *testing.T) {
 			name: "anthropic_non_streaming",
 			path: "/v1/messages",
 			body: `{"model":"gemini:gemini-2.5-pro","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+			want: `"stop_reason":"max_tokens"`,
+		},
+		{
+			name: "anthropic_streaming",
+			path: "/v1/messages",
+			body: `{"model":"gemini:gemini-2.5-pro","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
 			want: `"stop_reason":"max_tokens"`,
 		},
 	} {
