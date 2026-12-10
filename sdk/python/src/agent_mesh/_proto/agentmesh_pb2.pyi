@@ -1439,16 +1439,18 @@ class STSTokenResponse(_message.Message):
     def __init__(self, jwt: _Optional[str] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., subject: _Optional[str] = ..., roles: _Optional[_Iterable[str]] = ..., task_name: _Optional[str] = ...) -> None: ...
 
 class ServiceInfo(_message.Message):
-    __slots__ = ["description", "ingress", "name", "type"]
+    __slots__ = ["description", "forward_context", "ingress", "name", "type"]
     DESCRIPTION_FIELD_NUMBER: _ClassVar[int]
+    FORWARD_CONTEXT_FIELD_NUMBER: _ClassVar[int]
     INGRESS_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     TYPE_FIELD_NUMBER: _ClassVar[int]
     description: str
+    forward_context: bool
     ingress: ServiceIngress
     name: str
     type: ServiceType
-    def __init__(self, type: _Optional[_Union[ServiceType, str]] = ..., name: _Optional[str] = ..., description: _Optional[str] = ..., ingress: _Optional[_Union[ServiceIngress, _Mapping]] = ...) -> None: ...
+    def __init__(self, type: _Optional[_Union[ServiceType, str]] = ..., name: _Optional[str] = ..., description: _Optional[str] = ..., ingress: _Optional[_Union[ServiceIngress, _Mapping]] = ..., forward_context: bool = ...) -> None: ...
 
 class ServiceIngress(_message.Message):
     __slots__ = ["allow", "auth_mode"]
