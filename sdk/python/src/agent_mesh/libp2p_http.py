@@ -84,7 +84,9 @@ async def _read_or_eof(stream: INetStream, peer_id: ID) -> bytes:
     except StreamEOF:
         return b""
     except Exception as err:
-        raise ConnectionError(f"peer {peer_id} broke the stream mid-response: {err}") from err
+        # py-libp2p's StreamReset carries no message; name it instead.
+        reason = str(err) or type(err).__name__
+        raise ConnectionError(f"peer {peer_id} broke the stream mid-response: {reason}") from err
 
 
 def mesh_http_target(target_service: str, path: str = "") -> str:
