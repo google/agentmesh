@@ -105,8 +105,7 @@ pinned by a test:
 - A body cut by a reset is an error and not a body that ended: since 0.8.2
   py-libp2p raises a reset on a bounded read (libp2p/py-libp2p#1560), and
   the Python `/libp2p-http` client turns it into a `ConnectionError`.
-- A `/dns4/<host>/tcp/443/wss` address is dialed by name, so the name is the
-  TLS SNI and the Host header a TLS-terminating edge selects the origin by
+- A `/dns4/<host>/tcp/443/wss` address is dialed by name, so the name is used as the TLS SNI and the Host header by which a TLS-terminating edge selects the origin
   (py-libp2p sent the IP before 0.8.1, libp2p/py-libp2p#1549). `wss` is
   dialed with certificate verification against the system roots, which
   py-libp2p does by default since 0.8.1 (libp2p/py-libp2p#1550).
