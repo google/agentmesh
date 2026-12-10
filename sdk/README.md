@@ -102,16 +102,14 @@ pinned by a test:
   `new_stream` with the caller's deadline and hangs up on a connection that
   cannot open a stream in time, so the call fails instead of parking and
   the slots go with the connection.
-- py-libp2p's yamux drops a reset stream's bookkeeping once its buffer is
-  drained, and a bounded read then reports the end of the stream. The
-  Python `/libp2p-http` client reads the muxed stream's reset flag on EOF,
-  so a body cut by a reset is an error and not a body that ended.
-- py-libp2p's WebSocket transport resolves a `/dns4/<host>/tcp/443/wss`
-  address to its IP before dialing and names the IP in the TLS SNI and the
-  Host header, which a TLS-terminating edge answers with 403; the Python
-  host dials such addresses by name (libp2p/py-libp2p#1549). It also dials
-  `wss` with certificate verification off unless given a TLS context
-  (libp2p/py-libp2p#1550); the host gives it the system roots.
+- A body cut by a reset is an error and not a body that ended: since 0.8.2
+  py-libp2p raises a reset on a bounded read (libp2p/py-libp2p#1560), and
+  the Python `/libp2p-http` client turns it into a `ConnectionError`.
+- A `/dns4/<host>/tcp/443/wss` address is dialed by name, so the name is the
+  TLS SNI and the Host header a TLS-terminating edge selects the origin by
+  (py-libp2p sent the IP before 0.8.1, libp2p/py-libp2p#1549). `wss` is
+  dialed with certificate verification against the system roots, which
+  py-libp2p does by default since 0.8.1 (libp2p/py-libp2p#1550).
 - A member keeps no DHT. Both SDKs ask a router they hold over
   `/mesh/directory/1.0.0` (`discovery.ts`, `agent_mesh/discovery.py`), one
   `DirectoryRequest` per stream, and the router answers from its own
