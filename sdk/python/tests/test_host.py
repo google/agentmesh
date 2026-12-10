@@ -359,14 +359,15 @@ def test_hanging_up_on_a_stalled_connection_is_bounded_too():
 
 
 def test_wss_is_dialed_with_certificate_verification():
-    """py-libp2p dials wss with verification off unless given a TLS client
-    context (libp2p/py-libp2p#1550); the host gives it the system roots, so
-    an edge's certificate is checked as go-libp2p and js-libp2p check it."""
+    """An edge's certificate is checked against the system roots, as go-libp2p
+    and js-libp2p check it. py-libp2p does this by default since 0.8.1
+    (libp2p/py-libp2p#1555); before that it dialed wss with verification off
+    unless the host passed a context."""
     host = create_mesh_host(Identity.generate())
     transports = host.get_network().transport_manager.get_transports()  # type: ignore[attr-defined]
     ws = next(t for t in transports if isinstance(t, WebsocketTransport))
-    context = ws._config.tls_client_config  # noqa: SLF001 - py-libp2p offers no getter
-    assert context is not None
+    assert not ws._config.insecure_skip_verify  # noqa: SLF001 - py-libp2p offers no getter
+    context = ws._config.tls_client_config or ws._default_client_ssl_context()  # noqa: SLF001
     assert context.verify_mode == ssl.CERT_REQUIRED
     assert context.check_hostname
 
