@@ -20,7 +20,6 @@ here is trio async."""
 from __future__ import annotations
 
 import os
-import ssl
 from datetime import datetime, timedelta, timezone
 
 import multiaddr
@@ -78,10 +77,6 @@ def create_mesh_host(identity: Identity) -> IHost:
         sec_opt={TLS_PROTOCOL_ID: tls},
         muxer_opt={TProtocol(YAMUX_PROTOCOL_ID): Yamux},
         enable_websocket=True,
-        # py-libp2p dials wss with certificate verification off unless given
-        # a context (libp2p/py-libp2p#1550); the system roots, as go-libp2p
-        # and js-libp2p use.
-        tls_client_config=ssl.create_default_context(),
         # A member connects to its routers and to the peers it calls.
         # py-libp2p's AutoConnector would otherwise dial every peer
         # in the peerstore every 30s while under 100 connections, including
