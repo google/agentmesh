@@ -114,7 +114,7 @@ func requireIdentityEvidenceTransport(next http.Handler) http.Handler {
 func writeEvidenceProtoJSON(w http.ResponseWriter, status int, value proto.Message) {
 	body, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(value)
 	if err != nil {
-		logger.Errorf("[IdentityEvidence] Failed to encode response: %v", err)
+		logger.Errorw("[IdentityEvidence] Failed to encode response", "error", err)
 		writeEvidenceError(w, http.StatusInternalServerError, "Failed to encode response")
 		return
 	}
@@ -123,7 +123,7 @@ func writeEvidenceProtoJSON(w http.ResponseWriter, status int, value proto.Messa
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	if _, err := w.Write(body); err != nil {
-		logger.Errorf("[IdentityEvidence] Failed to write response: %v", err)
+		logger.Errorw("[IdentityEvidence] Failed to write response", "error", err)
 	}
 }
 
@@ -152,7 +152,7 @@ func handleIdentityEvidence(n *AgentMeshNode, w http.ResponseWriter, r *http.Req
 	}
 	response, err := n.buildIdentityEvidence(time.Now().UTC())
 	if err != nil {
-		logger.Warnf("[IdentityEvidence] Local identity unavailable: %v", err)
+		logger.Warnw("[IdentityEvidence] Local identity unavailable", "peer_id", n.Host.ID().String(), "error", err)
 		writeEvidenceError(w, http.StatusServiceUnavailable, "Identity evidence unavailable")
 		return
 	}
@@ -188,13 +188,13 @@ func handlePeerEvidence(n *AgentMeshNode, w http.ResponseWriter, r *http.Request
 
 	observation, err := n.fetchPeerBiscuitEvidence(r.Context(), requestedPeer)
 	if err != nil {
-		logger.Warnf("[IdentityEvidence] Peer evidence fetch failed for %s: %v", requestedPeer, err)
+		logger.Warnw("[IdentityEvidence] Peer evidence fetch failed", "peer_id", requestedPeer.String(), "error", err)
 		writeEvidenceError(w, http.StatusBadGateway, "Failed to fetch peer evidence")
 		return
 	}
 	response, err := n.buildPeerEvidence(requestedPeer, observation, time.Now().UTC())
 	if err != nil {
-		logger.Warnf("[IdentityEvidence] Peer evidence verification failed for %s: %v", requestedPeer, err)
+		logger.Warnw("[IdentityEvidence] Peer evidence verification failed", "peer_id", requestedPeer.String(), "error", err)
 		writeEvidenceError(w, http.StatusUnprocessableEntity, "Peer evidence is unverifiable")
 		return
 	}

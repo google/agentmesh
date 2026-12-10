@@ -187,7 +187,7 @@ func (d *routerDirectory) FindPeerDocuments(ctx context.Context, p peer.ID) (*ap
 	routers := d.routers()
 	if len(routers) == 0 {
 		directoryRequestsTotal.WithLabelValues(directoryOpFindPeer, directoryResultFailed).Inc()
-		logger.Warnf("[Directory] %s (documents): %v", directoryOpFindPeer, errNoDirectoryRouter)
+		logger.Warnw("[Directory] Ingress document lookup not sent", "operation", directoryOpFindPeer, "peer_id", p.String(), "error", errNoDirectoryRouter)
 		return nil, errNoDirectoryRouter
 	}
 
@@ -201,7 +201,7 @@ func (d *routerDirectory) FindPeerDocuments(ctx context.Context, p peer.ID) (*ap
 		resp, askErr := d.ask(ctx, router, data)
 		if askErr != nil {
 			lastErr = askErr
-			logger.Warnf("[Directory] %s (documents for %s) through router %s failed: %v", directoryOpFindPeer, p, router, askErr)
+			logger.Warnw("[Directory] Ingress document lookup through router failed", "operation", directoryOpFindPeer, "peer_id", p.String(), "router_peer_id", router.String(), "error", askErr)
 			if ctx.Err() != nil {
 				break
 			}
@@ -215,7 +215,7 @@ func (d *routerDirectory) FindPeerDocuments(ctx context.Context, p peer.ID) (*ap
 		}
 		bundle, verifyErr := api.VerifySignedIngressDocuments(p, resp.GetPeer().GetDocuments(), now)
 		if verifyErr != nil {
-			logger.Warnf("[Directory] Dropping unverified ingress documents for %s from router %s: %v", p, router, verifyErr)
+			logger.Warnw("[Directory] Dropping unverified ingress documents", "peer_id", p.String(), "router_peer_id", router.String(), "error", verifyErr)
 			lastErr = verifyErr
 			continue
 		}
@@ -262,7 +262,7 @@ func (d *routerDirectory) FindProviders(ctx context.Context, key []byte, limit i
 	for _, rec := range resp.GetProviders() {
 		info, err := addrInfoOf(rec)
 		if err != nil {
-			logger.Warnf("[Directory] Skipping a provider record the router sent: %v", err)
+			logger.Warnw("[Directory] Skipping a provider record the router sent", "peer_id", rec.GetPeerId(), "error", err)
 			continue
 		}
 		out = append(out, info)
@@ -304,7 +304,7 @@ func (d *routerDirectory) request(ctx context.Context, op string, req *api.Direc
 	routers := d.routers()
 	if len(routers) == 0 {
 		directoryRequestsTotal.WithLabelValues(op, directoryResultFailed).Inc()
-		logger.Warnf("[Directory] %s: %v", op, errNoDirectoryRouter)
+		logger.Warnw("[Directory] Request not sent", "operation", op, "error", errNoDirectoryRouter)
 		return nil, errNoDirectoryRouter
 	}
 	lookup := op == directoryOpFindProviders || op == directoryOpFindPeer
@@ -321,7 +321,7 @@ func (d *routerDirectory) request(ctx context.Context, op string, req *api.Direc
 			return resp, nil
 		}
 		lastErr = err
-		logger.Warnf("[Directory] %s through router %s failed: %v", op, router, err)
+		logger.Warnw("[Directory] Request through router failed", "operation", op, "router_peer_id", router.String(), "error", err)
 		if ctx.Err() != nil {
 			break
 		}
@@ -399,7 +399,7 @@ func rememberAddrs(ps peerstore.Peerstore, infos ...peer.AddrInfo) {
 		if len(info.Addrs) > 0 {
 			ps.AddAddrs(info.ID, info.Addrs, peerstore.TempAddrTTL)
 			if err := ps.Put(info.ID, PeerstoreKeyUnresolved, false); err != nil {
-				logger.Errorf("[Directory] Failed to clear peerstore unresolved key for %s: %v", info.ID, err)
+				logger.Errorw("[Directory] Failed to clear peerstore unresolved key", "peer_id", info.ID.String(), "error", err)
 			}
 		}
 	}

@@ -185,10 +185,10 @@ func (n *AgentMeshNode) InteractiveLoginWithMode(ctx context.Context, authURL, t
 		}
 		if listener == nil {
 			if deviceAuthURL != "" {
-				logger.Warnf("Could not bind local OIDC listener (ports %v busy: %v); falling back to device authorization flow.", oidcLoopbackPorts, err)
+				logger.Warnw("Could not bind local OIDC listener; falling back to device authorization flow", "ports", oidcLoopbackPorts, "error", err)
 				return n.DeviceLogin(ctx, deviceAuthURL, tokenURL, clientID, audience, requestRefresh)
 			}
-			logger.Warnf("Could not bind local OIDC listener (ports %v busy: %v). Falling back to headless (OOB) authorization.", oidcLoopbackPorts, err)
+			logger.Warnw("Could not bind local OIDC listener; falling back to headless (OOB) authorization", "ports", oidcLoopbackPorts, "error", err)
 			isHeadless = true
 			redirectURI = "urn:ietf:wg:oauth:2.0:oob"
 		} else {
@@ -231,10 +231,10 @@ func (n *AgentMeshNode) InteractiveLoginWithMode(ctx context.Context, authURL, t
 	if !isHeadless {
 		if err := openBrowserFunc(targetURL); err != nil {
 			if deviceAuthURL != "" {
-				logger.Warnf("Could not open a browser (%v); falling back to device authorization flow.", err)
+				logger.Warnw("Could not open a browser; falling back to device authorization flow", "error", err)
 				return n.DeviceLogin(ctx, deviceAuthURL, tokenURL, clientID, audience, requestRefresh)
 			}
-			logger.Warnf("Could not open a browser (%v); open the URL below manually or paste the callback code.", err)
+			logger.Warnw("Could not open a browser; open the URL below manually or paste the callback code", "error", err)
 		}
 	}
 
@@ -378,7 +378,7 @@ func (n *AgentMeshNode) InteractiveLoginWithMode(ctx context.Context, authURL, t
 	}
 	if refreshToken != "" && n.Store != nil {
 		if err := n.Store.SaveRefreshToken(refreshToken); err != nil {
-			logger.Warnf("Failed to save refresh token: %v", err)
+			logger.Warnw("Failed to save refresh token", "error", err)
 		}
 	}
 	return jwt, nil
@@ -438,7 +438,7 @@ func (n *AgentMeshNode) DeviceLogin(ctx context.Context, deviceAuthURL, tokenURL
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			logger.Errorf("Failed to close response body: %v", err)
+			logger.Errorw("Failed to close response body", "error", err)
 		}
 	}()
 
@@ -524,7 +524,7 @@ func (n *AgentMeshNode) DeviceLogin(ctx context.Context, deviceAuthURL, tokenURL
 		if err != nil {
 			// Transient network errors shouldn't abort the whole device flow: log
 			// and keep polling until the context is cancelled or the code expires.
-			logger.Warnf("Token polling request failed: %v. Retrying in %v...", err, pollInterval)
+			logger.Warnw("Token polling request failed; retrying", "retry_in", pollInterval.String(), "error", err)
 			select {
 			case <-ctx.Done():
 				return "", ctx.Err()
@@ -537,7 +537,7 @@ func (n *AgentMeshNode) DeviceLogin(ctx context.Context, deviceAuthURL, tokenURL
 		// server must not be able to exhaust memory.
 		body, readErr := io.ReadAll(io.LimitReader(tokenResp.Body, 1<<20))
 		if closeErr := tokenResp.Body.Close(); closeErr != nil {
-			logger.Errorf("Failed to close response body: %v", closeErr)
+			logger.Errorw("Failed to close response body", "error", closeErr)
 		}
 		if readErr != nil {
 			return "", fmt.Errorf("failed to read token polling response: %w", readErr)
@@ -561,7 +561,7 @@ func (n *AgentMeshNode) DeviceLogin(ctx context.Context, deviceAuthURL, tokenURL
 			}
 			if tokenData.RefreshToken != "" && n.Store != nil {
 				if saveErr := n.Store.SaveRefreshToken(tokenData.RefreshToken); saveErr != nil {
-					logger.Warnf("Failed to save refresh token: %v", saveErr)
+					logger.Warnw("Failed to save refresh token", "error", saveErr)
 				}
 			}
 			return jwt, nil
@@ -616,7 +616,7 @@ func (n *AgentMeshNode) DeviceLogin(ctx context.Context, deviceAuthURL, tokenURL
 func parseTokenResponse(resp *http.Response) (jwt string, refreshToken string, err error) {
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
-			logger.Errorf("Failed to close response body: %v", closeErr)
+			logger.Errorw("Failed to close response body", "error", closeErr)
 		}
 	}()
 
@@ -736,7 +736,7 @@ func openBrowser(targetURL string) error {
 		cmdErr = fmt.Errorf("unsupported platform")
 	}
 	if cmdErr != nil {
-		logger.Debugf("Failed to open browser: %v", cmdErr)
+		logger.Debugw("Failed to open browser", "error", cmdErr)
 		return cmdErr
 	}
 	return nil
@@ -765,7 +765,7 @@ func (n *AgentMeshNode) RefreshJWT(ctx context.Context, tokenURL, clientID, clie
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			logger.Errorf("Failed to close response body: %v", err)
+			logger.Errorw("Failed to close response body", "error", err)
 		}
 	}()
 

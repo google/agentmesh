@@ -241,7 +241,7 @@ func (s *EgressService) Init(ctx context.Context) error {
 				refuse(w, http.StatusBadGateway, "egress request signing failed", proxyStatusConfigurationError)
 				return
 			}
-			logger.Warnf("[Egress] %s: proxy error: %v", s.info.Name, err)
+			logger.Warnw("[Egress] Proxy error", "destination", s.info.Name, "error", err)
 			w.WriteHeader(http.StatusBadGateway)
 		},
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -340,7 +340,7 @@ func (s *EgressService) extractCallerContext(ctx context.Context) egressCallerCo
 		if pid, err := s.node.localPeerID(); err == nil {
 			ec.actorNode = pid.String()
 		} else {
-			logger.Warnf("[Egress] %s: failed to resolve local peer ID for caller context: %v", s.info.Name, err)
+			logger.Warnw("[Egress] Failed to resolve local peer ID for caller context", "destination", s.info.Name, "error", err)
 		}
 	}
 	rawBiscuit := CallerBiscuitFromContext(ctx)
@@ -363,7 +363,7 @@ func (s *EgressService) extractCallerContext(ctx context.Context) egressCallerCo
 			ec.rules = claims.TaskRules
 			return ec
 		} else {
-			logger.Debugf("[Egress] %s: failed to verify caller biscuit for egress context: %v", s.info.Name, err)
+			logger.Debugw("[Egress] Failed to verify caller biscuit for egress context", "destination", s.info.Name, "error", err)
 		}
 	}
 	return ec
@@ -450,7 +450,7 @@ func (n *AgentMeshNode) syncEgressAssignments(ctx context.Context, controlPlaneU
 	if errors.Is(err, cpclient.ErrNotFound) {
 		// A control plane predating egress destinations assigns none; the
 		// node keeps whatever it serves and does not report an error.
-		logger.Debugf("[Egress] control plane %s has no /egress endpoint; no destinations assigned", controlPlaneURL)
+		logger.Debugw("[Egress] Control plane has no /egress endpoint; no destinations assigned", "url", controlPlaneURL)
 		return nil
 	}
 	if err != nil {
@@ -532,7 +532,7 @@ func (n *AgentMeshNode) applyPendingEgress(ctx context.Context) {
 		return
 	}
 	if err := n.applyEgressAssignments(ctx, pending); err != nil {
-		logger.Warnf("[Egress] applying assignments received before start: %v", err)
+		logger.Warnw("[Egress] Applying assignments received before start", "error", err)
 	}
 }
 
