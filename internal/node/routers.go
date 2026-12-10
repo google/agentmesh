@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -343,7 +344,63 @@ func (n *AgentMeshNode) refreshRelays() {
 			relays = append(relays, c.AddrInfo)
 		}
 	}
+	n.setRelaysLocked(relays)
+}
+
+// setRelaysLocked replaces the routers offered to AutoRelay and wakes a
+// peer source waiting for them. n.mu must be held.
+func (n *AgentMeshNode) setRelaysLocked(relays []peer.AddrInfo) {
 	n.currentRelays = relays
+	if n.relaysChanged != nil {
+		close(n.relaysChanged)
+	}
+	n.relaysChanged = make(chan struct{})
+}
+
+// relayPeerSource is AutoRelay's peer source: the routers the node is
+// attached to, which are the ones that will grant it a reservation,
+// shuffled so a fleet spreads its reservations across them. It waits for
+// the first router to be attached rather than authenticated: a router joins
+// the relays only after its handshake returns, and a source that answered
+// in between would offer none, leaving the node without a reservation until
+// AutoRelay asks again (Options.AutoRelayMinInterval later).
+func (n *AgentMeshNode) relayPeerSource(ctx context.Context, numPeers int) <-chan peer.AddrInfo {
+	logger.Infof("[Relay] AutoRelay called PeerSource for %d peers", numPeers)
+	snapshot := func() ([]peer.AddrInfo, <-chan struct{}) {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.relaysChanged == nil {
+			n.relaysChanged = make(chan struct{})
+		}
+		return n.currentRelays, n.relaysChanged
+	}
+	relays, changed := snapshot()
+	c := make(chan peer.AddrInfo)
+	go func() {
+		defer close(c)
+		for len(relays) == 0 {
+			select {
+			case <-changed:
+				relays, changed = snapshot()
+			case <-ctx.Done():
+				logger.Infof("[Relay] PeerSource context done")
+				return
+			}
+		}
+		logger.Infof("[Relay] Yielding %d attached routers to AutoRelay", len(relays))
+		shuffled := slices.Clone(relays)
+		rand.Shuffle(len(shuffled), func(i, j int) {
+			shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
+		})
+		for _, r := range shuffled {
+			select {
+			case c <- r:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return c
 }
 
 func (n *AgentMeshNode) excludedRoutersLocked() map[peer.ID]bool {
