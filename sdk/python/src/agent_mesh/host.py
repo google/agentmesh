@@ -92,12 +92,13 @@ def create_mesh_host(identity: Identity) -> IHost:
     return host
 
 
-# agentmesh-node's swarm dial timeout. py-libp2p has none of its own: a SYN to an
-# address nobody answers waits on the kernel, about two minutes, and is then
-# retried, and a provider record can name a pod a rollout just replaced. A
-# router the control plane lists may be unreachable from where a member runs
-# (a public address a network policy drops), and the routers' DHT names it as
-# a closer peer to every lookup.
+# agentmesh-node's swarm dial timeout: the budget for the whole connect,
+# retries included. py-libp2p bounds each transport dial on its own since 0.8.2
+# (ConnectionConfig.dial_timeout, 10s; 5s for a private address), and a
+# provider record can name a pod a rollout just replaced. A router the control
+# plane lists may be unreachable from where a member runs (a public address a
+# network policy drops), and the routers' DHT names it as a closer peer to
+# every lookup.
 DIAL_TIMEOUT = 15.0
 
 # How long open_stream waits for the close of a connection it gave up on.
