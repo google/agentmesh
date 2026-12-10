@@ -1,5 +1,5 @@
 a2a-sdk>=1.4.0
-google-genai>=3.6.1
+google-genai>=3.7.0
 httpx>=0.29.0
 sse-starlette>=3.7.1
 starlette>=1.10.0
