@@ -16,7 +16,8 @@ agentmesh-console [flags]
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--control-plane` | `http://localhost:8080` | URL of the control plane. The console reads `/info` at start and proxies `/api/*` to this URL. The console does not start when the control plane does not answer. |
+| `--control-plane` | `http://localhost:8080` | URL of the control plane. The console reads `/info` at start and proxies `/api/*` to this URL. Non-loopback URLs must use `https://` unless `--insecure-control-plane` is set. The console does not start when the control plane does not answer. |
+| `--insecure-control-plane` | `false` | Allow plaintext `http://` URLs for non-loopback `--control-plane` and OIDC issuer/endpoints. Transmits operator credentials in cleartext; use only on private cluster networks. |
 | `--ca-cert` | | PEM CA certificate bundle used strictly to verify `--control-plane` over HTTPS for `/info` and `/api/*` proxying (custom-only pool; OIDC discovery uses system roots). Fails fast if `--control-plane` uses `http://`. |
 | `--admin-token-path` | | File containing the admin token. Can also be set with `AGENTMESH_ADMIN_TOKEN`. The console refuses to start without one. |
 | `--bind-addr` | `:8081` | HTTP listen address. |
