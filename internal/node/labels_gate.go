@@ -299,6 +299,24 @@ func (n *AgentMeshNode) VerifyPeerLabels(ctx context.Context, peerID peer.ID, re
 	return n.VerifyProvider(ctx, peerID, required, "")
 }
 
+// purgeLabelGateVerdicts drops every cached label-gate verdict.
+//
+// A cached verdict is a statement about a (peer, requirement, floor, service)
+// tuple, but what makes it true also depends on state the key does not carry:
+// the publish grants in the mesh policy. When the policy changes, a verdict
+// reached under the old rules says nothing about the new ones, and leaving it
+// cached lets a caller keep reaching a provider the operator has just
+// withdrawn until labelGateTTL expires.
+//
+// peerLabelGate is assigned once during construction and only read afterwards,
+// so it needs no lock here; lru.Cache is safe for concurrent use.
+func (n *AgentMeshNode) purgeLabelGateVerdicts() {
+	if n == nil || n.peerLabelGate == nil {
+		return
+	}
+	n.peerLabelGate.Purge()
+}
+
 // VerifyProvider ensures the peer is a provider this node may send a request
 // to: it holds a control-plane-attested credential bound to it, with labels
 // satisfying every pair of the caller's requirement and every pair of the

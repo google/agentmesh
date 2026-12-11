@@ -3591,6 +3591,13 @@ func (n *AgentMeshNode) syncMeshPolicy(ctx context.Context) error {
 	n.MeshPolicyMu.Unlock()
 
 	logger.Infof("Successfully synchronized mesh policy (%d rules)", len(rules))
+	if changed {
+		// The publish grants part of the mesh policy feed RequirePublish, which
+		// the label gate consults only while it has no cached verdict. Drop the
+		// verdicts so a withdrawn grant takes effect now instead of after
+		// labelGateTTL.
+		n.purgeLabelGateVerdicts()
+	}
 	if gpChanged && gpCallback != nil {
 		var cbCopy *api.GatewayPolicy
 		if gpClone != nil {
@@ -3644,6 +3651,11 @@ func (n *AgentMeshNode) SetManagedPolicy(mp *api.ManagedPolicy) {
 	n.MeshPolicyMu.Lock()
 	n.managedPolicy = cloned
 	n.MeshPolicyMu.Unlock()
+	// The floor is part of the verdict cache key, so a change would miss the
+	// old entries rather than reuse them; purging keeps the invariant that no
+	// verdict outlives the policy it was reached under, and reclaims the
+	// entries the new key shape will never look up again.
+	n.purgeLabelGateVerdicts()
 }
 
 // ManagedPolicy returns a defensive copy of the OS/MDM-managed policy attached
