@@ -1,8 +1,8 @@
 class Agentmesh < Formula
   desc "Zero-trust local LLM gateway and P2P mesh for AI agents"
   homepage "https://google.github.io/agentmesh/"
-  url "https://github.com/google/agentmesh/archive/refs/tags/v0.3.0.tar.gz"
-  sha256 "3bcd2902106ba77a4d5baa1c6d9d8325d267e71ab291f5c662778a335e2373f0"
+  url "https://github.com/google/agentmesh/archive/refs/tags/v0.4.0.tar.gz"
+  sha256 "0ff16b104da24fdca2cfdb0858de1f9fa95262f44b3f4cee67643ea29d0e950f"
   license "Apache-2.0"
   head "https://github.com/google/agentmesh.git", branch: "main"
 
@@ -38,7 +38,7 @@ class Agentmesh < Formula
   end
 
   service do
-    run [opt_bin/"agentmesh-node", "run", "--bind-addr", "127.0.0.1:8080"]
+    run [opt_bin/"agentmesh-node", "run", "--gateway", "--bind-addr", "127.0.0.1:8080"]
     keep_alive true
     log_path var/"log/agentmesh-node.log"
     error_log_path var/"log/agentmesh-node.log"
