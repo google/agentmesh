@@ -1893,3 +1893,81 @@ func TestModelArmorUnicodeCaseFoldDuplicatesAndSingleKeyInspection(t *testing.T)
 		t.Fatalf("decodeInspectableStrictObject(4000 keys) took %v, expected linear time", elapsed)
 	}
 }
+
+// TestModelArmorResponseSkippedWhenBodyUndecodable: with fail_open set and an
+// upstream body in an encoding this node does not decode, Model Armor response
+// inspection must be skipped, not run on the undecoded bytes.
+//
+// extractInspectableText falls back to the raw string for bytes that are
+// neither JSON nor SSE, so inspecting an encoded body hands the inspector the
+// compressed container. It finds nothing there and returns a clean verdict
+// indistinguishable from a real one, which is a false negative rather than a
+// skipped scan.
+func TestModelArmorResponseSkippedWhenBodyUndecodable(t *testing.T) {
+	// Padding so DEFLATE compresses: a short string lands in a stored block
+	// and the secret survives in the encoded bytes, which would not exercise
+	// the case under test.
+	padding := strings.Repeat("the quick brown fox jumps over the lazy dog. ", 40)
+	var gz bytes.Buffer
+	zw, _ := gzip.NewWriterLevel(&gz, gzip.BestCompression)
+	_, _ = zw.Write([]byte(`{"choices":[{"message":{"content":"` + padding + `here is LEAKED_SECRET"}}]}`))
+	_ = zw.Close()
+	encoded := gz.Bytes()
+	if bytes.Contains(encoded, []byte("LEAKED_SECRET")) {
+		t.Fatal("precondition: the secret must not be readable in the encoded bytes")
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// "br" stands for any encoding this node does not decode; gzip bytes
+		// avoid pulling in a brotli dependency for the test.
+		w.Header().Set("Content-Encoding", "br")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(encoded)
+	}))
+	defer upstream.Close()
+
+	var responseScans atomic.Int32
+	armor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ":sanitizeModelResponse") {
+			responseScans.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"sanitizationResult":{"filterMatchState":"NO_MATCH_FOUND"}}`))
+	}))
+	defer armor.Close()
+
+	dest := &api.EgressDestination{
+		Name:      "api.openai.com",
+		TargetUrl: upstream.URL,
+		ServedBy:  []string{api.RoleNode},
+		Inspection: &api.Inspection{Inspectors: []*api.Inspector{{
+			Kind: &api.Inspector_ModelArmor{ModelArmor: &api.ModelArmor{
+				Template: "projects/p1/locations/us-central1/templates/t1",
+				Response: api.ResponseInspection_RESPONSE_INSPECTION_BUFFERED,
+				FailOpen: true,
+			}},
+		}}},
+	}
+	svc, err := newEgressService(dest, t.TempDir())
+	if err != nil {
+		t.Fatalf("newEgressService: %v", err)
+	}
+	svc.modelArmorBaseURL = armor.URL
+	svc.SetExchanger(exchangerFunc(func(context.Context, string, []*api.TaskAuthorizationRule) (string, time.Time, error) {
+		return "brokered", time.Now().Add(5 * time.Minute), nil
+	}))
+	if err := svc.Init(context.Background()); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"messages":[{"role":"user","content":"hello"}]}`)))
+
+	if got := responseScans.Load(); got != 0 {
+		t.Errorf("Model Armor response scans = %d, want 0: an undecodable body must not be inspected", got)
+	}
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200: fail_open forwards the response", rec.Code)
+	}
+}
