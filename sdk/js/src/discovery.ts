@@ -70,8 +70,8 @@ export function parseServiceTarget(target: string): { type: ServiceType | ""; na
 
 /** No held router answered a directory request. */
 export class DirectoryError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "DirectoryError";
   }
 }
@@ -126,10 +126,17 @@ export async function request(routers: DirectoryRouter[], req: DirectoryRequest,
       return resp;
     } catch (err) {
       failures.push(`${router.peerId}: ${err instanceof Error ? err.message : String(err)}`);
-      signal?.throwIfAborted();
+      if (signal?.aborted) {
+        break;
+      }
     }
   }
-  signal?.throwIfAborted();
+  if (signal?.aborted) {
+    if (failures.length > 0) {
+      throw new DirectoryError(`no held router answered: ${failures.join("; ")}`, { cause: signal.reason });
+    }
+    signal.throwIfAborted();
+  }
   if (empty !== undefined) {
     return empty;
   }
