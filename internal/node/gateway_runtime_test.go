@@ -1028,6 +1028,145 @@ func TestForwardHTTPHostHeaderAndMeshHeaderHardening(t *testing.T) {
 	})
 }
 
+func TestForwardProxyIPv6HostHeaderAndCanonicalHost(t *testing.T) {
+	t.Run("validateForwardProxyHostHeader", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			rawHost     string
+			targetHost  string
+			targetPort  int
+			defaultPort int
+			wantErr     bool
+		}{
+			{
+				name:        "portless IPv6 matches default HTTP port",
+				rawHost:     "[::1]",
+				targetHost:  "::1",
+				targetPort:  80,
+				defaultPort: 80,
+			},
+			{
+				name:        "portless uppercase IPv6 matches default HTTPS port",
+				rawHost:     "[2001:DB8::1]",
+				targetHost:  "2001:db8::1",
+				targetPort:  443,
+				defaultPort: 443,
+			},
+			{
+				name:        "IPv6 with explicit port matches non-default target port",
+				rawHost:     "[::1]:8080",
+				targetHost:  "::1",
+				targetPort:  8080,
+				defaultPort: 80,
+			},
+			{
+				name:        "IPv6 with explicit default port matches",
+				rawHost:     "[::1]:80",
+				targetHost:  "::1",
+				targetPort:  80,
+				defaultPort: 80,
+			},
+			{
+				name:        "portless IPv6 rejected when target port is non-default",
+				rawHost:     "[::1]",
+				targetHost:  "::1",
+				targetPort:  8080,
+				defaultPort: 80,
+				wantErr:     true,
+			},
+			{
+				name:        "IPv6 with non-default port rejected when target port is default",
+				rawHost:     "[::1]:8080",
+				targetHost:  "::1",
+				targetPort:  80,
+				defaultPort: 80,
+				wantErr:     true,
+			},
+			{
+				name:        "mismatched IPv6 rejected",
+				rawHost:     "[::2]",
+				targetHost:  "::1",
+				targetPort:  80,
+				defaultPort: 80,
+				wantErr:     true,
+			},
+			{
+				name:        "unbracketed IPv6 rejected",
+				rawHost:     "::1",
+				targetHost:  "::1",
+				targetPort:  80,
+				defaultPort: 80,
+				wantErr:     true,
+			},
+			{
+				name:        "bracketed hostname rejected",
+				rawHost:     "[example.com]",
+				targetHost:  "example.com",
+				targetPort:  80,
+				defaultPort: 80,
+				wantErr:     true,
+			},
+			{
+				name:        "bracketed IPv4 rejected",
+				rawHost:     "[127.0.0.1]",
+				targetHost:  "127.0.0.1",
+				targetPort:  80,
+				defaultPort: 80,
+				wantErr:     true,
+			},
+			{
+				name:        "empty brackets rejected",
+				rawHost:     "[]",
+				targetHost:  "",
+				targetPort:  80,
+				defaultPort: 80,
+				wantErr:     true,
+			},
+			{
+				name:        "IPv6 with empty trailing port rejected",
+				rawHost:     "[::1]:",
+				targetHost:  "::1",
+				targetPort:  80,
+				defaultPort: 80,
+				wantErr:     true,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				err := validateForwardProxyHostHeader(tc.rawHost, tc.targetHost, tc.targetPort, tc.defaultPort)
+				if tc.wantErr && err == nil {
+					t.Fatalf("validateForwardProxyHostHeader(%q, %q, %d, %d) = nil, want error", tc.rawHost, tc.targetHost, tc.targetPort, tc.defaultPort)
+				}
+				if !tc.wantErr && err != nil {
+					t.Fatalf("validateForwardProxyHostHeader(%q, %q, %d, %d) = %v, want nil", tc.rawHost, tc.targetHost, tc.targetPort, tc.defaultPort, err)
+				}
+			})
+		}
+	})
+
+	t.Run("canonicalForwardProxyHost", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			host        string
+			port        int
+			defaultPort int
+			want        string
+		}{
+			{name: "IPv6 default port re-bracketed", host: "::1", port: 80, defaultPort: 80, want: "[::1]"},
+			{name: "IPv6 non-default port bracketed with port", host: "::1", port: 8080, defaultPort: 80, want: "[::1]:8080"},
+			{name: "hostname default port", host: "allowed.example", port: 80, defaultPort: 80, want: "allowed.example"},
+			{name: "hostname non-default port", host: "allowed.example", port: 8080, defaultPort: 80, want: "allowed.example:8080"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := canonicalForwardProxyHost(tc.host, tc.port, tc.defaultPort); got != tc.want {
+					t.Fatalf("canonicalForwardProxyHost(%q, %d, %d) = %q, want %q", tc.host, tc.port, tc.defaultPort, got, tc.want)
+				}
+			})
+		}
+	})
+}
+
 func TestGatewayRuntimeCloseRejectsLateHotAttach(t *testing.T) {
 	attachCalls := 0
 	rt, err := NewGatewayRuntime(t.Context(), GatewayRuntimeOptions{
