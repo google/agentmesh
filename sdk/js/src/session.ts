@@ -153,7 +153,9 @@ export interface ToolCallResult {
   raw: unknown;
 }
 
-const DISCOVERY_TIMEOUT_MS = 5_000;
+// Matches the router's directoryRequestTimeout (20s) and lets two held routers
+// each use discovery's 10s REQUEST_TIMEOUT_MS, aligned with Go and Python.
+const DISCOVERY_TIMEOUT_MS = 20_000;
 /** Bounds the DHT walk connect() falls back to for a peer no admitted router relays. */
 const PEER_ROUTING_TIMEOUT_MS = 10_000;
 /** Bounds a single dial step inside connect() even when an outer signal has a longer lifetime. */

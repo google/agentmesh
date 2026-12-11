@@ -30,8 +30,8 @@ let member: Libp2p;
 let routerA: Libp2p;
 let routerB: Libp2p;
 const asked: string[] = [];
-// What each router answers a lookup with.
-const answers = new Map<string, () => DirectoryResponse>();
+// What each router answers a lookup with (may return a Promise to simulate a slow router).
+const answers = new Map<string, () => DirectoryResponse | Promise<DirectoryResponse>>();
 
 async function node(): Promise<Libp2p> {
   return createLibp2p({ addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] }, transports: [tcp()], connectionEncrypters: [tls()], streamMuxers: [yamux()] });
@@ -40,12 +40,16 @@ async function node(): Promise<Libp2p> {
 function serve(router: Libp2p, name: string): Promise<void> {
   return router.handle(DIRECTORY_PROTOCOL, (stream) => {
     void (async () => {
-      const lp = lpStream(stream, { maxDataLength: 64 * 1024 });
-      await lp.read();
-      asked.push(name);
-      const resp = (answers.get(name) ?? (() => create(DirectoryResponseSchema, {})))();
-      await lp.write(toBinary(DirectoryResponseSchema, resp));
-      await stream.close();
+      try {
+        const lp = lpStream(stream, { maxDataLength: 64 * 1024 });
+        await lp.read();
+        asked.push(name);
+        const resp = await (answers.get(name) ?? (() => create(DirectoryResponseSchema, {})))();
+        await lp.write(toBinary(DirectoryResponseSchema, resp));
+        await stream.close();
+      } catch {
+        stream.abort(new Error("test router closed"));
+      }
     })();
   });
 }
@@ -137,5 +141,28 @@ test("a request no router answered names every router and what each said", async
   } finally {
     answers.delete("a");
     answers.delete("b");
+  }
+});
+
+test("a lookup that times out names the router that stalled", async () => {
+  const key = await serviceKey("a2a", "agentmesh-canary-echo");
+  const find = create(DirectoryRequestSchema, { request: { case: "findProviders", value: { key, limit: 20 } } });
+  let release!: () => void;
+  answers.set(
+    "a",
+    () =>
+      new Promise<DirectoryResponse>((resolve) => {
+        release = () => resolve(nothing());
+      }),
+  );
+  try {
+    await assert.rejects(request([held(routerA)], find, AbortSignal.timeout(100)), (err: Error) => {
+      assert.ok(err instanceof DirectoryError, `got ${err.name}, want DirectoryError`);
+      assert.ok(err.message.includes(routerA.peerId.toString()), `got ${JSON.stringify(err.message)}, want stalled router ${routerA.peerId.toString()}`);
+      return true;
+    });
+  } finally {
+    release?.();
+    answers.delete("a");
   }
 });
