@@ -830,7 +830,9 @@ jobs:
 
           # The SDK canaries that ran an SDK agent, replaced by these.
           kubectl delete deployment js-canary-${ENV_NAME} python-canary-${ENV_NAME} js-agent-canary-${ENV_NAME} python-agent-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --ignore-not-found
-          envsubst '${ENV_NAME} ${NAMESPACE} ${IMAGE_TAG}' < .github/k8s/agentmesh-sdk-canary-template.yaml | kubectl apply -f -
+          export CANARY_SCRIPT_SHA
+          CANARY_SCRIPT_SHA=$(sed -n '/^  canary\.sh: |/,/^---$/p' .github/k8s/agentmesh-sdk-canary-template.yaml | sha256sum | awk '{print $1}')
+          envsubst '${ENV_NAME} ${NAMESPACE} ${IMAGE_TAG} ${CANARY_SCRIPT_SHA}' < .github/k8s/agentmesh-sdk-canary-template.yaml | kubectl apply -f -
           for lang in js python; do
             kubectl rollout status deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --timeout=180s || {
               echo "${lang} A2A canary deployment failed: the ${lang} caller could not reach the echo agent."

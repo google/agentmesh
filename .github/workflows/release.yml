@@ -155,6 +155,22 @@ jobs:
             echo "io.github.google/agentmesh ${ver} is already listed in the MCP registry; skipping."
             exit 0
           fi
+          # Wait for the freshly published npm version to become visible on registry.npmjs.org
+          # before the MCP registry validates it.
+          npm_url="https://registry.npmjs.org/@agentmesh-p2p%2Fsdk/${ver}"
+          ready=false
+          for attempt in $(seq 1 12); do
+            if curl -fsS -o /dev/null "${npm_url}"; then
+              ready=true
+              break
+            fi
+            echo "Waiting for @agentmesh-p2p/sdk@${ver} to appear on npm (attempt ${attempt}/12)..."
+            sleep 5
+          done
+          if [ "${ready}" != "true" ]; then
+            echo "::error::@agentmesh-p2p/sdk@${ver} did not appear on registry.npmjs.org after 60s."
+            exit 1
+          fi
           mcp-publisher login github-oidc
           mcp-publisher publish
 
@@ -220,11 +236,12 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      pull-requests: write
     env:
       TAG: ${{ github.ref_name }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       FORMULA_PR_TOKEN: ${{ secrets.FORMULA_PR_TOKEN }}
+      FORMULA_PR_AUTHOR_NAME: ${{ vars.FORMULA_PR_AUTHOR_NAME }}
+      FORMULA_PR_AUTHOR_EMAIL: ${{ vars.FORMULA_PR_AUTHOR_EMAIL }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -248,17 +265,23 @@ jobs:
             echo "Formula/agentmesh.rb and bucket/agentmesh.json already match ${TAG}."
             exit 0
           fi
-          TOKEN="${FORMULA_PR_TOKEN:-${GH_TOKEN}}"
+          # Do not fall back to GITHUB_TOKEN or github-actions[bot]: PRs opened with
+          # GITHUB_TOKEN skip pull_request CI checks, and github-actions[bot] cannot
+          # satisfy Google CLA checks. Require an allowlisted bot token and identity.
+          if [ -z "${FORMULA_PR_TOKEN}" ] || [ -z "${FORMULA_PR_AUTHOR_NAME}" ] || [ -z "${FORMULA_PR_AUTHOR_EMAIL}" ]; then
+            echo "::notice::Skipping automated Formula/agentmesh.rb and bucket/agentmesh.json PR because FORMULA_PR_TOKEN, FORMULA_PR_AUTHOR_NAME, or FORMULA_PR_AUTHOR_EMAIL is not configured. Run './hack/gen-package-manifests.sh ${TAG} --update-in-repo' locally to open the PR."
+            exit 0
+          fi
           BRANCH="release/manifests-${TAG}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "${FORMULA_PR_AUTHOR_NAME}"
+          git config user.email "${FORMULA_PR_AUTHOR_EMAIL}"
           git checkout -b "${BRANCH}"
           git add Formula/agentmesh.rb bucket/agentmesh.json
           git commit -m "chore(packaging): bump Homebrew formula and Scoop bucket to ${TAG}"
-          GH_TOKEN="${TOKEN}" gh auth setup-git
-          if GH_TOKEN="${TOKEN}" git push --force origin "${BRANCH}"; then
-            if ! GH_TOKEN="${TOKEN}" gh pr view "${BRANCH}" --json number >/dev/null 2>&1; then
-              GH_TOKEN="${TOKEN}" gh pr create \
+          GH_TOKEN="${FORMULA_PR_TOKEN}" gh auth setup-git
+          if GH_TOKEN="${FORMULA_PR_TOKEN}" git push --force origin "${BRANCH}"; then
+            if ! GH_TOKEN="${FORMULA_PR_TOKEN}" gh pr view "${BRANCH}" --json number >/dev/null 2>&1; then
+              GH_TOKEN="${FORMULA_PR_TOKEN}" gh pr create \
                 --base main \
                 --head "${BRANCH}" \
                 --title "chore(packaging): bump Homebrew formula and Scoop bucket to ${TAG}" \

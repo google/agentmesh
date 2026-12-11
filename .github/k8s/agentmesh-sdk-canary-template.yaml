@@ -12,156 +12,10 @@
 # projected service account token, the way every other canary does, and
 # keeps its identity in an emptyDir, so a container restart resumes and a
 # new pod enrolls afresh.
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: js-a2a-canary-${ENV_NAME}
-  namespace: agentmesh-canary-${ENV_NAME}
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: js-a2a-canary-${ENV_NAME}
-  template:
-    metadata:
-      labels:
-        app: js-a2a-canary-${ENV_NAME}
-        agentmesh-canary: "true"
-    spec:
-      serviceAccountName: agentmesh-node-sa
-      terminationGracePeriodSeconds: 10
-      containers:
-      - name: caller
-        image: ghcr.io/google/agentmesh-sdk-js:${IMAGE_TAG}
-        command: ["/bin/sh", "/etc/agentmesh-canary/canary.sh"]
-        env:
-        - name: AGENTMESH_CONTROL_PLANE_URL
-          value: "http://agentmesh-control-plane-${ENV_NAME}.${NAMESPACE}.svc.cluster.local:8080"
-        - name: AGENTMESH_INSECURE_CONTROL_PLANE
-          value: "true"
-        - name: AGENTMESH_JWT_PATH
-          value: /var/run/secrets/tokens/agentmesh-token
-        - name: AGENTMESH_STATE_DIR
-          value: /var/run/agentmesh/caller
-        - name: CANARY
-          value: js-calls-the-agent
-        - name: DISCOVER
-          value: "node build/examples/call.js"
-        - name: CALL
-          value: "node build/examples/a2a-call.js"
-        readinessProbe:
-          exec:
-            command: ["test", "-f", "/var/run/agentmesh/reachable"]
-          initialDelaySeconds: 10
-          periodSeconds: 5
-          failureThreshold: 1
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop: ["ALL"]
-        resources:
-          requests:
-            cpu: 50m
-            memory: 128Mi
-        volumeMounts:
-        - name: agentmesh-token
-          mountPath: /var/run/secrets/tokens
-          readOnly: true
-        - name: agentmesh-state
-          mountPath: /var/run/agentmesh
-        - name: canary-script
-          mountPath: /etc/agentmesh-canary
-          readOnly: true
-      volumes:
-      - name: agentmesh-state
-        emptyDir: {}
-      - name: canary-script
-        configMap:
-          name: agentmesh-sdk-canary-script-${ENV_NAME}
-      - name: agentmesh-token
-        projected:
-          sources:
-          - serviceAccountToken:
-              path: agentmesh-token
-              expirationSeconds: 3600
-              audience: "agentmesh-control-plane-audience"
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: python-a2a-canary-${ENV_NAME}
-  namespace: agentmesh-canary-${ENV_NAME}
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: python-a2a-canary-${ENV_NAME}
-  template:
-    metadata:
-      labels:
-        app: python-a2a-canary-${ENV_NAME}
-        agentmesh-canary: "true"
-    spec:
-      serviceAccountName: agentmesh-node-sa
-      terminationGracePeriodSeconds: 10
-      containers:
-      - name: caller
-        image: ghcr.io/google/agentmesh-sdk-python:${IMAGE_TAG}
-        command: ["/bin/sh", "/etc/agentmesh-canary/canary.sh"]
-        env:
-        - name: AGENTMESH_CONTROL_PLANE_URL
-          value: "http://agentmesh-control-plane-${ENV_NAME}.${NAMESPACE}.svc.cluster.local:8080"
-        - name: AGENTMESH_INSECURE_CONTROL_PLANE
-          value: "true"
-        - name: AGENTMESH_JWT_PATH
-          value: /var/run/secrets/tokens/agentmesh-token
-        - name: AGENTMESH_STATE_DIR
-          value: /var/run/agentmesh/caller
-        - name: PYTHONUNBUFFERED
-          value: "1"
-        - name: CANARY
-          value: python-calls-the-agent
-        - name: DISCOVER
-          value: "python examples/call.py"
-        - name: CALL
-          value: "python examples/a2a_call.py"
-        readinessProbe:
-          exec:
-            command: ["test", "-f", "/var/run/agentmesh/reachable"]
-          initialDelaySeconds: 10
-          periodSeconds: 5
-          failureThreshold: 1
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop: ["ALL"]
-        resources:
-          requests:
-            cpu: 50m
-            memory: 128Mi
-        volumeMounts:
-        - name: agentmesh-token
-          mountPath: /var/run/secrets/tokens
-          readOnly: true
-        - name: agentmesh-state
-          mountPath: /var/run/agentmesh
-        - name: canary-script
-          mountPath: /etc/agentmesh-canary
-          readOnly: true
-      volumes:
-      - name: agentmesh-state
-        emptyDir: {}
-      - name: canary-script
-        configMap:
-          name: agentmesh-sdk-canary-script-${ENV_NAME}
-      - name: agentmesh-token
-        projected:
-          sources:
-          - serviceAccountToken:
-              path: agentmesh-token
-              expirationSeconds: 3600
-              audience: "agentmesh-control-plane-audience"
----
+#
+# Keep the ConfigMap before the Deployments so kubectl apply updates canary.sh
+# before creating or rolling pods; otherwise kubelet can mount the previous
+# script and PID 1 will keep executing the unlinked inode.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -241,3 +95,157 @@ data:
         sleep 30
       fi
     done
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: js-a2a-canary-${ENV_NAME}
+  namespace: agentmesh-canary-${ENV_NAME}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: js-a2a-canary-${ENV_NAME}
+  template:
+    metadata:
+      annotations:
+        checksum/canary-script: "${CANARY_SCRIPT_SHA}"
+      labels:
+        app: js-a2a-canary-${ENV_NAME}
+        agentmesh-canary: "true"
+    spec:
+      serviceAccountName: agentmesh-node-sa
+      terminationGracePeriodSeconds: 10
+      containers:
+      - name: caller
+        image: ghcr.io/google/agentmesh-sdk-js:${IMAGE_TAG}
+        command: ["/bin/sh", "/etc/agentmesh-canary/canary.sh"]
+        env:
+        - name: AGENTMESH_CONTROL_PLANE_URL
+          value: "http://agentmesh-control-plane-${ENV_NAME}.${NAMESPACE}.svc.cluster.local:8080"
+        - name: AGENTMESH_INSECURE_CONTROL_PLANE
+          value: "true"
+        - name: AGENTMESH_JWT_PATH
+          value: /var/run/secrets/tokens/agentmesh-token
+        - name: AGENTMESH_STATE_DIR
+          value: /var/run/agentmesh/caller
+        - name: CANARY
+          value: js-calls-the-agent
+        - name: DISCOVER
+          value: "node build/examples/call.js"
+        - name: CALL
+          value: "node build/examples/a2a-call.js"
+        readinessProbe:
+          exec:
+            command: ["test", "-f", "/var/run/agentmesh/reachable"]
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          failureThreshold: 1
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+        volumeMounts:
+        - name: agentmesh-token
+          mountPath: /var/run/secrets/tokens
+          readOnly: true
+        - name: agentmesh-state
+          mountPath: /var/run/agentmesh
+        - name: canary-script
+          mountPath: /etc/agentmesh-canary
+          readOnly: true
+      volumes:
+      - name: agentmesh-state
+        emptyDir: {}
+      - name: canary-script
+        configMap:
+          name: agentmesh-sdk-canary-script-${ENV_NAME}
+      - name: agentmesh-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: agentmesh-token
+              expirationSeconds: 3600
+              audience: "agentmesh-control-plane-audience"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: python-a2a-canary-${ENV_NAME}
+  namespace: agentmesh-canary-${ENV_NAME}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: python-a2a-canary-${ENV_NAME}
+  template:
+    metadata:
+      annotations:
+        checksum/canary-script: "${CANARY_SCRIPT_SHA}"
+      labels:
+        app: python-a2a-canary-${ENV_NAME}
+        agentmesh-canary: "true"
+    spec:
+      serviceAccountName: agentmesh-node-sa
+      terminationGracePeriodSeconds: 10
+      containers:
+      - name: caller
+        image: ghcr.io/google/agentmesh-sdk-python:${IMAGE_TAG}
+        command: ["/bin/sh", "/etc/agentmesh-canary/canary.sh"]
+        env:
+        - name: AGENTMESH_CONTROL_PLANE_URL
+          value: "http://agentmesh-control-plane-${ENV_NAME}.${NAMESPACE}.svc.cluster.local:8080"
+        - name: AGENTMESH_INSECURE_CONTROL_PLANE
+          value: "true"
+        - name: AGENTMESH_JWT_PATH
+          value: /var/run/secrets/tokens/agentmesh-token
+        - name: AGENTMESH_STATE_DIR
+          value: /var/run/agentmesh/caller
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: CANARY
+          value: python-calls-the-agent
+        - name: DISCOVER
+          value: "python examples/call.py"
+        - name: CALL
+          value: "python examples/a2a_call.py"
+        readinessProbe:
+          exec:
+            command: ["test", "-f", "/var/run/agentmesh/reachable"]
+          initialDelaySeconds: 10
+          periodSeconds: 5
+          failureThreshold: 1
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+        volumeMounts:
+        - name: agentmesh-token
+          mountPath: /var/run/secrets/tokens
+          readOnly: true
+        - name: agentmesh-state
+          mountPath: /var/run/agentmesh
+        - name: canary-script
+          mountPath: /etc/agentmesh-canary
+          readOnly: true
+      volumes:
+      - name: agentmesh-state
+        emptyDir: {}
+      - name: canary-script
+        configMap:
+          name: agentmesh-sdk-canary-script-${ENV_NAME}
+      - name: agentmesh-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: agentmesh-token
+              expirationSeconds: 3600
+              audience: "agentmesh-control-plane-audience"
