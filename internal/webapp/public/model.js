@@ -322,6 +322,21 @@ function isLoopbackHost(hostname) {
 }
 
 /**
+ * Returns false when the page is loaded from Android WebViewAssetLoader's
+ * synthetic virtual origin (appassets.androidplatform.net), which an external
+ * browser cannot resolve or redirect back to after an OIDC login.
+ * @param {string} appUrl
+ */
+export function canSignInFromOrigin(appUrl) {
+  if (typeof appUrl !== "string" || appUrl.trim() === "") return false;
+  try {
+    return new URL(appUrl).hostname.toLowerCase() !== "appassets.androidplatform.net";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Returns true when rawUrl is an https: URL, or an http: loopback URL paired with
  * an http: loopback control plane. Rejects inline credentials and non-HTTP schemes
  * (such as javascript: or intent:) so OIDC discovery cannot downgrade or hijack navigation.
