@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM golang:1.27.4@sha256:205c7636d74e0ffbe3d007162df7d74f859f5a8c8322dfb9f907977686c126cf AS builder
+FROM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS builder
 WORKDIR /app
 COPY go.mod go.sum ./
 COPY development/examples/gcp-agent-gateway/github-mcp-live/main.go ./development/examples/gcp-agent-gateway/github-mcp-live/main.go
