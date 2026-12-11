@@ -335,6 +335,11 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 		refuse(w, http.StatusBadRequest, fmt.Sprintf("invalid forward proxy host: %v", err), proxyStatusDenied)
 		return
 	}
+	if r.URL.User != nil {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, host, http.StatusBadRequest, "deny", "invalid_userinfo")
+		refuse(w, http.StatusBadRequest, "forward proxy URL must not include userinfo", proxyStatusDenied)
+		return
+	}
 	defaultPort := 80
 	if r.URL.Scheme == "https" {
 		defaultPort = 443
@@ -350,6 +355,11 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 		port = p
 	}
 	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
+	if err := validateForwardProxyHostHeader(r.Host, host, port, defaultPort); err != nil {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePublic, hostPort, http.StatusBadRequest, "deny", "host_mismatch")
+		refuse(w, http.StatusBadRequest, err.Error(), proxyStatusDenied)
+		return
+	}
 
 	if effMode == api.GatewayMode_GATEWAY_MODE_OFFLINE || effMode == api.GatewayMode_GATEWAY_MODE_MESH {
 		zone := api.TrustZonePrivate
@@ -391,8 +401,14 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 			return http.ErrUseLastResponse
 		},
 	}
+	canonicalHost := host
+	if port != defaultPort {
+		canonicalHost = hostPort
+	}
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
+	outReq.URL.Host = canonicalHost
+	outReq.Host = canonicalHost
 	stripProxyAndMeshHeaders(outReq.Header)
 
 	resp, err := client.Do(outReq)
@@ -446,11 +462,41 @@ func (rt *GatewayRuntime) checkMeshGovernedForwardHTTP(w http.ResponseWriter, r 
 	return false
 }
 
+// validateForwardProxyHostHeader ensures that any Host header supplied on a
+// forward HTTP proxy request agrees with the validated target host and port
+// from the request URL, preventing virtual-host / domain-fronting bypasses.
+func validateForwardProxyHostHeader(rawHost, targetHost string, targetPort, defaultPort int) error {
+	if rawHost == "" {
+		return nil
+	}
+	hdrHost := rawHost
+	hdrPort := defaultPort
+	if strings.Contains(rawHost, ":") {
+		h, pStr, err := net.SplitHostPort(rawHost)
+		if err != nil || h == "" || pStr == "" {
+			return fmt.Errorf("invalid Host header %q", rawHost)
+		}
+		p, err := strconv.Atoi(pStr)
+		if err != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("invalid Host header port %q", rawHost)
+		}
+		hdrHost = h
+		hdrPort = p
+	}
+	if api.NormalizeMeshHost(hdrHost) != targetHost || hdrPort != targetPort {
+		return fmt.Errorf("request Host header %q does not match target %s", rawHost, net.JoinHostPort(targetHost, strconv.Itoa(targetPort)))
+	}
+	return nil
+}
+
 func stripProxyAndMeshHeaders(h http.Header) {
 	stripHopByHopHeaders(h)
-	h.Del(api.HeaderMeshAuthentication)
-	h.Del(api.HeaderMeshBiscuit)
-	h.Del(api.HeaderMeshRequiredLabels)
+	for name := range h {
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "x-mesh-") || strings.EqualFold(name, api.HeaderPeerID) {
+			delete(h, name)
+		}
+	}
 }
 
 func stripHopByHopHeaders(h http.Header) {

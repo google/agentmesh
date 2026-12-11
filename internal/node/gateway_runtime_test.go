@@ -905,6 +905,129 @@ func TestForwardHTTPBlockedAuditTrustZone(t *testing.T) {
 	}
 }
 
+func TestForwardHTTPHostHeaderAndMeshHeaderHardening(t *testing.T) {
+	var gotHost string
+	var gotHeaders http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost = r.Host
+		gotHeaders = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	rt, err := NewGatewayRuntime(t.Context(), GatewayRuntimeOptions{
+		DataDir: t.TempDir(),
+		NodeConfig: &NodeConfigComplete{
+			Gateway: api.GatewayConfig{
+				Enabled: true,
+				EgressProxy: api.GatewayEgressProxyConfig{
+					Enabled:    true,
+					AllowHosts: []string{"allowed.example", "allowed.example:8080"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewGatewayRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Close(context.Background()) })
+
+	// Route the forward transport straight to the local test server so we can
+	// inspect the exact wire Host header and forwarded headers without DNS.
+	upstreamAddr := upstream.Listener.Addr().String()
+	rt.forwardTransport = &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", upstreamAddr)
+		},
+	}
+
+	t.Run("rejects mismatched Host header", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			url  string
+			host string
+		}{
+			{name: "different hostname", url: "http://allowed.example/v1", host: "evil.example"},
+			{name: "mismatched port", url: "http://allowed.example/v1", host: "allowed.example:8080"},
+			{name: "missing explicit port", url: "http://allowed.example:8080/v1", host: "allowed.example"},
+			{name: "invalid Host syntax", url: "http://allowed.example/v1", host: "allowed.example:bad:port"},
+			{name: "non-numeric port", url: "http://allowed.example/v1", host: "allowed.example:abc"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gotHost = ""
+				req := httptest.NewRequest(http.MethodGet, tc.url, nil)
+				req.Host = tc.host
+				rec := httptest.NewRecorder()
+				rt.handleGatewayForwardHTTP(rec, req, api.GatewayMode_GATEWAY_MODE_PUBLIC, "ws_1", "claude")
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400 (body=%q)", rec.Code, rec.Body.String())
+				}
+				if gotHost != "" {
+					t.Fatalf("upstream should not have been contacted, got Host=%q", gotHost)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects URL userinfo", func(t *testing.T) {
+		gotHost = ""
+		req := httptest.NewRequest(http.MethodGet, "http://user:pass@allowed.example/v1", nil)
+		req.Host = "allowed.example"
+		rec := httptest.NewRecorder()
+		rt.handleGatewayForwardHTTP(rec, req, api.GatewayMode_GATEWAY_MODE_PUBLIC, "ws_1", "claude")
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400", rec.Code)
+		}
+		if gotHost != "" {
+			t.Fatalf("upstream should not have been contacted, got Host=%q", gotHost)
+		}
+	})
+
+	t.Run("normalizes canonical Host and strips all X-Mesh-* and X-Peer-Id headers", func(t *testing.T) {
+		gotHost = ""
+		gotHeaders = nil
+		req := httptest.NewRequest(http.MethodGet, "http://ALLOWED.EXAMPLE.:80/v1", nil)
+		req.Host = "Allowed.Example:80"
+		req.Header.Set("X-Mesh-Authentication", "secret-token")
+		req.Header.Set("X-Mesh-Principal", "spoofed@example.com")
+		req.Header.Set("X-Mesh-Custom", "spoofed")
+		req.Header.Set(api.HeaderPeerID, "12D3KooWSpoof")
+		req.Header.Set("X-Keep-Me", "ok")
+		rec := httptest.NewRecorder()
+
+		rt.handleGatewayForwardHTTP(rec, req, api.GatewayMode_GATEWAY_MODE_PUBLIC, "ws_1", "claude")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+		}
+		if gotHost != "allowed.example" {
+			t.Fatalf("upstream Host = %q, want %q", gotHost, "allowed.example")
+		}
+		for _, stripped := range []string{"X-Mesh-Authentication", "X-Mesh-Principal", "X-Mesh-Custom", api.HeaderPeerID} {
+			if got := gotHeaders.Get(stripped); got != "" {
+				t.Fatalf("header %s leaked to upstream with value %q", stripped, got)
+			}
+		}
+		if got := gotHeaders.Get("X-Keep-Me"); got != "ok" {
+			t.Fatalf("X-Keep-Me = %q, want %q", got, "ok")
+		}
+	})
+
+	t.Run("preserves non-default port in canonical Host", func(t *testing.T) {
+		gotHost = ""
+		req := httptest.NewRequest(http.MethodGet, "http://allowed.example:8080/v1", nil)
+		req.Host = "ALLOWED.EXAMPLE:8080"
+		rec := httptest.NewRecorder()
+		rt.handleGatewayForwardHTTP(rec, req, api.GatewayMode_GATEWAY_MODE_PUBLIC, "ws_1", "claude")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%q)", rec.Code, rec.Body.String())
+		}
+		if gotHost != "allowed.example:8080" {
+			t.Fatalf("upstream Host = %q, want %q", gotHost, "allowed.example:8080")
+		}
+	})
+}
+
 func TestGatewayRuntimeCloseRejectsLateHotAttach(t *testing.T) {
 	attachCalls := 0
 	rt, err := NewGatewayRuntime(t.Context(), GatewayRuntimeOptions{
