@@ -204,6 +204,26 @@ func parseContentEncoding(h http.Header) (parsedContentEncoding, string) {
 	return contentEncodingUnsupported, strings.Join(allTokens, ", ")
 }
 
+// skipModelArmorResponse records that Model Armor response inspection was
+// skipped because the upstream body could not be decoded, on a destination
+// configured to fail open.
+//
+// The body is forwarded undecoded, which is what fail_open asks for. What must
+// not happen is passing those bytes to the inspector: extractInspectableText
+// falls back to the raw string, so Model Armor would scan the compressed
+// container, find nothing in it, and return a clean verdict that reads exactly
+// like a real one.
+func (s *EgressService) skipModelArmorResponse(task, reason string) {
+	logger.Warnw("Egress Inspection Verdict",
+		"destination", s.info.Name,
+		"mesh_task", task,
+		"tier", "model_armor",
+		"verdict", "skipped_undecodable_body",
+		"phase", "response",
+		"reason", reason,
+	)
+}
+
 // serveInspectedEgress executes the configured Inspection chain (ModelArmor and
 // ExtProc) around the upstream ReverseProxy. Inspectors run BEFORE the
 // credential broker resolves and injects Authorization, so a blocked prompt
@@ -553,6 +573,8 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 						refuse(w, http.StatusBadGateway, "invalid gzip upstream response body", proxyStatusDenied)
 						return
 					}
+					s.skipModelArmorResponse(callerCtx.task, "invalid gzip upstream response body")
+					continue
 				} else {
 					decompressed, readErr := io.ReadAll(io.LimitReader(gz, maxBytes+1))
 					_ = gz.Close()
@@ -565,6 +587,8 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 							refuse(w, http.StatusBadGateway, "invalid gzip upstream response body", proxyStatusDenied)
 							return
 						}
+						s.skipModelArmorResponse(callerCtx.task, "gzip upstream response body could not be read")
+						continue
 					} else {
 						respBody = decompressed
 						respHeader.Del("Content-Encoding")
@@ -576,6 +600,8 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 					refuse(w, http.StatusBadGateway, fmt.Sprintf("unsupported upstream Content-Encoding %q for Model Armor response inspection", ceRaw), proxyStatusDenied)
 					return
 				}
+				s.skipModelArmorResponse(callerCtx.task, fmt.Sprintf("unsupported upstream Content-Encoding %q", ceRaw))
+				continue
 			}
 		}
 		var blocked bool
