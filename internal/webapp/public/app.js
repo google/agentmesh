@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Strings from the network reach the DOM through textContent only.
-import { NODE_SHORT_TITLE, NODE_TITLE, classify, createMachine, isAllowedOidcUrl, lockRefusal, parseLabels, parseOffer, parseServer, agentCallTarget, agentPrompt, pairWithToken, relayInstallCommand, relayServerConfig, withPairedAgent, retryDelayMs, shouldRefreshBeforeJoin, signInUrl, takeFragmentACP, takeFragmentOffer, takeSignInReturn } from "./model.js";
+import { NODE_SHORT_TITLE, NODE_TITLE, canSignInFromOrigin, classify, createMachine, isAllowedOidcUrl, lockRefusal, parseLabels, parseOffer, parseServer, agentCallTarget, agentPrompt, pairWithToken, relayInstallCommand, relayServerConfig, withPairedAgent, retryDelayMs, shouldRefreshBeforeJoin, signInUrl, takeFragmentACP, takeFragmentOffer, takeSignInReturn } from "./model.js";
 import { createACPController } from "./acp.js";
 
 // The provider's answer to a sign-in arrives in the query; strip it as the token below.
@@ -270,6 +270,7 @@ function lookUpSignIn() {
   signInLookup?.abort();
   signInLookup = new AbortController();
   signIn = undefined;
+  if (!canSignInFromOrigin(APP_URL)) return undefined;
   const server = currentServer();
   return server === undefined ? undefined : findSignIn(server, signInLookup.signal);
 }
@@ -329,7 +330,7 @@ function base64url(bytes) {
 
 /** Leaves for the provider's sign-in page; the PKCE verifier waits in this tab's storage. */
 async function startSignIn() {
-  if (signIn === undefined) return;
+  if (signIn === undefined || !canSignInFromOrigin(APP_URL)) return;
   keepStorage();
   const verifier = randomText();
   const state = randomText();

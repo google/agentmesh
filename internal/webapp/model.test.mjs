@@ -20,6 +20,7 @@ import {
   RELAY_SCRIPT,
   ROUTER_LOSS_GRACE_MS,
   SSE_MAX_BUFFER_CHARS,
+  canSignInFromOrigin,
   classify,
   createMachine,
   isAllowedOidcUrl,
@@ -516,6 +517,15 @@ test("summarizeACPTool formats inputs, diffs and outputs as plain text", () => {
   assert.match(text, /"cmd": "go test \.\//);
   assert.match(text, /diff main\.go\n- old\n\+ new/);
   assert.match(text, /PASS/);
+});
+
+test("canSignInFromOrigin disables browser OIDC redirects on Android WebView virtual origin", () => {
+  assert.equal(canSignInFromOrigin("https://appassets.androidplatform.net/"), false);
+  assert.equal(canSignInFromOrigin("https://APPASSETS.ANDROIDPLATFORM.NET/index.html"), false);
+  assert.equal(canSignInFromOrigin(""), false);
+  assert.equal(canSignInFromOrigin("not a url"), false);
+  assert.equal(canSignInFromOrigin("https://app.sam-mesh.dev/"), true);
+  assert.equal(canSignInFromOrigin("http://127.0.0.1:8080/"), true);
 });
 
 test("isAllowedOidcUrl and signInUrl reject insecure or non-HTTP OIDC endpoints", () => {
