@@ -103,8 +103,9 @@ The subcommands talk to a running instance over its HTTP API. Shared flags:
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--server` | `http://127.0.0.1:8080` | Base URL of the instance. |
+| `--server` | `http://127.0.0.1:8080` | Base URL of the instance. Non-loopback URLs must use `https://` unless `--insecure-control-plane` is set. |
 | `--ca-cert` | | PEM CA certificate bundle used to verify `--server` over HTTPS (custom-only pool; fails fast if `--server` uses `http://`). |
+| `--insecure-control-plane` | `false` | Allow plaintext `http://` `--server` URLs to non-loopback hosts. Transmits the admin bearer token in cleartext; use only on private cluster networks. |
 | `--admin-token-path` | | File containing the admin token. Can also be set with `AGENTMESH_ADMIN_TOKEN`, or read from `--data-dir`. |
 | `--data-dir` | `.` | Where to find the saved admin token. |
 
