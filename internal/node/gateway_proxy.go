@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -401,10 +402,7 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 			return http.ErrUseLastResponse
 		},
 	}
-	canonicalHost := host
-	if port != defaultPort {
-		canonicalHost = hostPort
-	}
+	canonicalHost := canonicalForwardProxyHost(host, port, defaultPort)
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
 	outReq.URL.Host = canonicalHost
@@ -462,6 +460,16 @@ func (rt *GatewayRuntime) checkMeshGovernedForwardHTTP(w http.ResponseWriter, r 
 	return false
 }
 
+func canonicalForwardProxyHost(host string, port, defaultPort int) string {
+	if port != defaultPort {
+		return net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
 // validateForwardProxyHostHeader ensures that any Host header supplied on a
 // forward HTTP proxy request agrees with the validated target host and port
 // from the request URL, preventing virtual-host / domain-fronting bypasses.
@@ -471,7 +479,7 @@ func validateForwardProxyHostHeader(rawHost, targetHost string, targetPort, defa
 	}
 	hdrHost := rawHost
 	hdrPort := defaultPort
-	if strings.Contains(rawHost, ":") {
+	if strings.LastIndex(rawHost, ":") > strings.LastIndex(rawHost, "]") {
 		h, pStr, err := net.SplitHostPort(rawHost)
 		if err != nil || h == "" || pStr == "" {
 			return fmt.Errorf("invalid Host header %q", rawHost)
@@ -482,6 +490,12 @@ func validateForwardProxyHostHeader(rawHost, targetHost string, targetPort, defa
 		}
 		hdrHost = h
 		hdrPort = p
+	} else if strings.HasPrefix(hdrHost, "[") && strings.HasSuffix(hdrHost, "]") {
+		inner := hdrHost[1 : len(hdrHost)-1]
+		if ip, err := netip.ParseAddr(inner); err != nil || !ip.Is6() {
+			return fmt.Errorf("invalid Host header %q", rawHost)
+		}
+		hdrHost = inner
 	}
 	if api.NormalizeMeshHost(hdrHost) != targetHost || hdrPort != targetPort {
 		return fmt.Errorf("request Host header %q does not match target %s", rawHost, net.JoinHostPort(targetHost, strconv.Itoa(targetPort)))
