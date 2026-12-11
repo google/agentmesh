@@ -155,6 +155,22 @@ jobs:
             echo "io.github.google/agentmesh ${ver} is already listed in the MCP registry; skipping."
             exit 0
           fi
+          # Wait for the freshly published npm version to become visible on registry.npmjs.org
+          # before the MCP registry validates it.
+          npm_url="https://registry.npmjs.org/@agentmesh-p2p%2Fsdk/${ver}"
+          ready=false
+          for attempt in $(seq 1 12); do
+            if curl -fsS -o /dev/null "${npm_url}"; then
+              ready=true
+              break
+            fi
+            echo "Waiting for @agentmesh-p2p/sdk@${ver} to appear on npm (attempt ${attempt}/12)..."
+            sleep 5
+          done
+          if [ "${ready}" != "true" ]; then
+            echo "::error::@agentmesh-p2p/sdk@${ver} did not appear on registry.npmjs.org after 60s."
+            exit 1
+          fi
           mcp-publisher login github-oidc
           mcp-publisher publish
 
