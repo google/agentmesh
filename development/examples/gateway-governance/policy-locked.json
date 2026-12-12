@@ -1,0 +1,39 @@
+{
+  "roles": [
+    {
+      "name": "mesh-admin",
+      "allowed_services": [
+        "*"
+      ],
+      "allowed_targets": [
+        "*"
+      ]
+    },
+    {
+      "name": "mesh:role:router",
+      "allowed_services": [
+        "*"
+      ],
+      "allowed_targets": [
+        "*"
+      ]
+    },
+    {
+      "name": "mesh:role:node",
+      "allowed_services": [
+        "system://mesh.catalog",
+        "inference://*"
+      ],
+      "allowed_targets": [
+        "*"
+      ],
+      "allowed_publish": [
+        "inference://*"
+      ]
+    }
+  ],
+  "gateway_policy": {
+    "locked_mode": "GATEWAY_MODE_MESH",
+    "forbid_mesh_detach": true
+  }
+}
