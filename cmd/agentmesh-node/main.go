@@ -226,6 +226,23 @@ func decideJoinAction(identityExists, hasPubKey, interactive bool, controlPlaneA
 	}
 }
 
+// startFromStoredIdentity reports whether a run whose only credential is a
+// bootstrap token takes the stored-identity path instead of spending the
+// token, so that a node started from a fixed command line (systemd, a
+// container spec) restarts after its single-use token is spent. It needs a
+// complete stored identity (identityExists, hasPubKey) and the control plane
+// it was issued by (stored). A --control-plane for another mesh also takes
+// that path, which fails closed on the mismatch rather than enrolling over
+// the stored identity, unless join asks to switch meshes. It has no side
+// effects.
+func startFromStoredIdentity(identityExists, hasPubKey, join bool, controlPlaneAddr, stored string) bool {
+	if !identityExists || !hasPubKey || stored == "" {
+		return false
+	}
+	mismatched := controlPlaneAddr != "" && normalizeControlPlaneURL(controlPlaneAddr) != normalizeControlPlaneURL(stored)
+	return !mismatched || !join
+}
+
 // normalizeControlPlaneURL adds the https:// scheme if missing and drops any
 // trailing slash.
 func normalizeControlPlaneURL(url string) string {
@@ -629,7 +646,16 @@ func main() {
 				return attached, nil
 			}
 
-			if jwtStr == "" && bootstrapTokenFlag == "" {
+			// A bootstrap token is spent on enrollment, so on a restart the
+			// identity it bought is reused rather than enrolling again.
+			// JWT and continuous token sources keep enrolling as before.
+			reuseStoredIdentity := false
+			if jwtStr == "" && bootstrapTokenFlag != "" {
+				token, _ := store.LoadIdentity()
+				reuseStoredIdentity = startFromStoredIdentity(len(token) > 0, len(controlPlanePubKey) > 0, joinFlag, controlPlaneAddr, storedCP)
+			}
+
+			if (jwtStr == "" && bootstrapTokenFlag == "") || reuseStoredIdentity {
 				token, idErr := store.LoadIdentity()
 				if idErr != nil && !errors.Is(idErr, node.ErrNoIdentity) {
 					logger.Warnw("Failed to load stored identity", "error", idErr)
@@ -730,6 +756,9 @@ func main() {
 
 				if len(controlPlanePubKey) == 0 {
 					logger.Fatal("Control plane public key not found in store and not provided. Re-run with --join to re-enroll, or pass --control-plane-public-key explicitly.")
+				}
+				if reuseStoredIdentity {
+					logger.Infow("Reusing the stored identity for this control plane; the bootstrap token was not used", "control_plane", stored)
 				}
 				priv := node.GetOrGenerateKey(store)
 				meshNode, err = node.NewAgentMeshNode(buildRuntimeNodeOptions(priv, controlPlanePubKey, routerAddrs))

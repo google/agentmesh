@@ -151,6 +151,37 @@ func TestDecideJoinAction(t *testing.T) {
 	}
 }
 
+func TestStartFromStoredIdentity(t *testing.T) {
+	const a, b = "https://a.example.com", "https://b.example.com"
+
+	tests := []struct {
+		name                            string
+		identityExists, hasPubKey, join bool
+		controlPlaneAddr, stored        string
+		want                            bool
+	}{
+		{"stored identity, same control plane: reuse", true, true, false, a, a, true},
+		{"stored identity, same control plane (normalized): reuse", true, true, false, "a.example.com/", a, true},
+		{"stored identity, no --control-plane: reuse", true, true, false, "", a, true},
+		{"stored identity, same control plane with --join: reuse", true, true, true, a, a, true},
+		{"other mesh: stored-identity path, which fails closed", true, true, false, b, a, true},
+		{"other mesh with --join: enroll to switch", true, true, true, b, a, false},
+		{"no stored identity: enroll", false, true, false, a, a, false},
+		{"no control plane key: enroll", true, false, false, a, a, false},
+		{"no stored control plane: enroll", true, true, false, a, "", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := startFromStoredIdentity(tt.identityExists, tt.hasPubKey, tt.join, tt.controlPlaneAddr, tt.stored)
+			if got != tt.want {
+				t.Errorf("startFromStoredIdentity(%v, %v, %v, %q, %q) = %v, want %v",
+					tt.identityExists, tt.hasPubKey, tt.join, tt.controlPlaneAddr, tt.stored, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestPersistAttachOIDCSession(t *testing.T) {
 	store, err := node.NewStore(t.TempDir())
 	if err != nil {
