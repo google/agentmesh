@@ -581,3 +581,95 @@ func TestStdioBridge_FailedHandshakeIsNotCached(t *testing.T) {
 		t.Fatalf("second caller got %s, want its own handshake to succeed", recB.Body.String())
 	}
 }
+
+// backendWrites writes lines to the backend's stdout from a goroutine of its
+// own: a bridge that stopped reading would otherwise block the test in the
+// write instead of letting it report what the callers got.
+func backendWrites(stdout *io.PipeWriter, lines ...string) {
+	go func() {
+		for _, line := range lines {
+			if _, err := stdout.Write([]byte(line + "\n")); err != nil {
+				return
+			}
+		}
+	}()
+}
+
+// A reply too large to relay fails the one call it answers. The backend is
+// shared by every caller, so it is not taken down with it: the other call
+// in flight and every later call are still answered.
+func TestStdioBridge_OversizedReplyFailsOnlyItsCall(t *testing.T) {
+	huge := strings.Repeat("x", maxRequestBodyBytes)
+	layouts := []struct {
+		name  string
+		reply func(id string) string
+	}{
+		// The Go and Python MCP SDKs write the id before the result, the
+		// TypeScript SDK after it.
+		{"id before the result", func(id string) string { return `{"jsonrpc":"2.0","id":` + id + `,"result":"` + huge + `"}` }},
+		{"id after the result", func(id string) string { return `{"result":"` + huge + `","jsonrpc":"2.0","id":` + id + `}` }},
+	}
+	for _, layout := range layouts {
+		t.Run(layout.name, func(t *testing.T) {
+			b, stdoutWriter, stdinBuf := newPipeBridge()
+			defer func() { _ = stdoutWriter.Close() }()
+
+			bigRec, bigDone := post(b, `{"jsonrpc":"2.0","id":"big","method":"tools/call"}`)
+			bigID := bridgeIDOf(t, stdinBuf, 1)
+			smallRec, smallDone := post(b, `{"jsonrpc":"2.0","id":"small","method":"tools/call"}`)
+			smallID := bridgeIDOf(t, stdinBuf, 2)
+
+			backendWrites(stdoutWriter, layout.reply(bigID), `{"jsonrpc":"2.0","id":`+smallID+`,"result":{"ok":true}}`)
+			await(t, bigDone)
+			await(t, smallDone)
+
+			big := replyOf(t, bigRec)
+			if string(big["id"]) != `"big"` {
+				t.Errorf("oversized call answered with id %s, want the caller's \"big\"", big["id"])
+			}
+			var rpcErr struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			}
+			if err := json.Unmarshal(big["error"], &rpcErr); err != nil || rpcErr.Code != jsonRPCInternalError {
+				t.Errorf("oversized call answered with %s, want a JSON-RPC error with code %d", bigRec.Body.String()[:min(200, bigRec.Body.Len())], jsonRPCInternalError)
+			}
+			if !strings.Contains(rpcErr.Message, strconv.Itoa(maxRequestBodyBytes)) {
+				t.Errorf("error message %q does not name the %d-byte limit", rpcErr.Message, maxRequestBodyBytes)
+			}
+			if got := replyOf(t, smallRec); string(got["id"]) != `"small"` || string(got["result"]) != `{"ok":true}` {
+				t.Errorf("other call in flight got %s, want its own result", smallRec.Body.String())
+			}
+
+			laterRec, laterDone := post(b, `{"jsonrpc":"2.0","id":"later","method":"tools/call"}`)
+			backendWrites(stdoutWriter, `{"jsonrpc":"2.0","id":`+bridgeIDOf(t, stdinBuf, 3)+`,"result":{"ok":true}}`)
+			await(t, laterDone)
+			if got := replyOf(t, laterRec); string(got["result"]) != `{"ok":true}` {
+				t.Errorf("call after the oversized reply got %s, want its result: the bridge stopped serving", laterRec.Body.String())
+			}
+		})
+	}
+}
+
+// An oversized line that answers no call, such as a notification, is dropped
+// on its own; the bridge goes on serving.
+func TestStdioBridge_OversizedLineWithoutIDIsDropped(t *testing.T) {
+	b, stdoutWriter, stdinBuf := newPipeBridge()
+	defer func() { _ = stdoutWriter.Close() }()
+
+	rec, done := post(b, `{"jsonrpc":"2.0","id":1,"method":"ping"}`)
+	id := bridgeIDOf(t, stdinBuf, 1)
+	backendWrites(stdoutWriter,
+		`{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"`+strings.Repeat("x", maxRequestBodyBytes)+`"}}`,
+		`{"jsonrpc":"2.0","id":`+id+`,"result":{}}`)
+	await(t, done)
+	if got := replyOf(t, rec); string(got["result"]) != `{}` {
+		t.Errorf("call after an oversized notification got %s, want its result", rec.Body.String())
+	}
+	b.mu.Lock()
+	closed := b.closed
+	b.mu.Unlock()
+	if closed {
+		t.Error("bridge marked itself closed after an oversized notification")
+	}
+}
