@@ -642,6 +642,11 @@ test("close waits for a credential refresh in flight, so nothing saves the state
   const refreshing = new Promise<void>((resolve) => (refreshStarted = resolve));
   const gated: typeof fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const req = new Request(input, init);
+    if (req.method === "POST" && new URL(req.url).pathname === "/enroll") {
+      // A credential about to expire makes the first refresh due at once.
+      const enrolled = fromBinary(BootstrapEnrollResponseSchema, new Uint8Array(await (await base(input, init)).arrayBuffer()));
+      return proto(toBinary(BootstrapEnrollResponseSchema, { ...enrolled, expireTime: timestampFromMs(Date.now() + 4_000) }));
+    }
     if (req.method === "POST" && new URL(req.url).pathname === "/refresh") {
       const { peerId } = fromBinary(TokenRefreshRequestSchema, new Uint8Array(await req.arrayBuffer()));
       refreshStarted();
@@ -652,8 +657,7 @@ test("close waits for a credential refresh in flight, so nothing saves the state
   }) as typeof fetch;
   try {
     const mesh = await AgentMesh.enroll({ controlPlaneUrl: "http://127.0.0.1:1", bootstrapToken: "sbt", stateDir, fetch: gated });
-    // A lead longer than the credential's hour makes the first refresh due at once.
-    const session = await mesh.join({ refreshLeadMs: 2 * 3600_000, controlPlaneSyncIntervalMs: 600_000 });
+    const session = await mesh.join({ controlPlaneSyncIntervalMs: 600_000 });
     await refreshing;
     let closed = false;
     const closing = session.close().then(() => (closed = true));
