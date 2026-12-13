@@ -27,6 +27,7 @@ import (
 	"github.com/google/agentmesh/internal/logging"
 	"github.com/google/agentmesh/internal/pprofserver"
 	"github.com/google/agentmesh/internal/router"
+	"github.com/google/agentmesh/internal/secrets"
 	"github.com/google/agentmesh/internal/version"
 	golog "github.com/ipfs/go-log/v2"
 	madns "github.com/multiformats/go-multiaddr-dns"
@@ -87,6 +88,21 @@ var (
 
 var logger = golog.Logger("agentmesh-router-cli")
 
+// resolveSecretFlag folds a --<name>-path file variant into its value flag
+// and warns when the secret was passed on the command line, where it leaks
+// via /proc/<pid>/cmdline, shell history, CI logs, and pod specs. Setting
+// both is an error rather than a silent preference for one of them.
+func resolveSecretFlag(name, value, path string) string {
+	if value != "" {
+		logger.Warnw("Secret passed on the command line; prefer the -path flag", "flag", "--"+name, "use_instead", "--"+name+"-path")
+	}
+	secret, err := secrets.Resolve(name, value, path)
+	if err != nil {
+		logger.Fatalf("%v", err)
+	}
+	return secret
+}
+
 func main() {
 	rootCmd := &cobra.Command{
 		Use:     "agentmesh-router",
@@ -94,6 +110,16 @@ func main() {
 		Version: version.String(),
 		Run: func(cmd *cobra.Command, args []string) {
 			logging.Setup(logging.Options{Level: logLevel, Format: logFormat})
+
+			// --jwt-path is not merely the file form of --oidc-token: the
+			// router keeps it as a live token source for refresh
+			// (NewFileTokenSource), so it is passed through rather than
+			// folded in here, and a file mounted a moment after start still
+			// works. Warn about the command-line form and leave it at that.
+			if oidcToken != "" {
+				logger.Warnw("Secret passed on the command line; prefer the -path flag", "flag", "--oidc-token", "use_instead", "--jwt-path")
+			}
+			bootstrapToken = resolveSecretFlag("bootstrap-token", bootstrapToken, bootstrapTokenPath)
 
 			opts := router.Options{
 				ControlPlaneURL:           controlPlaneURL,
