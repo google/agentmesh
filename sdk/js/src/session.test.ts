@@ -47,7 +47,7 @@ import { ByteReader, MAX_HEAD_BYTES, sendAll, streamSource } from "./http1.ts";
 import { HTTP_PROTOCOL } from "./libp2p-http.ts";
 import { LabelsNotSatisfiedError } from "./mcp.ts";
 import { AgentMesh } from "./mesh.ts";
-import { JOIN_SYNC_TIMEOUT_MS, JOIN_TIMEOUT_MS, MeshSession, candidatesFromRouterInfos, joinMesh, selectRouters, type JoinOptions } from "./session.ts";
+import { JOIN_SYNC_TIMEOUT_MS, JOIN_TIMEOUT_MS, MeshSession, candidatesFromRouterInfos, joinMesh, refreshDelayMs, selectRouters, type JoinOptions } from "./session.ts";
 
 type Wasm = Awaited<ReturnType<typeof loadBiscuit>>;
 type KeyPair = InstanceType<Wasm["KeyPair"]>;
@@ -1783,3 +1783,30 @@ test("#routedAddresses uses held router resolved addr instead of /dnsaddr and sk
   }
 });
 
+
+test("refreshDelayMs refreshes a credential shorter-lived than the lead at its half-life", () => {
+  const HOUR = 60 * 60 * 1000;
+  const cases = [
+    { name: "24h credential, 1h lead: refresh 1h before expiry", remainingMs: 24 * HOUR, leadMs: HOUR, want: 23 * HOUR },
+    { name: "2h credential, 1h lead: the lead is exactly half", remainingMs: 2 * HOUR, leadMs: HOUR, want: HOUR },
+    { name: "30min credential, 1h lead: half of what is left", remainingMs: HOUR / 2, leadMs: HOUR, want: HOUR / 4 },
+    { name: "5min credential, 1h lead: half of what is left", remainingMs: 5 * 60_000, leadMs: HOUR, want: 150_000 },
+    { name: "lead 0: refresh as the credential expires", remainingMs: HOUR, leadMs: 0, want: HOUR },
+    { name: "almost expired: the 2s floor", remainingMs: 1_000, leadMs: HOUR, want: 2_000 },
+    { name: "already expired: the 2s floor", remainingMs: -HOUR, leadMs: HOUR, want: 2_000 },
+  ];
+  for (const c of cases) {
+    assert.equal(refreshDelayMs(c.remainingMs, c.leadMs), c.want, c.name);
+  }
+});
+
+test("refreshDelayMs never schedules a fresh short-lived credential's refresh at the floor", () => {
+  // A biscuit capped at the end of an OIDC session, or minted with a short
+  // --biscuit-ttl, lives less than the default 1h lead from the moment it is
+  // issued; refreshing it after the 2s floor repeats with every new credential.
+  const HOUR = 60 * 60 * 1000;
+  for (const ttlMs of [10 * 60_000, 30 * 60_000, HOUR]) {
+    const got = refreshDelayMs(ttlMs, HOUR);
+    assert.equal(got, ttlMs / 2, `a ${ttlMs / 60_000}min credential is refreshed after ${got}ms, want ${ttlMs / 2}ms`);
+  }
+});

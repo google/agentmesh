@@ -58,7 +58,7 @@ from agent_mesh.identity import Identity
 from agent_mesh.libp2p_http import HTTP_PROTOCOL
 from agent_mesh.mcp_client import LabelsNotSatisfiedError
 from agent_mesh.mesh import AgentMesh
-from agent_mesh.session import AdmittedRouter, MeshSession, candidates_from_router_infos, select_routers
+from agent_mesh.session import AdmittedRouter, MeshSession, candidates_from_router_infos, refresh_delay, select_routers
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.timestamp_pb2 import Timestamp
 
@@ -1388,3 +1388,32 @@ def test_failed_router_auth_disconnects_unauthenticated_peer():
             nursery.cancel_scope.cancel()
 
     trio.run(with_timeout, 30, main)
+
+
+HOUR = 60 * 60.0
+
+
+@pytest.mark.parametrize(
+    ("remaining", "lead", "want"),
+    [
+        pytest.param(24 * HOUR, HOUR, 23 * HOUR, id="24h credential, 1h lead: refresh 1h before expiry"),
+        pytest.param(2 * HOUR, HOUR, HOUR, id="2h credential, 1h lead: the lead is exactly half"),
+        pytest.param(HOUR / 2, HOUR, HOUR / 4, id="30min credential, 1h lead: half of what is left"),
+        pytest.param(5 * 60.0, HOUR, 150.0, id="5min credential, 1h lead: half of what is left"),
+        pytest.param(HOUR, 0.0, HOUR, id="lead 0: refresh as the credential expires"),
+        pytest.param(1.0, HOUR, 2.0, id="almost expired: the 2s floor"),
+        pytest.param(-HOUR, HOUR, 2.0, id="already expired: the 2s floor"),
+    ],
+)
+def test_refresh_delay(remaining, lead, want):
+    got = refresh_delay(remaining, lead)
+    assert got == want, f"refresh_delay({remaining}, {lead}) = {got}, want {want}"
+
+
+@pytest.mark.parametrize("ttl", [10 * 60.0, 30 * 60.0, HOUR])
+def test_refresh_delay_never_floors_a_fresh_short_lived_credential(ttl):
+    """A biscuit capped at the end of an OIDC session, or minted with a short
+    --biscuit-ttl, lives less than the default 1h lead from the moment it is
+    issued; refreshing it after the 2s floor repeats with every new credential."""
+    got = refresh_delay(ttl, HOUR)
+    assert got == ttl / 2, f"a {ttl / 60:.0f}min credential is refreshed after {got}s, want {ttl / 2}s"

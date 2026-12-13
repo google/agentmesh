@@ -72,7 +72,11 @@ export interface JoinOptions extends MeshHostOptions {
    * Defaults to ROUTER_REDIAL_BACKOFFS_MS ([2000, 4000, 8000]).
    */
   routerRedialBackoffsMs?: readonly number[];
-  /** Refresh the credential this long before it expires. */
+  /**
+   * Refresh the credential this long before it expires. A credential that
+   * lives less than twice this long is refreshed halfway through its
+   * remaining life instead, see refreshDelayMs.
+   */
   refreshLeadMs?: number;
   /** Retry a failed refresh after this long. */
   refreshRetryMs?: number;
@@ -168,6 +172,20 @@ const HANGUP_TIMEOUT_MS = 2_000;
 const DEFAULT_REFRESH_LEAD_MS = 60 * 60 * 1000;
 const DEFAULT_REFRESH_RETRY_MS = 30 * 1000;
 const MIN_REFRESH_DELAY_MS = 2_000;
+
+/**
+ * How long to wait before refreshing a credential that expires in
+ * remainingMs. The lead never takes more than half of the remaining life, so
+ * a credential that lives less than twice the lead (a short --biscuit-ttl, or
+ * a biscuit capped at the end of its OIDC session) is refreshed at its
+ * half-life, as agentmesh-node does, rather than at once and then again every
+ * MIN_REFRESH_DELAY_MS. With a lead of 0 the credential is refreshed as it
+ * expires.
+ */
+export function refreshDelayMs(remainingMs: number, leadMs: number): number {
+  const dueMs = remainingMs > 2 * leadMs ? remainingMs - leadMs : remainingMs / 2;
+  return Math.max(MIN_REFRESH_DELAY_MS, dueMs);
+}
 /** agentmesh-node's --control-plane-sync-interval default, and its 2s first pull. */
 const DEFAULT_CONTROL_PLANE_SYNC_MS = 15 * 60 * 1000;
 const FIRST_CONTROL_PLANE_SYNC_MS = 2_000;
@@ -1348,17 +1366,22 @@ export class MeshSession {
       return;
     }
     clearTimeout(this.#refreshTimer);
-    const dueMs = this.mesh.credential.expiration * 1000 - this.#refreshLeadMs - Date.now();
-    const delay = Math.min(MAX_TIMEOUT_MS, Math.max(MIN_REFRESH_DELAY_MS, dueMs));
+    const remainingMs = this.mesh.credential.expiration * 1000 - Date.now();
+    this.#armRefreshTimer(Date.now() + refreshDelayMs(remainingMs, this.#refreshLeadMs));
+  }
+
+  #armRefreshTimer(dueAtMs: number): void {
+    const delay = Math.min(MAX_TIMEOUT_MS, Math.max(0, dueAtMs - Date.now()));
     this.#refreshTimer = setTimeout(() => {
       if (this.#closed) {
         return;
       }
       // Delays longer than MAX_TIMEOUT_MS (~24.85 days) wake early to prevent
-      // 32-bit timer overflow; reschedule until the credential is actually due.
-      const remainingMs = this.mesh.credential.expiration * 1000 - this.#refreshLeadMs - Date.now();
-      if (remainingMs > MIN_REFRESH_DELAY_MS) {
-        this.#scheduleRefresh();
+      // 32-bit timer overflow; wait on until the refresh is actually due. The
+      // due time is kept rather than recomputed, which would halve a
+      // short-lived credential's wait again on every wake.
+      if (dueAtMs - Date.now() > MIN_REFRESH_DELAY_MS) {
+        this.#armRefreshTimer(dueAtMs);
         return;
       }
       this.#refreshCredential().then(

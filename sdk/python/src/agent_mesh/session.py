@@ -65,6 +65,19 @@ ROUTER_REDIAL_BACKOFFS: tuple[float, ...] = (2.0, 4.0, 8.0)
 DEFAULT_REFRESH_LEAD = 60 * 60.0
 DEFAULT_REFRESH_RETRY = 30.0
 MIN_REFRESH_DELAY = 2.0
+
+
+def refresh_delay(remaining: float, lead: float) -> float:
+    """Seconds to wait before refreshing a credential that expires in remaining.
+
+    The lead never takes more than half of the remaining life, so a credential
+    that lives less than twice the lead (a short --biscuit-ttl, or a biscuit
+    capped at the end of its OIDC session) is refreshed at its half-life, as
+    agentmesh-node does, rather than at once and then again every
+    MIN_REFRESH_DELAY. With a lead of 0 the credential is refreshed as it expires.
+    """
+    due = remaining - lead if remaining > 2 * lead else remaining / 2
+    return max(MIN_REFRESH_DELAY, due)
 # How often the held routers' connections are checked: a connection lost
 # with a router restart or a trimmed connection is redialed within this long.
 ROUTER_CHECK_INTERVAL = 30.0
@@ -786,8 +799,7 @@ class MeshSession:
 
     async def _refresh_loop(self, lead: float, retry: float) -> None:
         while True:
-            due = self.mesh.credential.expiration - lead - time.time()
-            await trio.sleep(max(MIN_REFRESH_DELAY, due))
+            await trio.sleep(refresh_delay(self.mesh.credential.expiration - time.time(), lead))
             try:
                 await self.refresh()
             except Exception as err:  # noqa: BLE001 - a failed refresh is retried, the session stays up
