@@ -92,15 +92,14 @@ var logger = golog.Logger("agentmesh-router-cli")
 // and warns when the secret was passed on the command line, where it leaks
 // via /proc/<pid>/cmdline, shell history, CI logs, and pod specs. Setting
 // both is an error rather than a silent preference for one of them.
-func resolveSecretFlag(name, value, path string) string {
+//
+// The error is returned rather than fatal here so the resolution is testable;
+// exiting is the caller's decision.
+func resolveSecretFlag(name, value, path string) (string, error) {
 	if value != "" {
 		logger.Warnw("Secret passed on the command line; prefer the -path flag", "flag", "--"+name, "use_instead", "--"+name+"-path")
 	}
-	secret, err := secrets.Resolve(name, value, path)
-	if err != nil {
-		logger.Fatalf("%v", err)
-	}
-	return secret
+	return secrets.Resolve(name, value, path)
 }
 
 func main() {
@@ -119,7 +118,11 @@ func main() {
 			if oidcToken != "" {
 				logger.Warnw("Secret passed on the command line; prefer the -path flag", "flag", "--oidc-token", "use_instead", "--jwt-path")
 			}
-			bootstrapToken = resolveSecretFlag("bootstrap-token", bootstrapToken, bootstrapTokenPath)
+			resolvedBootstrapToken, err := resolveSecretFlag("bootstrap-token", bootstrapToken, bootstrapTokenPath)
+			if err != nil {
+				logger.Fatalf("%v", err)
+			}
+			bootstrapToken = resolvedBootstrapToken
 
 			opts := router.Options{
 				ControlPlaneURL:           controlPlaneURL,
