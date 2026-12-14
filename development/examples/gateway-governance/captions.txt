@@ -1,0 +1,7 @@
+Coding agents send prompts, and often source code, to public AI providers. Here the company decides where they go.
+Step 1/4 · The admin locks every coding agent to the company's private mesh: no public AI providers, no leaving the mesh. One policy for every laptop.
+Step 2/4 · The developer's laptop applied it within seconds: mode MESH, locked by the organization. Every public provider is blocked.
+Step 3/4 · The developer tries to switch to public, to leave the mesh, and to start an agent in public mode. All three are refused.
+⏩ The company's model is answering from another machine. On this laptop's GPU it takes about 25 seconds, so the wait is skipped.
+Step 4/4 · Antigravity still works. Its prompt went to the company's own model on another node: ALLOW on the model server, zero public spend.
+Agent Mesh: coding agents on the company's terms, enforced on every laptop.   github.com/google/agentmesh   ·   google.github.io/agentmesh
