@@ -1,6 +1,6 @@
 module github.com/google/agentmesh
 
-go 1.26.6
+go 1.26.11
 
 require (
 	cloud.google.com/go/auth v0.24.5
