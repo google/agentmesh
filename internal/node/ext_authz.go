@@ -591,8 +591,13 @@ func resolveExtAuthzTarget(node *AgentMeshNode, in extAuthzCheckInput) (target, 
 		}
 		explicitTarget := scheme + "://" + name
 		if resolvedTarget != "" && resolvedTarget != explicitTarget {
-			logger.Warnf("[ExtAuthz] target conflict: %s=%q conflicts with resolved target %q (host=%q path=%q); denying",
-				api.HeaderMeshTargetService, explicitTarget, resolvedTarget, in.Host, path)
+			logger.Warnw("[ExtAuthz] Target conflict, denying",
+				"header", api.HeaderMeshTargetService,
+				"explicit_target", explicitTarget,
+				"resolved_target", resolvedTarget,
+				"host", in.Host,
+				"path", path,
+			)
 			return "", path
 		}
 		if resolvedTarget == explicitTarget {
