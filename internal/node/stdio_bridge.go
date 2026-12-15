@@ -156,16 +156,13 @@ const jsonRPCInternalError = -32603
 
 // oversizedReplyError is the JSON-RPC error a caller gets in place of a reply
 // too large to relay, under the bridge id deliver restores to the caller's.
+// Every value in it is an integer and the text is fixed, so it is written out
+// directly: there is no encoding step that could fail and leave the caller
+// without an answer.
 func oversizedReplyError(bridgeID uint64, size int) []byte {
-	reply, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      bridgeID,
-		"error": map[string]any{
-			"code":    jsonRPCInternalError,
-			"message": fmt.Sprintf("the backend's reply was %d bytes, more than the %d bytes the node relays", size, maxRequestBodyBytes),
-		},
-	})
-	return reply
+	return fmt.Appendf(nil,
+		`{"jsonrpc":"2.0","id":%d,"error":{"code":%d,"message":"the backend's reply was %d bytes, more than the %d bytes the node relays"}}`,
+		bridgeID, jsonRPCInternalError, size, maxRequestBodyBytes)
 }
 
 // deliver routes one backend line to the call it answers. Lines that carry
