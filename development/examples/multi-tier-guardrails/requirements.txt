@@ -3,4 +3,4 @@ httpx>=0.29.0
 mcp>=2.3.0
 sse-starlette>=3.7.1
 starlette>=1.10.0
-uvicorn>=0.55.0
+uvicorn>=0.56.0
