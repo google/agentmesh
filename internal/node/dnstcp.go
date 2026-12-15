@@ -88,7 +88,7 @@ func (r *tcpFallbackResolver) LookupTXT(ctx context.Context, name string) ([]str
 		var sysErr error
 		servers, sysErr = systemNameservers()
 		if sysErr != nil {
-			logger.Debugf("dnstcp: no nameservers for TCP fallback: %v", sysErr)
+			logger.Debugw("dnstcp: no nameservers for TCP fallback", "error", sysErr)
 		}
 	}
 	if len(servers) == 0 {
@@ -96,10 +96,10 @@ func (r *tcpFallbackResolver) LookupTXT(ctx context.Context, name string) ([]str
 	}
 	tcpTXT, tcpErr := lookupTXTOverTCP(ctx, name, servers)
 	if tcpErr != nil || len(tcpTXT) == 0 {
-		logger.Debugf("dnstcp: TCP fallback for TXT %q also failed: %v", name, tcpErr)
+		logger.Debugw("dnstcp: TCP fallback for TXT also failed", "name", name, "error", tcpErr)
 		return txt, err
 	}
-	logger.Debugf("dnstcp: recovered %d TXT record(s) for %q via TCP after an empty UDP result", len(tcpTXT), name)
+	logger.Debugw("dnstcp: recovered TXT records via TCP after an empty UDP result", "records", len(tcpTXT), "name", name)
 	return tcpTXT, nil
 }
 
@@ -231,7 +231,7 @@ func parseNameservers(resolvConf string) []string {
 func init() {
 	r, err := madns.NewResolver(madns.WithDefaultResolver(newTCPFallbackResolver(net.DefaultResolver)))
 	if err != nil {
-		logger.Warnf("dnstcp: failed to install TCP-fallback DNS resolver, dnsaddr resolution keeps its default UDP-only behavior: %v", err)
+		logger.Warnw("dnstcp: failed to install TCP-fallback DNS resolver, dnsaddr resolution keeps its default UDP-only behavior", "error", err)
 		return
 	}
 	madns.DefaultResolver = r
