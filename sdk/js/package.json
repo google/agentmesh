@@ -68,7 +68,7 @@
     "libp2p": "^3.3.11",
     "multiformats": "^14.0.5",
     "uint8arrays": "^6.1.1",
-    "zod": "^4.6.5"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@a2a-js/sdk": "^1.3.0",
