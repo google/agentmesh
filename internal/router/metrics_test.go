@@ -178,3 +178,19 @@ func TestRouterMetricsListener(t *testing.T) {
 		t.Error("metrics listener still answering after Close")
 	}
 }
+
+func TestSyncPassTrigger(t *testing.T) {
+	for _, tc := range []struct {
+		first, event bool
+		want         string
+	}{
+		{first: true, event: false, want: syncPassStartup},
+		{first: true, event: true, want: syncPassStartup},
+		{first: false, event: true, want: syncPassEvent},
+		{first: false, event: false, want: syncPassInterval},
+	} {
+		if got := syncPassTrigger(tc.first, tc.event); got != tc.want {
+			t.Errorf("syncPassTrigger(first=%v, event=%v) = %q, want %q", tc.first, tc.event, got, tc.want)
+		}
+	}
+}

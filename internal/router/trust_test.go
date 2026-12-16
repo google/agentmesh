@@ -605,10 +605,17 @@ func TestMeshEventReplayDedupeAndSyncFloor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var passes atomic.Int32
+		// The fake control plane notes when each pass starts: /keys is the
+		// first request of a pass.
+		var (
+			startsMu sync.Mutex
+			starts   []time.Time
+		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			if req.URL.Path == "/keys" {
-				passes.Add(1)
+				startsMu.Lock()
+				starts = append(starts, time.Now())
+				startsMu.Unlock()
 				_, _ = w.Write(body)
 				return
 			}
@@ -625,6 +632,8 @@ func TestMeshEventReplayDedupeAndSyncFloor(t *testing.T) {
 		}
 		r.trustedPublicKeys = []ed25519.PublicKey{publicKey}
 		r.eventSyncFloor = 300 * time.Millisecond
+		startupBefore := syncPasses(t, syncPassStartup)
+		eventBefore := syncPasses(t, syncPassEvent)
 		r.wg.Add(1)
 		go r.runControlPlaneSyncLoop()
 		t.Cleanup(func() {
@@ -632,27 +641,33 @@ func TestMeshEventReplayDedupeAndSyncFloor(t *testing.T) {
 			r.wg.Wait()
 		})
 
-		// Wait for startup pass (1).
-		deadline := time.Now().Add(2 * time.Second)
-		for passes.Load() < 1 && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
-		// Fire 10 distinct event triggers rapidly over 50ms: the first runs
-		// immediately (pass 2) and subsequent triggers within the 300ms floor
-		// coalesce into at most one delayed pass (pass 3) after the floor.
+		// Wait for the startup pass to complete, not only to start: triggers
+		// fired while a pass runs collapse into one pass after it.
+		awaitSyncPasses(t, syncPassStartup, startupBefore, 1)
+
+		// The first event after startup runs a pass at once.
+		r.triggerSync()
+		awaitSyncPasses(t, syncPassEvent, eventBefore, 1)
+
+		// A burst inside the floor waits for it. However the burst lands
+		// against the loop, consecutive event passes start at least one
+		// floor apart: the next one runs only once the floor has elapsed
+		// since the previous one completed.
 		for range 10 {
 			r.triggerSync()
-			time.Sleep(5 * time.Millisecond)
 		}
-		if got := passes.Load(); got > 2 {
-			t.Fatalf("passes during floor window = %d, want <= 2", got)
+		awaitSyncPasses(t, syncPassEvent, eventBefore, 2)
+
+		startsMu.Lock()
+		got := append([]time.Time(nil), starts...)
+		startsMu.Unlock()
+		if len(got) < 3 {
+			t.Fatalf("passes started = %d, want at least 3 (startup, first event, coalesced burst)", len(got))
 		}
-		deadline = time.Now().Add(2 * time.Second)
-		for passes.Load() < 3 && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		if got := passes.Load(); got != 3 {
-			t.Fatalf("passes after floor elapsed = %d, want 3 (startup + immediate + 1 coalesced)", got)
+		for i := 2; i < len(got); i++ {
+			if gap := got[i].Sub(got[i-1]); gap < r.eventSyncFloor {
+				t.Errorf("event pass %d started %v after the one before it, want at least the floor %v", i, gap, r.eventSyncFloor)
+			}
 		}
 	})
 
@@ -808,4 +823,28 @@ func TestLapsedAdmissionCountedAndPeerRouterRevocation(t *testing.T) {
 			t.Fatalf("ingressTransports after Close = %d, want 0", len(r.ingressTransports))
 		}
 	})
+}
+
+// syncPasses reads agentmesh_router_control_plane_sync_passes_total for one
+// trigger.
+func syncPasses(t *testing.T, trigger string) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := controlPlaneSyncPassesTotal.WithLabelValues(trigger).Write(&m); err != nil {
+		t.Fatalf("read sync passes counter for trigger %q: %v", trigger, err)
+	}
+	return m.GetCounter().GetValue()
+}
+
+// awaitSyncPasses waits until want sync passes started by trigger have
+// completed since the counter read before.
+func awaitSyncPasses(t *testing.T, trigger string, before, want float64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for syncPasses(t, trigger)-before < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s sync passes completed = %v, want %v", trigger, syncPasses(t, trigger)-before, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
