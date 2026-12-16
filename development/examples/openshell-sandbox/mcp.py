@@ -12,7 +12,17 @@ import sys
 NODE = "http://host.openshell.internal:8090/mcp"
 
 
+def require_sandbox_name(sandbox):
+    # Reject option-like or path-like names so they cannot be parsed as openshell flags.
+    if not sandbox or sandbox.startswith("-") or any(c in sandbox for c in "/\\:\0"):
+        sys.exit(
+            f"invalid sandbox name {sandbox!r}: must not be empty, start with '-', or contain separators"
+        )
+    return sandbox
+
+
 def rpc(sandbox, tool, arguments):
+    sandbox = require_sandbox_name(sandbox)
     body = json.dumps({
         "jsonrpc": "2.0",
         "id": 1,
@@ -20,7 +30,9 @@ def rpc(sandbox, tool, arguments):
         "params": {"name": tool, "arguments": arguments},
     })
     out = subprocess.run(
-        ["openshell", "sandbox", "exec", "--name", sandbox, "--no-tty", "--",
+        # --name=VALUE keeps a leading "-" in the value from becoming another flag;
+        # "--" before curl already ends openshell option parsing for the remote command.
+        ["openshell", "sandbox", "exec", f"--name={sandbox}", "--no-tty", "--",
          "curl", "-sS", "--max-time", "60", "-w", "\n%{http_code}", NODE,
          "-H", "Content-Type: application/json",
          "-H", "Accept: application/json, text/event-stream",
