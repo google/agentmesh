@@ -118,10 +118,12 @@ func runMeshEventSubscription(ctx context.Context, open func() (meshEventSubscri
 		meshEventsSubscriptionFailuresTotal.WithLabelValues(stage).Inc()
 		logger.Errorw("[Router Event] subscription to mesh events lost; bans, key rotations and policy updates reach this router only at the next control plane sync until it is back",
 			"stage", stage, "error", err, "retry_in", delay)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(delay):
+		case <-timer.C:
 		}
 		delay = min(delay*2, retryMax)
 	}
