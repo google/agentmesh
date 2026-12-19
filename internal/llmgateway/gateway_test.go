@@ -558,6 +558,66 @@ func TestSecuritySSRFAndAuthScrubbing(t *testing.T) {
 	}
 }
 
+func TestNativePassthroughDropsHopByHopResponseHeaders(t *testing.T) {
+	// A passthrough response must not carry the upstream's connection-specific
+	// headers to the client. Connection names further such headers itself
+	// (RFC 9110 7.6.1), so the listed ones and the ones it names both go.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Type", "application/json")
+		h.Set("Connection", "X-Upstream-Internal, Keep-Alive")
+		h.Set("X-Upstream-Internal", "upstream-only")
+		h.Set("Proxy-Connection", "keep-alive")
+		h.Set("Trailer", "X-Checksum")
+		h.Set("Keep-Alive", "timeout=5")
+		h.Set("X-Request-Id", "req-123")
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":11,"output_tokens":7}}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	t.Setenv("TEST_ANTH_KEY", "sk-ant-real")
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "anthropic",
+				Protocol:  api.GatewayProtocolAnthropic,
+				BaseURL:   upstream.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthAPIKey,
+				APIKeyEnv: "TEST_ANTH_KEY",
+				Models:    []string{"claude-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"anthropic:claude-sonnet-4-6","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	gw.HandleAnthropicMessages(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	for _, name := range []string{
+		"X-Upstream-Internal",
+		"Proxy-Connection",
+		"Trailer",
+		"Keep-Alive",
+		"Connection",
+	} {
+		if got := rec.Header().Get(name); got != "" {
+			t.Errorf("hop-by-hop header %s: got %q, want %q", name, got, "")
+		}
+	}
+	if got := rec.Header().Get("X-Request-Id"); got != "req-123" {
+		t.Errorf("X-Request-Id: got %q, want %q", got, "req-123")
+	}
+}
+
 func TestNativePassthroughRewriteAndUsage(t *testing.T) {
 	var (
 		mu            sync.Mutex
