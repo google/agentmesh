@@ -610,11 +610,11 @@ func TestNativePassthroughDropsHopByHopResponseHeaders(t *testing.T) {
 		"Connection",
 	} {
 		if got := rec.Header().Get(name); got != "" {
-			t.Errorf("hop-by-hop header %s reached the client with %q, want it dropped", name, got)
+			t.Errorf("hop-by-hop header %s: got %q, want %q", name, got, "")
 		}
 	}
 	if got := rec.Header().Get("X-Request-Id"); got != "req-123" {
-		t.Errorf("X-Request-Id = %q, want it forwarded as \"req-123\"", got)
+		t.Errorf("X-Request-Id: got %q, want %q", got, "req-123")
 	}
 }
 
