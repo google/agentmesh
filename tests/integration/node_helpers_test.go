@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -99,26 +100,43 @@ func launchNode(t *testing.T, nodeBin string, env []string, logDir string, args 
 }
 
 // nodeDataDir resolves the store the node will open, the way the binary
-// does: --data-dir, else the user config dir under XDG_CONFIG_HOME or HOME.
+// does (resolveDataDir): --data-dir, else $AGENTMESH_DATA_DIR, else
+// "agentmesh" under the user config dir that os.UserConfigDir would return
+// with env.
 func nodeDataDir(env []string, args []string) string {
 	for i, a := range args {
 		if a == "--data-dir" && i+1 < len(args) {
 			return args[i+1]
 		}
 	}
-	var home, xdg string
+	if dir := strings.TrimSpace(envValue(env, "AGENTMESH_DATA_DIR")); dir != "" {
+		return dir
+	}
+	return filepath.Join(userConfigDir(env), "agentmesh")
+}
+
+// userConfigDir is os.UserConfigDir for env instead of the test's own
+// environment, on the Unix systems the integration tests run on.
+func userConfigDir(env []string) string {
+	if runtime.GOOS == "darwin" {
+		return filepath.Join(envValue(env, "HOME"), "Library", "Application Support")
+	}
+	if xdg := envValue(env, "XDG_CONFIG_HOME"); filepath.IsAbs(xdg) {
+		return xdg
+	}
+	return filepath.Join(envValue(env, "HOME"), ".config")
+}
+
+// envValue returns the last value of key in env, which is the one a child
+// process started with env sees.
+func envValue(env []string, key string) string {
+	var v string
 	for _, e := range env {
-		if v, ok := strings.CutPrefix(e, "XDG_CONFIG_HOME="); ok {
-			xdg = v
-		}
-		if v, ok := strings.CutPrefix(e, "HOME="); ok {
-			home = v
+		if val, ok := strings.CutPrefix(e, key+"="); ok {
+			v = val
 		}
 	}
-	if xdg != "" {
-		return filepath.Join(xdg, "agentmesh")
-	}
-	return filepath.Join(home, ".config", "agentmesh")
+	return v
 }
 
 // ensureNodeKey creates the node's key in dataDir if there is none, exactly
