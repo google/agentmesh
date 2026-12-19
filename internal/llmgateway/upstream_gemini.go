@@ -540,19 +540,28 @@ func mapGeminiFinishReason(r genai.FinishReason) StopReason {
 		// does not carry the continuation token, so a client told "end_turn"
 		// here would treat a half-written answer as the whole of it.
 		return StopMaxTokens
+	case genai.FinishReasonTooManyToolCalls:
+		// The server-side tool loop stopped before the model returned a final
+		// answer, so the turn is cut short rather than finished. That is the
+		// truncation the IR models as StopMaxTokens and the other dialects
+		// spell "length" (OpenAI) and max_tokens (Anthropic), the same
+		// reasoning as CONTINUATION above.
+		return StopMaxTokens
 	case genai.FinishReasonSafety, genai.FinishReasonRecitation,
 		genai.FinishReasonBlocklist, genai.FinishReasonProhibitedContent,
 		genai.FinishReasonSPII, genai.FinishReasonModelArmor,
 		genai.FinishReasonImageSafety, genai.FinishReasonImageProhibitedContent,
-		genai.FinishReasonImageRecitation:
+		genai.FinishReasonImageRecitation, genai.FinishReasonLanguage:
 		// Each of these is Gemini refusing to return what it generated: a
 		// blocklist term, prohibited content, sensitive personal information,
-		// a Model Armor block, or the image equivalents of safety, prohibited
-		// content and recitation. They are the same termination the IR already
-		// models for SAFETY and RECITATION, and that the other dialects spell
-		// "content_filter" (OpenAI) and "refusal" (Anthropic). Leaving them in
-		// the default arm tells a cross-protocol client the answer completed
-		// normally, which is the defect fixed for Anthropic in #1021.
+		// a Model Armor block, the image equivalents of safety, prohibited
+		// content and recitation, or LANGUAGE, which the API documents as
+		// content "flagged for using an unsupported language". They are the
+		// same termination the IR already models for SAFETY and RECITATION,
+		// and that the other dialects spell "content_filter" (OpenAI) and
+		// "refusal" (Anthropic). Leaving them in the default arm tells a
+		// cross-protocol client the answer completed normally, which is the
+		// defect fixed for Anthropic in #1021.
 		return StopContentFilter
 	default:
 		return StopEndTurn
