@@ -1011,6 +1011,73 @@ func TestCrossProtocolAnthropicRefusalSurfacesAsOpenAIContentFilter(t *testing.T
 	}
 }
 
+func TestCrossProtocolAnthropicContextWindowExceededSurfacesAsLength(t *testing.T) {
+	// Anthropic stops with "model_context_window_exceeded" when the context
+	// window filled up mid-answer. The turn is cut short, so an OpenAI client
+	// has to read finish_reason "length"; "stop" would present half an answer
+	// as the whole of it.
+	anthServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading anthropic request body: %v", err)
+			return
+		}
+		if bytes.Contains(b, []byte(`"stream":true`)) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(
+				"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n" +
+					"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+					"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"The first half of the ans"}],"stop_reason":"model_context_window_exceeded","usage":{"input_tokens":10,"output_tokens":2}}`))
+	}))
+	t.Cleanup(anthServer.Close)
+
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "anthropic",
+				Protocol:  api.GatewayProtocolAnthropic,
+				BaseURL:   anthServer.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"claude-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "non_streaming", body: `{"model":"anthropic:claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`},
+		{name: "streaming", body: `{"model":"anthropic:claude-sonnet-4-6","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			gw.HandleOpenAIChat(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			got := rec.Body.String()
+			if !strings.Contains(got, `"finish_reason":"length"`) {
+				t.Fatalf("Anthropic stop_reason=model_context_window_exceeded did not reach the OpenAI client as finish_reason=length, got:\n%s", got)
+			}
+			if strings.Contains(got, `"finish_reason":"stop"`) {
+				t.Fatalf("a truncated Anthropic turn reached the OpenAI client as finish_reason=stop, got:\n%s", got)
+			}
+		})
+	}
+}
+
 func TestCrossProtocolOpenAIContentFilterSurfacesAsAnthropicRefusal(t *testing.T) {
 	oaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, err := io.ReadAll(r.Body)

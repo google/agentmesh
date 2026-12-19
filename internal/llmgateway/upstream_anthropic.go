@@ -408,6 +408,15 @@ func mapAnthropicStopReason(r string) StopReason {
 		return StopMaxTokens
 	case "tool_use":
 		return StopToolUse
+	case "model_context_window_exceeded":
+		// Anthropic ends a turn this way when generation stopped because the
+		// model's context window filled up, not because the answer finished.
+		// That is a truncation, the same termination the IR models as
+		// StopMaxTokens and the other dialects spell "length" (OpenAI) and
+		// MAX_TOKENS (Gemini). Leaving it in the default arm tells a
+		// cross-protocol client a cut-off answer completed normally, which is
+		// the defect fixed for Gemini CONTINUATION in #1059.
+		return StopMaxTokens
 	case "refusal":
 		// Anthropic ends a turn with "refusal" when its own classifiers stop
 		// generation. That is the same termination the IR models as
