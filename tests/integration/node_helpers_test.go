@@ -128,8 +128,12 @@ func userConfigDir(env []string) string {
 }
 
 // envValue returns the last value of key in env, which is the one a child
-// process started with env sees.
+// process started with env sees. A nil env is the test's own environment,
+// which is what exec.Cmd gives a child when Env is nil.
 func envValue(env []string, key string) string {
+	if env == nil {
+		return os.Getenv(key)
+	}
 	var v string
 	for _, e := range env {
 		if val, ok := strings.CutPrefix(e, key+"="); ok {
