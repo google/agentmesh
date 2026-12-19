@@ -135,6 +135,7 @@ func (t *StreamTap) finish() {
 	t.doneOnce.Do(func() {
 		var (
 			firstToken bool
+			overCap    bool
 			model      string
 			u          TokenUsage
 		)
@@ -149,7 +150,13 @@ func (t *StreamTap) finish() {
 			if t.flushSSEEventLocked() {
 				firstToken = true
 			}
-		} else if !t.over && t.buf.Len() > 0 {
+		} else if t.over {
+			// The body outgrew the sniffing cap, so its usage was never read
+			// and this request is about to be recorded with zero tokens. Say
+			// so, otherwise a gap in the metering cannot be told apart from a
+			// response that genuinely reported nothing.
+			overCap = true
+		} else if t.buf.Len() > 0 {
 			m, parsed := ExtractJSONUsage(t.protocol, t.buf.Bytes())
 			if m != "" {
 				t.model = m
@@ -164,6 +171,11 @@ func (t *StreamTap) finish() {
 		u = t.usage
 		t.mu.Unlock()
 
+		if overCap {
+			gatewayUsageUnparsedTotal.WithLabelValues(t.protocol, "body_over_cap").Inc()
+			logger.Warnw("[Usage] response body outgrew the usage sniffing cap; recording zero tokens",
+				"protocol", t.protocol, "cap_bytes", maxTapBufferBytes)
+		}
 		if firstToken {
 			t.markFirstToken()
 		}
