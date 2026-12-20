@@ -105,7 +105,7 @@ func (n *AgentMeshNode) handleListLocalServices(ctx context.Context, req *mcp.Ca
 		typeFilter = parsed
 	}
 	services := n.ListLocalServices(typeFilter)
-	logger.Infof("[ListLocalServices] Filter: %v, Returning %d services", typeFilter, len(services))
+	logger.Infow("[ListLocalServices] Returning services", "filter", typeFilter, "services", len(services))
 	respData, err := json.Marshal(services)
 	if err != nil {
 		return nil, nil, err
@@ -209,7 +209,7 @@ func (n *AgentMeshNode) filterDiscoveredProvidersByLabels(ctx context.Context, p
 		}
 		pid, err := peer.Decode(p.GetPeerId())
 		if err != nil {
-			logger.Debugf("[Discovery] hiding provider with invalid peer ID %q from discover_remote_services: %v", p.GetPeerId(), err)
+			logger.Debugw("[Discovery] Hiding provider with invalid peer ID from discover_remote_services", "peer_id", p.GetPeerId(), "error", err)
 			continue
 		}
 		p.PeerId = pid.String()
@@ -233,7 +233,7 @@ func (n *AgentMeshNode) filterDiscoveredProvidersByLabels(ctx context.Context, p
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
-				logger.Debugf("[Discovery] hiding provider %s from discover_remote_services: %v", pid, ctx.Err())
+				logger.Debugw("[Discovery] Hiding provider from discover_remote_services", "peer_id", pid, "error", ctx.Err())
 				return
 			}
 			peerCtx := ctx
@@ -243,7 +243,7 @@ func (n *AgentMeshNode) filterDiscoveredProvidersByLabels(ctx context.Context, p
 				defer cancel()
 			}
 			if vErr := n.VerifyPeerLabels(peerCtx, pid, requiredLabels); vErr != nil {
-				logger.Debugf("[Discovery] hiding provider %s from discover_remote_services: %v", pid, vErr)
+				logger.Debugw("[Discovery] Hiding provider from discover_remote_services", "peer_id", pid, "error", vErr)
 				return
 			}
 			mu.Lock()
@@ -319,7 +319,7 @@ func (n *AgentMeshNode) handleCallRemoteTool(ctx context.Context, req *mcp.CallT
 }
 
 func (n *AgentMeshNode) handleCallRemoteToolWithLabels(ctx context.Context, req *mcp.CallToolRequest, params CallRemoteToolParams, extraRequiredLabels map[string]string) (*mcp.CallToolResult, any, error) {
-	logger.Infof("[MCP] call_remote_tool called for peer %s, tool %s", params.PeerID, params.ToolName)
+	logger.Infow("[MCP] call_remote_tool called", "peer_id", params.PeerID, "tool", params.ToolName)
 	targetPeer, err := peer.Decode(params.PeerID)
 	if err != nil {
 		return nil, nil, err
@@ -428,7 +428,7 @@ func (n *AgentMeshNode) handleFindRemoteToolsWithLabels(ctx context.Context, req
 		rows = filterRowsByToolName(rows, params.ToolName)
 	} else if params.Intent != "" {
 		rows = rankRowsByIntent(rows, params.Intent)
-		logger.Debugf("[find_remote_tools] ranked %d rows by intent", len(rows))
+		logger.Debugw("[find_remote_tools] Ranked rows by intent", "rows", len(rows))
 	}
 	return marshalToolRows(rows)
 }
@@ -609,10 +609,10 @@ func (n *AgentMeshNode) fetchToolsForRemoteServiceWithLabels(
 		if errors.Is(err, ErrAuthRejected) {
 			// Not authorized for this service: omit it entirely rather than
 			// leaking its existence ("what you see is what you can do", #176).
-			logger.Debugf("Hiding unauthorized service %s from discovery: %v", targetService, err)
+			logger.Debugw("Hiding unauthorized service from discovery", "peer_id", targetPeer, "service", targetService, "error", err)
 			return nil
 		}
-		logger.Debugf("Failed to connect MCP session for service %s: %v", targetService, err)
+		logger.Debugw("Failed to connect MCP session for service", "peer_id", targetPeer, "service", targetService, "error", err)
 		if serviceNameFilter == "" || connectService == serviceNameFilter {
 			return []remoteToolRow{{
 				PeerID:   targetPeer.String(),
@@ -637,7 +637,7 @@ func (n *AgentMeshNode) fetchToolsForRemoteServiceWithLabels(
 		})
 		return false
 	}); err != nil {
-		logger.Debugf("Failed to list tools for service %s on peer %s: %v", targetService, targetPeer, err)
+		logger.Debugw("Failed to list tools for service", "peer_id", targetPeer, "service", targetService, "error", err)
 		if serviceNameFilter == "" || connectService == serviceNameFilter {
 			return []remoteToolRow{{
 				PeerID:   targetPeer.String(),
@@ -680,7 +680,7 @@ func (n *AgentMeshNode) fanOutFetchWithLabels(ctx context.Context, peers []peer.
 
 			peerRows, err := n.fetchRemoteToolCatalogueWithLabels(peerCtx, pid, serviceName, requiredLabels)
 			if err != nil {
-				logger.Debugf("[find_remote_tools] peer %s skipped: %v", pid, err)
+				logger.Debugw("[find_remote_tools] Peer skipped", "peer_id", pid, "error", err)
 				mu.Lock()
 				rows = append(rows, remoteToolRow{
 					PeerID: pid.String(),
