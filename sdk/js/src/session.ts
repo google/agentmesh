@@ -661,8 +661,9 @@ export class MeshSession {
       for (const cand of picks) {
         tried.add(cand.peerId);
       }
+      const admitted: Array<AdmittedRouter | undefined> = new Array(picks.length);
       await Promise.all(
-        picks.map(async (cand) => {
+        picks.map(async (cand, idx) => {
           // A router not dialed yet is not tried under a signal that has
           // already aborted: it would fail at once and be shunned for nothing.
           if (aborted() || this.#closed) {
@@ -676,7 +677,7 @@ export class MeshSession {
             step = "auth handshake";
             const credential = await this.#authenticateRouter(conn, attemptSignal);
             requireRole(credential, ROLE_ROUTER);
-            this.#upsertHeldRouter({ peerId: cand.peerId, addr: connectedAddress(conn, cand.peerId), credential });
+            admitted[idx] = { peerId: cand.peerId, addr: connectedAddress(conn, cand.peerId), credential };
             progress = true;
           } catch (err) {
             failures.push(`${cand.peerId}: ${step}: ${errorText(err)}`);
@@ -690,6 +691,13 @@ export class MeshSession {
           }
         }),
       );
+      // Commit admitted routers in picks order so preference and load ordering
+      // from selectRouters survives concurrent dialing.
+      for (const router of admitted) {
+        if (router !== undefined && !this.#closed) {
+          this.#upsertHeldRouter(router);
+        }
+      }
       if (aborted() || this.#closed) {
         return failures;
       }
