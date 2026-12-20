@@ -589,7 +589,7 @@ func openAIResponsesStatusError(resp *responses.Response) *CanonicalError {
 		}
 	default:
 		logger.Warnw("[Gateway] unrecognized OpenAI Responses status; passing the answer through",
-			"status", string(resp.Status))
+			"response_id", resp.ID, "status", string(resp.Status))
 		return nil
 	}
 }
