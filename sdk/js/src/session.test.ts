@@ -50,24 +50,24 @@ import { AgentMesh } from "./mesh.ts";
 import { JOIN_SYNC_TIMEOUT_MS, JOIN_TIMEOUT_MS, MeshSession, candidatesFromRouterInfos, joinMesh, refreshDelayMs, selectRouters, type JoinOptions } from "./session.ts";
 
 type Wasm = Awaited<ReturnType<typeof loadBiscuit>>;
-type KeyPair = InstanceType<Wasm["KeyPair"]>;
+type PrivateKey = InstanceType<Wasm["PrivateKey"]>;
 
 let wasm: Wasm;
 // The control plane's signing key, as an Identity so a test can sign /keys
-// with it and as the biscuit key pair that mints credentials.
+// with it and as the biscuit private key that mints credentials.
 const cpIdentity = Identity.generate();
-let cpKeyPair: KeyPair;
+let cpKeyPair: PrivateKey;
 let cpKey: Uint8Array;
 let router: Libp2p;
 let routerAddr: string;
 let routerBiscuit: Uint8Array;
 
-/** The biscuit key pair of an Identity: the same Ed25519 key under both libraries. */
-function biscuitKeyPair(identity: Identity): KeyPair {
-  return wasm.KeyPair.fromPrivateKey(wasm.PrivateKey.fromBytes(identity.toLibp2pPrivateKey().subarray(4, 36), wasm.SignatureAlgorithm.Ed25519));
+/** The biscuit private key of an Identity: the same Ed25519 key under both libraries. */
+function biscuitKeyPair(identity: Identity): PrivateKey {
+  return wasm.PrivateKey.fromBytes(identity.toLibp2pPrivateKey().subarray(4, 36), wasm.SignatureAlgorithm.Ed25519);
 }
 
-function mint(peerId: string, role: string, expiration = "2035-01-01T00:00:00Z", labels: Record<string, string> = {}, signer: KeyPair = cpKeyPair): Uint8Array {
+function mint(peerId: string, role: string, expiration = "2035-01-01T00:00:00Z", labels: Record<string, string> = {}, signer: PrivateKey = cpKeyPair): Uint8Array {
   const b = wasm.Biscuit.builder();
   b.addFact(wasm.Fact.fromString(`node(${JSON.stringify(peerId)})`));
   b.addFact(wasm.Fact.fromString(`client_peer_id(${JSON.stringify(peerId)})`));
@@ -80,7 +80,7 @@ function mint(peerId: string, role: string, expiration = "2035-01-01T00:00:00Z",
   for (const [k, v] of Object.entries(labels)) {
     b.addFact(wasm.Fact.fromString(`label(${JSON.stringify(k)}, ${JSON.stringify(v)})`));
   }
-  return b.build(signer.getPrivateKey()).toBytes();
+  return b.build(signer).toBytes();
 }
 
 function proto(bytes: Uint8Array): Response {
@@ -475,7 +475,7 @@ test("a peer no path reaches is reported with the reason each path failed", asyn
   try {
     const routerBBiscuit = mint(routerB.peerId.toString(), ROLE_ROUTER);
     await routerB.handle(AUTH_PROTOCOL, authStreamHandler({ ownBiscuit: () => routerBBiscuit, trustedKeys: () => [cpKey] }));
-    const otherKey = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+    const otherKey = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
     const other = new Uint8Array(Buffer.from(otherKey.getPublicKey().toString().replace(/^ed25519\//, ""), "hex"));
     await strict.handle(AUTH_PROTOCOL, authStreamHandler({ ownBiscuit: () => routerBiscuit, trustedKeys: () => [other] }));
     await router.handle(DIRECTORY_PROTOCOL, directory);
@@ -767,7 +767,7 @@ test("join reports a router that refuses the handshake", async () => {
   });
   try {
     // Trusts a different control plane, so our credential never verifies.
-    const otherKey = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+    const otherKey = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
     const other = new Uint8Array(Buffer.from(otherKey.getPublicKey().toString().replace(/^ed25519\//, ""), "hex"));
     await strict.handle(AUTH_PROTOCOL, authStreamHandler({ ownBiscuit: () => routerBiscuit, trustedKeys: () => [other] }));
     const addr = (strict.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
@@ -917,12 +917,12 @@ test("an egress floor stated at join is held on the HTTP path, and the provider 
   };
   const provider = await serve((peerId) => mint(peerId, ROLE_NODE, undefined, { region: "eu" }));
   // Enrolled nowhere: a credential no trusted key signed.
-  const forged = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+  const forged = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
   const impostor = await serve((peerId) => {
     const b = wasm.Biscuit.builder();
     b.addFact(wasm.Fact.fromString(`node(${JSON.stringify(peerId)})`));
     b.addFact(wasm.Fact.fromString("expiration(2035-01-01T00:00:00Z)"));
-    return b.build(forged.getPrivateKey()).toBytes();
+    return b.build(forged).toBytes();
   });
   // Enrolled and attesting the floor, but not a node: a router hosts no service.
   const notANode = await serve((peerId) => mint(peerId, ROLE_ROUTER, undefined, { region: "eu" }));
@@ -1601,7 +1601,7 @@ test("egress verdicts invalidate on syncPolicy() across parent and derived views
   b.addFact(wasm.Fact.fromString(`node(${JSON.stringify(provId.peerId)})`));
   b.addFact(wasm.Fact.fromString("expiration(2035-01-01T00:00:00Z)"));
   b.addFact(wasm.Fact.fromString(`role(${JSON.stringify(ROLE_NODE)})`));
-  const providerBiscuit = b.build(cpKeyPair.getPrivateKey()).toBytes();
+  const providerBiscuit = b.build(cpKeyPair).toBytes();
   await provider.handle(AUTH_PROTOCOL, authStreamHandler({ ownBiscuit: () => providerBiscuit, trustedKeys: () => [cpKey] }), AUTH_HANDLER_OPTIONS);
   await serveHTTP(provider);
   const providerAddr = (provider.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();

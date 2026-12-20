@@ -41,7 +41,7 @@ import { LabelsNotSatisfiedError, StreamTransport, openMCPSession, requireEgress
 type Wasm = Awaited<ReturnType<typeof loadBiscuit>>;
 
 let wasm: Wasm;
-let cpKeyPair: InstanceType<Wasm["KeyPair"]>;
+let cpKeyPair: InstanceType<Wasm["PrivateKey"]>;
 let cpKey: Uint8Array;
 let provider: Libp2p;
 let providerBiscuit: Uint8Array;
@@ -70,7 +70,7 @@ function mint(peerId: string, role: string, labels: Record<string, string> = {},
       b.addFact(wasm.Fact.fromString(`granted_publish_exact(${JSON.stringify(m[1])}, ${JSON.stringify(m[2])})`));
     }
   }
-  return b.build(cpKeyPair.getPrivateKey()).toBytes();
+  return b.build(cpKeyPair).toBytes();
 }
 
 function newHost(): Promise<Libp2p> {
@@ -122,7 +122,7 @@ async function serveMCP(stream: Stream, connection: Connection): Promise<void> {
 
 before(async () => {
   wasm = await loadBiscuit();
-  cpKeyPair = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+  cpKeyPair = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
   cpKey = new Uint8Array(Buffer.from(cpKeyPair.getPublicKey().toString().replace(/^ed25519\//, ""), "hex"));
   provider = await newHost();
   providerBiscuit = mint(provider.peerId.toString(), ROLE_NODE, { region: "eu" });
@@ -235,16 +235,16 @@ test("the egress floor is held on the MCP path beside the caller's requirement",
 
 test("a caller the provider cannot verify gets no session", async () => {
   const conn = await caller.dial(provider.getMultiaddrs()[0] as Parameters<typeof caller.dial>[0]);
-  const forged = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+  const forged = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
   const fb = wasm.Biscuit.builder();
   fb.addFact(wasm.Fact.fromString(`node(${JSON.stringify(caller.peerId.toString())})`));
   fb.addFact(wasm.Fact.fromString("expiration(2035-01-01T00:00:00Z)"));
-  await assert.rejects(openMCPSession(conn, frame("mcp://calc", fb.build(forged.getPrivateKey()).toBytes()), [cpKey], { signal: AbortSignal.timeout(3000) }));
+  await assert.rejects(openMCPSession(conn, frame("mcp://calc", fb.build(forged).toBytes()), [cpKey], { signal: AbortSignal.timeout(3000) }));
 });
 
 test("a provider whose credential the caller does not trust is rejected", async () => {
   const conn = await caller.dial(provider.getMultiaddrs()[0] as Parameters<typeof caller.dial>[0]);
-  const other = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+  const other = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
   const otherKey = new Uint8Array(Buffer.from(other.getPublicKey().toString().replace(/^ed25519\//, ""), "hex"));
   await assert.rejects(openMCPSession(conn, frame("mcp://calc"), [otherKey]), AuthRejectedError);
 });
