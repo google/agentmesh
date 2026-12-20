@@ -46,7 +46,7 @@
     "bundle:app-relay": "esbuild webapp/relay.ts --bundle --platform=node --format=esm --target=node22 --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" --outfile=../../internal/webapp/public/sdk/agentmesh-relay.mjs"
   },
   "dependencies": {
-    "@biscuit-auth/biscuit-wasm": "^0.6.0",
+    "@biscuit-auth/biscuit-wasm": "^0.7.0",
     "@bufbuild/protobuf": "^2.16.0",
     "@cfworker/json-schema": "^4.1.6",
     "@chainsafe/libp2p-noise": "^17.0.0",
@@ -75,7 +75,7 @@
     "@bufbuild/protoc-gen-es": "^2.16.0",
     "@mcp-b/webmcp-local-relay": "7.0.0",
     "@types/node": "^26.6.4",
-    "@w3c/webmcp-polyfill": "0.2.1",
+    "@w3c/webmcp-polyfill": "0.2.2",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
   },
