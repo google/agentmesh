@@ -1174,10 +1174,11 @@ test("join holds two routers chosen by load and labels, handles /mesh/goaway/1.0
       routerRedialBackoffsMs: [30, 60],
     });
     try {
-      // Only r1 and r2 were authenticated at join; r3 is untouched in the catalog.
+      // Only r1 and r2 were authenticated at join; r3 is untouched in the catalog,
+      // and r1 (preferred) comes before r2.
       assert.deepEqual(
-        session.routers.map((r) => r.peerId).sort(),
-        [r1.peerId, r2.peerId].sort(),
+        session.routers.map((r) => r.peerId),
+        [r1.peerId, r2.peerId],
       );
       assert.deepEqual(r3.handshakes, []);
 
@@ -1230,6 +1231,78 @@ test("join holds two routers chosen by load and labels, handles /mesh/goaway/1.0
       Promise.resolve(r1.host.stop()).catch(() => {}),
       Promise.resolve(r2.host.stop()).catch(() => {}),
       Promise.resolve(r3.host.stop()).catch(() => {}),
+    ]);
+  }
+});
+
+test("topUpRouters preserves preference order when a secondary router finishes authenticating first", async () => {
+  let resolveSecondaryDone!: () => void;
+  const secondaryDone = new Promise<void>((resolve) => {
+    resolveSecondaryDone = resolve;
+  });
+
+  const startRouter = async (delayUntilSecondaryDone: boolean) => {
+    const host = await createLibp2p({
+      addresses: { listen: ["/ip4/127.0.0.1/tcp/0"] },
+      transports: [tcp()],
+      connectionEncrypters: [tls()],
+      streamMuxers: [yamux()],
+      services: { identify: identify(), relay: circuitRelayServer() },
+      connectionManager: { inboundConnectionThreshold: Infinity },
+    });
+    const peerId = host.peerId.toString();
+    const biscuit = mint(peerId, ROLE_ROUTER);
+    const handler = authStreamHandler({
+      ownBiscuit: () => biscuit,
+      trustedKeys: () => [cpKey],
+      onAuthenticated: () => {
+        if (!delayUntilSecondaryDone) {
+          resolveSecondaryDone();
+        }
+      },
+    });
+    await host.handle(AUTH_PROTOCOL, async (stream, conn) => {
+      if (delayUntilSecondaryDone) {
+        await secondaryDone;
+      }
+      await handler(stream, conn);
+    });
+    const addr = (host.getMultiaddrs()[0] as ReturnType<typeof multiaddr>).toString();
+    return { host, peerId, addr };
+  };
+
+  const preferred = await startRouter(true);
+  const secondary = await startRouter(false);
+  try {
+    const routerInfos: RouterInfo[] = [
+      create(RouterInfoSchema, { peerId: secondary.peerId, addresses: [secondary.addr], labels: { zone: "backup" }, connections: 1, connectionLimit: 100 }),
+      create(RouterInfoSchema, { peerId: preferred.peerId, addresses: [preferred.addr], labels: { zone: "preferred" }, connections: 50, connectionLimit: 100 }),
+    ];
+    const mesh = await AgentMesh.enroll({
+      controlPlaneUrl: "http://127.0.0.1:1",
+      bootstrapToken: "sbt",
+      fetch: fakeControlPlane([secondary.addr, preferred.addr], routerInfos),
+    });
+    const session = await mesh.join({
+      refreshLeadMs: 0,
+      controlPlaneSyncIntervalMs: 0,
+      routers: 2,
+      routerPrefer: { zone: "preferred" },
+    });
+    try {
+      assert.deepEqual(
+        session.routers.map((r) => r.peerId),
+        [preferred.peerId, secondary.peerId],
+        "preferred router must stay first even when secondary completes handshake earlier",
+      );
+    } finally {
+      await session.close();
+    }
+  } finally {
+    resolveSecondaryDone();
+    await Promise.all([
+      Promise.resolve(preferred.host.stop()).catch(() => {}),
+      Promise.resolve(secondary.host.stop()).catch(() => {}),
     ]);
   }
 });
