@@ -48,7 +48,7 @@ func checkRouterConnection(ctx context.Context, mgr routerAttacher) (stable bool
 	have, want := mgr.AttachedRouters(), mgr.WantRouters()
 	if have > 0 {
 		if have < want {
-			logger.Infof("[Monitor] Attached to %d of %d routers; attaching to more", have, want)
+			logger.Infow("[Monitor] Attached to fewer routers than wanted; attaching to more", "attached", have, "wanted", want)
 			mgr.TopUp(ctx)
 		}
 		return true, false
@@ -58,9 +58,9 @@ func checkRouterConnection(ctx context.Context, mgr routerAttacher) (stable bool
 	if mgr.TopUp(ctx) > 0 {
 		return false, true
 	}
-	logger.Infof("[Monitor] No known router admitted this node. Re-reading the routers from the control plane...")
+	logger.Info("[Monitor] No known router admitted this node; re-reading the routers from the control plane")
 	if err := mgr.RefreshRouters(ctx); err != nil {
-		logger.Warnf("[Monitor] Could not re-read the routers: %v", err)
+		logger.Warnw("[Monitor] Could not re-read the routers", "error", err)
 		return false, false
 	}
 	if mgr.TopUp(ctx) > 0 {

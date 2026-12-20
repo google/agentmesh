@@ -479,7 +479,7 @@ func (n *AgentMeshNode) fetchPeerBiscuit(ctx context.Context, peerID peer.ID) ([
 
 	if shared {
 		providerReachTotal.WithLabelValues(reachShared).Inc()
-		logger.Debugf("[Egress] Waiting for the credential handshake already in flight to %s", peerID)
+		logger.Debugw("[Egress] Waiting for the credential handshake already in flight", "peer_id", peerID)
 	} else {
 		go func() {
 			observation, err := n.fetchPeerBiscuitEvidence(context.WithoutCancel(ctx), peerID)

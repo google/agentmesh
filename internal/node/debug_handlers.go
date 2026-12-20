@@ -120,7 +120,7 @@ func (n *AgentMeshNode) debugReady() error {
 func writeDebugJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(v); err != nil {
-		logger.Errorf("Failed to encode response: %v", err)
+		logger.Errorw("Failed to encode response", "error", err)
 	}
 }
 
@@ -338,9 +338,9 @@ func (n *AgentMeshNode) connectPeer(ctx context.Context, peerAddr string) error 
 	}
 	conns := n.Host.Network().ConnsToPeer(addrInfo.ID)
 	connectedness := n.Host.Network().Connectedness(addrInfo.ID)
-	logger.Debugf("[connect-peer] Target peer %s, connectedness: %v, active conns: %d", addrInfo.ID, connectedness, len(conns))
+	logger.Debugw("[connect-peer] Target peer", "peer_id", addrInfo.ID, "connectedness", connectedness, "conns", len(conns))
 
 	err = n.Host.Connect(ctx, *addrInfo)
-	logger.Debugf("[connect-peer] Host.Connect returned error: %v", err)
+	logger.Debugw("[connect-peer] Host.Connect returned", "peer_id", addrInfo.ID, "error", err)
 	return err
 }

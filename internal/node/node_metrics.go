@@ -273,6 +273,6 @@ func StartMetricsServer(node *AgentMeshNode, addr string) (*http.Server, error) 
 	go func() {
 		_ = server.Serve(listener)
 	}()
-	logger.Infof("Metrics listening on http://%s", listener.Addr())
+	logger.Infow("Metrics listening", "url", "http://"+listener.Addr().String())
 	return server, nil
 }

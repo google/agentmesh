@@ -202,7 +202,7 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 		if err != nil {
 			// Degrade gracefully rather than bricking daemon startup if disk is
 			// read-only or usage.db cannot be created.
-			logger.Errorf("[Gateway] usage ledger unavailable (continuing without SQLite persistence): %v", err)
+			logger.Errorw("[Gateway] Usage ledger unavailable; continuing without SQLite persistence", "error", err)
 			ledger = nil
 		}
 	}
@@ -626,7 +626,7 @@ func (rt *GatewayRuntime) drainAndTeardown(ms *meshSession) {
 	}
 	if ms.node != nil {
 		if err := ms.node.Teardown(); err != nil {
-			logger.Warnf("[Gateway] mesh teardown error: %v", err)
+			logger.Warnw("[Gateway] Mesh teardown error", "error", err)
 		}
 	}
 }
@@ -779,7 +779,7 @@ func (rt *GatewayRuntime) ResolveTargets(ctx context.Context, model string, requ
 
 		// Remote mesh peer: fail-closed attested Biscuit + label verification BEFORE sending prompt data.
 		if err := ms.facade.verifyPeerLabels(ctx, canonical, p.service, requiredLabels); err != nil {
-			logger.Warnf("[Gateway] mesh peer %s/%s failed label/biscuit verification: %v", canonical, p.service, err)
+			logger.Warnw("[Gateway] Mesh peer failed label/biscuit verification", "peer_id", canonical, "service", p.service, "error", err)
 			continue
 		}
 		out = append(out, llmgateway.MeshTarget{
