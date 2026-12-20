@@ -1873,3 +1873,172 @@ type funcSink func(usage.Record)
 
 func (f funcSink) Record(r usage.Record)       { f(r) }
 func (f funcSink) Close(context.Context) error { return nil }
+
+// responsesStatusServer serves one OpenAI Responses answer document, streamed
+// or not. The streamed form carries it on the terminal event the document's
+// status implies, so the two paths are reading the same upstream answer.
+func responsesStatusServer(t *testing.T, body string, streamEvent string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var doc struct {
+			Stream bool `json:"stream"`
+		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading upstream request body: %v", err)
+			http.Error(w, "test server could not read the request", http.StatusInternalServerError)
+			return
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Errorf("decoding upstream request body %q: %v", raw, err)
+			http.Error(w, "test server could not decode the request", http.StatusInternalServerError)
+			return
+		}
+		if !doc.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: {\"type\":%q,\"response\":%s}\n\n",
+			streamEvent, streamEvent, strings.Join(strings.Fields(body), " "))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// responsesStatusGateway routes gpt-* to one OpenAI Responses provider.
+func responsesStatusGateway(t *testing.T, baseURL string) *Gateway {
+	t.Helper()
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "openai",
+				Protocol:  api.GatewayProtocolOpenAIResponses,
+				BaseURL:   baseURL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gpt-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return gw
+}
+
+func responsesStatusDoc(status string, errDoc string) string {
+	if errDoc == "" {
+		errDoc = "null"
+	}
+	return fmt.Sprintf(`{
+		"id": "resp_1",
+		"object": "response",
+		"status": %q,
+		"model": "gpt-5",
+		"error": %s,
+		"output": [],
+		"usage": {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10}
+	}`, status, errDoc)
+}
+
+func TestCrossProtocolOpenAIResponsesUnfinishedAnswerIsNotASuccess(t *testing.T) {
+	// The HTTP call carrying a failed or cancelled Responses answer succeeds,
+	// so the SDK returns no error and the document reaches the converter,
+	// which reads a stop reason only from "incomplete". Without a status check
+	// a client is handed an ordinary finished turn with no content.
+	for _, tc := range []struct {
+		status string
+		errDoc string
+	}{
+		{status: "failed", errDoc: `{"code":"server_error","message":"the model failed"}`},
+		{status: "cancelled"},
+		{status: "queued"},
+		{status: "in_progress"},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			srv := responsesStatusServer(t, responsesStatusDoc(tc.status, tc.errDoc), "response.failed")
+			gw := responsesStatusGateway(t, srv.URL)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`))
+			rec := httptest.NewRecorder()
+			gw.HandleOpenAIChat(rec, req)
+
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status %q reached the client as HTTP %d, want %d (body=%s)",
+					tc.status, rec.Code, http.StatusBadGateway, rec.Body.String())
+			}
+			if got := rec.Body.String(); strings.Contains(got, `"finish_reason"`) {
+				t.Fatalf("status %q reached the client as a finished turn: %s", tc.status, got)
+			}
+		})
+	}
+}
+
+func TestCrossProtocolOpenAIResponsesFailureReadsTheSameStreamedOrNot(t *testing.T) {
+	// A failed answer is the one unfinished status the streaming reader has
+	// always reported, on its "response.failed" event. The two paths must
+	// quote the same upstream code and message for the same document.
+	doc := responsesStatusDoc("failed", `{"code":"invalid_prompt","message":"the prompt was rejected"}`)
+	for _, mode := range []struct {
+		name string
+		body string
+	}{
+		{name: "non_streaming", body: `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`},
+		{name: "streaming", body: `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			srv := responsesStatusServer(t, doc, "response.failed")
+			gw := responsesStatusGateway(t, srv.URL)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(mode.body))
+			rec := httptest.NewRecorder()
+			gw.HandleOpenAIChat(rec, req)
+
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("HTTP %d, want %d (body=%s)", rec.Code, http.StatusBadGateway, rec.Body.String())
+			}
+			got := rec.Body.String()
+			for _, want := range []string{`"invalid_prompt"`, "the prompt was rejected"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("the upstream failure reached the client without %s, got:\n%s", want, got)
+				}
+			}
+		})
+	}
+}
+
+func TestCrossProtocolOpenAIResponsesAnswerStillReachesTheClient(t *testing.T) {
+	// The check must reject only a status this gateway knows is not an
+	// answer. A completed answer, an answer carrying no status at all, and a
+	// status a later API adds all still reach the client.
+	const output = `{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hello","annotations":[]}]}`
+	for _, tc := range []struct {
+		name string
+		doc  string
+	}{
+		{name: "completed", doc: `{"id":"resp_1","object":"response","status":"completed","model":"gpt-5","output":[` + output + `]}`},
+		{name: "no_status", doc: `{"id":"resp_1","object":"response","model":"gpt-5","output":[` + output + `]}`},
+		{name: "a_status_from_a_later_api", doc: `{"id":"resp_1","object":"response","status":"deferred","model":"gpt-5","output":[` + output + `]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := responsesStatusServer(t, tc.doc, "response.completed")
+			gw := responsesStatusGateway(t, srv.URL)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`))
+			rec := httptest.NewRecorder()
+			gw.HandleOpenAIChat(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("HTTP %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			if got := rec.Body.String(); !strings.Contains(got, "hello") {
+				t.Fatalf("the answer did not reach the client, got:\n%s", got)
+			}
+		})
+	}
+}
