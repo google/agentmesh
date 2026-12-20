@@ -308,7 +308,7 @@ func StartGatewaySidecarServer(
 	var opSrv *http.Server
 	if operatorSocketPath != "" {
 		if len(operatorSocketPath) >= 104 && addr != "" {
-			logger.Warnf("Gateway operator socket disabled: path %q exceeds 103-byte Unix socket limit", operatorSocketPath)
+			logger.Warnw("Gateway operator socket disabled: path exceeds the 103-byte Unix socket limit", "path", operatorSocketPath)
 		} else {
 			opListener, err := listenOperatorSocket(operatorSocketPath)
 			if err != nil {
@@ -320,10 +320,10 @@ func StartGatewaySidecarServer(
 			}
 			rt.BoundOperatorSocketPath = operatorSocketPath
 			opSrv = buildOperatorServer(rt)
-			logger.Infof("Serving gateway operator API on Unix socket %s", operatorSocketPath)
+			logger.Infow("Serving gateway operator API on Unix socket", "path", operatorSocketPath)
 			go func() {
 				if err := opSrv.Serve(opListener); err != nil && err != http.ErrServerClosed {
-					logger.Errorf("Gateway operator socket server error: %v", err)
+					logger.Errorw("Gateway operator socket server error", "path", operatorSocketPath, "error", err)
 				}
 			}()
 		}
@@ -368,7 +368,7 @@ func prepareGatewayTCP(server *http.Server, rt *GatewayRuntime, addr, token, cer
 			go func() {
 				defer cancelReloader()
 				if err := server.ServeTLS(listener, "", ""); err != nil && err != http.ErrServerClosed {
-					logger.Errorf("Gateway TCP server error: %v", err)
+					logger.Errorw("Gateway TCP server error", "address", actualAddr, "error", err)
 				}
 			}()
 		}
@@ -389,7 +389,7 @@ func prepareGatewayTCP(server *http.Server, rt *GatewayRuntime, addr, token, cer
 		logger.Infof("Starting MCP server on TCP address %s", actualAddr)
 		go func() {
 			if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-				logger.Errorf("Gateway TCP server error: %v", err)
+				logger.Errorw("Gateway TCP server error", "address", actualAddr, "error", err)
 			}
 		}()
 	}

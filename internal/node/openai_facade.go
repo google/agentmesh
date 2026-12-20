@@ -295,7 +295,7 @@ func (f *openAIFacade) collectModels(ctx context.Context) map[string][]modelProv
 		}
 		ids, err := lister.Models(ctx)
 		if err != nil {
-			logger.Warnf("[OpenAIFacade] local model probe for %q failed: %v", svc.Info().GetName(), err)
+			logger.Warnw("[OpenAIFacade] Local model probe failed", "service", svc.Info().GetName(), "error", err)
 			continue
 		}
 		for _, id := range ids {
@@ -305,7 +305,7 @@ func (f *openAIFacade) collectModels(ctx context.Context) map[string][]modelProv
 
 	providers, err := f.discover(ctx)
 	if err != nil {
-		logger.Warnf("[OpenAIFacade] mesh discovery failed: %v", err)
+		logger.Warnw("[OpenAIFacade] Mesh discovery failed", "error", err)
 		return models
 	}
 	var mu sync.Mutex
@@ -323,7 +323,7 @@ func (f *openAIFacade) collectModels(ctx context.Context) map[string][]modelProv
 			}
 			ids, err := f.remoteModels(ctx, peerID, srvName)
 			if err != nil {
-				logger.Warnf("[OpenAIFacade] model probe for %s/%s failed: %v", peerID, srvName, err)
+				logger.Warnw("[OpenAIFacade] Model probe failed", "peer_id", peerID, "service", srvName, "error", err)
 				return
 			}
 			mu.Lock()
@@ -364,7 +364,7 @@ func (f *openAIFacade) handleModels(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data}); err != nil {
-		logger.Errorf("[OpenAIFacade] failed to encode models response: %v", err)
+		logger.Errorw("[OpenAIFacade] Failed to encode models response", "error", err)
 	}
 }
 
@@ -432,8 +432,13 @@ func (f *openAIFacade) handleCompletions(w http.ResponseWriter, r *http.Request)
 		if attempts >= maxForwardAttempts {
 			break
 		}
-		logger.Debugf("[OpenAIFacade] model %q attempt %d/%d -> provider peer=%q service=%q (%d eligible)",
-			req.Model, attempts+1, maxForwardAttempts, p.peerID, p.service, len(ranked))
+		logger.Debugw("[OpenAIFacade] Forwarding to provider",
+			"model", req.Model,
+			"attempt", attempts+1,
+			"max_attempts", maxForwardAttempts,
+			"peer_id", p.peerID,
+			"service", p.service,
+			"eligible", len(ranked))
 
 		attempt := r.Clone(r.Context())
 		attempt.Body = io.NopCloser(bytes.NewReader(body))
@@ -466,8 +471,12 @@ func (f *openAIFacade) handleCompletions(w http.ResponseWriter, r *http.Request)
 				} else {
 					recordFacadeRejection(reasonLabelUnattested)
 				}
-				logger.Warnf("[OpenAIFacade] provider peer=%q service=%q failed verification for %v (egress floor %v): %v; trying next",
-					p.peerID, p.service, requiredLabels, f.floor(), err)
+				logger.Warnw("[OpenAIFacade] Provider failed verification; trying next",
+					"peer_id", p.peerID,
+					"service", p.service,
+					"required_labels", api.FormatLabels(requiredLabels),
+					"egress_floor", api.FormatLabels(f.floor()),
+					"error", err)
 				labelSkips++
 				if labelSkips >= maxLabelVerifySkips {
 					break
@@ -484,8 +493,11 @@ func (f *openAIFacade) handleCompletions(w http.ResponseWriter, r *http.Request)
 		}
 		recordFacadeRetry()
 		f.recordBackoff(p)
-		logger.Warnf("[OpenAIFacade] provider peer=%q service=%q returned %d for model %q; trying next",
-			p.peerID, p.service, aw.status, req.Model)
+		logger.Warnw("[OpenAIFacade] Provider returned a retryable status; trying next",
+			"peer_id", p.peerID,
+			"service", p.service,
+			"status", aw.status,
+			"model", req.Model)
 	}
 	recordFacadeRejection(reasonAttemptsExceeded)
 	writeOpenAIError(w, http.StatusServiceUnavailable, "no_available_provider",
@@ -525,6 +537,6 @@ func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
 		"error": map[string]any{"message": msg, "type": "invalid_request_error", "code": code},
 	})
 	if err != nil {
-		logger.Errorf("[OpenAIFacade] failed to encode error response: %v", err)
+		logger.Errorw("[OpenAIFacade] Failed to encode error response", "error", err)
 	}
 }
