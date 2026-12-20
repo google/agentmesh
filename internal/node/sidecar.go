@@ -183,7 +183,7 @@ func bindLocalSocket(socketPath string, required bool) (net.Listener, error) {
 	if required {
 		return nil, err
 	}
-	logger.Warnf("Local API socket disabled: %v", err)
+	logger.Warnw("Local API socket disabled", "path", socketPath, "error", err)
 	return nil, nil
 }
 
@@ -194,7 +194,7 @@ func serveSocket(server *http.Server, listener net.Listener, socketPath string) 
 	logger.Infof("Serving the local API on Unix socket %s", socketPath)
 	go func() {
 		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			logger.Errorf("Sidecar API socket server error: %v", err)
+			logger.Errorw("Sidecar API socket server error", "path", socketPath, "error", err)
 		}
 	}()
 }
@@ -240,7 +240,7 @@ func serveTCP(server *http.Server, node *AgentMeshNode, addr, token, certFile, k
 		go func() {
 			defer cancelReloader()
 			if err := server.ServeTLS(listener, "", ""); err != nil && err != http.ErrServerClosed {
-				logger.Errorf("Sidecar API server error: %v", err)
+				logger.Errorw("Sidecar API server error", "address", actualAddr, "error", err)
 			}
 		}()
 		return nil
@@ -259,7 +259,7 @@ func serveTCP(server *http.Server, node *AgentMeshNode, addr, token, certFile, k
 	logger.Infof("Starting MCP server on TCP address %s", actualAddr)
 	go func() {
 		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			logger.Errorf("Sidecar API server error: %v", err)
+			logger.Errorw("Sidecar API server error", "address", actualAddr, "error", err)
 		}
 	}()
 	return nil
@@ -281,7 +281,7 @@ func newSidecarCertReloader(certFile, keyFile string) (*tlsconfig.CertReloader, 
 				"error", err)
 		},
 		OnWarn: func(msg string) {
-			logger.Warnf("Sidecar %s", msg)
+			logger.Warnw("Sidecar TLS certificate warning", "cert_path", certFile, "warning", msg)
 		},
 	})
 }
@@ -413,14 +413,14 @@ func StartUnauthSidecarServer(controlPlaneURL, addr, socketPath, certFile, keyFi
 			go func() {
 				defer cancelReloader()
 				if err := server.ServeTLS(listener, "", ""); err != nil && err != http.ErrServerClosed {
-					logger.Errorf("Unauth Sidecar API server error: %v", err)
+					logger.Errorw("Unauthenticated sidecar API server error", "address", actualAddr, "error", err)
 				}
 			}()
 		} else {
 			logger.Infof("Starting Unauthenticated MCP server on TCP address %s", actualAddr)
 			go func() {
 				if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-					logger.Errorf("Unauth Sidecar API server error: %v", err)
+					logger.Errorw("Unauthenticated sidecar API server error", "address", actualAddr, "error", err)
 				}
 			}()
 		}
@@ -434,7 +434,7 @@ func StartUnauthSidecarServer(controlPlaneURL, addr, socketPath, certFile, keyFi
 func handleHealthz(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write([]byte("OK")); err != nil {
-		logger.Errorf("Failed to write response: %v", err)
+		logger.Errorw("Failed to write response", "error", err)
 	}
 }
 
@@ -450,7 +450,7 @@ func handleReadyzFor(node *AgentMeshNode) http.HandlerFunc {
 		}
 		w.WriteHeader(http.StatusOK)
 		if _, err := w.Write([]byte("OK")); err != nil {
-			logger.Errorf("Failed to write response: %v", err)
+			logger.Errorw("Failed to write response", "error", err)
 		}
 	}
 }
@@ -458,7 +458,7 @@ func handleReadyzFor(node *AgentMeshNode) http.HandlerFunc {
 func withMeshConnection(node *AgentMeshNode, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if node != nil && !node.IsConnected() {
-			logger.Warnf("[SidecarAuth] Request %s %s rejected: node not connected to mesh", r.Method, r.URL.Path)
+			logger.Warnw("[SidecarAuth] Request rejected: node not connected to mesh", "method", r.Method, "path", r.URL.Path)
 			http.Error(w, "Service Unavailable: Not connected to the mesh", http.StatusServiceUnavailable)
 			return
 		}
@@ -476,7 +476,7 @@ func withMeshConnection(node *AgentMeshNode, next http.Handler) http.Handler {
 // (or leak) the local sidecar token.
 func withAuth(token string, allowAuthorizationFallback bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		logger.Debugf("[SidecarAuth] Incoming request: %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
+		logger.Debugw("[SidecarAuth] Incoming request", "method", r.Method, "path", r.URL.Path, "remote_addr", r.RemoteAddr)
 		if fromLocalSocket(r) {
 			// Reaching the socket at all already proves the caller is the user
 			// who owns it, which is the same bar as reading the token file.
@@ -503,7 +503,7 @@ func withAuth(token string, allowAuthorizationFallback bool, next http.Handler) 
 			if allowAuthorizationFallback {
 				accepted += ` or "Authorization"`
 			}
-			logger.Warnf("[SidecarAuth] Request %s %s rejected: missing %s header", r.Method, r.URL.Path, accepted)
+			logger.Warnw("[SidecarAuth] Request rejected: missing token header", "method", r.Method, "path", r.URL.Path, "header", accepted)
 			http.Error(w, fmt.Sprintf("Unauthorized: missing %s header, e.g. %q: \"Bearer <api-token>\"", accepted, api.HeaderMeshAuthentication), http.StatusUnauthorized)
 			return
 		}
@@ -602,7 +602,7 @@ func handleDiscoverService(node *AgentMeshNode, w http.ResponseWriter, r *http.R
 	if isStreaming {
 		out, err := node.DiscoverRemoteServicesStream(ctx, serviceType, serviceName)
 		if err != nil {
-			logger.Errorf("Failed to start streaming service discovery: %v", err)
+			logger.Errorw("Failed to start streaming service discovery", "service_type", serviceType, "service", serviceName, "error", err)
 			http.Error(w, fmt.Sprintf("Failed to start streaming service discovery: %v", err), http.StatusInternalServerError)
 			return
 		}
@@ -624,18 +624,18 @@ func handleDiscoverService(node *AgentMeshNode, w http.ResponseWriter, r *http.R
 			case dp, ok := <-out:
 				if !ok {
 					if _, err := fmt.Fprintf(w, "event: done\ndata: {}\n\n"); err != nil {
-						logger.Errorf("Failed to write SSE done: %v", err)
+						logger.Errorw("Failed to write SSE done event", "error", err)
 					}
 					flusher.Flush()
 					return
 				}
 				data, err := json.Marshal(dp)
 				if err != nil {
-					logger.Errorf("Failed to marshal discovered provider: %v", err)
+					logger.Errorw("Failed to marshal discovered provider", "error", err)
 					continue
 				}
 				if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
-					logger.Errorf("Failed to write SSE data: %v", err)
+					logger.Errorw("Failed to write SSE data", "error", err)
 					return
 				}
 				flusher.Flush()
@@ -676,7 +676,7 @@ func handleDiscoverService(node *AgentMeshNode, w http.ResponseWriter, r *http.R
 
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(providers); err != nil {
-		logger.Errorf("Failed to encode providers: %v", err)
+		logger.Errorw("Failed to encode providers", "error", err)
 	}
 }
 
@@ -789,7 +789,7 @@ func createEgressProxy(node *AgentMeshNode) http.Handler {
 			if len(parts) > 5 {
 				upstreamPath = parts[5]
 			}
-			logger.Debugf("[Egress] Routing to peer: %s, svcType: %s, svcName: %s, upstream: %q", peerID, serviceType, serviceName, upstreamPath)
+			logger.Debugw("[Egress] Routing to peer", "peer_id", peerID, "service_type", serviceType, "service", serviceName, "upstream_path", upstreamPath)
 
 			req.URL.Scheme = "libp2p"
 			req.URL.Host = peerID
@@ -800,20 +800,20 @@ func createEgressProxy(node *AgentMeshNode) http.Handler {
 				req.URL.Path = fmt.Sprintf("/%s/%s/%s", serviceType, serviceName, upstreamPath)
 			}
 			req.URL.RawPath = ""
-			logger.Debugf("[Proxy] Rewriting URL to libp2p://%s%s", req.URL.Host, req.URL.Path)
+			logger.Debugw("[Proxy] Rewriting URL to libp2p", "peer_id", req.URL.Host, "path", req.URL.Path)
 		},
 		Transport: transport,
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if node == nil {
-			logger.Errorf("[Proxy] Node is nil, rejecting egress request.")
+			logger.Errorw("[Proxy] Node is nil; rejecting egress request", "path", r.URL.Path)
 			http.Error(w, "Service Unavailable: Node Not Initialized", http.StatusServiceUnavailable)
 			return
 		}
 		biscuitBytes := node.GetOutboundRequestIdentity(r.Context())
 		if biscuitBytes == nil {
-			logger.Errorf("[Proxy] Failed to load node identity for egress request, rejecting.")
+			logger.Errorw("[Proxy] Failed to load node identity for egress request; rejecting", "path", r.URL.Path)
 			http.Error(w, "Service Unavailable: Missing Node Identity", http.StatusServiceUnavailable)
 			return
 		}
@@ -869,7 +869,7 @@ func createEgressProxy(node *AgentMeshNode) http.Handler {
 			service = route.serviceType + "://" + route.serviceName
 		}
 		if err := node.VerifyProvider(r.Context(), pid, requiredLabels, service); err != nil {
-			logger.Warnf("[Egress] refused egress to %s: %v", pid, err)
+			logger.Warnw("[Egress] Refused egress to peer", "peer_id", pid, "target", service, "error", err)
 			text, status := labelGateStatus(err, labelGateDenial(err, requiredLabels, node.egressFloor(), service))
 			http.Error(w, text, status)
 			return
