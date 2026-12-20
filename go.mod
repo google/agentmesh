@@ -11,7 +11,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.33.26
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/dustin/go-humanize v1.1.0
-	github.com/eclipse-biscuit/biscuit-go/v2 v2.2.2
+	github.com/eclipse-biscuit/biscuit-go/v2 v2.2.3-0.20261217215340-60b73db7242d
 	github.com/envoyproxy/go-control-plane/envoy v1.40.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/hashicorp/golang-lru/v2 v2.0.7
