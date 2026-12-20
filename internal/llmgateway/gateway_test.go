@@ -2113,3 +2113,106 @@ func TestCrossProtocolOpenAIResponsesAnswerStillReachesTheClient(t *testing.T) {
 		})
 	}
 }
+
+// responsesIncompleteDoc builds a Responses answer with status=incomplete and
+// the given incomplete_details.reason, around whatever the model managed to
+// emit first. It is the incomplete counterpart of responsesStatusDoc, which
+// covers the statuses that carry no output at all.
+func responsesIncompleteDoc(reason string, output string) string {
+	return fmt.Sprintf(`{
+		"id": "resp_1",
+		"object": "response",
+		"status": "incomplete",
+		"model": "gpt-5",
+		"incomplete_details": {"reason": %q},
+		"output": [%s],
+		"usage": {"input_tokens": 10, "output_tokens": 3, "total_tokens": 13}
+	}`, reason, output)
+}
+
+func TestCrossProtocolOpenAIResponsesIncompleteReasonReachesTheClient(t *testing.T) {
+	// A Responses answer says why it is incomplete in incomplete_details.
+	// content_filter is a policy stop, not a budget one: reading it as a
+	// truncation tells a client to retry with a larger budget for an answer
+	// that will be refused again. Every other reason is a cut-off answer.
+	for _, tc := range []struct {
+		reason string
+		want   string
+	}{
+		{reason: "content_filter", want: "content_filter"},
+		{reason: "max_output_tokens", want: "length"},
+		{reason: "max_messages", want: "length"},
+		{reason: "steered", want: "length"},
+		{reason: "a_reason_from_a_later_api", want: "length"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			srv := responsesStatusServer(t, responsesIncompleteDoc(tc.reason,
+				`{"id":"msg_1","type":"message","status":"incomplete","role":"assistant","content":[{"type":"output_text","text":"partial","annotations":[]}]}`),
+				"response.incomplete")
+			gw := responsesStatusGateway(t, srv.URL)
+
+			for _, mode := range []struct {
+				name string
+				body string
+			}{
+				{name: "non_streaming", body: `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`},
+				{name: "streaming", body: `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(mode.body))
+					rec := httptest.NewRecorder()
+					gw.HandleOpenAIChat(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+					}
+					want := fmt.Sprintf(`"finish_reason":%q`, tc.want)
+					if got := rec.Body.String(); !strings.Contains(got, want) {
+						t.Fatalf("incomplete_details.reason=%s reached the client without %s, got:\n%s", tc.reason, want, got)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestCrossProtocolOpenAIResponsesIncompleteOutranksAToolCall(t *testing.T) {
+	// A cut-off answer is cut off whatever it managed to emit first, so a
+	// function call in the output must not rename the stop. Streaming and
+	// non-streaming have to agree: the same upstream answer cannot reach a
+	// client as two different stop reasons depending on how it was read.
+	for _, tc := range []struct {
+		reason string
+		want   string
+	}{
+		{reason: "max_output_tokens", want: "length"},
+		{reason: "content_filter", want: "content_filter"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			srv := responsesStatusServer(t, responsesIncompleteDoc(tc.reason,
+				`{"id":"fc_1","type":"function_call","status":"incomplete","call_id":"call_1","name":"lookup","arguments":"{}"}`),
+				"response.incomplete")
+			gw := responsesStatusGateway(t, srv.URL)
+
+			for _, mode := range []struct {
+				name string
+				body string
+			}{
+				{name: "non_streaming", body: `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`},
+				{name: "streaming", body: `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(mode.body))
+					rec := httptest.NewRecorder()
+					gw.HandleOpenAIChat(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+					}
+					want := fmt.Sprintf(`"finish_reason":%q`, tc.want)
+					if got := rec.Body.String(); !strings.Contains(got, want) {
+						t.Fatalf("an incomplete answer (%s) carrying a tool call reached the client without %s, got:\n%s", tc.reason, want, got)
+					}
+				})
+			}
+		})
+	}
+}

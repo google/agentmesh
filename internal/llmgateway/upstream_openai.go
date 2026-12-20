@@ -596,8 +596,9 @@ func openAIResponsesStatusError(resp *responses.Response) *CanonicalError {
 
 func convertOpenAIResponsesResponse(resp *responses.Response) *CanonicalResponse {
 	stop := StopEndTurn
-	if resp.Status == responses.ResponseStatusIncomplete {
-		stop = StopMaxTokens
+	incomplete := resp.Status == responses.ResponseStatusIncomplete
+	if incomplete {
+		stop = mapOpenAIResponsesIncomplete(resp.IncompleteDetails.Reason, resp.ID)
 	}
 	out := &CanonicalResponse{
 		ID:         resp.ID,
@@ -630,7 +631,12 @@ func convertOpenAIResponsesResponse(resp *responses.Response) *CanonicalResponse
 				ToolName:  item.Name,
 				ToolInput: args,
 			})
-			out.StopReason = StopToolUse
+			// An answer that was cut short is cut short whatever it managed
+			// to emit first, so an incomplete status outranks a tool call
+			// here, as it already does on the streaming path.
+			if !incomplete {
+				out.StopReason = StopToolUse
+			}
 		}
 	}
 	return out
@@ -736,7 +742,7 @@ func (s *openAIResponsesStream) Next() bool {
 				}
 			}
 			if ev.Type == "response.incomplete" {
-				stop = StopMaxTokens
+				stop = mapOpenAIResponsesIncomplete(ev.Response.IncompleteDetails.Reason, ev.Response.ID)
 			}
 			s.current = StreamEvent{
 				Type:       EventUsage,
@@ -781,6 +787,40 @@ func (s *openAIResponsesStream) Next() bool {
 func (s *openAIResponsesStream) Event() StreamEvent { return s.current }
 func (s *openAIResponsesStream) Err() error         { return s.finishedErr }
 func (s *openAIResponsesStream) Close() error       { return s.stream.Close() }
+
+// mapOpenAIResponsesIncomplete maps a Responses answer's
+// incomplete_details.reason onto the IR.
+//
+// content_filter is the one reason that is not a truncation: generation was
+// stopped by policy, which the other dialects spell "content_filter" (OpenAI
+// chat), "refusal" (Anthropic) and SAFETY (Gemini), and which this gateway
+// already writes back on the way out (openAIResponsesStatus). Reading it as
+// StopMaxTokens tells a client to retry with a larger budget for an answer
+// that will be refused again.
+//
+// Everything else is the answer being cut short: max_output_tokens and
+// max_messages plainly, and steered too, where generation stopped at a safe
+// boundary and a successor response carries the rest. That is the shape of
+// Gemini's CONTINUATION, which #1059 mapped to StopMaxTokens. An unrecognized
+// reason is read the same way, since an incomplete answer is cut short
+// whatever stopped it, and StopEndTurn would call it finished.
+// responseID is carried only so an unrecognized reason can be traced back to
+// the answer it came from; the mapping itself does not depend on it.
+func mapOpenAIResponsesIncomplete(reason string, responseID string) StopReason {
+	switch reason {
+	case "content_filter":
+		return StopContentFilter
+	case "max_output_tokens", "max_messages", "steered", "":
+		// The reasons the Responses API documents apart from
+		// content_filter, and the empty one an answer carrying no
+		// incomplete_details leaves here.
+		return StopMaxTokens
+	default:
+		logger.Warnw("[Gateway] unrecognized OpenAI Responses incomplete reason; reporting the answer as cut short",
+			"reason", reason, "response_id", responseID)
+		return StopMaxTokens
+	}
+}
 
 func mapOpenAIFinishReason(r string) StopReason {
 	switch r {
