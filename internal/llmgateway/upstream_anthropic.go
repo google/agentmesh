@@ -417,6 +417,16 @@ func mapAnthropicStopReason(r string) StopReason {
 		// cross-protocol client a cut-off answer completed normally, which is
 		// the defect fixed for Gemini CONTINUATION in #1059.
 		return StopMaxTokens
+	case "pause_turn":
+		// pause_turn is the Anthropic analogue of Gemini CONTINUATION: the
+		// SDK documents it as "we paused a long-running turn. You may provide
+		// the response back as-is in a subsequent request to let the model
+		// continue". The turn is cut short rather than finished, and the
+		// gateway does not carry the paused message back to resume it, so a
+		// client told "end_turn" here would treat a half-written answer as
+		// the whole of it. That is the truncation the IR models as
+		// StopMaxTokens, the same reasoning as CONTINUATION in #1059.
+		return StopMaxTokens
 	case "refusal":
 		// Anthropic ends a turn with "refusal" when its own classifiers stop
 		// generation. That is the same termination the IR models as
