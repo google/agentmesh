@@ -434,7 +434,22 @@ func mapAnthropicStopReason(r string) StopReason {
 		// RECITATION); folding it into StopEndTurn would tell a cross-protocol
 		// client the answer completed normally.
 		return StopContentFilter
+	case "end_turn", "stop_sequence":
+		// The two ways an Anthropic turn finishes normally: the model stopped
+		// on its own, or it ran into a caller-supplied stop sequence. Both
+		// are named here rather than left to the default arm, which now
+		// reports anything it is handed.
+		return StopEndTurn
 	default:
+		// Whatever reaches here is a stop reason this gateway does not know,
+		// since normal completion is handled above. Three unmapped reasons
+		// have already been found by reading the provider's SDK rather than
+		// from a signal here (#1021, #1059 and #1118), so say so once per
+		// response: the next one is then a log line instead of a client being
+		// told a cut-off answer is complete.
+		if r != "" {
+			logger.Warnw("[Gateway] unmapped Anthropic stop_reason; treating the turn as finished", "stop_reason", r)
+		}
 		return StopEndTurn
 	}
 }

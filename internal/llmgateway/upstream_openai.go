@@ -790,7 +790,17 @@ func mapOpenAIFinishReason(r string) StopReason {
 		return StopToolUse
 	case "content_filter":
 		return StopContentFilter
+	case "stop":
+		// A turn that finished normally, named here so the default arm is
+		// left holding only values this gateway does not know.
+		return StopEndTurn
 	default:
+		// See the note in mapAnthropicStopReason: an unmapped value defaults
+		// to a finished turn, so it has to leave a trace or the next new
+		// finish_reason is found by reading the SDK rather than from here.
+		if r != "" {
+			logger.Warnw("[Gateway] unmapped OpenAI finish_reason; treating the turn as finished", "finish_reason", r)
+		}
 		return StopEndTurn
 	}
 }

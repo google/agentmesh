@@ -563,7 +563,17 @@ func mapGeminiFinishReason(r genai.FinishReason) StopReason {
 		// cross-protocol client the answer completed normally, which is the
 		// defect fixed for Anthropic in #1021.
 		return StopContentFilter
+	case genai.FinishReasonStop:
+		// A turn that finished normally, named here so the default arm is
+		// left holding only values this gateway does not know.
+		return StopEndTurn
 	default:
+		// See the note in mapAnthropicStopReason: an unmapped value defaults
+		// to a finished turn, so it has to leave a trace or the next new
+		// finishReason is found by reading the SDK rather than from here.
+		if r != "" && r != genai.FinishReasonUnspecified {
+			logger.Warnw("[Gateway] unmapped Gemini finishReason; treating the turn as finished", "finish_reason", string(r))
+		}
 		return StopEndTurn
 	}
 }
