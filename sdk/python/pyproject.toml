@@ -11,7 +11,7 @@ license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = [
     "anyio>=4",
-    "biscuit-python>=0.4",
+    "biscuit-python>=0.5",
     "cryptography>=42",
     # HTTP/1.1 on a libp2p stream (/libp2p-http) and forwarding to a backend.
     "h11>=0.14",

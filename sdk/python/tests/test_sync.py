@@ -60,15 +60,15 @@ class SigningKey:
     """One ed25519 key usable both as a biscuit root and for plain signatures."""
 
     def __init__(self) -> None:
-        self.biscuit = ba.KeyPair()
-        self.identity = Identity.from_seed(self.biscuit.private_key.to_bytes())
+        self.biscuit = ba.PrivateKey.random()
+        self.identity = Identity.from_seed(self.biscuit.to_bytes())
 
     @property
     def pub(self) -> bytes:
         return self.identity.public_key_raw
 
     def mint(self, peer_id: str, role: str) -> bytes:
-        return ba.BiscuitBuilder("node({p}); expiration(2035-01-01T00:00:00Z); role({r});", {"p": peer_id, "r": role}).build(self.biscuit.private_key).to_bytes()
+        return ba.BiscuitBuilder("node({p}); expiration(2035-01-01T00:00:00Z); role({r});", {"p": peer_id, "r": role}).build(self.biscuit).to_bytes()
 
 
 class FakeControlPlane:
