@@ -335,7 +335,7 @@ def test_auth_frame_seals_real_biscuit_and_keeps_credential_unsealed():
     import biscuit_auth as ba
     from agent_mesh.biscuit import BiscuitVerificationError, attenuate_biscuit, verify_peer_biscuit
 
-    cp_kp = ba.KeyPair()
+    cp_kp = ba.PrivateKey.random()
     cp_pub = cp_kp.public_key.to_bytes()
     issued = [0]
 
@@ -346,7 +346,7 @@ def test_auth_frame_seals_real_biscuit_and_keeps_credential_unsealed():
                 'node({p}); expiration(2035-01-01T00:00:00Z); role("mesh:role:node"); label("seq", {s});',
                 {"p": peer_id, "s": str(issued[0])},
             )
-            .build(cp_kp.private_key)
+            .build(cp_kp)
             .to_bytes()
         )
 

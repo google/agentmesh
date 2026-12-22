@@ -77,13 +77,13 @@ def _ts_s(seconds: int) -> Timestamp:
     return t
 
 # The control plane's signing key, as an Identity so a test can sign /keys
-# with it and as the biscuit key pair that mints credentials.
+# with it and as the biscuit private key that mints credentials.
 CP_IDENTITY = Identity.generate()
-CP = ba.KeyPair.from_private_key(ba.PrivateKey.from_bytes(CP_IDENTITY.seed, ba.Algorithm.Ed25519))
+CP = ba.PrivateKey.from_bytes(CP_IDENTITY.seed, ba.Algorithm.Ed25519)
 CP_KEY = CP.public_key.to_bytes()
 
 
-def mint(peer_id: str, role: str, expiration: str = "2035-01-01T00:00:00Z", labels: dict[str, str] | None = None, signer: ba.KeyPair = CP) -> bytes:
+def mint(peer_id: str, role: str, expiration: str = "2035-01-01T00:00:00Z", labels: dict[str, str] | None = None, signer: ba.PrivateKey = CP) -> bytes:
     code = "node({p}); client_peer_id({p}); expiration(" + expiration + "); role({r});"
     if role == ROLE_NODE:
         # The node role of these meshes serves everything.
@@ -93,7 +93,7 @@ def mint(peer_id: str, role: str, expiration: str = "2035-01-01T00:00:00Z", labe
         code += f" label({{k{i}}}, {{v{i}}});"
         params[f"k{i}"] = k
         params[f"v{i}"] = v
-    return ba.BiscuitBuilder(code, params).build(signer.private_key).to_bytes()
+    return ba.BiscuitBuilder(code, params).build(signer).to_bytes()
 
 
 def fake_control_plane(router_addresses, routers=None):
@@ -286,7 +286,7 @@ def test_a_resumed_member_adopts_a_rotated_key_before_admitting_routers(tmp_path
     state directory holds only the key the member enrolled under. join pulls
     /keys, signed by the retiring key too, before it authenticates a router."""
     rotated_identity = Identity.generate()
-    rotated = ba.KeyPair.from_private_key(ba.PrivateKey.from_bytes(rotated_identity.seed, ba.Algorithm.Ed25519))
+    rotated = ba.PrivateKey.from_bytes(rotated_identity.seed, ba.Algorithm.Ed25519)
     rotated_key = rotated_identity.public_key_raw
 
     def control_plane_after_rotation():
@@ -345,7 +345,7 @@ def test_join_reports_a_router_that_refuses_the_handshake():
     async def main():
         async with trio.open_nursery() as nursery:
             # Trusts a different control plane, so our credential never verifies.
-            _, addr = await start_router(nursery, trusted=(ba.KeyPair().public_key.to_bytes(),))
+            _, addr = await start_router(nursery, trusted=(ba.PrivateKey.random().public_key.to_bytes(),))
             mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([addr]))
             with pytest.raises(RuntimeError, match="no router admitted this member"):
                 async with mesh.join():
@@ -733,9 +733,9 @@ def test_an_egress_floor_stated_at_join_is_held_on_the_http_path():
             handshakes: list[str] = []
             provider, provider_addr = await start_provider(nursery, lambda p: mint(p, ROLE_NODE, labels={"region": "eu"}), handshakes)
             # Enrolled nowhere: a credential no trusted key signed.
-            forged = ba.KeyPair()
+            forged = ba.PrivateKey.random()
             _, impostor_addr = await start_provider(
-                nursery, lambda p: ba.BiscuitBuilder("node({p}); expiration(2035-01-01T00:00:00Z);", {"p": p}).build(forged.private_key).to_bytes(), handshakes
+                nursery, lambda p: ba.BiscuitBuilder("node({p}); expiration(2035-01-01T00:00:00Z);", {"p": p}).build(forged).to_bytes(), handshakes
             )
             # Enrolled and attesting the floor, but not a node: a router hosts no service.
             _, not_a_node_addr = await start_provider(nursery, lambda p: mint(p, ROLE_ROUTER, labels={"region": "eu"}), handshakes)
@@ -1035,7 +1035,7 @@ def test_join_holds_two_routers_handles_go_away_and_redials_before_failover():
                 # Now make r3 refuse future auth handshakes and drop the connection so redial fails and shuns r3.
                 r3.set_stream_handler(
                     AUTH_PROTOCOL,
-                    auth_stream_handler(lambda: b"", lambda: [ba.KeyPair().public_key.to_bytes()]),
+                    auth_stream_handler(lambda: b"", lambda: [ba.PrivateKey.random().public_key.to_bytes()]),
                 )
                 await r3.disconnect(session.host.get_id())
                 await wait_for(lambda: pid3 in session.shunned_routers)
