@@ -38,11 +38,20 @@ class EvidenceTest(unittest.TestCase):
         for call in (old, CALL):
             verify_denial(REJECTION, [call], [DENIAL], "provider", "reader")
 
+    def test_unrelated_log_entries(self):
+        calls = [{}, {"msg": CALL["msg"], "peer_id": "other"}, CALL]
+        audit = [{"msg": "Audit Traceability"}, DENIAL]
+        verify_denial(REJECTION, calls, audit, "provider", "reader")
+
     def test_missing_or_unrelated_evidence(self):
         for reply, calls, audit in (
             ({"error": "timeout"}, [CALL], [DENIAL]),
             (REJECTION, [], [DENIAL]),
             (REJECTION, [CALL, CALL], [DENIAL]),
+            (REJECTION, [{"msg": CALL["msg"], "peer_id": "provider"}], [DENIAL]),
+            (REJECTION, [CALL], [{"msg": DENIAL["msg"], "peer_id": "reader"}]),
+            (REJECTION, [CALL], [{k: v for k, v in DENIAL.items() if k != "decision"}]),
+            (REJECTION, [CALL], [DENIAL, DENIAL]),
             (REJECTION, [CALL | {"peer_id": "other"}], [DENIAL]),
             (REJECTION, [CALL | {"tool": "mcp://crm-read/get_contact"}], [DENIAL]),
             (REJECTION, [CALL], []),
@@ -56,6 +65,12 @@ class EvidenceTest(unittest.TestCase):
                 self.assertRaises(RuntimeError),
             ):
                 verify_denial(reply, calls, audit, "provider", "reader")
+
+    def test_missing_contact(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE contact (stage, revision, read_calls, write_calls)")
+            with self.assertRaisesRegex(RuntimeError, "missing CRM contact"):
+                snapshot(db)
 
     def test_invalid_stage_still_counts_as_a_write_attempt(self):
         with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:

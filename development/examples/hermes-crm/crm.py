@@ -23,6 +23,8 @@ from mcp.server import MCPServer
 
 def snapshot(db):
     row = db.execute("SELECT stage, revision, read_calls, write_calls FROM contact").fetchone()
+    if row is None:
+        raise RuntimeError("missing CRM contact")
     return dict(zip(("stage", "revision", "read_calls", "write_calls"), row))
 
 

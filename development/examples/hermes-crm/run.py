@@ -157,11 +157,11 @@ def verify_denial(reply, calls, audit, provider, reader):
     attempts = [
         event
         for event in calls
-        if event["msg"] == f"[MCP] call_remote_tool called for peer {provider}, tool {WRITE}"
+        if event.get("msg") == f"[MCP] call_remote_tool called for peer {provider}, tool {WRITE}"
         or (
-            event["msg"] == "[MCP] call_remote_tool called"
-            and event["peer_id"] == provider
-            and event["tool"] == WRITE
+            event.get("msg") == "[MCP] call_remote_tool called"
+            and event.get("peer_id") == provider
+            and event.get("tool") == WRITE
         )
     ]
     if len(attempts) != 1:
@@ -170,13 +170,13 @@ def verify_denial(reply, calls, audit, provider, reader):
     decisions = [
         event
         for event in audit
-        if event["msg"] == "Audit Traceability"
-        and event["peer_id"] == reader
-        and event["target"] == "mcp://crm-write"
+        if event.get("msg") == "Audit Traceability"
+        and event.get("peer_id") == reader
+        and event.get("target") == "mcp://crm-write"
     ]
     if (
         len(decisions) != 1
-        or decisions[0]["decision"] != "deny"
+        or decisions[0].get("decision") != "deny"
         or decisions[0].get("reason") != "biscuit: denied by no matching policies"
     ):
         raise RuntimeError("expected one fresh provider policy denial for the reader")
