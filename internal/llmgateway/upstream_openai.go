@@ -441,6 +441,9 @@ func invokeOpenAIResponses(ctx context.Context, client openai.Client, req *Canon
 		if err != nil {
 			return nil, nil, classifyOpenAIError(err)
 		}
+		if cerr := openAIResponsesStatusError(resp); cerr != nil {
+			return nil, nil, cerr
+		}
 		return convertOpenAIResponsesResponse(resp), nil, nil
 	}
 	stream := client.Responses.NewStreaming(ctx, params)
@@ -542,6 +545,53 @@ func buildOpenAIResponsesParams(req *CanonicalRequest, privateZone bool) respons
 		}
 	}
 	return params
+}
+
+// openAIResponsesStatusError reports a Responses answer whose status says it
+// is not an answer.
+//
+// The call that carried it succeeded, so the SDK returns no error and
+// classifyOpenAIError never sees it; without this check the document reaches
+// convertOpenAIResponsesResponse, which reads a stop reason only from
+// "incomplete" and so hands a failed or cancelled answer to the client as an
+// ordinary finished turn with no content: HTTP 200 and finish_reason "stop".
+// The streaming reader has always reported a failure, on its "response.failed"
+// event, and this is the same report for the path that does not stream.
+//
+// Only a status this gateway knows is not an answer is reported as one. A
+// status a later API adds is logged and passed through, because calling an
+// answer a gateway failure is worse than the empty turn this fixes, and an
+// answer that does not say its status is left alone: the field is a document's
+// to state, not this gateway's to require.
+func openAIResponsesStatusError(resp *responses.Response) *CanonicalError {
+	switch resp.Status {
+	case responses.ResponseStatusCompleted, responses.ResponseStatusIncomplete, "":
+		return nil
+	case responses.ResponseStatusFailed:
+		// Built the way the "response.failed" stream event builds it, so one
+		// upstream failure reads the same whether or not it streamed.
+		code := firstNonEmptyStr(string(resp.Error.Code), "upstream_error")
+		return &CanonicalError{
+			StatusCode: http.StatusBadGateway,
+			Code:       code,
+			Message:    scrubErrorMessage(firstNonEmptyStr(resp.Error.Message, "upstream response failed")),
+			Retryable:  code == "server_error" || code == "rate_limit_exceeded",
+		}
+	case responses.ResponseStatusCancelled, responses.ResponseStatusQueued, responses.ResponseStatusInProgress:
+		// Generation was stopped or has not finished. There is no error to
+		// quote and nothing to retry: a new attempt would be a new request,
+		// not another look at this one.
+		return &CanonicalError{
+			StatusCode: http.StatusBadGateway,
+			Code:       "upstream_response_" + string(resp.Status),
+			Message:    fmt.Sprintf("upstream response did not finish (status %q)", string(resp.Status)),
+			Retryable:  false,
+		}
+	default:
+		logger.Warnw("[Gateway] unrecognized OpenAI Responses status; passing the answer through",
+			"response_id", resp.ID, "status", string(resp.Status))
+		return nil
+	}
 }
 
 func convertOpenAIResponsesResponse(resp *responses.Response) *CanonicalResponse {
