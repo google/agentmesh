@@ -46,6 +46,13 @@ const (
 	leaseRejected     = "rejected"
 )
 
+// What started a control plane sync pass.
+const (
+	syncPassStartup  = "startup"
+	syncPassEvent    = "event"
+	syncPassInterval = "interval"
+)
+
 // Outcomes of a go-away sent to a member.
 const (
 	goAwayOK          = "ok"
@@ -68,6 +75,14 @@ var (
 			Help: "Control-plane lease renewal attempts by outcome",
 		},
 		[]string{"result"},
+	)
+
+	controlPlaneSyncPassesTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "agentmesh_router_control_plane_sync_passes_total",
+			Help: "Control plane sync passes completed, by what started them: startup, a mesh event, or the sync interval",
+		},
+		[]string{"trigger"},
 	)
 
 	goAwaySentTotal = promauto.NewCounterVec(
@@ -101,6 +116,9 @@ func init() {
 	}
 	for _, v := range []string{leaseOK, leaseUnreachable, leaseUnauthorized, leaseRejected} {
 		leaseRenewalsTotal.WithLabelValues(v)
+	}
+	for _, v := range []string{syncPassStartup, syncPassEvent, syncPassInterval} {
+		controlPlaneSyncPassesTotal.WithLabelValues(v)
 	}
 	for _, reason := range []api.RouterGoAway_Reason{api.RouterGoAway_DRAINING, api.RouterGoAway_OVERLOADED} {
 		for _, v := range []string{goAwayOK, goAwayUnsupported, goAwayFailed} {

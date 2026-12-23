@@ -1335,6 +1335,7 @@ func (r *Router) runControlPlaneSyncLoop() {
 		}
 		shouldRunEventPass := eventPending && (lastEventPass.IsZero() || time.Since(lastEventPass) >= floor)
 		if shouldRunEventPass || lastPass.IsZero() || time.Since(lastPass) >= r.config.ControlPlaneSyncInterval {
+			trigger := syncPassTrigger(lastPass.IsZero(), shouldRunEventPass)
 			r.syncControlPlane()
 			completed := time.Now()
 			lastPass = completed
@@ -1342,6 +1343,7 @@ func (r *Router) runControlPlaneSyncLoop() {
 				lastEventPass = completed
 				eventPending = false
 			}
+			controlPlaneSyncPassesTotal.WithLabelValues(trigger).Inc()
 		} else if !triggered {
 			r.connectBootstrapRouters()
 		}
@@ -1356,6 +1358,20 @@ func (r *Router) runControlPlaneSyncLoop() {
 			next = federationCatchUp
 		}
 		timer.Reset(max(next, 0))
+	}
+}
+
+// syncPassTrigger names what started a sync pass, for
+// agentmesh_router_control_plane_sync_passes_total: the first pass of the
+// loop is the startup pass even when an event is already pending.
+func syncPassTrigger(first, event bool) string {
+	switch {
+	case first:
+		return syncPassStartup
+	case event:
+		return syncPassEvent
+	default:
+		return syncPassInterval
 	}
 }
 
