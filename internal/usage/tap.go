@@ -116,6 +116,7 @@ func (t *StreamTap) consume(chunk []byte) {
 			if t.buf.Len() > maxTapBufferBytes {
 				t.buf = bytes.Buffer{}
 				t.sseData.Reset()
+				t.over = true
 			}
 			break
 		}
@@ -135,6 +136,7 @@ func (t *StreamTap) finish() {
 	t.doneOnce.Do(func() {
 		var (
 			firstToken bool
+			overCap    bool
 			model      string
 			u          TokenUsage
 		)
@@ -162,8 +164,20 @@ func (t *StreamTap) finish() {
 		}
 		model = t.model
 		u = t.usage
+		// The cap discarded bytes and nothing was recovered from what was
+		// left, so this request is about to be recorded with zero tokens.
+		// Say so, otherwise a gap in the metering cannot be told apart from a
+		// response that genuinely reported nothing. An SSE stream that
+		// overflowed on one event but still parsed usage from a later one
+		// lost nothing worth reporting, hence the second condition.
+		overCap = t.over && u == (TokenUsage{})
 		t.mu.Unlock()
 
+		if overCap {
+			gatewayUsageUnparsedTotal.WithLabelValues(t.protocol, "body_over_cap").Inc()
+			logger.Warnw("[Usage] response body outgrew the usage sniffing cap; recording zero tokens",
+				"protocol", t.protocol, "cap_bytes", maxTapBufferBytes)
+		}
 		if firstToken {
 			t.markFirstToken()
 		}
@@ -189,6 +203,7 @@ func (t *StreamTap) consumeSSELineLocked(line string) bool {
 	}
 	if t.sseData.Len()+len(payload)+1 > maxTapBufferBytes {
 		t.sseData.Reset()
+		t.over = true
 		return false
 	}
 	wasEmpty := t.sseData.Len() == 0
