@@ -502,7 +502,7 @@ class MeshSession:
         if isinstance(peer, str):
             target, advertised = parse_peer_id(peer), []
         else:
-            target, advertised = parse_peer_id(peer.peer_id), [multiaddr.Multiaddr(a) for a in peer.addrs]
+            target, advertised = parse_peer_id(peer.peer_id), peer.addrs
         self._refuse_banned(target)
         if target in self.host.get_connected_peers():
             return target
@@ -510,11 +510,11 @@ class MeshSession:
         suffix = f"/p2p/{target}"
         direct: list[multiaddr.Multiaddr] = []
         for a in advertised:
-            if "/p2p-circuit" in str(a):
+            if "/p2p-circuit" in a:
                 continue
             try:
-                direct.extend(multiaddr.Multiaddr(str(m).removesuffix(suffix)) for m in await dial_addrs(a))
-            except Exception as err:  # noqa: BLE001 - an address this host cannot use; the others are tried
+                direct.extend(multiaddr.Multiaddr(str(m).removesuffix(suffix)) for m in await dial_addrs(multiaddr.Multiaddr(a)))
+            except Exception as err:  # noqa: BLE001 - an address this host cannot parse or use; the others are tried
                 failures.append(f"{a}: {err}")
         circuits = [multiaddr.Multiaddr(f"{r.addr}/p2p-circuit{suffix}") for r in self.routers]
         if await self._connect_through(target, direct, circuits, [], failures):
