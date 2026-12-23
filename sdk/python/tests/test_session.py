@@ -558,6 +558,40 @@ def test_a_replaced_peer_costs_connect_one_dial_timeout_per_step(monkeypatch):
     trio.run(main, clock=trio.testing.MockClock(autojump_threshold=0))
 
 
+def test_connect_skips_an_advertised_address_it_cannot_parse(monkeypatch):
+    """The addresses are the provider's word: one this libp2p cannot parse
+    must not keep the caller from the others."""
+    from agent_mesh import session as session_module
+
+    target = "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB"
+    good, bad = "/ip4/10.0.0.1/tcp/5002", "/ip4/10.0.0.1/tcp/443/no-such-protocol"
+    dials: list[list[str]] = []
+
+    class Host:
+        def get_connected_peers(self):
+            return []
+
+    async def answers(_host, info):
+        dials.append([str(a) for a in info.addrs])
+
+    async def nothing(_target):
+        return [], []
+
+    monkeypatch.setattr(session_module, "dial", answers)
+    session = MeshSession(mesh=None, host=Host(), routers=[])  # type: ignore[arg-type]
+    session._routed_addresses = nothing  # type: ignore[method-assign]
+    session._unjoined_routers = lambda _target: []  # type: ignore[method-assign]
+
+    async def main():
+        assert await session.connect(DiscoveredProvider(peer_id=target, addrs=[bad, f"{good}/p2p/{target}"])) == ID.from_base58(target)
+        assert dials == [[good]]
+        # With nothing else to try, the error names the address and why.
+        with pytest.raises(ConnectionError, match="no-such-protocol"):
+            await session.connect(DiscoveredProvider(peer_id=target, addrs=[bad]))
+
+    trio.run(main)
+
+
 def test_a_dropped_router_connection_is_redialed():
     """A router restart takes the connection. The member notices within the
     check interval, dials the router again and authenticates anew."""
