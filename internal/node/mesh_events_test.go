@@ -67,15 +67,6 @@ func meshEventsFailures(t *testing.T, stage string) float64 {
 	return m.GetCounter().GetValue()
 }
 
-func meshEventsSubscribedValue(t *testing.T) float64 {
-	t.Helper()
-	var m dto.Metric
-	if err := meshEventsSubscribed.Write(&m); err != nil {
-		t.Fatalf("read subscribed gauge: %v", err)
-	}
-	return m.GetGauge().GetValue()
-}
-
 func receiveWithin[T any](t *testing.T, ch <-chan T, what string) T {
 	t.Helper()
 	select {
@@ -111,6 +102,7 @@ func TestMeshEventSubscriptionReopensAfterLoss(t *testing.T) {
 	}
 	handled := make(chan *pubsub.Message, 1)
 	resynced := make(chan struct{}, 3)
+	var subscribed atomic.Bool
 
 	subscribeBefore := meshEventsFailures(t, meshEventsStageSubscribe)
 	nextBefore := meshEventsFailures(t, meshEventsStageNext)
@@ -121,7 +113,7 @@ func TestMeshEventSubscriptionReopensAfterLoss(t *testing.T) {
 		runMeshEventSubscription(ctx, open,
 			func(m *pubsub.Message) { handled <- m },
 			func() { resynced <- struct{}{} },
-			time.Millisecond, 4*time.Millisecond)
+			&subscribed, time.Millisecond, 4*time.Millisecond)
 	}()
 
 	if got := receiveWithin(t, opened, "the first subscription"); got != first {
@@ -149,14 +141,14 @@ func TestMeshEventSubscriptionReopensAfterLoss(t *testing.T) {
 	if got := meshEventsFailures(t, meshEventsStageNext) - nextBefore; got != 1 {
 		t.Errorf("next failures = %v, want 1", got)
 	}
-	if got := meshEventsSubscribedValue(t); got != 1 {
-		t.Errorf("subscribed gauge = %v while the second subscription is held, want 1", got)
+	if !subscribed.Load() {
+		t.Error("subscribed = false while the second subscription is held, want true")
 	}
 
 	cancel()
 	receiveWithin(t, done, "the listener to stop")
-	if got := meshEventsSubscribedValue(t); got != 0 {
-		t.Errorf("subscribed gauge = %v after shutdown, want 0", got)
+	if subscribed.Load() {
+		t.Error("subscribed = true after shutdown, want false")
 	}
 	if got := meshEventsFailures(t, meshEventsStageNext) - nextBefore; got != 1 {
 		t.Errorf("next failures = %v after shutdown, want 1: a shutdown is not a failure", got)
@@ -179,12 +171,13 @@ func TestMeshEventSubscriptionStopsQuietlyOnShutdown(t *testing.T) {
 		return sub, nil
 	}
 	var resyncs atomic.Int32
+	var subscribed atomic.Bool
 	before := meshEventsFailures(t, meshEventsStageNext)
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runMeshEventSubscription(ctx, open, func(*pubsub.Message) {}, func() { resyncs.Add(1) }, time.Millisecond, time.Millisecond)
+		runMeshEventSubscription(ctx, open, func(*pubsub.Message) {}, func() { resyncs.Add(1) }, &subscribed, time.Millisecond, time.Millisecond)
 	}()
 	receiveWithin(t, opened, "the subscription")
 	cancel()
@@ -215,6 +208,50 @@ func TestMeshEventsStage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := meshEventsStage(tt.err); got != tt.want {
 				t.Errorf("meshEventsStage(%v) = %q, want %q", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+// A listener whose context has already ended opens nothing and syncs
+// nothing: shutdown does not start a spurious subscription.
+func TestMeshEventSubscriptionDoesNotOpenAfterShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var opens, resyncs atomic.Int32
+	var subscribed atomic.Bool
+	open := func() (meshEventSubscription, error) {
+		opens.Add(1)
+		return newFakeMeshEventSub(), nil
+	}
+
+	runMeshEventSubscription(ctx, open, func(*pubsub.Message) {}, func() { resyncs.Add(1) }, &subscribed, time.Millisecond, time.Millisecond)
+
+	if got := opens.Load(); got != 0 {
+		t.Errorf("opened %d subscriptions after shutdown, want 0", got)
+	}
+	if got := resyncs.Load(); got != 0 {
+		t.Errorf("synced %d times after shutdown, want 0", got)
+	}
+}
+
+func TestMeshEventsRetryDelay(t *testing.T) {
+	const retryMin, retryMax = time.Second, 30 * time.Second
+	for _, tc := range []struct {
+		name      string
+		delay     time.Duration
+		delivered bool
+		held      time.Duration
+		want      time.Duration
+	}{
+		{"delivered an event", retryMax, true, time.Millisecond, retryMin},
+		{"quiet but held for the maximum wait", retryMax, false, retryMax, retryMin},
+		{"quiet and held longer", 8 * time.Second, false, time.Hour, retryMin},
+		{"quiet and lost quickly", 8 * time.Second, false, time.Second, 8 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := meshEventsRetryDelay(tc.delay, retryMin, retryMax, tc.delivered, tc.held); got != tc.want {
+				t.Errorf("meshEventsRetryDelay(%v, delivered=%v, held=%v) = %v, want %v", tc.delay, tc.delivered, tc.held, got, tc.want)
 			}
 		})
 	}

@@ -313,7 +313,10 @@ type AgentMeshNode struct {
 	// authPeerRevIDs maps peer.ID -> []string (base64url revocation IDs) for
 	// the credential presented during admission or router authentication so
 	// RevokeBiscuitID can immediately evict active peers.
-	authPeers             sync.Map
+	authPeers sync.Map
+	// meshEventsSubscribed is true while the node holds its subscription to
+	// the control plane's mesh events.
+	meshEventsSubscribed  atomic.Bool
 	authRouters           sync.Map
 	authPeerRevIDs        sync.Map
 	trustedKeys           []TrustedKey
@@ -2408,7 +2411,7 @@ func (n *AgentMeshNode) listenForControlPlaneEvents(ctx context.Context) {
 		}
 		return sub, nil
 	}
-	runMeshEventSubscription(ctx, open, n.handleMeshEventMessage, n.triggerControlPlaneSync, meshEventsRetryMin, meshEventsRetryMax)
+	runMeshEventSubscription(ctx, open, n.handleMeshEventMessage, n.triggerControlPlaneSync, &n.meshEventsSubscribed, meshEventsRetryMin, meshEventsRetryMax)
 }
 
 // handleMeshEventMessage acts on one message from the mesh events topic.

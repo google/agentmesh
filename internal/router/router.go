@@ -393,6 +393,9 @@ type Router struct {
 	PubSub             *pubsub.PubSub
 	EventTopic         *pubsub.Topic
 	authenticatedPeers sync.Map
+	// meshEventsSubscribed is true while the router holds its subscription
+	// to the control plane's mesh events.
+	meshEventsSubscribed atomic.Bool
 	// credentials is the credential each admitted member presented, as
 	// memberCredential, for what the directory checks against it.
 	credentials sync.Map
@@ -1275,7 +1278,7 @@ func (r *Router) listenForControlPlaneEvents(ctx context.Context) {
 		}
 		return sub, nil
 	}
-	runMeshEventSubscription(ctx, open, r.handleMeshEventMessage, r.triggerSync, meshEventsRetryMin, meshEventsRetryMax)
+	runMeshEventSubscription(ctx, open, r.handleMeshEventMessage, r.triggerSync, &r.meshEventsSubscribed, meshEventsRetryMin, meshEventsRetryMax)
 }
 
 // handleMeshEventMessage decodes one message from the mesh events topic and

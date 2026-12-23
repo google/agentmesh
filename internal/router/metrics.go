@@ -148,6 +148,7 @@ type routerStateCollector struct {
 	dhtDesc           *prometheus.Desc
 	recordsDesc       *prometheus.Desc
 	biscuitExpiryDesc *prometheus.Desc
+	meshEventsDesc    *prometheus.Desc
 }
 
 func newRouterStateCollector(r *Router) *routerStateCollector {
@@ -209,13 +210,17 @@ func newRouterStateCollector(r *Router) *routerStateCollector {
 			"agentmesh_router_biscuit_expiry_timestamp_seconds",
 			"Unix time the router's own mesh credential expires",
 			nil, nil),
+		meshEventsDesc: prometheus.NewDesc(
+			"agentmesh_router_mesh_events_subscribed",
+			"1 while the router holds its subscription to the control plane's mesh events (bans, key rotations, policy updates), 0 while it is opening one again",
+			nil, nil),
 	}
 }
 
 func (c *routerStateCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{
 		c.infoDesc, c.readyDesc, c.drainingDesc, c.authenticatedDesc, c.peerRoutersDesc, c.connectedDesc, c.connectionsDesc, c.watermarkDesc, c.relayLimitDesc,
-		c.bannedDesc, c.revokedDesc, c.dhtDesc, c.recordsDesc, c.biscuitExpiryDesc, connsPerSourceIPDesc,
+		c.bannedDesc, c.revokedDesc, c.dhtDesc, c.recordsDesc, c.biscuitExpiryDesc, c.meshEventsDesc, connsPerSourceIPDesc,
 	} {
 		ch <- d
 	}
@@ -242,6 +247,11 @@ func (c *routerStateCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	ch <- prometheus.MustNewConstMetric(c.readyDesc, prometheus.GaugeValue, 1)
 	ch <- prometheus.MustNewConstMetric(c.infoDesc, prometheus.GaugeValue, 1, r.Host.ID().String())
+	subscribed := 0.0
+	if r.meshEventsSubscribed.Load() {
+		subscribed = 1
+	}
+	ch <- prometheus.MustNewConstMetric(c.meshEventsDesc, prometheus.GaugeValue, subscribed)
 	ch <- prometheus.MustNewConstMetric(c.authenticatedDesc, prometheus.GaugeValue, float64(r.activeAuthenticatedPeerCount(time.Now())))
 	listed, federated := r.peerRouterCounts()
 	ch <- prometheus.MustNewConstMetric(c.peerRoutersDesc, prometheus.GaugeValue, float64(listed), "listed")

@@ -17,6 +17,7 @@ package router
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -32,18 +33,13 @@ const (
 
 // How long the router waits before it opens the subscription again: the wait
 // doubles on every failure up to the maximum, and starts over once a
-// subscription has delivered an event.
+// subscription has delivered an event or stayed open for the maximum wait.
 const (
 	meshEventsRetryMin = time.Second
 	meshEventsRetryMax = 30 * time.Second
 )
 
 var (
-	meshEventsSubscribed = promauto.NewGauge(prometheus.GaugeOpts{
-		Name: "agentmesh_router_mesh_events_subscribed",
-		Help: "1 while the router holds its subscription to the control plane's mesh events (bans, key rotations, policy updates), 0 while it is opening one again",
-	})
-
 	meshEventsSubscriptionFailuresTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "agentmesh_router_mesh_events_subscription_failures_total",
@@ -86,18 +82,23 @@ func meshEventsStage(err error) string {
 }
 
 // runMeshEventSubscription holds a subscription to the mesh events topic
-// until ctx ends. A subscription that cannot be opened, or that ends while
-// ctx is live, is logged, counted and opened again after a backoff, so the
-// router never stops hearing bans, key rotations and policy updates without a
-// trace. Events published while it was down are not replayed by gossip, so
-// resynced is called once a subscription is back after a failure.
-func runMeshEventSubscription(ctx context.Context, open func() (meshEventSubscription, error), handle func(*pubsub.Message), resynced func(), retryMin, retryMax time.Duration) {
+// until ctx ends, and keeps subscribed true while it holds one. A
+// subscription that cannot be opened, or that ends while ctx is live, is
+// logged, counted and opened again after a backoff, so the router never stops
+// hearing bans, key rotations and policy updates without a trace. Events
+// published while it was down are not replayed by gossip, so resynced is
+// called once a subscription is back after a failure.
+func runMeshEventSubscription(ctx context.Context, open func() (meshEventSubscription, error), handle func(*pubsub.Message), resynced func(), subscribed *atomic.Bool, retryMin, retryMax time.Duration) {
 	delay := retryMin
 	failed := false
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		sub, err := open()
 		if err == nil {
-			meshEventsSubscribed.Set(1)
+			subscribed.Store(true)
+			openedAt := time.Now()
 			if failed {
 				logger.Infow("[Router Event] subscription to mesh events restored, syncing with the control plane for what was missed")
 				resynced()
@@ -105,10 +106,8 @@ func runMeshEventSubscription(ctx context.Context, open func() (meshEventSubscri
 			var delivered bool
 			delivered, err = consumeMeshEvents(ctx, sub, handle)
 			sub.Cancel()
-			meshEventsSubscribed.Set(0)
-			if delivered {
-				delay = retryMin
-			}
+			subscribed.Store(false)
+			delay = meshEventsRetryDelay(delay, retryMin, retryMax, delivered, time.Since(openedAt))
 		}
 		if ctx.Err() != nil {
 			return
@@ -127,6 +126,18 @@ func runMeshEventSubscription(ctx context.Context, open func() (meshEventSubscri
 		}
 		delay = min(delay*2, retryMax)
 	}
+}
+
+// meshEventsRetryDelay is the wait before the next attempt once a
+// subscription that was open for held has ended. A subscription that
+// delivered an event, or stayed open for at least retryMax, was healthy: the
+// wait starts over at retryMin, so a quiet mesh does not leave the router
+// waiting retryMax after every loss. Otherwise the current delay stands.
+func meshEventsRetryDelay(delay, retryMin, retryMax time.Duration, delivered bool, held time.Duration) time.Duration {
+	if delivered || held >= retryMax {
+		return retryMin
+	}
+	return delay
 }
 
 // consumeMeshEvents hands every message on sub to handle until Next fails,
