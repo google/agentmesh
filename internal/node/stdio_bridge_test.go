@@ -25,16 +25,27 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/agentmesh/api"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // newPipeBridge returns a StdioBridge wired to two in-memory pipes so tests
 // can drive stdin/stdout without a real subprocess.
 func newPipeBridge() (*StdioBridge, *io.PipeWriter, *syncBuffer) {
+	return newPipeBridgeWithLimit(0)
+}
+
+// newPipeBridgeWithLimit is newPipeBridge relaying backend lines of at most
+// maxReplyBytes bytes (zero for the default), so tests of the limit need not
+// write megabytes.
+func newPipeBridgeWithLimit(maxReplyBytes int) (*StdioBridge, *io.PipeWriter, *syncBuffer) {
 	stdoutReader, stdoutWriter := io.Pipe()
 	stdinBuf := &syncBuffer{}
 	b := &StdioBridge{
-		stdin:  stdinBuf,
-		stdout: stdoutReader,
+		stdin:         stdinBuf,
+		stdout:        stdoutReader,
+		maxReplyBytes: maxReplyBytes,
 	}
 	b.Start()
 	return b, stdoutWriter, stdinBuf
@@ -599,7 +610,8 @@ func backendWrites(stdout *io.PipeWriter, lines ...string) {
 // shared by every caller, so it is not taken down with it: the other call
 // in flight and every later call are still answered.
 func TestStdioBridge_OversizedReplyFailsOnlyItsCall(t *testing.T) {
-	huge := strings.Repeat("x", maxRequestBodyBytes)
+	const limit = 1 << 10
+	huge := strings.Repeat("x", limit)
 	layouts := []struct {
 		name  string
 		reply func(id string) string
@@ -611,7 +623,7 @@ func TestStdioBridge_OversizedReplyFailsOnlyItsCall(t *testing.T) {
 	}
 	for _, layout := range layouts {
 		t.Run(layout.name, func(t *testing.T) {
-			b, stdoutWriter, stdinBuf := newPipeBridge()
+			b, stdoutWriter, stdinBuf := newPipeBridgeWithLimit(limit)
 			defer func() { _ = stdoutWriter.Close() }()
 
 			bigRec, bigDone := post(b, `{"jsonrpc":"2.0","id":"big","method":"tools/call"}`)
@@ -631,11 +643,11 @@ func TestStdioBridge_OversizedReplyFailsOnlyItsCall(t *testing.T) {
 				Code    int    `json:"code"`
 				Message string `json:"message"`
 			}
-			if err := json.Unmarshal(big["error"], &rpcErr); err != nil || rpcErr.Code != jsonRPCInternalError {
-				t.Errorf("oversized call answered with %s, want a JSON-RPC error with code %d", bigRec.Body.String()[:min(200, bigRec.Body.Len())], jsonRPCInternalError)
+			if err := json.Unmarshal(big["error"], &rpcErr); err != nil || rpcErr.Code != api.JSONRPCCodeResponseTooLarge {
+				t.Errorf("oversized call answered with %s, want a JSON-RPC error with code %d", bigRec.Body.String()[:min(200, bigRec.Body.Len())], api.JSONRPCCodeResponseTooLarge)
 			}
-			if !strings.Contains(rpcErr.Message, strconv.Itoa(maxRequestBodyBytes)) {
-				t.Errorf("error message %q does not name the %d-byte limit", rpcErr.Message, maxRequestBodyBytes)
+			if !strings.Contains(rpcErr.Message, strconv.Itoa(limit)) {
+				t.Errorf("error message %q does not name the %d-byte limit", rpcErr.Message, limit)
 			}
 			if got := replyOf(t, smallRec); string(got["id"]) != `"small"` || string(got["result"]) != `{"ok":true}` {
 				t.Errorf("other call in flight got %s, want its own result", smallRec.Body.String())
@@ -654,13 +666,14 @@ func TestStdioBridge_OversizedReplyFailsOnlyItsCall(t *testing.T) {
 // An oversized line that answers no call, such as a notification, is dropped
 // on its own; the bridge goes on serving.
 func TestStdioBridge_OversizedLineWithoutIDIsDropped(t *testing.T) {
-	b, stdoutWriter, stdinBuf := newPipeBridge()
+	const limit = 1 << 10
+	b, stdoutWriter, stdinBuf := newPipeBridgeWithLimit(limit)
 	defer func() { _ = stdoutWriter.Close() }()
 
 	rec, done := post(b, `{"jsonrpc":"2.0","id":1,"method":"ping"}`)
 	id := bridgeIDOf(t, stdinBuf, 1)
 	backendWrites(stdoutWriter,
-		`{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"`+strings.Repeat("x", maxRequestBodyBytes)+`"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"`+strings.Repeat("x", limit)+`"}}`,
 		`{"jsonrpc":"2.0","id":`+id+`,"result":{}}`)
 	await(t, done)
 	if got := replyOf(t, rec); string(got["result"]) != `{}` {
@@ -671,5 +684,25 @@ func TestStdioBridge_OversizedLineWithoutIDIsDropped(t *testing.T) {
 	b.mu.Unlock()
 	if closed {
 		t.Error("bridge marked itself closed after an oversized notification")
+	}
+}
+
+// The bridge relays replies as long as HandleMCPStream does for the same
+// backends, well past the 1 MiB that bounds requests into it.
+func TestStdioBridge_DefaultReplyLimitIsTheMCPLineLimit(t *testing.T) {
+	if maxStdioReplyBytes != mcp.DefaultMaxLineLength {
+		t.Fatalf("maxStdioReplyBytes = %d, want mcp.DefaultMaxLineLength (%d)", maxStdioReplyBytes, mcp.DefaultMaxLineLength)
+	}
+
+	b, stdoutWriter, stdinBuf := newPipeBridge()
+	defer func() { _ = stdoutWriter.Close() }()
+
+	rec, done := post(b, `{"jsonrpc":"2.0","id":"shot","method":"tools/call"}`)
+	payload := strings.Repeat("x", 2<<20)
+	backendWrites(stdoutWriter, `{"jsonrpc":"2.0","id":`+bridgeIDOf(t, stdinBuf, 1)+`,"result":"`+payload+`"}`)
+	await(t, done)
+	got := replyOf(t, rec)
+	if string(got["id"]) != `"shot"` || string(got["result"]) != `"`+payload+`"` {
+		t.Fatalf("a %d-byte reply was not relayed: status %d, body len %d", len(payload), rec.Code, rec.Body.Len())
 	}
 }
