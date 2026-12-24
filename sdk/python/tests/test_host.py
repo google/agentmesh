@@ -146,6 +146,49 @@ def test_a_websocket_address_is_dialed_by_its_name():
     trio.run(main)
 
 
+def test_a_websocket_address_from_a_dnsaddr_record_is_dialed_by_its_name(monkeypatch):
+    """A router behind a TLS-terminating edge may be handed out as /dnsaddr.
+    The name its record holds must reach the edge as it does from a /dns4
+    address, while a TCP address in the same record is still resolved."""
+    seen: dict[str, str] = {}
+    records: list[str] = []
+
+    class FakeDNS:
+        async def resolve(self, name, rdtype):
+            if rdtype == "TXT":
+                return FakeTXT(records)
+            return [type("A", (), {"address": "127.0.0.1"})()]
+
+    monkeypatch.setattr(DNSResolver, "__init__", lambda self: setattr(self, "_resolver", FakeDNS()))
+
+    async def record(stream):
+        seen["request"] = (await stream.receive_some(4096)).decode(errors="replace")
+        await stream.aclose()
+
+    async def main():
+        listeners = await trio.open_tcp_listeners(0, host="127.0.0.1")
+        port = listeners[0].socket.getsockname()[1]
+        addr = multiaddr.Multiaddr(f"/dnsaddr/bootstrap.example/p2p/{ROUTER}")
+
+        records[:] = [f"dnsaddr=/dns4/localhost/tcp/443/wss/p2p/{ROUTER}", f"dnsaddr=/dns4/localhost/tcp/4001/p2p/{ROUTER}"]
+        assert await dial_addrs(addr) == [
+            multiaddr.Multiaddr(f"/dns/localhost/tcp/443/wss/p2p/{ROUTER}"),
+            multiaddr.Multiaddr(f"/ip4/127.0.0.1/tcp/4001/p2p/{ROUTER}"),
+        ]
+
+        records[:] = [f"dnsaddr=/dns4/localhost/tcp/{port}/ws/p2p/{ROUTER}"]
+        client = create_mesh_host(Identity.generate())
+        async with trio.open_nursery() as nursery:
+            nursery.start_soon(trio.serve_listeners, record, listeners)
+            async with client.run(listen_addrs=[]):
+                with pytest.raises(Exception), trio.fail_after(10):
+                    await client.connect(await peer_info(addr))
+            nursery.cancel_scope.cancel()
+        assert f"\r\nhost: localhost:{port}\r\n" in seen["request"].lower(), seen["request"]
+
+    trio.run(main)
+
+
 def test_a_websocket_listener_is_reached_with_tls_and_yamux():
     """agentmesh-one's router listens on /ws alone, on the port that also serves
     its HTTP API; a member reaches it as it reaches a TCP router."""
