@@ -299,3 +299,55 @@ func TestRelayPeerSourceWaitsForAnAttachedRouter(t *testing.T) {
 		t.Fatalf("peer source offered %s as well; only one router is attached", extra.ID)
 	}
 }
+
+// TestRelayPeerSourceOffersAtMostNumPeers holds the source to the
+// autorelay.PeerSource contract: at most numPeers routers, then a closed
+// channel, also when more routers are attached than AutoRelay asked for.
+func TestRelayPeerSourceOffersAtMostNumPeers(t *testing.T) {
+	catalog := []routerCandidate{
+		candidate(t, "a", nil, 0, 0),
+		candidate(t, "b", nil, 0, 0),
+		candidate(t, "c", nil, 0, 0),
+	}
+	for _, tc := range []struct {
+		name     string
+		numPeers int
+		attached int
+		want     int
+	}{
+		{"fewer than attached", 1, 3, 1},
+		{"as many as attached", 3, 3, 3},
+		{"more than attached", 20, 3, 3},
+		{"zero", 0, 3, 0},
+		{"negative", -1, 3, 0},
+		{"zero with no router attached", 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &AgentMeshNode{routerCatalog: catalog}
+			attached := make(map[peer.ID]bool)
+			for _, r := range catalog[:tc.attached] {
+				n.finishDialAndAttach(r.ID)
+				attached[r.ID] = true
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			offered := make(map[peer.ID]bool)
+			for r := range n.relayPeerSource(ctx, tc.numPeers) {
+				if !attached[r.ID] {
+					t.Errorf("peer source offered %s, which is not attached", r.ID)
+				}
+				if offered[r.ID] {
+					t.Errorf("peer source offered %s twice", r.ID)
+				}
+				offered[r.ID] = true
+			}
+			if err := ctx.Err(); err != nil {
+				t.Fatalf("peer source closed only once its context ended: %v", err)
+			}
+			if len(offered) != tc.want {
+				t.Fatalf("peer source offered %d routers for numPeers %d, want %d", len(offered), tc.numPeers, tc.want)
+			}
+		})
+	}
+}

@@ -364,8 +364,17 @@ func (n *AgentMeshNode) setRelaysLocked(relays []peer.AddrInfo) {
 // the relays only after its handshake returns, and a source that answered
 // in between would offer none, leaving the node without a reservation until
 // AutoRelay asks again (Options.AutoRelayMinInterval later).
+//
+// It offers at most numPeers, as autorelay.PeerSource requires, and closes
+// the channel after them: AutoRelay does not call the source again until
+// then.
 func (n *AgentMeshNode) relayPeerSource(ctx context.Context, numPeers int) <-chan peer.AddrInfo {
 	logger.Infof("[Relay] AutoRelay called PeerSource for %d peers", numPeers)
+	if numPeers <= 0 {
+		c := make(chan peer.AddrInfo)
+		close(c)
+		return c
+	}
 	snapshot := func() ([]peer.AddrInfo, <-chan struct{}) {
 		n.mu.Lock()
 		defer n.mu.Unlock()
@@ -375,7 +384,7 @@ func (n *AgentMeshNode) relayPeerSource(ctx context.Context, numPeers int) <-cha
 		return n.currentRelays, n.relaysChanged
 	}
 	relays, changed := snapshot()
-	c := make(chan peer.AddrInfo)
+	c := make(chan peer.AddrInfo, min(numPeers, 64))
 	go func() {
 		defer close(c)
 		for len(relays) == 0 {
@@ -387,11 +396,12 @@ func (n *AgentMeshNode) relayPeerSource(ctx context.Context, numPeers int) <-cha
 				return
 			}
 		}
-		logger.Infof("[Relay] Yielding %d attached routers to AutoRelay", len(relays))
 		shuffled := slices.Clone(relays)
 		rand.Shuffle(len(shuffled), func(i, j int) {
 			shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
 		})
+		shuffled = shuffled[:min(len(shuffled), numPeers)]
+		logger.Infof("[Relay] Yielding %d of %d attached routers to AutoRelay", len(shuffled), len(relays))
 		for _, r := range shuffled {
 			select {
 			case c <- r:
