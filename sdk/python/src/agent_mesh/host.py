@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import os
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 import multiaddr
 import trio
@@ -177,11 +178,28 @@ async def open_stream(host: IHost, peer_id: ID, protocol: TProtocol, timeout: fl
         raise ConnectionError(f"no {protocol} stream to {peer_id} within {timeout:g}s") from None
 
 
-_DNS_PROTOCOLS = frozenset({"dnsaddr", "dns", "dns4", "dns6"})
+_DNS_NAME_PROTOCOLS = frozenset({"dns", "dns4", "dns6"})
+_DNS_PROTOCOLS = _DNS_NAME_PROTOCOLS | {"dnsaddr"}
 # The host dials TCP and WebSocket; a resolved address on another transport is noise.
 _UNDIALABLE_PROTOCOLS = frozenset({"quic", "quic-v1", "webtransport", "webrtc", "webrtc-direct"})
 _WEBSOCKET_PROTOCOLS = frozenset({"ws", "wss"})
 _DNS_TIMEOUT = 10.0
+
+
+class _WebSocketNameResolver(DNSResolver):
+    """Resolves as DNSResolver does, but leaves the name in a WebSocket
+    address, the ones a `/dnsaddr` record holds included.
+
+    The name comes back as `/dns`: DNSResolver drops a `/dns4` or `/dns6`
+    address a record still holds after resolving. py-libp2p's WebSocket
+    transport dials the three alike."""
+
+    async def resolve(self, maddr: multiaddr.Multiaddr, options: dict[str, Any] | None = None) -> list[multiaddr.Multiaddr]:
+        protocols = [p.name for p in maddr.protocols()]
+        if protocols and protocols[0] in _DNS_NAME_PROTOCOLS and set(protocols) & _WEBSOCKET_PROTOCOLS:
+            _, _, name, rest = str(maddr).split("/", 3)
+            return [multiaddr.Multiaddr(f"/dns/{name}/{rest}")]
+        return await super().resolve(maddr, options)
 
 
 async def dial_addrs(addr: multiaddr.Multiaddr) -> list[multiaddr.Multiaddr]:
@@ -192,16 +210,17 @@ async def dial_addrs(addr: multiaddr.Multiaddr) -> list[multiaddr.Multiaddr]:
     dialing. py-libp2p has no transport for a `/dnsaddr` address; its TCP
     transport resolves `/dns4`, `/dns6` and `/dns` itself, and they are
     resolved here too, so the peerstore holds the concrete addresses. A
-    WebSocket address keeps its DNS name: the name is the TLS server name
-    and the Host header, which a TLS-terminating edge in front of the router
-    (agentmesh-one behind a tunnel) selects the origin by.
+    WebSocket address keeps its DNS name, also when a `/dnsaddr` record holds
+    it: the name is the TLS server name and the Host header, which a
+    TLS-terminating edge in front of the router (agentmesh-one behind a
+    tunnel) selects the origin by.
     Addresses on transports this host lacks are left out."""
     protocols = [p.name for p in addr.protocols()]
     first = protocols[0] if protocols else ""
     if first == "dnsaddr" or (first in _DNS_PROTOCOLS and not set(protocols) & _WEBSOCKET_PROTOCOLS):
         resolved: list[multiaddr.Multiaddr] = []
         with trio.move_on_after(_DNS_TIMEOUT):
-            resolved = list(await DNSResolver().resolve(addr))
+            resolved = list(await _WebSocketNameResolver().resolve(addr))
         if not resolved:
             raise RuntimeError(f"{addr} resolved to no address")
     else:
