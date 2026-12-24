@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,8 +33,9 @@ import (
 // command line never changes, as under systemd or a container spec: the
 // single-use bootstrap token it enrolled with stays on the command line after
 // it is spent. The restart starts from the stored identity instead of
-// spending the token again, and a --control-plane for another mesh fails
-// closed instead of enrolling there over the stored identity.
+// spending the token again, also when --control-plane names the same mesh
+// differently, and a --control-plane for another mesh fails closed instead of
+// enrolling there over the stored identity, with or without --join.
 func TestNodeRestartsWithSpentBootstrapToken(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -48,14 +50,14 @@ func TestNodeRestartsWithSpentBootstrapToken(t *testing.T) {
 
 	nodeBin := buildBinary(t, "./cmd/agentmesh-node")
 	dataDir := t.TempDir()
-	runArgs := func(controlPlane, tokenFile string) []string {
-		return []string{"run",
+	runArgs := func(controlPlane, tokenFile string, extra ...string) []string {
+		return append([]string{"run",
 			"--control-plane", controlPlane,
 			"--data-dir", dataDir,
 			"--bootstrap-token-path", tokenFile,
 			"--api-token-path", tokenPath(t, "test-token"),
 			"--allow-loopback",
-		}
+		}, extra...)
 	}
 	logDir := t.TempDir()
 
@@ -84,6 +86,16 @@ func TestNodeRestartsWithSpentBootstrapToken(t *testing.T) {
 		restarted.kill()
 	})
 
+	t.Run("same mesh written differently restarts with --join", func(t *testing.T) {
+		// --join is a no-op on a restart, and the same control plane with
+		// its scheme in capitals and a trailing slash is still the same
+		// mesh, so the spent token is not tried again.
+		sameMesh := "HTTP://" + srv.Addr() + "/"
+		restarted := launchNode(t, nodeBin, os.Environ(), filepath.Join(logDir, "restarted-join"), runArgs(sameMesh, tokenFile, "--join")...)
+		restarted.waitForAPI(t)
+		restarted.kill()
+	})
+
 	t.Run("control plane of another mesh fails closed", func(t *testing.T) {
 		other := startRestartMesh(t, ctx)
 		otherToken, err := other.MintDeviceEnrollmentToken(ctx, time.Hour, 1)
@@ -104,6 +116,39 @@ func TestNodeRestartsWithSpentBootstrapToken(t *testing.T) {
 		}
 		if !bytes.Equal(identityAfter, identityBefore) {
 			t.Errorf("stored identity changed after the refused start")
+		}
+		port := restartMeshPort(t, other)
+		if fetchAdminStatus(t, port, other.AdminToken()).enrolledNode(first.peerID.String()) != nil {
+			t.Errorf("the other mesh enrolled peer %s", first.peerID)
+		}
+	})
+
+	t.Run("--join to another mesh without a terminal fails closed", func(t *testing.T) {
+		// Switching meshes with --join is confirmed on a terminal, as an
+		// interactive --join is; without one (stdin is not a terminal
+		// here) it fails closed instead of switching unattended.
+		other := startRestartMesh(t, ctx)
+		otherToken, err := other.MintDeviceEnrollmentToken(ctx, time.Hour, 1)
+		if err != nil {
+			t.Fatalf("mint bootstrap token on the other mesh: %v", err)
+		}
+		identityBefore, urlBefore := storedIdentity(t, dataDir)
+
+		switched := launchNode(t, nodeBin, os.Environ(), filepath.Join(logDir, "switched-join"),
+			runArgs("http://"+other.Addr(), tokenPath(t, otherToken), "--join")...)
+		if err := switched.exitsWithin(t, 20*time.Second); err == nil {
+			t.Fatalf("node exited cleanly, want a failure for --join to another mesh without a terminal.\n--- node.log ---\n%s", switched.log())
+		}
+		if !strings.Contains(switched.log(), "agentmesh-node reset") {
+			t.Errorf("failure does not tell the operator to reset first.\n--- node.log ---\n%s", switched.log())
+		}
+
+		identityAfter, urlAfter := storedIdentity(t, dataDir)
+		if urlAfter != urlBefore {
+			t.Errorf("stored control plane = %q after the refused switch, want %q", urlAfter, urlBefore)
+		}
+		if !bytes.Equal(identityAfter, identityBefore) {
+			t.Errorf("stored identity changed after the refused switch")
 		}
 		port := restartMeshPort(t, other)
 		if fetchAdminStatus(t, port, other.AdminToken()).enrolledNode(first.peerID.String()) != nil {

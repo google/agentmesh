@@ -207,7 +207,7 @@ const (
 // of the joinAction outcomes above. It has no side effects.
 func decideJoinAction(identityExists, hasPubKey, interactive bool, controlPlaneAddr, stored string) joinAction {
 	mismatched := identityExists && controlPlaneAddr != "" && stored != "" &&
-		normalizeControlPlaneURL(controlPlaneAddr) != normalizeControlPlaneURL(stored)
+		!controlPlanesMatch(controlPlaneAddr, stored)
 	hasUsableIdentity := identityExists && hasPubKey && !mismatched
 
 	switch {
@@ -226,30 +226,91 @@ func decideJoinAction(identityExists, hasPubKey, interactive bool, controlPlaneA
 	}
 }
 
-// startFromStoredIdentity reports whether a run whose only credential is a
-// bootstrap token takes the stored-identity path instead of spending the
-// token, so that a node started from a fixed command line (systemd, a
-// container spec) restarts after its single-use token is spent. It needs a
-// complete stored identity (identityExists, hasPubKey) and the control plane
-// it was issued by (stored). A --control-plane for another mesh also takes
-// that path, which fails closed on the mismatch rather than enrolling over
-// the stored identity, unless join asks to switch meshes. It has no side
-// effects.
-func startFromStoredIdentity(identityExists, hasPubKey, join bool, controlPlaneAddr, stored string) bool {
-	if !identityExists || !hasPubKey || stored == "" {
-		return false
+// bootstrapRunAction is the outcome of deciding what a run whose only
+// credential is a bootstrap token should do with the identity already in the
+// store. Like joinAction it is decided without side effects.
+type bootstrapRunAction int
+
+const (
+	// bootstrapEnroll: there is no complete stored identity for a known
+	// control plane, so the token is spent on enrollment.
+	bootstrapEnroll bootstrapRunAction = iota
+	// bootstrapReuseStored: take the stored-identity path and leave the
+	// token unused, so a fixed command line (systemd, a container spec)
+	// restarts after its single-use token is spent. A --control-plane for
+	// another mesh without --join also lands here, and that path fails
+	// closed on the mismatch rather than enrolling over the identity.
+	bootstrapReuseStored
+	// bootstrapFatalMismatchNoTTY: --join asks to switch to another mesh
+	// and there is no terminal to confirm it, the same as joinFatalMismatchNoTTY.
+	bootstrapFatalMismatchNoTTY
+	// bootstrapConfirmSwitch: --join asks to switch to another mesh; a
+	// terminal confirms, the stored identity is reset, and the token enrolls.
+	bootstrapConfirmSwitch
+)
+
+// decideBootstrapRun picks the bootstrapRunAction for a run with a bootstrap
+// token, given the node's identity state (identityExists, hasPubKey), whether
+// --join was passed, whether stdin is a real terminal, and the explicit vs.
+// stored control planes. It has no side effects.
+func decideBootstrapRun(identityExists, hasPubKey, join, interactive bool, controlPlaneAddr, stored string) bootstrapRunAction {
+	switch {
+	case !identityExists || !hasPubKey || stored == "":
+		return bootstrapEnroll
+	case controlPlaneAddr == "" || controlPlanesMatch(controlPlaneAddr, stored) || !join:
+		return bootstrapReuseStored
+	case !interactive:
+		return bootstrapFatalMismatchNoTTY
+	default:
+		return bootstrapConfirmSwitch
 	}
-	mismatched := controlPlaneAddr != "" && normalizeControlPlaneURL(controlPlaneAddr) != normalizeControlPlaneURL(stored)
-	return !mismatched || !join
 }
 
-// normalizeControlPlaneURL adds the https:// scheme if missing and drops any
-// trailing slash.
+// meshSwitchNeedsTerminal is the error for a --join that would switch this
+// node to another mesh when there is no terminal to confirm it.
+func meshSwitchNeedsTerminal(controlPlaneAddr, stored string) error {
+	return fmt.Errorf("--control-plane %q does not match the mesh this node is enrolled with (%s); switching meshes needs to be confirmed interactively. Run %q first, or re-run this interactively", controlPlaneAddr, stored, "agentmesh-node reset")
+}
+
+// confirmMeshSwitch asks on the terminal before this node leaves the mesh it
+// is enrolled with (stored) for target, and clears the stored identity once
+// the OS managed policy allows the switch and the user agrees.
+func confirmMeshSwitch(store *node.Store, mp *api.ManagedPolicy, stored, target string) error {
+	if err := checkManagedMeshSwitchAllowed(mp, stored, target); err != nil {
+		return err
+	}
+	fmt.Printf("This node is currently enrolled with %s. Switching to %s replaces its stored identity (keeping the same PeerID). Continue? [y/N]: ", stored, target)
+	resp, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	if !isYesResponse(resp) {
+		return errors.New("aborted: not switching meshes")
+	}
+	if err := store.ResetMeshIdentity(); err != nil {
+		return fmt.Errorf("failed to reset stored identity: %w", err)
+	}
+	return nil
+}
+
+// controlPlanesMatch reports whether two control plane addresses name the
+// same mesh. URLs are compared as api.ControlPlaneURLMatches does (scheme and
+// host case, default ports, a trailing dot, trailing slashes); an address
+// that is not a URL, such as a multiaddr, is compared after
+// normalizeControlPlaneURL.
+func controlPlanesMatch(a, b string) bool {
+	return api.ControlPlaneURLMatches(a, b) || normalizeControlPlaneURL(a) == normalizeControlPlaneURL(b)
+}
+
+// normalizeControlPlaneURL adds the https:// scheme if missing (matching an
+// existing http:// or https:// in any case) and drops any trailing slash.
 func normalizeControlPlaneURL(url string) string {
-	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+	if !hasPrefixFold(url, "http://") && !hasPrefixFold(url, "https://") {
 		url = "https://" + url
 	}
 	return strings.TrimSuffix(url, "/")
+}
+
+// hasPrefixFold reports whether s begins with prefix, ignoring ASCII case.
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 // parseRouterAddrs keeps the stored router addresses that still parse.
@@ -471,27 +532,18 @@ func main() {
 				token, _ := store.LoadIdentity()
 				identityExists := len(token) > 0
 				stored, _ := store.LoadControlPlaneURL()
-				mismatched := identityExists && controlPlaneAddr != "" && stored != "" && normalizeControlPlaneURL(controlPlaneAddr) != normalizeControlPlaneURL(stored)
+				mismatched := identityExists && controlPlaneAddr != "" && stored != "" && !controlPlanesMatch(controlPlaneAddr, stored)
 
 				switch decideJoinAction(identityExists, len(controlPlanePubKey) > 0, isInteractiveTerminal(), controlPlaneAddr, stored) {
 				case joinSkip:
 					logger.Debug("--join set but a usable identity is already stored; ignoring")
 				case joinFatalMismatchNoTTY:
-					logger.Fatalf("--control-plane %q does not match the mesh this node is enrolled with (%s); switching meshes needs to be confirmed interactively. Run %q first, or re-run this interactively.", controlPlaneAddr, stored, "agentmesh-node reset")
+					logger.Fatalf("%v", meshSwitchNeedsTerminal(controlPlaneAddr, stored))
 				case joinFallbackNoTTY:
 					logger.Warn("--join set but no interactive terminal available; falling back to out-of-band enrollment via the unauthenticated MCP sidecar")
 				case joinNeedsConfirmSwitch:
-					if err := checkManagedMeshSwitchAllowed(managedPolicy, stored, controlPlaneAddr); err != nil {
+					if err := confirmMeshSwitch(store, managedPolicy, stored, controlPlaneAddr); err != nil {
 						logger.Fatalf("%v", err)
-					}
-					fmt.Printf("This node is currently enrolled with %s. Switching to %s replaces its stored identity (keeping the same PeerID). Continue? [y/N]: ", stored, controlPlaneAddr)
-					reader := bufio.NewReader(os.Stdin)
-					resp, _ := reader.ReadString('\n')
-					if !isYesResponse(resp) {
-						logger.Fatal("Aborted: not switching meshes.")
-					}
-					if err := store.ResetMeshIdentity(); err != nil {
-						logger.Fatalf("Failed to reset stored identity: %v", err)
 					}
 					fallthrough
 				case joinNeedsControlPlane, joinProceed:
@@ -652,7 +704,18 @@ func main() {
 			reuseStoredIdentity := false
 			if jwtStr == "" && bootstrapTokenFlag != "" {
 				token, _ := store.LoadIdentity()
-				reuseStoredIdentity = startFromStoredIdentity(len(token) > 0, len(controlPlanePubKey) > 0, joinFlag, controlPlaneAddr, storedCP)
+				switch decideBootstrapRun(len(token) > 0, len(controlPlanePubKey) > 0, joinFlag, isInteractiveTerminal(), controlPlaneAddr, storedCP) {
+				case bootstrapReuseStored:
+					reuseStoredIdentity = true
+				case bootstrapFatalMismatchNoTTY:
+					logger.Fatalf("%v", meshSwitchNeedsTerminal(controlPlaneAddr, storedCP))
+				case bootstrapConfirmSwitch:
+					if err := confirmMeshSwitch(store, managedPolicy, storedCP, controlPlaneAddr); err != nil {
+						logger.Fatalf("%v", err)
+					}
+					controlPlanePubKey, routerAddrs = nil, nil
+				case bootstrapEnroll:
+				}
 			}
 
 			if (jwtStr == "" && bootstrapTokenFlag == "") || reuseStoredIdentity {
@@ -745,8 +808,7 @@ func main() {
 
 				stored, _ := store.LoadControlPlaneURL()
 				if controlPlaneAddr != "" {
-					normalizedAddr := normalizeControlPlaneURL(controlPlaneAddr)
-					if stored != "" && normalizedAddr != normalizeControlPlaneURL(stored) {
+					if stored != "" && !controlPlanesMatch(controlPlaneAddr, stored) {
 						logger.Fatalf("--control-plane %q does not match the mesh this node's stored identity was enrolled with (%s). A node's identity is only valid for the mesh that issued it: re-run with --join to switch interactively (%q clears it non-interactively), rather than pointing this one at a different mesh.", controlPlaneAddr, stored, "agentmesh-node reset")
 					}
 				}
@@ -773,6 +835,19 @@ func main() {
 				}
 			} else {
 				// We have a new JWT (from flag or interactive login), need to enroll
+				// Enrolling with another mesh is a switch: the OS managed
+				// policy must allow it, and nothing of the old mesh may stay
+				// behind for the enrollment node to refresh against or sync
+				// back. A switch confirmed above has already cleared it.
+				if stored, _ := store.LoadControlPlaneURL(); stored != "" && controlPlaneAddr != "" && !controlPlanesMatch(controlPlaneAddr, stored) {
+					if err := checkManagedMeshSwitchAllowed(managedPolicy, stored, controlPlaneAddr); err != nil {
+						logger.Fatalf("%v", err)
+					}
+					if err := store.ResetMeshIdentity(); err != nil {
+						logger.Fatalf("Failed to reset stored identity before switching meshes: %v", err)
+					}
+					routerAddrs = nil
+				}
 				var initRouterAddrs []multiaddr.Multiaddr
 				if !strings.HasPrefix(controlPlaneAddr, "http://") && !strings.HasPrefix(controlPlaneAddr, "https://") {
 					ma, err := multiaddr.NewMultiaddr(controlPlaneAddr)
