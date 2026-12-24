@@ -93,25 +93,27 @@ func TestNoiseOnlyPeer(t *testing.T) {
 		authHandshake(t, ctx, h, via.ID, biscuit)
 	}
 	var relayErrs []string
-	deadline := time.Now().Add(10 * time.Second)
+	dialCtx, cancelDial := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelDial()
 dial:
 	for {
 		relayErrs = relayErrs[:0]
 		for _, routerAddr := range mesh.routerAddrs {
 			relayed := multiaddr.StringCast(routerAddr + "/p2p-circuit/p2p/" + nodeID.String())
-			if err := h.Connect(network.WithAllowLimitedConn(ctx, "test"), peer.AddrInfo{ID: nodeID, Addrs: []multiaddr.Multiaddr{relayed}}); err != nil {
+			if err := h.Connect(network.WithAllowLimitedConn(dialCtx, "test"), peer.AddrInfo{ID: nodeID, Addrs: []multiaddr.Multiaddr{relayed}}); err != nil {
 				relayErrs = append(relayErrs, fmt.Sprintf("%s: %v", routerAddr, err))
 				continue
 			}
 			break dial
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("noise-only peer could not reach the node through any router within 10s:\n  %s", strings.Join(relayErrs, "\n  "))
-		}
 		// A failed dial puts the node's circuit addresses in backoff, which
 		// would refuse the next attempt without asking the router.
 		h.Network().(*swarm.Swarm).Backoff().Clear(nodeID)
-		time.Sleep(200 * time.Millisecond)
+		select {
+		case <-dialCtx.Done():
+			t.Fatalf("noise-only peer could not reach the node through any router: %v\n  %s", dialCtx.Err(), strings.Join(relayErrs, "\n  "))
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
 	nodeBiscuit := authHandshake(t, ctx, h, nodeID, biscuit)
 	if err := identity.VerifyBiscuitRole(nodeBiscuit, mesh.cpPriv.Public().(ed25519.PublicKey), api.RoleNode, 5*time.Second); err != nil {
