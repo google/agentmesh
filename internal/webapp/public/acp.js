@@ -274,6 +274,7 @@ export function createACPController(hooks = {}) {
   /** @param {string} chunk */
   function appendAgentThought(chunk) {
     removeEmptyState();
+    activeAgentBubble = undefined;
     if (!activeThoughtEl) {
       const details = document.createElement("details");
       details.className = "acp-thought";
