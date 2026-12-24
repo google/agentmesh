@@ -168,7 +168,7 @@ test("a tool is listed and called over the mesh stream, and the provider is veri
     assert.equal(mcp.provider.peerId, provider.peerId.toString());
     assert.deepEqual(mcp.provider.labels, { region: "eu" });
     const { tools } = await mcp.client.listTools();
-    assert.deepEqual(tools.map((t) => t.name).sort(), ["add", "malformed", "blob"]);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["add", "blob", "malformed"]);
     const result = await mcp.client.callTool({ name: "add", arguments: { a: 2, b: 3 } });
     assert.deepEqual(result.content, [{ type: "text", text: "5" }]);
     assert.deepEqual(result.structuredContent, { sum: 5 });
