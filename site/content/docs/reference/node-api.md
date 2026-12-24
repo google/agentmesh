@@ -348,12 +348,12 @@ and `.well-known/agent-card.json` is rewritten for the mesh.
 
 ### Verified identity headers on published service backends
 
-When callers invoke an MCP service — either through the HTTP proxy path (`/mesh/<peer-id>/mcp/<name>`) or via progressive discovery tool calls (`call_remote_tool` over `/mesh/mcp/1.0.0`) — the provider node authenticates the caller and attaches transport-verified identity headers to the HTTP requests forwarded to the service's `target_url`:
+When callers invoke a published `target_url` service (`mcp`, `a2a`, `acp`, or `inference`) — through the HTTP proxy path (`/mesh/<peer-id>/<type>/<name>`), router external ingress, or MCP progressive discovery tool calls (`call_remote_tool` over `/mesh/mcp/1.0.0`) — the provider node authenticates the caller and attaches transport-verified identity headers to the HTTP requests forwarded to the service's `target_url`:
 
 | Header | Meaning | Example |
 |---|---|---|
 | `X-Peer-Id` | The libp2p peer ID of the immediate calling node. | `12D3KooW...` |
-| `X-Mesh-Origin` | Provenance indicator. Always `mesh-remote` for remote calls. | `mesh-remote` |
+| `X-Mesh-Origin` | Provenance indicator (`mesh-remote` for in-mesh calls, `mesh-external-ingress` on external edge ingress, `mesh-gateway` on Envoy `ext_authz`). | `mesh-remote` |
 | `X-Mesh-Actor-Node` | Peer ID of the initiating actor node (or caller's node peer ID). | `12D3KooW...` |
 | `X-Mesh-Principal` | Attested primary principal from the verified Biscuit (email, username, or node identifier). | `alice@example.com` |
 | `X-Mesh-Roles` | Comma-separated list of mesh roles granted in the caller's verified Biscuit. | `developer,operator` |
@@ -362,10 +362,10 @@ When callers invoke an MCP service — either through the HTTP proxy path (`/mes
 | `X-Mesh-Task` | The active `TaskAuthorizationRule` name if the caller's credential is task-attenuated. | `tasks/code-review` |
 
 #### Supported backend types
-These headers are delivered only to HTTP `target_url` backends. Stdio/command backends (`command`) run as local subprocesses and do not receive HTTP headers.
+These headers are delivered only to HTTP `target_url` backends (across `mcp`, `a2a`, `acp`, and `inference` service types). Stdio/command backends (`command`) run as local subprocesses and do not receive HTTP headers.
 
 #### Privacy boundary and `forward_context`
-To prevent accidental leakage of internal identity claims, roles, and labels to external third-party endpoints:
+The loopback / `forward_context` privacy boundary applies consistently across all `target_url` service types (`mcp`, `a2a`, `acp`, and `inference`) to prevent accidental leakage of internal identity claims, roles, and labels to external third-party endpoints:
 - **Loopback backends** (`127.0.0.1`, `localhost`, `::1`): Verified identity headers are stamped and forwarded automatically by default.
 - **Non-loopback (external) backends**: All `X-Mesh-*` and `X-Peer-Id` headers are stripped by default. External destinations receive verified identity headers only if `forward_context: true` is explicitly configured on the service entry in `agentmesh-node.yaml`.
 

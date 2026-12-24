@@ -142,7 +142,7 @@ func (m *MCPService) Teardown() error {
 // backendTransport builds a fresh MCP transport to this service's backend
 // without caller identity context (used for discovery and health probes).
 func (m *MCPService) backendTransport() (mcp.Transport, error) {
-	return m.backendTransportForStream(nil, RequestContext{})
+	return m.backendTransportForStream(RequestContext{})
 }
 
 // backendTransportForStream builds a fresh MCP transport to this service's backend.
@@ -155,7 +155,7 @@ func (m *MCPService) backendTransport() (mcp.Transport, error) {
 // case's fresh-transport-per-session shape rather than giving the bridge a
 // per-session id space. Cost: a fresh process per call instead of one
 // long-lived one, so slow-starting backends pay startup repeatedly.
-func (m *MCPService) backendTransportForStream(s network.Stream, reqCtx RequestContext) (mcp.Transport, error) {
+func (m *MCPService) backendTransportForStream(reqCtx RequestContext) (mcp.Transport, error) {
 	switch x := m.backend.(type) {
 	case *api.RegisterServiceRequest_TargetUrl:
 		target, err := parseBackendTarget(x.TargetUrl)
@@ -164,9 +164,13 @@ func (m *MCPService) backendTransportForStream(s network.Stream, reqCtx RequestC
 		}
 		allowIdentityForwarding := api.IsLoopbackURL(x.TargetUrl) || (m.info != nil && m.info.GetForwardContext())
 		var headers http.Header
-		if allowIdentityForwarding && (reqCtx.PeerID != "" || reqCtx.CallerClaims != nil) {
-			headers = make(http.Header)
-			populateVerifiedIdentityHeaders(headers, reqCtx.PeerID, reqCtx.CallerClaims)
+		if reqCtx.PeerID != "" || reqCtx.CallerClaims != nil {
+			if allowIdentityForwarding {
+				headers = make(http.Header)
+				populateVerifiedIdentityHeaders(headers, reqCtx.PeerID, reqCtx.CallerClaims)
+			} else {
+				logger.Debugf("[MCPService] %s: withholding verified identity headers for non-loopback target_url %q (forward_context=false)", m.info.GetName(), target.url.Redacted())
+			}
 		}
 		return &mcp.StreamableClientTransport{Endpoint: target.url.String(), HTTPClient: target.clientWithHeaders(headers)}, nil
 	case *api.RegisterServiceRequest_Command:
@@ -258,7 +262,7 @@ func (m *MCPService) HandleStreamPassThroughWithRevocation(s network.Stream, req
 		}
 	}()
 
-	backendTransport, err := m.backendTransportForStream(s, reqCtx)
+	backendTransport, err := m.backendTransportForStream(reqCtx)
 	if err != nil {
 		logger.Errorf("[MCPService] %s: %v", m.info.Name, err)
 		return

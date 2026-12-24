@@ -69,6 +69,9 @@ func newReverseProxy(targetURL string, forwardContext ...bool) (*httputil.Revers
 	u := target.url
 	fwd := len(forwardContext) > 0 && forwardContext[0]
 	allowIdentityForwarding := api.IsLoopbackURL(targetURL) || fwd
+	if !allowIdentityForwarding {
+		logger.Debugf("[ReverseProxy] Withholding verified identity headers for non-loopback target_url %q (forward_context=false)", u.Redacted())
+	}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			noTrailingSlash := pr.In.Header.Get(api.HeaderMeshNoTrailingSlash) == "true"
