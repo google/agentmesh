@@ -25,6 +25,7 @@ import { tcp } from "@libp2p/tcp";
 import { tls } from "@libp2p/tls";
 import { lpStream } from "@libp2p/utils";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { createLibp2p } from "libp2p";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -103,6 +104,7 @@ async function serveMCP(stream: Stream, connection: Connection): Promise<void> {
   servedTargets.push(frame.targetService);
   await auth.write(toBinary(AuthResponseSchema, create(AuthResponseSchema, { success: true, biscuit: providerBiscuit })));
   const rawStream = auth.unwrap();
+  const transport = new StreamTransport(rawStream);
 
   const server = new McpServer({ name: type === "" ? "catalog" : "calc", version: "0.0.1" });
   if (type === "") {
@@ -113,11 +115,17 @@ async function serveMCP(stream: Stream, connection: Connection): Promise<void> {
       content: [{ type: "text", text: String(a + b) }],
       structuredContent: { sum: a + b },
     }));
+    server.registerTool("malformed", {}, async () => {
+      // JSON-RPC's answer to a request it could not read, which the MCP schema refuses, then no JSON at all.
+      await transport.send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } } as unknown as JSONRPCMessage);
+      rawStream.send(Uint8Array.of(1, 0x7b));
+      return { content: [{ type: "text", text: "still here" }] };
+    });
     server.registerTool("blob", { inputSchema: { size: z.number() } }, async ({ size }) => ({
       content: [{ type: "text", text: "a".repeat(size) }],
     }));
   }
-  await server.connect(new StreamTransport(rawStream));
+  await server.connect(transport);
 }
 
 before(async () => {
@@ -160,7 +168,7 @@ test("a tool is listed and called over the mesh stream, and the provider is veri
     assert.equal(mcp.provider.peerId, provider.peerId.toString());
     assert.deepEqual(mcp.provider.labels, { region: "eu" });
     const { tools } = await mcp.client.listTools();
-    assert.deepEqual(tools.map((t) => t.name).sort(), ["add", "blob"]);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["add", "malformed", "blob"]);
     const result = await mcp.client.callTool({ name: "add", arguments: { a: 2, b: 3 } });
     assert.deepEqual(result.content, [{ type: "text", text: "5" }]);
     assert.deepEqual(result.structuredContent, { sum: 5 });
@@ -316,6 +324,20 @@ test("openMCPSession unwraps auth lpStream and StreamTransport accepts 5 MiB MCP
   }
 });
 
+test("a message that does not parse is reported and does not end the session", async () => {
+  const conn = await caller.dial(provider.getMultiaddrs()[0] as Parameters<typeof caller.dial>[0]);
+  const mcp = await openMCPSession(conn, frame("mcp://calc"), [cpKey]);
+  try {
+    const errors: string[] = [];
+    mcp.client.onerror = (err) => errors.push(err.name);
+    const res = await mcp.client.callTool({ name: "malformed" });
+    assert.deepEqual(res.content, [{ type: "text", text: "still here" }]);
+    assert.deepEqual(errors, ["ZodError", "SyntaxError"]);
+  } finally {
+    await mcp.close();
+  }
+});
+
 test("StreamTransport closes underlying stream with timeout signal when read loop exits on error", async () => {
   const target = new EventTarget();
   let closeCalls = 0;
@@ -353,17 +375,13 @@ test("StreamTransport closes underlying stream with timeout signal when read loo
   };
   await transport.start();
 
-  // Deliver a valid varint-framed invalid JSON payload to trigger SyntaxError in #readLoop.
-  const bad = new TextEncoder().encode("{not-json");
-  const frameBytes = new Uint8Array(1 + bad.length);
-  frameBytes[0] = bad.length;
-  frameBytes.set(bad, 1);
-  target.dispatchEvent(Object.assign(new Event("message"), { data: frameBytes }));
+  // Announce a message over MAX_MCP_MESSAGE_BYTES: the varint for 16 MiB.
+  target.dispatchEvent(Object.assign(new Event("message"), { data: Uint8Array.of(0x80, 0x80, 0x80, 0x08) }));
 
   await closedDone;
   // Calling close() again afterwards must be a safe idempotent no-op.
   await transport.close();
-  assert.ok(errorSeen instanceof SyntaxError, `expected SyntaxError, got ${String(errorSeen)}`);
+  assert.equal(errorSeen?.name, "InvalidDataLengthError");
   assert.equal(closeCalls, 1, "readLoop finally must close the underlying stream once");
   assert.equal(sawSignal, true, "StreamTransport.close must pass AbortSignal.timeout to stream.close()");
   assert.equal(abortCalls, 1, "StreamTransport.close must fall back to abort when stream.close() rejects");
