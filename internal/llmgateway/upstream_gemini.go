@@ -140,8 +140,8 @@ func buildGeminiContentsAndConfig(req *CanonicalRequest, cache *CorrelationCache
 	if len(req.StopSequences) > 0 {
 		genCfg.StopSequences = req.StopSequences
 	}
-	if req.Reasoning != nil && req.Reasoning.BudgetToken > 0 {
-		b := int32(req.Reasoning.BudgetToken)
+	if budget := geminiThinkingBudget(req.Reasoning); budget > 0 {
+		b := int32(budget)
 		genCfg.ThinkingConfig = &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &b}
 	}
 
@@ -262,6 +262,29 @@ func buildGeminiContentsAndConfig(req *CanonicalRequest, cache *CorrelationCache
 		}
 	}
 	return contents, genCfg
+}
+
+// geminiThinkingBudget turns a canonical ReasoningConfig into Gemini's
+// thinking budget. An explicit token budget wins; an effort-only request
+// (for example OpenAI's reasoning_effort) uses the same budget mapping as
+// buildAnthropicParams so both reasoning-capable upstreams read it alike.
+func geminiThinkingBudget(r *ReasoningConfig) int {
+	if r == nil {
+		return 0
+	}
+	if r.BudgetToken > 0 {
+		return r.BudgetToken
+	}
+	switch strings.ToLower(r.Effort) {
+	case "low":
+		return 1024
+	case "medium":
+		return 4096
+	case "high":
+		return 16384
+	default:
+		return 0
+	}
 }
 
 // sanitizeGeminiSchema removes JSON Schema keywords that Gemini rejects ($schema, additionalProperties).
