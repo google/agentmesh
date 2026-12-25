@@ -128,7 +128,7 @@ agentmesh-tray
 
 ### Build from source
 
-With Go 1.26+:
+With Go 1.27+:
 
 ```bash
 go install github.com/google/agentmesh/cmd/agentmesh-node@latest
