@@ -393,6 +393,9 @@ type Router struct {
 	PubSub             *pubsub.PubSub
 	EventTopic         *pubsub.Topic
 	authenticatedPeers sync.Map
+	// meshEventsSubscribed is true while the router holds its subscription
+	// to the control plane's mesh events.
+	meshEventsSubscribed atomic.Bool
 	// credentials is the credential each admitted member presented, as
 	// memberCredential, for what the directory checks against it.
 	credentials sync.Map
@@ -1229,27 +1232,28 @@ func (r *Router) handleMeshEvent(event *api.MeshEvent) {
 
 	switch event.Type {
 	case api.MeshEvent_BANNED:
-		if event.PeerId != "" {
-			if bannedPeer, err := peer.Decode(event.PeerId); err == nil {
-				var eventTime time.Time
-				if event.EventTime != nil {
-					eventTime = event.EventTime.AsTime()
-				}
-				if !r.acceptBanEvent(bannedPeer, eventTime) {
-					logger.Debugf("[Router Event] Ignoring stale BANNED event for peer %s (event_time=%s)", bannedPeer, eventTime.UTC().Format(time.RFC3339Nano))
-					return
-				}
-				logger.Infof("[Router Event] Received BANNED event for peer %s, evicting from authenticated peers and adding to blocklist", bannedPeer)
-				r.forgetPeer(bannedPeer)
-				r.records.removePeer(bannedPeer)
-				// The timestamp is what stops an /info answer that was
-				// already in flight from undoing this (see
-				// reconcileBannedPeers).
-				r.bannedPeers.Store(bannedPeer, now)
-				if r.Host != nil {
-					_ = r.Host.Network().ClosePeer(bannedPeer)
-				}
-			}
+		bannedPeer, err := peer.Decode(event.PeerId)
+		if err != nil {
+			logger.Warnf("[Router Event] Ignoring BANNED event with undecodable peer ID %q: %v", event.PeerId, err)
+			return
+		}
+		var eventTime time.Time
+		if event.EventTime != nil {
+			eventTime = event.EventTime.AsTime()
+		}
+		if !r.acceptBanEvent(bannedPeer, eventTime) {
+			logger.Debugf("[Router Event] Ignoring stale BANNED event for peer %s (event_time=%s)", bannedPeer, eventTime.UTC().Format(time.RFC3339Nano))
+			return
+		}
+		logger.Infof("[Router Event] Received BANNED event for peer %s, evicting from authenticated peers and adding to blocklist", bannedPeer)
+		r.forgetPeer(bannedPeer)
+		r.records.removePeer(bannedPeer)
+		// The timestamp is what stops an /info answer that was
+		// already in flight from undoing this (see
+		// reconcileBannedPeers).
+		r.bannedPeers.Store(bannedPeer, now)
+		if r.Host != nil {
+			_ = r.Host.Network().ClosePeer(bannedPeer)
 		}
 	case api.MeshEvent_KEY_ROTATION:
 		logger.Infof("[Router Event] Received KEY_ROTATION event, triggering control plane sync")
@@ -1260,32 +1264,33 @@ func (r *Router) handleMeshEvent(event *api.MeshEvent) {
 	}
 }
 
+// listenForControlPlaneEvents listens to the mesh events topic, opening the
+// subscription again whenever it is lost.
 func (r *Router) listenForControlPlaneEvents(ctx context.Context) {
 	defer r.wg.Done()
 	if r.EventTopic == nil {
 		return
 	}
-	sub, err := r.EventTopic.Subscribe()
-	if err != nil {
-		logger.Errorf("[Router Event] Failed to subscribe to GossipEvents topic: %v", err)
+	open := func() (meshEventSubscription, error) {
+		sub, err := r.EventTopic.Subscribe()
+		if err != nil {
+			return nil, &meshEventsStageError{stage: meshEventsStageSubscribe, err: err}
+		}
+		return sub, nil
+	}
+	runMeshEventSubscription(ctx, open, r.handleMeshEventMessage, r.triggerSync, &r.meshEventsSubscribed, meshEventsRetryMin, meshEventsRetryMax)
+}
+
+// handleMeshEventMessage decodes one message from the mesh events topic and
+// hands it to handleMeshEvent.
+func (r *Router) handleMeshEventMessage(msg *pubsub.Message) {
+	// validateMeshEvent already rejected anything unsigned or stale.
+	var event api.MeshEvent
+	if err := proto.Unmarshal(msg.Data, &event); err != nil {
+		logger.Errorf("[Router Event] Failed to unmarshal event from %s: %v", msg.ReceivedFrom, err)
 		return
 	}
-	defer sub.Cancel()
-
-	for {
-		msg, err := sub.Next(ctx)
-		if err != nil {
-			return
-		}
-
-		// validateMeshEvent already rejected anything unsigned or stale.
-		var event api.MeshEvent
-		if err := proto.Unmarshal(msg.Data, &event); err != nil {
-			logger.Errorf("[Router Event] Failed to unmarshal event from %s: %v", msg.ReceivedFrom, err)
-			continue
-		}
-		r.handleMeshEvent(&event)
-	}
+	r.handleMeshEvent(&event)
 }
 
 func (r *Router) triggerSync() {
