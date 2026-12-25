@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Strings from the network reach the DOM through textContent only.
-import { SSE_MAX_BUFFER_CHARS, matchScopedPairCode, parseACPTarget, parseSSEBuffer, shouldReconnectSSE, summarizeACPTool } from "./model.js";
+import { SSE_MAX_BUFFER_CHARS, matchScopedPairCode, mergeACPToolCall, parseACPTarget, parseSSEBuffer, shouldReconnectSSE, summarizeACPTool } from "./model.js";
 
 const ACP_KEY = "agentmesh-app.acp";
 const ACP_PENDING_KEY = "agentmesh-app.acp-pending";
@@ -79,7 +79,7 @@ export function createACPController(hooks = {}) {
   let activeAgentBubble;
   /** @type {HTMLElement | undefined} */
   let activeThoughtEl;
-  /** @type {Map<string, { el: HTMLElement, titleEl: HTMLElement, badgeEl: HTMLElement, detailEl: HTMLElement, title: string, isMCP: boolean }>} */
+  /** @type {Map<string, { el: HTMLElement, titleEl: HTMLElement, badgeEl: HTMLElement, detailEl: HTMLElement, call: ReturnType<typeof mergeACPToolCall> }>} */
   const toolCards = new Map();
   /** @type {Map<string, { rawId: unknown, msg: Record<string, any> }>} */
   const pendingPerms = new Map();
@@ -295,15 +295,12 @@ export function createACPController(hooks = {}) {
     activeAgentBubble = undefined;
     activeThoughtEl = undefined;
     const id = String(update.toolCallId || `tool_${Date.now()}`);
-    const title = String(update.title || update.name || id);
-    const kind = String(update.kind || "tool");
-    const status = String(update.status || "in_progress");
-    const isMCP = /mcp|remote_tool/i.test(title);
 
     let card = toolCards.get(id);
+    const call = mergeACPToolCall(card?.call, update);
     if (!card) {
       const el = document.createElement("div");
-      el.className = isMCP ? "acp-tool-card mcp" : "acp-tool-card";
+      el.className = "acp-tool-card";
       const head = document.createElement("div");
       head.className = "acp-tool-head";
       const titleEl = document.createElement("span");
@@ -317,18 +314,15 @@ export function createACPController(hooks = {}) {
       detailEl.hidden = true;
       el.append(head, detailEl);
       $("acp-timeline").append(el);
-      card = { el, titleEl, badgeEl, detailEl, title, isMCP };
+      card = { el, titleEl, badgeEl, detailEl, call };
       toolCards.set(id, card);
     }
 
-    if (update.title) card.title = String(update.title);
-    if (isMCP) {
-      card.isMCP = true;
-      card.el.classList.add("mcp");
-    }
-    card.titleEl.textContent = card.isMCP ? `Mesh MCP · ${card.title}` : `${kind}: ${card.title}`;
-    card.badgeEl.textContent = status;
-    card.badgeEl.dataset.tone = status === "completed" ? "ok" : status === "failed" ? "err" : "muted";
+    card.call = call;
+    card.el.classList.toggle("mcp", call.isMCP);
+    card.titleEl.textContent = call.isMCP ? `Mesh MCP · ${call.title}` : `${call.kind}: ${call.title}`;
+    card.badgeEl.textContent = call.status;
+    card.badgeEl.dataset.tone = call.status === "completed" ? "ok" : call.status === "failed" ? "err" : "muted";
 
     const detail = summarizeACPTool(update);
     if (detail) {

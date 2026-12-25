@@ -25,6 +25,7 @@ import {
   createMachine,
   isAllowedOidcUrl,
   matchScopedPairCode,
+  mergeACPToolCall,
   parseLabels,
   parseOffer,
   parseServer,
@@ -517,6 +518,17 @@ test("summarizeACPTool formats inputs, diffs and outputs as plain text", () => {
   assert.match(text, /"cmd": "go test \.\//);
   assert.match(text, /diff main\.go\n- old\n\+ new/);
   assert.match(text, /PASS/);
+});
+
+test("mergeACPToolCall keeps the fields a tool_call_update leaves out", () => {
+  const started = mergeACPToolCall(undefined, { toolCallId: "t1", title: "go test ./...", kind: "execute", status: "pending" });
+  const completed = mergeACPToolCall(started, { toolCallId: "t1", status: "completed" });
+  assert.deepEqual(completed, { title: "go test ./...", kind: "execute", status: "completed", isMCP: false });
+  assert.deepEqual(mergeACPToolCall(completed, { toolCallId: "t1", rawOutput: "ok" }), completed);
+
+  const mesh = mergeACPToolCall(undefined, { toolCallId: "t2", title: "call_remote_tool" });
+  assert.deepEqual(mesh, { title: "call_remote_tool", kind: "tool", status: "in_progress", isMCP: true });
+  assert.equal(mergeACPToolCall(mesh, { toolCallId: "t2", title: "Look up a price" }).isMCP, true);
 });
 
 test("canSignInFromOrigin disables browser OIDC redirects on Android WebView virtual origin", () => {

@@ -745,6 +745,22 @@ export function parseSSEBuffer(buffer) {
 }
 
 /**
+ * What a tool card shows after one more tool_call or tool_call_update. An update
+ * names only the fields that changed, so the rest stay as the card has them.
+ * @param {{ title: string, kind: string, status: string, isMCP: boolean } | undefined} shown
+ * @param {Record<string, any>} update
+ */
+export function mergeACPToolCall(shown, update) {
+  const title = String(update.title || shown?.title || update.name || update.toolCallId || "tool");
+  return {
+    title,
+    kind: String(update.kind || shown?.kind || "tool"),
+    status: String(update.status || shown?.status || "in_progress"),
+    isMCP: shown?.isMCP === true || /mcp|remote_tool/i.test(title),
+  };
+}
+
+/**
  * Formats an ACP tool_call / tool_call_update / permission toolCall payload as plain text for textContent rendering.
  * @param {Record<string, any> | undefined} update
  * @returns {string}
