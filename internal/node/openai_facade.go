@@ -518,6 +518,10 @@ func (f *openAIFacade) serveLocal(w http.ResponseWriter, r *http.Request, servic
 		if svc.Info().GetName() != serviceName || svc.Handler() == nil {
 			continue
 		}
+		// Strip any caller-supplied X-Mesh-* / X-Peer-Id headers before attributing
+		// locally served requests so callers cannot spoof verified identity headers
+		// on loopback InferenceService backends.
+		stripMeshIdentityHeaders(r.Header)
 		// Attribute locally served tokens to this node in usage metrics.
 		if id := f.localPeerID(); id != "" {
 			r.Header.Set(api.HeaderPeerID, id)

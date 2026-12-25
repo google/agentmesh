@@ -196,7 +196,7 @@ func (s *InferenceService) newInferenceProxy() http.Handler {
 		targetURL = s.backendURL.String()
 		redactedURL = s.backendURL.Redacted()
 	}
-	allowIdentityForwarding := api.IsLoopbackURL(targetURL) || (s.info != nil && s.info.GetForwardContext())
+	allowIdentityForwarding := allowsIdentityForwarding(targetURL, s.forwardContext)
 	if !allowIdentityForwarding {
 		logger.Debugf("[InferenceService] %s: withholding verified identity headers for non-loopback target_url %q (forward_context=false)", serviceName, redactedURL)
 	}

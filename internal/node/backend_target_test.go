@@ -136,7 +136,7 @@ func TestReverseProxySendsBackendCredential(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	h, err := newReverseProxyHandler(strings.Replace(backend.URL, "http://", "http://:phone-token@", 1))
+	h, err := newReverseProxyHandler(strings.Replace(backend.URL, "http://", "http://:phone-token@", 1), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestReverseProxySendsBackendCredential(t *testing.T) {
 	}
 
 	// Without a configured credential the caller's header passes through.
-	plain, err := newReverseProxyHandler(backend.URL)
+	plain, err := newReverseProxyHandler(backend.URL, false)
 	if err != nil {
 		t.Fatal(err)
 	}

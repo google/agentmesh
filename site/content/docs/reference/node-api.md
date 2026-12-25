@@ -359,15 +359,16 @@ When callers invoke a published `target_url` service (`mcp`, `a2a`, `acp`, or `i
 | `X-Mesh-Roles` | Comma-separated list of mesh roles granted in the caller's verified Biscuit. | `developer,operator` |
 | `X-Mesh-Claims` | Comma-separated `key=value` pairs of verified custom claims. | `dept=platform,tier=gold` |
 | `X-Mesh-Labels` | Comma-separated `key=value` pairs of verified node labels. | `env=prod,region=us-central1` |
-| `X-Mesh-Task` | The active `TaskAuthorizationRule` name if the caller's credential is task-attenuated. | `tasks/code-review` |
+| `X-Mesh-Task` | On in-mesh `/libp2p-http`, `/mesh/mcp/1.0.0`, and external edge ingress: the active `TaskAuthorizationRule` name if the caller's credential is task-attenuated. On Envoy `ext_authz`: protojson-encoded `TaskAuthorizationRule` (with the rule name in `X-Mesh-Task-Id`). | `tasks/code-review` |
 
 #### Supported backend types
 These headers are delivered only to HTTP `target_url` backends (across `mcp`, `a2a`, `acp`, and `inference` service types). Stdio/command backends (`command`) run as local subprocesses and do not receive HTTP headers.
 
 #### Privacy boundary and `forward_context`
-The loopback / `forward_context` privacy boundary applies consistently across all `target_url` service types (`mcp`, `a2a`, `acp`, and `inference`) to prevent accidental leakage of internal identity claims, roles, and labels to external third-party endpoints:
-- **Loopback backends** (`127.0.0.1`, `localhost`, `::1`): Verified identity headers are stamped and forwarded automatically by default.
+The loopback / `forward_context` privacy boundary applies consistently across all published `target_url` service types (`mcp`, `a2a`, `acp`, and `inference`) to prevent accidental leakage of internal identity claims, roles, and labels to external third-party endpoints:
+- **Loopback backends** (`127.0.0.1`, `localhost`, `::1`): Verified identity headers (including `X-Peer-Id` and `X-Mesh-Origin`) are stamped and forwarded automatically by default.
 - **Non-loopback (external) backends**: All `X-Mesh-*` and `X-Peer-Id` headers are stripped by default. External destinations receive verified identity headers only if `forward_context: true` is explicitly configured on the service entry in `agentmesh-node.yaml`.
+- **Contrast with `egress` (`EgressDestination.forward_context`):** Unlike published service backends, `egress://` destinations configured in the mesh policy never auto-forward identity headers on loopback and omit `X-Peer-Id` and `X-Mesh-Origin` even when `forward_context: true` (see [Egress destinations](../policy/#egress-destinations)).
 
 #### Security guidance for backend authors
 - **Anti-spoofing:** The provider node strictly strips any caller-supplied `X-Mesh-*` and `X-Peer-Id` headers on inbound requests before stamping verified identity attributes.

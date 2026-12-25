@@ -124,7 +124,7 @@ func (t backendTarget) clientWithHeaders(extraHeaders http.Header) *http.Client 
 		return http.ErrUseLastResponse
 	}
 	return &http.Client{
-		Transport: mcpHeaderTransport{
+		Transport: backendAuthTransport{
 			target:  t,
 			headers: extraHeaders.Clone(),
 			base:    http.DefaultTransport,
@@ -133,25 +133,25 @@ func (t backendTarget) clientWithHeaders(extraHeaders http.Header) *http.Client 
 	}
 }
 
-type mcpHeaderTransport struct {
+type backendAuthTransport struct {
 	target  backendTarget
 	headers http.Header
 	base    http.RoundTripper
 }
 
-func (m mcpHeaderTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (b backendAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
 	stripMeshIdentityHeaders(req.Header)
-	if m.target.url != nil && strings.EqualFold(req.URL.Scheme, m.target.url.Scheme) && strings.EqualFold(req.URL.Host, m.target.url.Host) {
-		if req.Header == nil && (len(m.headers) > 0 || m.target.auth != "") {
+	if b.target.url != nil && strings.EqualFold(req.URL.Scheme, b.target.url.Scheme) && strings.EqualFold(req.URL.Host, b.target.url.Host) {
+		if req.Header == nil && (len(b.headers) > 0 || b.target.auth != "") {
 			req.Header = make(http.Header)
 		}
-		for k, vv := range m.headers {
+		for k, vv := range b.headers {
 			req.Header[k] = slices.Clone(vv)
 		}
-		m.target.apply(req.Header)
+		b.target.apply(req.Header)
 	}
-	base := m.base
+	base := b.base
 	if base == nil {
 		base = http.DefaultTransport
 	}

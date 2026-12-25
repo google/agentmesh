@@ -1565,7 +1565,7 @@ attached:
 			errs = append(errs, err)
 			continue
 		}
-		if err := n.RegisterService(ctx, req); err != nil {
+		if err := n.registerServiceWithForwardContext(ctx, req, sCfg.ForwardContext); err != nil {
 			logger.Errorf("[ServiceRegistry] Failed to register static service %s: %v", sCfg.Name, err)
 			errs = append(errs, fmt.Errorf("failed to register static service %s: %w", sCfg.Name, err))
 		}
@@ -2713,6 +2713,10 @@ func (n *AgentMeshNode) HandleAuthHandshake(s network.Stream) {
 }
 
 func (n *AgentMeshNode) RegisterService(ctx context.Context, req *api.RegisterServiceRequest) error {
+	return n.registerServiceWithForwardContext(ctx, req, false)
+}
+
+func (n *AgentMeshNode) registerServiceWithForwardContext(ctx context.Context, req *api.RegisterServiceRequest, forwardContext bool) error {
 	if req.Service == nil {
 		return fmt.Errorf("service field is required")
 	}
@@ -2725,6 +2729,9 @@ func (n *AgentMeshNode) RegisterService(ctx context.Context, req *api.RegisterSe
 	svc, err := NewServiceFromRequest(req)
 	if err != nil {
 		return err
+	}
+	if setter, ok := svc.(interface{ setForwardContext(bool) }); ok {
+		setter.setForwardContext(forwardContext)
 	}
 	return n.services.Register(ctx, svc)
 }
@@ -3314,9 +3321,12 @@ func (n *AgentMeshNode) StartIngressServer(ctx context.Context) error {
 			if isTCPTunnel {
 				reqCtxWithCaller = WithEgressTunnelPort(reqCtxWithCaller, tunnelPort)
 			}
-			claims, cErr := n.VerifyLocalBiscuit(biscuitBytes)
-			if cErr != nil {
-				logger.Warnf("[Ingress] VerifyLocalBiscuit failed for %s (%s): %v", remotePeer, truncateForLog(target), cErr)
+			var claims *identity.VerifiedBiscuitClaims
+			if verified != nil {
+				claims = verified.callerClaims
+			}
+			if claims == nil {
+				logger.Warnf("[Ingress] Verified caller claims unavailable for %s (%s)", remotePeer, truncateForLog(target))
 				if serviceType == api.ServiceType_SERVICE_TYPE_ACP {
 					refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
 					return

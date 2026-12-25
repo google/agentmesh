@@ -670,7 +670,7 @@ func TestDatapathHeadersAndRoutingTable(t *testing.T) {
 		Backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: dummyServer.URL},
 	})
 
-	handler, err := newReverseProxyHandler(dummyServer.URL)
+	handler, err := newReverseProxyHandler(dummyServer.URL, false)
 	if err != nil {
 		t.Fatal(err)
 	}

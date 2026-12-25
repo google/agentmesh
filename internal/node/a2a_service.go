@@ -50,8 +50,7 @@ type A2AService struct{ baseService }
 func (s *A2AService) Init(ctx context.Context) error {
 	switch x := s.backend.(type) {
 	case *api.RegisterServiceRequest_TargetUrl:
-		fwd := s.info != nil && s.info.GetForwardContext()
-		h, err := newReverseProxy(x.TargetUrl, fwd)
+		h, err := newReverseProxy(x.TargetUrl, s.forwardContext)
 		if err != nil {
 			return err
 		}

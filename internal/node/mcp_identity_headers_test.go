@@ -16,6 +16,8 @@ package node
 
 import (
 	"context"
+	"crypto/ed25519"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -26,11 +28,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
+	"github.com/google/agentmesh/internal/ratelimit"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/libp2p/go-msgio"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"google.golang.org/protobuf/proto"
 )
 
 func generateTestPeerID(t *testing.T) peer.ID {
@@ -44,6 +53,37 @@ func generateTestPeerID(t *testing.T) peer.ID {
 		t.Fatalf("IDFromPrivateKey: %v", err)
 	}
 	return pid
+}
+
+func mockOKTransport(captured *http.Header) http.RoundTripper {
+	return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		*captured = r.Header.Clone()
+		rec := httptest.NewRecorder()
+		rec.WriteHeader(http.StatusOK)
+		return rec.Result(), nil
+	})
+}
+
+func assertIdentityHeadersPresent(t *testing.T, got http.Header, wantPrincipal, wantActorNode, wantPeerID string) {
+	t.Helper()
+	for k, want := range map[string]string{
+		api.HeaderMeshPrincipal: wantPrincipal,
+		api.HeaderMeshActorNode: wantActorNode,
+		api.HeaderPeerID:        wantPeerID,
+	} {
+		if v := got.Get(k); v != want {
+			t.Errorf("%s = %q, want %q", k, v, want)
+		}
+	}
+}
+
+func assertIdentityHeadersStripped(t *testing.T, got http.Header) {
+	t.Helper()
+	for _, k := range []string{api.HeaderMeshPrincipal, api.HeaderMeshActorNode, api.HeaderMeshOrigin, api.HeaderPeerID} {
+		if v := got.Get(k); v != "" {
+			t.Errorf("external backend saw %s = %q, want empty", k, v)
+		}
+	}
 }
 
 func TestPopulateVerifiedIdentityHeaders(t *testing.T) {
@@ -65,20 +105,12 @@ func TestPopulateVerifiedIdentityHeaders(t *testing.T) {
 		h := make(http.Header)
 		populateVerifiedIdentityHeaders(h, remotePeer, claims)
 
-		if got := h.Get(api.HeaderPeerID); got != remotePeer.String() {
-			t.Errorf("%s = %q, want %q", api.HeaderPeerID, got, remotePeer.String())
-		}
+		assertIdentityHeadersPresent(t, h, "alice@example.com", claims.ActorNodePeerID, remotePeer.String())
 		if got := h.Get(api.HeaderMeshOrigin); got != api.MeshOriginRemote {
 			t.Errorf("%s = %q, want %q", api.HeaderMeshOrigin, got, api.MeshOriginRemote)
 		}
-		if got := h.Get(api.HeaderMeshPrincipal); got != "alice@example.com" {
-			t.Errorf("%s = %q, want alice@example.com", api.HeaderMeshPrincipal, got)
-		}
 		if got := h.Get(api.HeaderMeshRoles); got != "developer,operator" {
 			t.Errorf("%s = %q, want developer,operator", api.HeaderMeshRoles, got)
-		}
-		if got := h.Get(api.HeaderMeshActorNode); got != claims.ActorNodePeerID {
-			t.Errorf("%s = %q, want %q", api.HeaderMeshActorNode, got, claims.ActorNodePeerID)
 		}
 		if got := h.Get(api.HeaderMeshTask); got != "tasks/code-review" {
 			t.Errorf("%s = %q, want tasks/code-review", api.HeaderMeshTask, got)
@@ -162,119 +194,46 @@ func TestStripMeshIdentityHeaders(t *testing.T) {
 }
 
 func TestReverseProxy_PrivacyBoundary(t *testing.T) {
-	t.Run("loopback backend forwards identity headers by default", func(t *testing.T) {
-		var receivedHeaders http.Header
-		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			receivedHeaders = r.Header.Clone()
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer backend.Close()
+	for _, tc := range []struct {
+		name           string
+		targetURL      string
+		forwardContext bool
+		wantHeaders    bool
+	}{
+		{name: "loopback backend forwards identity headers by default", targetURL: "http://127.0.0.1:8080/mcp", forwardContext: false, wantHeaders: true},
+		{name: "external backend strips identity headers by default", targetURL: "http://external.example.com/mcp", forwardContext: false, wantHeaders: false},
+		{name: "external backend with forward_context=true delivers identity headers", targetURL: "http://external.example.com/mcp", forwardContext: true, wantHeaders: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var receivedHeaders http.Header
+			proxy, err := newReverseProxy(tc.targetURL, tc.forwardContext)
+			if err != nil {
+				t.Fatalf("newReverseProxy: %v", err)
+			}
+			proxy.Transport = mockOKTransport(&receivedHeaders)
 
-		proxy, err := newReverseProxyHandler(backend.URL)
-		if err != nil {
-			t.Fatalf("newReverseProxyHandler: %v", err)
-		}
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			req.Header.Set(api.HeaderMeshPrincipal, "alice")
+			req.Header.Set(api.HeaderMeshActorNode, "12D3KooWActor")
+			req.Header.Set(api.HeaderPeerID, "12D3KooWPeer")
 
-		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
-		req.Header.Set(api.HeaderMeshPrincipal, "alice")
-		req.Header.Set(api.HeaderMeshActorNode, "12D3KooWActor")
-		req.Header.Set(api.HeaderPeerID, "12D3KooWPeer")
-
-		rec := httptest.NewRecorder()
-		proxy.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200", rec.Code)
-		}
-		if got := receivedHeaders.Get(api.HeaderMeshPrincipal); got != "alice" {
-			t.Errorf("%s = %q, want alice", api.HeaderMeshPrincipal, got)
-		}
-		if got := receivedHeaders.Get(api.HeaderMeshActorNode); got != "12D3KooWActor" {
-			t.Errorf("%s = %q, want 12D3KooWActor", api.HeaderMeshActorNode, got)
-		}
-		if got := receivedHeaders.Get(api.HeaderPeerID); got != "12D3KooWPeer" {
-			t.Errorf("%s = %q, want 12D3KooWPeer", api.HeaderPeerID, got)
-		}
-	})
-
-	t.Run("external backend strips identity headers by default", func(t *testing.T) {
-		var receivedHeaders http.Header
-		// Custom RoundTripper simulating an external server (e.g. backend.example)
-		mockTransport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-			receivedHeaders = r.Header.Clone()
 			rec := httptest.NewRecorder()
-			rec.WriteHeader(http.StatusOK)
-			return rec.Result(), nil
+			proxy.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+			if tc.wantHeaders {
+				assertIdentityHeadersPresent(t, receivedHeaders, "alice", "12D3KooWActor", "12D3KooWPeer")
+			} else {
+				assertIdentityHeadersStripped(t, receivedHeaders)
+			}
 		})
-
-		proxy, err := newReverseProxy("http://external.example.com/mcp", false)
-		if err != nil {
-			t.Fatalf("newReverseProxy: %v", err)
-		}
-		proxy.Transport = mockTransport
-
-		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
-		req.Header.Set(api.HeaderMeshPrincipal, "alice")
-		req.Header.Set(api.HeaderMeshActorNode, "12D3KooWActor")
-		req.Header.Set(api.HeaderPeerID, "12D3KooWPeer")
-
-		rec := httptest.NewRecorder()
-		proxy.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200", rec.Code)
-		}
-		if got := receivedHeaders.Get(api.HeaderMeshPrincipal); got != "" {
-			t.Errorf("external backend saw %s: %q, want stripped", api.HeaderMeshPrincipal, got)
-		}
-		if got := receivedHeaders.Get(api.HeaderMeshActorNode); got != "" {
-			t.Errorf("external backend saw %s: %q, want stripped", api.HeaderMeshActorNode, got)
-		}
-		if got := receivedHeaders.Get(api.HeaderPeerID); got != "" {
-			t.Errorf("external backend saw %s: %q, want stripped", api.HeaderPeerID, got)
-		}
-	})
-
-	t.Run("external backend with forward_context=true delivers identity headers", func(t *testing.T) {
-		var receivedHeaders http.Header
-		mockTransport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-			receivedHeaders = r.Header.Clone()
-			rec := httptest.NewRecorder()
-			rec.WriteHeader(http.StatusOK)
-			return rec.Result(), nil
-		})
-
-		proxy, err := newReverseProxy("http://external.example.com/mcp", true)
-		if err != nil {
-			t.Fatalf("newReverseProxy: %v", err)
-		}
-		proxy.Transport = mockTransport
-
-		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
-		req.Header.Set(api.HeaderMeshPrincipal, "alice")
-		req.Header.Set(api.HeaderMeshActorNode, "12D3KooWActor")
-		req.Header.Set(api.HeaderPeerID, "12D3KooWPeer")
-
-		rec := httptest.NewRecorder()
-		proxy.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200", rec.Code)
-		}
-		if got := receivedHeaders.Get(api.HeaderMeshPrincipal); got != "alice" {
-			t.Errorf("%s = %q, want alice", api.HeaderMeshPrincipal, got)
-		}
-		if got := receivedHeaders.Get(api.HeaderMeshActorNode); got != "12D3KooWActor" {
-			t.Errorf("%s = %q, want 12D3KooWActor", api.HeaderMeshActorNode, got)
-		}
-		if got := receivedHeaders.Get(api.HeaderPeerID); got != "12D3KooWPeer" {
-			t.Errorf("%s = %q, want 12D3KooWPeer", api.HeaderPeerID, got)
-		}
-	})
+	}
 }
 
 func TestMCPService_BackendTransportForStream_PrivacyBoundary(t *testing.T) {
 	remotePeer := generateTestPeerID(t)
+	actorNode := generateTestPeerID(t).String()
 
 	reqCtx := RequestContext{
 		PeerID: remotePeer,
@@ -282,234 +241,132 @@ func TestMCPService_BackendTransportForStream_PrivacyBoundary(t *testing.T) {
 			User:            "bob@example.com",
 			Email:           "bob@example.com",
 			Roles:           []string{"developer"},
-			ActorNodePeerID: generateTestPeerID(t).String(),
+			ActorNodePeerID: actorNode,
 			TaskRules: []*api.TaskAuthorizationRule{
 				{Name: "tasks/execute-tool"},
 			},
 		},
 	}
 
-	t.Run("loopback backend attaches verified identity headers", func(t *testing.T) {
-		var receivedHeaders http.Header
-		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			receivedHeaders = r.Header.Clone()
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer backend.Close()
+	authFile := filepath.Join(t.TempDir(), "backend-token")
+	if err := os.WriteFile(authFile, []byte("secret-backend-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
-		svc := &MCPService{baseService: baseService{
-			info:    &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_MCP, Name: "calc"},
-			backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: backend.URL},
-		}}
-
-		transport, err := svc.backendTransportForStream(reqCtx)
-		if err != nil {
-			t.Fatalf("backendTransportForStream: %v", err)
-		}
-
-		st, ok := transport.(*mcp.StreamableClientTransport)
-		if !ok {
-			t.Fatalf("got %T, want *mcp.StreamableClientTransport", transport)
-		}
-
-		// Make an HTTP call using the transport's HTTP client
-		req, err := http.NewRequest(http.MethodPost, backend.URL, strings.NewReader(`{}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Try to inject forged headers; they must be stripped
-		req.Header.Set(api.HeaderMeshPrincipal, "forged-principal")
-		req.Header.Set(api.HeaderPeerID, "forged-peer")
-
-		resp, err := st.HTTPClient.Do(req)
-		if err != nil {
-			t.Fatalf("HTTPClient.Do: %v", err)
-		}
-		_ = resp.Body.Close()
-
-		if got := receivedHeaders.Get(api.HeaderMeshPrincipal); got != "bob@example.com" {
-			t.Errorf("%s = %q, want bob@example.com", api.HeaderMeshPrincipal, got)
-		}
-		if got := receivedHeaders.Get(api.HeaderMeshActorNode); got != reqCtx.CallerClaims.ActorNodePeerID {
-			t.Errorf("%s = %q, want %q", api.HeaderMeshActorNode, got, reqCtx.CallerClaims.ActorNodePeerID)
-		}
-		if got := receivedHeaders.Get(api.HeaderPeerID); got != remotePeer.String() {
-			t.Errorf("%s = %q, want %q", api.HeaderPeerID, got, remotePeer.String())
-		}
-		if got := receivedHeaders.Get(api.HeaderMeshOrigin); got != api.MeshOriginRemote {
-			t.Errorf("%s = %q, want %q", api.HeaderMeshOrigin, got, api.MeshOriginRemote)
-		}
-		if got := receivedHeaders.Get(api.HeaderMeshTask); got != "tasks/execute-tool" {
-			t.Errorf("%s = %q, want tasks/execute-tool", api.HeaderMeshTask, got)
-		}
-	})
-
-	t.Run("external backend without forward_context does not attach identity headers", func(t *testing.T) {
-		authFile := filepath.Join(t.TempDir(), "backend-token")
-		if err := os.WriteFile(authFile, []byte("secret-backend-token\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		for _, tc := range []struct {
-			name           string
-			targetAuthPath string
-			wantAuth       string
-		}{
-			{name: "without target_auth_path"},
-			{name: "with target_auth_path", targetAuthPath: authFile, wantAuth: "Bearer secret-backend-token"},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				var receivedHeaders http.Header
-				mockTransport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-					receivedHeaders = r.Header.Clone()
-					rec := httptest.NewRecorder()
-					rec.WriteHeader(http.StatusOK)
-					return rec.Result(), nil
-				})
-
-				targetURL := "http://external-mcp.example.com/mcp"
-				if tc.targetAuthPath != "" {
-					var err error
-					targetURL, err = withBackendAuthFile(targetURL, tc.targetAuthPath)
-					if err != nil {
-						t.Fatalf("withBackendAuthFile: %v", err)
-					}
-				}
-
-				svc := &MCPService{baseService: baseService{
-					info:    &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_MCP, Name: "remote-calc", ForwardContext: false},
-					backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: targetURL},
-				}}
-
-				transport, err := svc.backendTransportForStream(reqCtx)
+	for _, tc := range []struct {
+		name           string
+		targetURL      string
+		targetAuthPath string
+		forwardContext bool
+		probeOnly      bool
+		wantHeaders    bool
+		wantAuth       string
+	}{
+		{
+			name:        "loopback backend attaches verified identity headers",
+			targetURL:   "http://127.0.0.1:9090/mcp",
+			wantHeaders: true,
+		},
+		{
+			name:           "external backend without forward_context does not attach identity headers (no auth)",
+			targetURL:      "http://external-mcp.example.com/mcp",
+			forwardContext: false,
+			wantHeaders:    false,
+		},
+		{
+			name:           "external backend without forward_context does not attach identity headers (with target_auth_path)",
+			targetURL:      "http://external-mcp.example.com/mcp",
+			targetAuthPath: authFile,
+			forwardContext: false,
+			wantHeaders:    false,
+			wantAuth:       "Bearer secret-backend-token",
+		},
+		{
+			name:           "external backend with forward_context=true attaches verified identity headers",
+			targetURL:      "http://external-mcp.example.com/mcp",
+			forwardContext: true,
+			wantHeaders:    true,
+		},
+		{
+			name:        "discovery probe without caller context sends no identity headers",
+			targetURL:   "http://127.0.0.1:9090/mcp",
+			probeOnly:   true,
+			wantHeaders: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var receivedHeaders http.Header
+			targetURL := tc.targetURL
+			if tc.targetAuthPath != "" {
+				var err error
+				targetURL, err = withBackendAuthFile(targetURL, tc.targetAuthPath)
 				if err != nil {
-					t.Fatalf("backendTransportForStream: %v", err)
+					t.Fatalf("withBackendAuthFile: %v", err)
 				}
-				st := transport.(*mcp.StreamableClientTransport)
-				if st.HTTPClient == nil || st.HTTPClient.CheckRedirect == nil {
-					t.Fatalf("expected HTTPClient with non-nil CheckRedirect")
-				}
-				ht, ok := st.HTTPClient.Transport.(mcpHeaderTransport)
-				if !ok {
-					t.Fatalf("expected Transport to be mcpHeaderTransport, got %T", st.HTTPClient.Transport)
-				}
-				ht.base = mockTransport
-				st.HTTPClient.Transport = ht
+			}
 
-				req, err := http.NewRequest(http.MethodPost, "http://external-mcp.example.com/mcp", strings.NewReader(`{}`))
-				if err != nil {
-					t.Fatal(err)
-				}
-				req.Header.Set(api.HeaderMeshPrincipal, "forged-principal")
-				req.Header.Set(api.HeaderPeerID, "forged-peer")
-				resp, err := st.HTTPClient.Do(req)
-				if err != nil {
-					t.Fatalf("st.HTTPClient.Do: %v", err)
-				}
-				_ = resp.Body.Close()
+			svc := &MCPService{baseService: baseService{
+				info:           &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_MCP, Name: "calc"},
+				backend:        &api.RegisterServiceRequest_TargetUrl{TargetUrl: targetURL},
+				forwardContext: tc.forwardContext,
+			}}
 
-				if got := receivedHeaders.Get(api.HeaderMeshPrincipal); got != "" {
-					t.Errorf("external backend saw %s: %q, want empty", api.HeaderMeshPrincipal, got)
-				}
-				if got := receivedHeaders.Get(api.HeaderMeshActorNode); got != "" {
-					t.Errorf("external backend saw %s: %q, want empty", api.HeaderMeshActorNode, got)
-				}
-				if got := receivedHeaders.Get(api.HeaderPeerID); got != "" {
-					t.Errorf("external backend saw %s: %q, want empty", api.HeaderPeerID, got)
-				}
-				if got := receivedHeaders.Get("Authorization"); got != tc.wantAuth {
-					t.Errorf("Authorization = %q, want %q", got, tc.wantAuth)
-				}
-			})
-		}
-	})
+			var (
+				transport mcp.Transport
+				err       error
+			)
+			if tc.probeOnly {
+				transport, err = svc.backendTransport()
+			} else {
+				transport, err = svc.backendTransportForStream(reqCtx)
+			}
+			if err != nil {
+				t.Fatalf("backendTransport: %v", err)
+			}
 
-	t.Run("external backend with forward_context=true attaches verified identity headers", func(t *testing.T) {
-		var receivedHeaders http.Header
-		mockTransport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-			receivedHeaders = r.Header.Clone()
-			rec := httptest.NewRecorder()
-			rec.WriteHeader(http.StatusOK)
-			return rec.Result(), nil
+			st, ok := transport.(*mcp.StreamableClientTransport)
+			if !ok {
+				t.Fatalf("got %T, want *mcp.StreamableClientTransport", transport)
+			}
+			if st.HTTPClient == nil || st.HTTPClient.CheckRedirect == nil {
+				t.Fatalf("expected HTTPClient with non-nil CheckRedirect")
+			}
+			ht, ok := st.HTTPClient.Transport.(backendAuthTransport)
+			if !ok {
+				t.Fatalf("expected Transport to be backendAuthTransport, got %T", st.HTTPClient.Transport)
+			}
+			ht.base = mockOKTransport(&receivedHeaders)
+			st.HTTPClient.Transport = ht
+
+			req, err := http.NewRequest(http.MethodPost, tc.targetURL, strings.NewReader(`{}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set(api.HeaderMeshPrincipal, "forged-principal")
+			req.Header.Set(api.HeaderPeerID, "forged-peer")
+
+			resp, err := st.HTTPClient.Do(req)
+			if err != nil {
+				t.Fatalf("st.HTTPClient.Do: %v", err)
+			}
+			_ = resp.Body.Close()
+
+			if tc.wantHeaders {
+				assertIdentityHeadersPresent(t, receivedHeaders, "bob@example.com", actorNode, remotePeer.String())
+				if got := receivedHeaders.Get(api.HeaderMeshOrigin); got != api.MeshOriginRemote {
+					t.Errorf("%s = %q, want %q", api.HeaderMeshOrigin, got, api.MeshOriginRemote)
+				}
+				if got := receivedHeaders.Get(api.HeaderMeshTask); got != "tasks/execute-tool" {
+					t.Errorf("%s = %q, want tasks/execute-tool", api.HeaderMeshTask, got)
+				}
+			} else {
+				assertIdentityHeadersStripped(t, receivedHeaders)
+			}
+			if got := receivedHeaders.Get("Authorization"); got != tc.wantAuth {
+				t.Errorf("Authorization = %q, want %q", got, tc.wantAuth)
+			}
 		})
-
-		svc := &MCPService{baseService: baseService{
-			info:    &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_MCP, Name: "remote-calc", ForwardContext: true},
-			backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: "http://external-mcp.example.com/mcp"},
-		}}
-
-		transport, err := svc.backendTransportForStream(reqCtx)
-		if err != nil {
-			t.Fatalf("backendTransportForStream: %v", err)
-		}
-		st := transport.(*mcp.StreamableClientTransport)
-		if st.HTTPClient == nil || st.HTTPClient.Transport == nil {
-			t.Fatalf("expected non-nil HTTPClient and Transport")
-		}
-		ht, ok := st.HTTPClient.Transport.(mcpHeaderTransport)
-		if !ok {
-			t.Fatalf("expected Transport to be mcpHeaderTransport, got %T", st.HTTPClient.Transport)
-		}
-		ht.base = mockTransport
-		st.HTTPClient.Transport = ht
-
-		req, err := http.NewRequest(http.MethodPost, "http://external-mcp.example.com/mcp", strings.NewReader(`{}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, err := st.HTTPClient.Do(req)
-		if err != nil {
-			t.Fatalf("st.HTTPClient.Do: %v", err)
-		}
-		_ = resp.Body.Close()
-
-		if got := receivedHeaders.Get(api.HeaderMeshPrincipal); got != "bob@example.com" {
-			t.Errorf("%s = %q, want bob@example.com", api.HeaderMeshPrincipal, got)
-		}
-		if got := receivedHeaders.Get(api.HeaderMeshActorNode); got != reqCtx.CallerClaims.ActorNodePeerID {
-			t.Errorf("%s = %q, want %q", api.HeaderMeshActorNode, got, reqCtx.CallerClaims.ActorNodePeerID)
-		}
-		if got := receivedHeaders.Get(api.HeaderPeerID); got != remotePeer.String() {
-			t.Errorf("%s = %q, want %q", api.HeaderPeerID, got, remotePeer.String())
-		}
-	})
-
-	t.Run("discovery probe without caller context sends no identity headers", func(t *testing.T) {
-		var receivedHeaders http.Header
-		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			receivedHeaders = r.Header.Clone()
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer backend.Close()
-
-		svc := &MCPService{baseService: baseService{
-			info:    &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_MCP, Name: "calc"},
-			backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: backend.URL},
-		}}
-
-		transport, err := svc.backendTransport()
-		if err != nil {
-			t.Fatalf("backendTransport: %v", err)
-		}
-		st := transport.(*mcp.StreamableClientTransport)
-
-		req, err := http.NewRequest(http.MethodGet, backend.URL, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp, err := st.HTTPClient.Do(req)
-		if err != nil {
-			t.Fatalf("HTTPClient.Do: %v", err)
-		}
-		_ = resp.Body.Close()
-
-		if got := receivedHeaders.Get(api.HeaderMeshPrincipal); got != "" {
-			t.Errorf("probe saw %s: %q, want empty", api.HeaderMeshPrincipal, got)
-		}
-		if got := receivedHeaders.Get(api.HeaderPeerID); got != "" {
-			t.Errorf("probe saw %s: %q, want empty", api.HeaderPeerID, got)
-		}
-	})
+	}
 }
 
 // TestMCPService_ParityBetweenLibp2pHTTPAndPassThrough verifies that both the
@@ -644,51 +501,15 @@ func TestInferenceService_PrivacyBoundary(t *testing.T) {
 	remotePeer := generateTestPeerID(t).String()
 	actorNode := generateTestPeerID(t).String()
 
-	t.Run("loopback backend forwards identity headers by default", func(t *testing.T) {
-		var receivedHeaders http.Header
-		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			receivedHeaders = r.Header.Clone()
-			w.WriteHeader(http.StatusNoContent)
-		}))
-		defer backend.Close()
-
-		svc := &InferenceService{baseService: baseService{
-			info:    &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_INFERENCE, Name: "local-llm"},
-			backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: backend.URL},
-		}}
-		if err := svc.Init(context.Background()); err != nil {
-			t.Fatalf("svc.Init: %v", err)
-		}
-
-		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
-		req.RemoteAddr = remotePeer
-		req.Header.Set(api.HeaderPeerID, remotePeer)
-		req.Header.Set(api.HeaderMeshPrincipal, "alice@example.com")
-		req.Header.Set(api.HeaderMeshActorNode, actorNode)
-
-		rec := httptest.NewRecorder()
-		svc.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusNoContent {
-			t.Fatalf("status = %d, want 204", rec.Code)
-		}
-		if got := receivedHeaders.Get(api.HeaderMeshPrincipal); got != "alice@example.com" {
-			t.Errorf("%s = %q, want alice@example.com", api.HeaderMeshPrincipal, got)
-		}
-		if got := receivedHeaders.Get(api.HeaderMeshActorNode); got != actorNode {
-			t.Errorf("%s = %q, want %q", api.HeaderMeshActorNode, got, actorNode)
-		}
-		if got := receivedHeaders.Get(api.HeaderPeerID); got != remotePeer {
-			t.Errorf("%s = %q, want %q", api.HeaderPeerID, got, remotePeer)
-		}
-	})
-
 	for _, tc := range []struct {
 		name           string
+		targetURL      string
 		forwardContext bool
 		wantHeaders    bool
 	}{
-		{name: "external backend strips identity headers by default", forwardContext: false, wantHeaders: false},
-		{name: "external backend with forward_context=true delivers identity headers", forwardContext: true, wantHeaders: true},
+		{name: "loopback backend forwards identity headers by default", targetURL: "http://127.0.0.1:8080/v1", forwardContext: false, wantHeaders: true},
+		{name: "external backend strips identity headers by default", targetURL: "https://llm.example.com/v1", forwardContext: false, wantHeaders: false},
+		{name: "external backend with forward_context=true delivers identity headers", targetURL: "https://llm.example.com/v1", forwardContext: true, wantHeaders: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var receivedHeaders http.Header
@@ -701,14 +522,11 @@ func TestInferenceService_PrivacyBoundary(t *testing.T) {
 				return rec.Result(), nil
 			})
 
-			svcName := "ext-llm-" + strings.ReplaceAll(tc.name, " ", "-")
+			svcName := "llm-" + strings.ReplaceAll(tc.name, " ", "-")
 			svc := &InferenceService{baseService: baseService{
-				info: &api.ServiceInfo{
-					Type:           api.ServiceType_SERVICE_TYPE_INFERENCE,
-					Name:           svcName,
-					ForwardContext: tc.forwardContext,
-				},
-				backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: "https://llm.example.com/v1"},
+				info:           &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_INFERENCE, Name: svcName},
+				backend:        &api.RegisterServiceRequest_TargetUrl{TargetUrl: tc.targetURL},
+				forwardContext: tc.forwardContext,
 			}}
 			if err := svc.Init(context.Background()); err != nil {
 				t.Fatalf("svc.Init: %v", err)
@@ -738,29 +556,214 @@ func TestInferenceService_PrivacyBoundary(t *testing.T) {
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200", rec.Code)
 			}
-			// Drain response body (ReverseProxy writes to rec) and verify metering stayed intact.
+			// Verify metering still attributed tokens to remotePeer even when X-Peer-Id is stripped upstream.
 			afterPrompt := getCounterValue(remotePeer, svcName, "gpt-test", "prompt")
 			if afterPrompt-beforePrompt != 3 {
 				t.Errorf("prompt token counter delta = %v, want 3 (metering must stay intact)", afterPrompt-beforePrompt)
 			}
 
 			if tc.wantHeaders {
-				if got := receivedHeaders.Get(api.HeaderMeshPrincipal); got != "alice@example.com" {
-					t.Errorf("%s = %q, want alice@example.com", api.HeaderMeshPrincipal, got)
-				}
-				if got := receivedHeaders.Get(api.HeaderMeshActorNode); got != actorNode {
-					t.Errorf("%s = %q, want %q", api.HeaderMeshActorNode, got, actorNode)
-				}
-				if got := receivedHeaders.Get(api.HeaderPeerID); got != remotePeer {
-					t.Errorf("%s = %q, want %q", api.HeaderPeerID, got, remotePeer)
-				}
+				assertIdentityHeadersPresent(t, receivedHeaders, "alice@example.com", actorNode, remotePeer)
 			} else {
-				for _, h := range []string{api.HeaderMeshPrincipal, api.HeaderMeshActorNode, api.HeaderMeshOrigin, api.HeaderPeerID} {
-					if got := receivedHeaders.Get(h); got != "" {
-						t.Errorf("external inference backend saw %s = %q, want empty", h, got)
-					}
-				}
+				assertIdentityHeadersStripped(t, receivedHeaders)
 			}
 		})
+	}
+}
+
+func TestWithBiscuitAuth_PopulatesCallerClaims(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	callerPeer := generateTestPeerID(t)
+	actorPeer := generateTestPeerID(t)
+
+	buildToken := func(extraFacts ...biscuit.Fact) []byte {
+		b := biscuit.NewBuilder(priv)
+		facts := []biscuit.Fact{
+			api.MarkerFact(api.FactGrantedServiceAllTypes),
+			api.MarkerFact(api.FactTargetUnrestricted),
+			{Predicate: biscuit.Predicate{Name: api.FactNode, IDs: []biscuit.Term{biscuit.String(callerPeer.String())}}},
+			{Predicate: biscuit.Predicate{Name: api.FactClientPeerID, IDs: []biscuit.Term{biscuit.String(callerPeer.String())}}},
+			{Predicate: biscuit.Predicate{Name: api.FactActorNode, IDs: []biscuit.Term{biscuit.String(actorPeer.String())}}},
+			{Predicate: biscuit.Predicate{Name: api.FactUser, IDs: []biscuit.Term{biscuit.String("alice")}}},
+			{Predicate: biscuit.Predicate{Name: api.FactEmail, IDs: []biscuit.Term{biscuit.String("alice@example.com")}}},
+			{Predicate: biscuit.Predicate{Name: api.FactRole, IDs: []biscuit.Term{biscuit.String("developer")}}},
+			{Predicate: biscuit.Predicate{Name: api.FactLabel, IDs: []biscuit.Term{biscuit.String("env"), biscuit.String("prod")}}},
+			{Predicate: biscuit.Predicate{Name: api.FactClaim, IDs: []biscuit.Term{biscuit.String("dept"), biscuit.String("platform")}}},
+			{Predicate: biscuit.Predicate{Name: api.FactExpiration, IDs: []biscuit.Term{biscuit.Date(time.Now().Add(time.Hour))}}},
+		}
+		facts = append(facts, extraFacts...)
+		for _, f := range facts {
+			if err := b.AddAuthorityFact(f); err != nil {
+				t.Fatalf("AddAuthorityFact(%v): %v", f, err)
+			}
+		}
+		tok, err := b.Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		raw, err := tok.Serialize()
+		if err != nil {
+			t.Fatalf("Serialize: %v", err)
+		}
+		return raw
+	}
+
+	cache, _ := lru.New[string, int64](1000)
+	rl, _ := ratelimit.NewPeerRateLimiter(100)
+	n := &AgentMeshNode{
+		trustedKeys:    []TrustedKey{{Key: pub, ReceivedAt: time.Now()}},
+		revokedPeers:   cache,
+		rateLimiter:    rl,
+		BiscuitTimeout: 500 * time.Millisecond,
+	}
+
+	runAuth := func(tokenBytes []byte) (RequestContext, *api.AuthResponse, bool) {
+		pr1, pw1 := io.Pipe()
+		pr2, pw2 := io.Pipe()
+		serverStream := &mockStream{r: pr1, w: pw2, protocol: protocol.ID(api.MCPProtocolID), conn: &mockConn{remotePeer: callerPeer}}
+
+		var (
+			gotCtx RequestContext
+			called bool
+		)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handler := n.WithBiscuitAuth(func(s network.Stream, reqCtx RequestContext) {
+				called = true
+				gotCtx = reqCtx
+			})
+			handler(serverStream)
+		}()
+
+		writer := msgio.NewVarintWriter(pw1)
+		data, _ := proto.Marshal(&api.AuthFrame{Biscuit: tokenBytes, TargetService: "mcp://calc"})
+		if err := writer.WriteMsg(data); err != nil {
+			t.Fatalf("WriteMsg: %v", err)
+		}
+		_ = pw1.Close()
+
+		reader := msgio.NewVarintReaderSize(pr2, 1024*64)
+		msg, err := reader.ReadMsg()
+		if err != nil {
+			t.Fatalf("ReadMsg: %v", err)
+		}
+		var resp api.AuthResponse
+		if err := proto.Unmarshal(msg, &resp); err != nil {
+			t.Fatalf("Unmarshal AuthResponse: %v", err)
+		}
+		_ = pr2.Close()
+		<-done
+		return gotCtx, &resp, called
+	}
+
+	t.Run("valid token populates CallerClaims directly", func(t *testing.T) {
+		gotCtx, resp, called := runAuth(buildToken())
+		if !resp.Success || !called {
+			t.Fatalf("expected auth success, got success=%v err=%q called=%v", resp.Success, resp.Error, called)
+		}
+		if gotCtx.CallerClaims == nil {
+			t.Fatal("expected ReqCtx.CallerClaims to be populated")
+		}
+		if got := gotCtx.CallerClaims.Principal(); got != "alice@example.com" {
+			t.Errorf("Principal() = %q, want alice@example.com", got)
+		}
+		if got := gotCtx.CallerClaims.ActorNodePeerID; got != actorPeer.String() {
+			t.Errorf("ActorNodePeerID = %q, want %q", got, actorPeer.String())
+		}
+		if got := gotCtx.CallerClaims.Labels["env"]; got != "prod" {
+			t.Errorf("Labels[env] = %q, want prod", got)
+		}
+		if got := gotCtx.CallerClaims.Claims["dept"]; len(got) != 1 || got[0] != "platform" {
+			t.Errorf("Claims[dept] = %v, want [platform]", got)
+		}
+	})
+
+	t.Run("malformed claim fact fails closed", func(t *testing.T) {
+		badClaim := biscuit.Fact{Predicate: biscuit.Predicate{
+			Name: api.FactClaim,
+			IDs:  []biscuit.Term{biscuit.String("dept"), biscuit.Integer(42)},
+		}}
+		_, resp, called := runAuth(buildToken(badClaim))
+		if resp.Success || called {
+			t.Fatalf("expected fail-closed refusal on malformed claim fact, got success=%v err=%q called=%v", resp.Success, resp.Error, called)
+		}
+	})
+}
+
+func TestOpenAIFacade_ServeLocal_StripsSpoofedMeshHeaders(t *testing.T) {
+	f := newTestFacade()
+	var gotHeaders http.Header
+	local := newFakeModelService("local-llm", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeaders = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}), "m1")
+	f.localPeerID = func() string { return "selfPeer" }
+	f.localServices = func() []Service { return []Service{local} }
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"m1"}`))
+	req.Header.Set(api.HeaderMeshPrincipal, "spoofed@evil.com")
+	req.Header.Set(api.HeaderMeshRoles, "admin")
+	req.Header.Set(api.HeaderMeshClaims, "tier=gold")
+	req.Header.Set(api.HeaderMeshTask, "tasks/admin")
+	req.Header.Set(api.HeaderMeshOrigin, "mesh-remote")
+	req.Header.Set(api.HeaderPeerID, "12D3KooWSpoofed")
+	req.Header.Set("Authorization", "Bearer backend-cred")
+
+	rec := httptest.NewRecorder()
+	f.handleCompletions(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	for _, h := range []string{
+		api.HeaderMeshPrincipal,
+		api.HeaderMeshRoles,
+		api.HeaderMeshClaims,
+		api.HeaderMeshTask,
+		api.HeaderMeshOrigin,
+	} {
+		if v := gotHeaders.Get(h); v != "" {
+			t.Errorf("local backend saw spoofed %s = %q, want empty", h, v)
+		}
+	}
+	if got := gotHeaders.Get(api.HeaderPeerID); got != "selfPeer" {
+		t.Errorf("%s = %q, want selfPeer", api.HeaderPeerID, got)
+	}
+	if got := gotHeaders.Get("Authorization"); got != "Bearer backend-cred" {
+		t.Errorf("Authorization = %q, want Bearer backend-cred", got)
+	}
+}
+
+func TestRegisterServiceWithForwardContext_KeepsServiceInfoClean(t *testing.T) {
+	sCfg := api.ServiceConfig{
+		Type:           "a2a",
+		Name:           "ext-agent",
+		TargetURL:      "https://agent.example.com",
+		ForwardContext: true,
+	}
+	req, err := buildRegisterRequest(sCfg)
+	if err != nil {
+		t.Fatalf("buildRegisterRequest: %v", err)
+	}
+
+	n := &AgentMeshNode{
+		services: NewServiceRegistry(nil, time.Second),
+	}
+	if err := n.registerServiceWithForwardContext(context.Background(), req, sCfg.ForwardContext); err != nil {
+		t.Fatalf("registerServiceWithForwardContext: %v", err)
+	}
+	svc, ok := n.services.GetTyped(api.ServiceType_SERVICE_TYPE_A2A, "ext-agent")
+	if !ok {
+		t.Fatal("registered service not found")
+	}
+	a2aSvc, ok := svc.(*A2AService)
+	if !ok {
+		t.Fatalf("got %T, want *A2AService", svc)
+	}
+	if !a2aSvc.forwardContext {
+		t.Fatal("expected A2AService.forwardContext to be true")
 	}
 }

@@ -43,16 +43,26 @@ type Service interface {
 // Init/Teardown behaviour every service kind needs. backend is typed as
 // any because the proto-generated oneof interface is unexported.
 type baseService struct {
-	info    *api.ServiceInfo
-	backend any
-	handler http.Handler
-	cmd     *exec.Cmd // command backend's ServeHTTP-backing process; nil otherwise
+	info           *api.ServiceInfo
+	backend        any
+	handler        http.Handler
+	cmd            *exec.Cmd // command backend's ServeHTTP-backing process; nil otherwise
+	forwardContext bool
+}
+
+func (b *baseService) setForwardContext(v bool) { b.forwardContext = v }
+
+// allowsIdentityForwarding reports whether verified caller identity headers may
+// be sent to targetURL: loopback destinations always receive them by default,
+// while non-loopback destinations require explicit forward_context opt-in.
+func allowsIdentityForwarding(targetURL string, forwardContext bool) bool {
+	return api.IsLoopbackURL(targetURL) || forwardContext
 }
 
 // newReverseProxyHandler builds a single-host reverse-proxy handler for a
 // URL backend. Same code path as today's URL branch in RegisterService.
-func newReverseProxyHandler(targetURL string, forwardContext ...bool) (http.Handler, error) {
-	p, err := newReverseProxy(targetURL, forwardContext...)
+func newReverseProxyHandler(targetURL string, forwardContext bool) (http.Handler, error) {
+	p, err := newReverseProxy(targetURL, forwardContext)
 	if err != nil {
 		return nil, err
 	}
@@ -61,14 +71,13 @@ func newReverseProxyHandler(targetURL string, forwardContext ...bool) (http.Hand
 
 // newReverseProxy is newReverseProxyHandler for a service type that hooks
 // the backend's responses (ModifyResponse).
-func newReverseProxy(targetURL string, forwardContext ...bool) (*httputil.ReverseProxy, error) {
+func newReverseProxy(targetURL string, forwardContext bool) (*httputil.ReverseProxy, error) {
 	target, err := parseBackendTarget(targetURL)
 	if err != nil {
 		return nil, err
 	}
 	u := target.url
-	fwd := len(forwardContext) > 0 && forwardContext[0]
-	allowIdentityForwarding := api.IsLoopbackURL(targetURL) || fwd
+	allowIdentityForwarding := allowsIdentityForwarding(targetURL, forwardContext)
 	if !allowIdentityForwarding {
 		logger.Debugf("[ReverseProxy] Withholding verified identity headers for non-loopback target_url %q (forward_context=false)", u.Redacted())
 	}
@@ -166,8 +175,7 @@ func (b *baseService) targetBackend() (backendTarget, bool) {
 func (b *baseService) Init(ctx context.Context) error {
 	switch x := b.backend.(type) {
 	case *api.RegisterServiceRequest_TargetUrl:
-		fwd := b.info != nil && b.info.GetForwardContext()
-		h, err := newReverseProxyHandler(x.TargetUrl, fwd)
+		h, err := newReverseProxyHandler(x.TargetUrl, b.forwardContext)
 		if err != nil {
 			return err
 		}
@@ -258,11 +266,10 @@ func buildRegisterRequest(sCfg api.ServiceConfig) (*api.RegisterServiceRequest, 
 	}
 	req := &api.RegisterServiceRequest{
 		Service: &api.ServiceInfo{
-			Type:           sType,
-			Name:           sCfg.Name,
-			Description:    sCfg.Description,
-			Ingress:        ing,
-			ForwardContext: sCfg.ForwardContext,
+			Type:        sType,
+			Name:        sCfg.Name,
+			Description: sCfg.Description,
+			Ingress:     ing,
 		},
 	}
 	switch {

@@ -162,7 +162,7 @@ func (m *MCPService) backendTransportForStream(reqCtx RequestContext) (mcp.Trans
 		if err != nil {
 			return nil, err
 		}
-		allowIdentityForwarding := api.IsLoopbackURL(x.TargetUrl) || (m.info != nil && m.info.GetForwardContext())
+		allowIdentityForwarding := allowsIdentityForwarding(x.TargetUrl, m.forwardContext)
 		var headers http.Header
 		if reqCtx.PeerID != "" || reqCtx.CallerClaims != nil {
 			if allowIdentityForwarding {

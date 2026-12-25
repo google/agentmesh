@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"sort"
 	"sync/atomic"
 	"time"
 
@@ -198,6 +199,13 @@ func (n *AgentMeshNode) WithBiscuitAuth(next func(network.Stream, RequestContext
 			_ = writer.WriteMsg(respBytes)
 			return
 		}
+		if verified == nil || verified.callerClaims == nil {
+			logger.Warnf("[Auth] AuthZ Denied %s: verified caller claims unavailable", remotePeer)
+			resp := &api.AuthResponse{Success: false, Error: "authorization denied"}
+			respBytes, _ := proto.Marshal(resp)
+			_ = writer.WriteMsg(respBytes)
+			return
+		}
 		reqCtx.User = verified.user
 		reqCtx.Email = verified.email
 		reqCtx.Roles = verified.roles
@@ -206,11 +214,7 @@ func (n *AgentMeshNode) WithBiscuitAuth(next func(network.Stream, RequestContext
 		reqCtx.EffectiveExp = verified.effectiveExp
 		reqCtx.ActorNode = verified.actorNode
 		reqCtx.RevocationIDs = verified.revocationIDs
-		if claims, cErr := n.VerifyLocalBiscuit(authFrame.Biscuit); cErr == nil {
-			reqCtx.CallerClaims = claims
-		} else {
-			logger.Warnf("[Auth] VerifyLocalBiscuit failed for %s (%s): %v", remotePeer, truncateForLog(reqCtx.Target), cErr)
-		}
+		reqCtx.CallerClaims = verified.callerClaims
 
 		// Valid. Mutual auth: return our sealed control-plane-minted identity so
 		// the caller can verify this node's attested facts (e.g. region) before
@@ -242,6 +246,7 @@ type verifiedStreamAuth struct {
 	actorNode     string
 	nodePeerID    string
 	revocationIDs []string
+	callerClaims  *identity.VerifiedBiscuitClaims
 }
 
 func (n *AgentMeshNode) checkCallerRevoked(peerID peer.ID, actorNode string, revocationIDs []string) error {
@@ -439,7 +444,7 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 		}
 	}
 
-	var userStr, emailStr, roleStr, actorNodeStr, nodePeerIDStr string
+	var userStr, emailStr, roleStr, actorNodeStr, nodePeerIDStr, clientPeerIDStr string
 
 	if facts, _ := authorizer.Query(biscuit.Rule{
 		Head: biscuit.Predicate{Name: "get_user", IDs: []biscuit.Term{biscuit.Variable("u")}},
@@ -474,6 +479,7 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 				}
 			}
 		}
+		sort.Strings(roles)
 	}
 
 	idClaims := make(map[string][]string)
@@ -483,6 +489,7 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 	if emailStr != "" {
 		idClaims[api.FactEmail] = []string{emailStr}
 	}
+	var groups []string
 	if facts, _ := authorizer.Query(biscuit.Rule{
 		Head: biscuit.Predicate{Name: "get_group", IDs: []biscuit.Term{biscuit.Variable("g")}},
 		Body: []biscuit.Predicate{{Name: api.FactGroup, IDs: []biscuit.Term{biscuit.Variable("g")}}},
@@ -490,11 +497,16 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 		for _, f := range facts {
 			if len(f.IDs) > 0 {
 				if s, ok := f.IDs[0].(biscuit.String); ok {
-					idClaims[api.FactGroup] = append(idClaims[api.FactGroup], string(s))
+					groups = append(groups, string(s))
 				}
 			}
 		}
+		sort.Strings(groups)
+		if len(groups) > 0 {
+			idClaims[api.FactGroup] = groups
+		}
 	}
+	var idpRoles []string
 	if facts, _ := authorizer.Query(biscuit.Rule{
 		Head: biscuit.Predicate{Name: "get_idp_role", IDs: []biscuit.Term{biscuit.Variable("r")}},
 		Body: []biscuit.Predicate{{Name: api.FactIdpRole, IDs: []biscuit.Term{biscuit.Variable("r")}}},
@@ -502,9 +514,13 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 		for _, f := range facts {
 			if len(f.IDs) > 0 {
 				if s, ok := f.IDs[0].(biscuit.String); ok {
-					idClaims[api.FactIdpRole] = append(idClaims[api.FactIdpRole], string(s))
+					idpRoles = append(idpRoles, string(s))
 				}
 			}
+		}
+		sort.Strings(idpRoles)
+		if len(idpRoles) > 0 {
+			idClaims[api.FactIdpRole] = idpRoles
 		}
 	}
 
@@ -530,6 +546,31 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 		}
 	}
 
+	if facts, _ := authorizer.Query(biscuit.Rule{
+		Head: biscuit.Predicate{Name: "get_client_peer", IDs: []biscuit.Term{biscuit.Variable("c")}},
+		Body: []biscuit.Predicate{{Name: api.FactClientPeerID, IDs: []biscuit.Term{biscuit.Variable("c")}}},
+	}); len(facts) > 0 && len(facts[0].IDs) > 0 {
+		if s, ok := facts[0].IDs[0].(biscuit.String); ok {
+			if pid, pErr := peer.Decode(string(s)); pErr == nil {
+				clientPeerIDStr = pid.String()
+			}
+		}
+	}
+
+	attestedClaims, cErr := queryClaimFacts(authorizer)
+	if cErr != nil {
+		logger.Infow("Audit Traceability", append(req.auditFields(), "decision", "deny", "reason", "failed to extract biscuit claims")...)
+		return nil, fmt.Errorf("failed to extract biscuit claims: %w", cErr)
+	}
+	for k := range attestedClaims {
+		sort.Strings(attestedClaims[k])
+	}
+	attestedLabels, lErr := queryLabelFacts(authorizer)
+	if lErr != nil {
+		logger.Infow("Audit Traceability", append(req.auditFields(), "decision", "deny", "reason", "failed to extract biscuit labels")...)
+		return nil, fmt.Errorf("failed to extract biscuit labels: %w", lErr)
+	}
+
 	auditFields := append(req.auditFields(),
 		"decision", "allow",
 		"user", userStr,
@@ -550,17 +591,35 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 	if len(taskRules) > 0 {
 		auditFields = append(auditFields, "task", taskRules[len(taskRules)-1].GetName())
 	}
-	if claims, cErr := queryClaimFacts(authorizer); cErr == nil && len(claims) > 0 {
-		auditFields = append(auditFields, "claims", api.FormatClaims(claims))
+	if len(attestedClaims) > 0 {
+		auditFields = append(auditFields, "claims", api.FormatClaims(attestedClaims))
 	}
-	if labels, lErr := queryLabelFacts(authorizer); lErr == nil && len(labels) > 0 {
-		auditFields = append(auditFields, "labels", api.FormatLabels(labels))
+	if len(attestedLabels) > 0 {
+		auditFields = append(auditFields, "labels", api.FormatLabels(attestedLabels))
 	}
 	logger.Infow("Audit Traceability", auditFields...)
 
 	var effectiveExp time.Time
 	if authExp, expErr := queryExpiration(authorizer); expErr == nil {
 		effectiveExp = api.EffectiveTARExpiration(authExp, taskRules)
+	}
+
+	callerClaims := &identity.VerifiedBiscuitClaims{
+		Biscuit:         b,
+		VerifyingKey:    pubKey,
+		User:            userStr,
+		Email:           emailStr,
+		Groups:          groups,
+		IdpRoles:        idpRoles,
+		Roles:           roles,
+		Labels:          attestedLabels,
+		Claims:          attestedClaims,
+		NodePeerID:      nodePeerIDStr,
+		ActorNodePeerID: actorNodeStr,
+		ClientPeerID:    clientPeerIDStr,
+		Expiration:      effectiveExp,
+		RevocationIDs:   b.RevocationIds(),
+		TaskRules:       taskRules,
 	}
 
 	return &verifiedStreamAuth{
@@ -573,6 +632,7 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 		actorNode:     actorNodeStr,
 		nodePeerID:    nodePeerIDStr,
 		revocationIDs: encodeBiscuitRevocationIDs(b),
+		callerClaims:  callerClaims,
 	}, nil
 }
 

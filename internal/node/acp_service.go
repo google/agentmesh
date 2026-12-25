@@ -127,8 +127,7 @@ func (s *ACPService) Teardown() error {
 func (s *ACPService) Init(_ context.Context) error {
 	switch x := s.backend.(type) {
 	case *api.RegisterServiceRequest_TargetUrl:
-		fwd := s.info != nil && s.info.GetForwardContext()
-		p, err := newReverseProxy(x.TargetUrl, fwd)
+		p, err := newReverseProxy(x.TargetUrl, s.forwardContext)
 		if err != nil {
 			return err
 		}
