@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -70,6 +71,11 @@ func TestSDKCanaryScript(t *testing.T) {
 		}
 	})
 
+	// The script runs in a Linux pod and needs GNU timeout and GNU sed, which
+	// macOS does not have.
+	if runtime.GOOS != "linux" {
+		t.Skipf("canary.sh needs the GNU tools of its Linux pod, not available on %s", runtime.GOOS)
+	}
 	script := canaryScript(t)
 
 	t.Run("a failure is reported by the line naming the error", func(t *testing.T) {

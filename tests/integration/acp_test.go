@@ -886,7 +886,13 @@ func TestACPSecurity_OwnerBindingTarBlockAndOperatorGuard(t *testing.T) {
 	if err := os.MkdirAll(repoDir, 0755); err != nil {
 		t.Fatal(err)
 	}
-	devboxDataDir := t.TempDir()
+	// Not t.TempDir: with this test's name, operator.sock under it passes the
+	// 104-byte sun_path limit on macOS, and the gateway does not serve it.
+	devboxDataDir, err := os.MkdirTemp("", "am-acp-")
+	if err != nil {
+		t.Fatalf("create the devbox data directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(devboxDataDir) })
 	devboxOpSock := filepath.Join(devboxDataDir, "operator.sock")
 	exe, err := os.Executable()
 	if err != nil {
