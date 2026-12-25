@@ -573,11 +573,25 @@ func decodeAnthropicBlocks(raw json.RawMessage) ([]ContentBlock, error) {
 // --- Google Gemini GenAI REST API (/v1beta/models/{model}:generateContent) ---
 
 type geminiWireRequest struct {
-	Contents          []*genai.Content        `json:"contents"`
-	SystemInstruction *genai.Content          `json:"systemInstruction,omitempty"`
-	Tools             []geminiWireTool        `json:"tools,omitempty"`
-	ToolConfig        json.RawMessage         `json:"toolConfig,omitempty"`
-	GenerationConfig  *genai.GenerationConfig `json:"generationConfig,omitempty"`
+	Contents          []*genai.Content            `json:"contents"`
+	SystemInstruction *genai.Content              `json:"systemInstruction,omitempty"`
+	Tools             []geminiWireTool            `json:"tools,omitempty"`
+	ToolConfig        json.RawMessage             `json:"toolConfig,omitempty"`
+	GenerationConfig  *geminiWireGenerationConfig `json:"generationConfig,omitempty"`
+}
+
+// geminiWireGenerationConfig decodes Gemini's generationConfig without going
+// through genai.GenerationConfig's ResponseSchema *genai.Schema, whose int64
+// fields reject the string-encoded schema bounds ProtoJSON clients send.
+type geminiWireGenerationConfig struct {
+	MaxOutputTokens    int32                 `json:"maxOutputTokens,omitempty"`
+	Temperature        *float32              `json:"temperature,omitempty"`
+	TopP               *float32              `json:"topP,omitempty"`
+	StopSequences      []string              `json:"stopSequences,omitempty"`
+	ThinkingConfig     *genai.ThinkingConfig `json:"thinkingConfig,omitempty"`
+	ResponseMIMEType   string                `json:"responseMimeType,omitempty"`
+	ResponseSchema     json.RawMessage       `json:"responseSchema,omitempty"`
+	ResponseJSONSchema json.RawMessage       `json:"responseJsonSchema,omitempty"`
 }
 
 // geminiWireTool decodes Gemini REST tool declarations without going through
@@ -628,6 +642,20 @@ func decodeGeminiRequest(pathModel string, body []byte) (*CanonicalRequest, erro
 		}
 		if gc.ThinkingConfig != nil && gc.ThinkingConfig.ThinkingBudget != nil {
 			req.Reasoning = &ReasoningConfig{BudgetToken: int(*gc.ThinkingConfig.ThinkingBudget)}
+		}
+		schema := gc.ResponseJSONSchema
+		if len(schema) == 0 || string(schema) == "null" {
+			schema = gc.ResponseSchema
+		}
+		switch {
+		case len(schema) > 0 && string(schema) != "null":
+			req.ResponseFormat = &ResponseFormat{
+				Type:       "json_schema",
+				SchemaName: "response",
+				Schema:     normalizeGeminiSchemaToJSONSchema(schema),
+			}
+		case strings.HasPrefix(strings.ToLower(strings.TrimSpace(gc.ResponseMIMEType)), "application/json"):
+			req.ResponseFormat = &ResponseFormat{Type: "json_object"}
 		}
 	}
 
