@@ -544,6 +544,29 @@ func buildOpenAIResponsesParams(req *CanonicalRequest, privateZone bool) respons
 			}
 		}
 	}
+	if req.ResponseFormat != nil {
+		switch req.ResponseFormat.Type {
+		case "json_object":
+			params.Text.Format = responses.ResponseFormatTextConfigUnionParam{
+				OfJSONObject: &shared.ResponseFormatJSONObjectParam{},
+			}
+		case "json_schema":
+			var schema map[string]any
+			if len(req.ResponseFormat.Schema) > 0 {
+				_ = json.Unmarshal(req.ResponseFormat.Schema, &schema)
+			}
+			name := req.ResponseFormat.SchemaName
+			if name == "" {
+				name = "response"
+			}
+			params.Text.Format = responses.ResponseFormatTextConfigUnionParam{
+				OfJSONSchema: &responses.ResponseFormatTextJSONSchemaConfigParam{
+					Name:   name,
+					Schema: schema,
+				},
+			}
+		}
+	}
 	return params
 }
 

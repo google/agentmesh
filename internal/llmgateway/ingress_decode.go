@@ -292,6 +292,9 @@ type oaiResponsesReq struct {
 	Reasoning          *struct {
 		Effort string `json:"effort"`
 	} `json:"reasoning"`
+	Text *struct {
+		Format json.RawMessage `json:"format"`
+	} `json:"text"`
 }
 
 type oaiRespTool struct {
@@ -323,6 +326,23 @@ func decodeOpenAIResponsesRequest(body []byte) (*CanonicalRequest, error) {
 	}
 	if raw.Reasoning != nil && raw.Reasoning.Effort != "" {
 		req.Reasoning = &ReasoningConfig{Effort: raw.Reasoning.Effort}
+	}
+	if raw.Text != nil && len(raw.Text.Format) > 0 && string(raw.Text.Format) != "null" {
+		var f struct {
+			Type   string          `json:"type"`
+			Name   string          `json:"name"`
+			Schema json.RawMessage `json:"schema"`
+		}
+		if err := json.Unmarshal(raw.Text.Format, &f); err == nil {
+			switch f.Type {
+			case "text":
+				req.ResponseFormat = &ResponseFormat{Type: "text"}
+			case "json_object":
+				req.ResponseFormat = &ResponseFormat{Type: "json_object"}
+			case "json_schema":
+				req.ResponseFormat = &ResponseFormat{Type: "json_schema", SchemaName: f.Name, Schema: f.Schema}
+			}
+		}
 	}
 
 	if len(raw.Input) > 0 && string(raw.Input) != "null" {
