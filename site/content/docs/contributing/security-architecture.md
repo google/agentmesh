@@ -578,6 +578,46 @@ sequenceDiagram
     Egress-->>Origin: 200 OK
 ```
 
+### 4.8 Post-quantum status
+
+Agent Mesh takes its cryptography from the Go standard library, go-libp2p, and
+the Biscuit libraries, and sets no key exchange preferences of its own. It gains
+post-quantum algorithms as those dependencies ship them.
+[Issue #1012](https://github.com/google/agentmesh/issues/1012) tracks what is
+left.
+
+**Key exchange.** Traffic recorded today could be decrypted by a future quantum
+computer, so this part matters first. X25519MLKEM768 combines classical X25519
+with post-quantum ML-KEM-768.
+
+| Connection | Key exchange |
+| :--- | :--- |
+| HTTPS and `wss` to the control plane and routers | X25519MLKEM768 when the client supports it |
+| libp2p TLS over TCP and WebSocket, and QUIC, between Go peers | X25519MLKEM768 |
+| WebTransport | X25519MLKEM768 on the outer QUIC connection when the client supports it, with Noise inside |
+| TypeScript SDK on Node.js, Python SDK | X25519MLKEM768 when the runtime uses OpenSSL 3.5 or later (Node.js 22.20 in the 22.x line), otherwise X25519 |
+| Noise (browsers, and the fallback between Go peers) | X25519 |
+| WebRTC | Classical elliptic curves |
+
+A browser that reaches another member through a router is protected end to end
+only by Noise, even when its own connection to the router is hybrid.
+
+**Signatures.** These are at risk only once such a quantum computer exists. All
+of them are classical today:
+
+| Signature | Algorithm |
+| :--- | :--- |
+| Peer IDs, libp2p certificates, control plane challenges, ingress documents | Ed25519 (the member's libp2p key) |
+| Biscuit tokens, `/keys` responses, mesh events | Ed25519 (the control plane key) |
+| `POST /sts/token` JWTs | ES256 |
+| RFC 9421 egress request signing | Ed25519 or ES256 |
+
+Two deployment choices can remove the hybrid key exchange:
+
+* A load balancer or proxy that terminates TLS in front of the control plane or
+  a router negotiates its own key exchange with clients.
+* `GODEBUG=tlsmlkem=0` in the environment of a Go binary turns it off.
+
 ---
 
 ## 5. What is left out or deferred on purpose
