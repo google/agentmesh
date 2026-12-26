@@ -33,6 +33,10 @@ const (
 	// in its biscuit does not allow this method or tool. The same request under
 	// the same task is denied again.
 	JSONRPCCodeUnauthorized = 1001
+
+	// JSONRPCCodeResponseTooLarge answers a call whose backend reply exceeded
+	// the node's maximum stdio reply size.
+	JSONRPCCodeResponseTooLarge = 1002
 )
 
 // DefaultMaxMCPBodyInspectBytes is the default maximum HTTP request body size

@@ -19,6 +19,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os/exec"
@@ -26,6 +28,7 @@ import (
 	"sync"
 
 	"github.com/google/agentmesh/api"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // StdioBridge backs the POST HTTP ingress route for a command-backed service
@@ -74,7 +77,30 @@ type StdioBridge struct {
 	handshake       json.RawMessage
 	handshaking     chan struct{}
 	initializedSent bool
+
+	// maxReplyBytes is the longest backend line relayed to a caller; zero
+	// means maxStdioReplyBytes. Tests set a small one.
+	maxReplyBytes int
 }
+
+// maxStdioReplyBytes is the longest backend reply a StdioBridge relays: the
+// line limit mcp.CommandTransport applies to the same backends in
+// HandleMCPStream, so a reply that works there works here too. Requests into
+// the bridge keep the smaller maxRequestBodyBytes.
+const maxStdioReplyBytes = mcp.DefaultMaxLineLength
+
+// replyLimit is the longest backend line b relays.
+func (b *StdioBridge) replyLimit() int {
+	if b.maxReplyBytes <= 0 {
+		return maxStdioReplyBytes
+	}
+	return b.maxReplyBytes
+}
+
+// reusableLineBytes is the largest line buffer readBackend keeps for the
+// next line; a larger one, left by an occasional large reply, is dropped so
+// it is not held for the life of the bridge.
+const reusableLineBytes = 64 << 10
 
 type pendingCall struct {
 	originalID json.RawMessage
@@ -84,13 +110,7 @@ type pendingCall struct {
 func (b *StdioBridge) Start() {
 	b.calls = make(map[uint64]*pendingCall)
 	go func() {
-		scanner := bufio.NewScanner(b.stdout)
-		scanner.Buffer(make([]byte, 0, 64<<10), maxRequestBodyBytes)
-		for scanner.Scan() {
-			b.deliver(scanner.Bytes())
-		}
-
-		if err := scanner.Err(); err != nil {
+		if err := b.readBackend(); err != nil {
 			logger.Errorf("[StdioBridge] backend stdout unreadable, refusing further requests: %v", err)
 		} else {
 			logger.Warnf("[StdioBridge] backend closed stdout, refusing further requests")
@@ -115,6 +135,90 @@ func (b *StdioBridge) Start() {
 	}()
 }
 
+// readBackend delivers backend lines until stdout ends, which it reports as
+// a nil error, or fails to read. A line longer than replyLimit is one reply
+// too large to relay, not a broken backend: it is skipped and the call it
+// answers is failed, and every other caller is still served.
+func (b *StdioBridge) readBackend() error {
+	r := bufio.NewReaderSize(b.stdout, 64<<10)
+	limit := b.replyLimit()
+	var buf []byte
+	for {
+		line, oversized, bridgeID, hasID, err := readBackendLine(r, limit, buf)
+		switch {
+		case oversized > 0:
+			b.refuseOversized(oversized, bridgeID, hasID)
+		case line != nil:
+			b.deliver(line)
+			buf = nil
+			if cap(line) <= reusableLineBytes {
+				buf = line
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// refuseOversized answers the call an oversized backend line of size bytes
+// was the reply to with a JSON-RPC error in its place. A line whose id
+// cannot be read answers no call; the request it belonged to, if any, ends
+// with its own context, as one the backend never answers does.
+func (b *StdioBridge) refuseOversized(size int, bridgeID uint64, hasID bool) {
+	limit := b.replyLimit()
+	if !hasID {
+		logger.Warnf("[StdioBridge] dropped a %d-byte backend line over the %d-byte limit; it carries no call id, so no caller is answered", size, limit)
+		return
+	}
+	logger.Warnf("[StdioBridge] dropped the %d-byte reply to bridge call %d, over the %d-byte limit; answering the caller with an error", size, bridgeID, limit)
+	b.deliverError(bridgeID, api.JSONRPCCodeResponseTooLarge,
+		fmt.Sprintf("the backend's reply was %d bytes, more than the %d bytes the node relays", size, limit))
+}
+
+// jsonRPCErrorResponse is a JSON-RPC 2.0 error response.
+type jsonRPCErrorResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Error   struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// deliverError answers the call waiting on bridgeID, under the caller's own
+// id, with a JSON-RPC error in place of the backend's reply.
+func (b *StdioBridge) deliverError(bridgeID uint64, code int, message string) {
+	call, found := b.popCall(bridgeID)
+	if !found {
+		return
+	}
+	resp := jsonRPCErrorResponse{JSONRPC: "2.0", ID: call.originalID}
+	resp.Error.Code, resp.Error.Message = code, message
+	reply, err := json.Marshal(resp)
+	if err != nil {
+		logger.Errorf("[StdioBridge] failed to encode the error answering bridge call %d: %v", bridgeID, err)
+		close(call.reply)
+		return
+	}
+	call.reply <- reply
+	close(call.reply)
+}
+
+// popCall removes and returns the call waiting on bridgeID, if one is.
+func (b *StdioBridge) popCall(bridgeID uint64) (*pendingCall, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	call, found := b.calls[bridgeID]
+	if found {
+		delete(b.calls, bridgeID)
+	}
+	return call, found
+}
+
 // deliver routes one backend line to the call it answers. Lines that carry
 // no bridge id (notifications, requests from the backend, non-JSON output)
 // have no owner and are dropped.
@@ -135,12 +239,7 @@ func (b *StdioBridge) deliver(line []byte) {
 		return
 	}
 
-	b.mu.Lock()
-	call, found := b.calls[bridgeID]
-	if found {
-		delete(b.calls, bridgeID)
-	}
-	b.mu.Unlock()
+	call, found := b.popCall(bridgeID)
 	if !found {
 		return
 	}
