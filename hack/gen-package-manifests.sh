@@ -171,7 +171,10 @@ class Agentmesh < Formula
     end
 
     if File.exist?("agents/plugin.json")
-      (pkgshare/"plugin").install "agents/plugin.json", "agents/mcp.json"
+      (pkgshare/"plugin").install "agents/plugin.json", "agents/mcp.json",
+                                 "agents/mcp_config.json", "agents/gemini-extension.json",
+                                 "agents/.mcp.json"
+      (pkgshare/"plugin/.claude-plugin").install "agents/.claude-plugin/plugin.json"
       (pkgshare/"plugin/skills/agentmesh").install "agents/skills/agentmesh/SKILL.md"
     end
   end

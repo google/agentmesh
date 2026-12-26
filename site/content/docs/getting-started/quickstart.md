@@ -281,7 +281,8 @@ agentmesh-node skill install
 
 This writes `SKILL.md` into the directories that the common agent harnesses
 read: `~/.claude/skills/agentmesh/` for Claude Code and Claude Desktop,
-`~/.gemini/config/skills/agentmesh/` for Antigravity, and
+`~/.gemini/config/skills/agentmesh/` for Antigravity,
+`~/.gemini/skills/agentmesh/` for Gemini CLI, and
 `~/.codex/skills/agentmesh/` for Codex CLI. Then register the node's
 MCP endpoint with your agent. [Connecting agents](../../guides/connecting-agents/)
 has the configuration for each client.
