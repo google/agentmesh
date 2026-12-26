@@ -132,6 +132,9 @@ async function apiFetch(path, opts) {
   return res.json();
 }
 
+// A provider picked but not applied yet, which a refresh must not replace.
+let pinEdited = false;
+
 async function refresh() {
   try {
     const [status, stats, events] = await Promise.all([
@@ -190,7 +193,7 @@ async function refresh() {
       tr.innerHTML = `<td class="mono">${esc(p.name)}</td><td><span class="pill ${zoneClass(p.trust_zone)}">${esc(p.trust_zone)}</span></td><td class="mono">${esc(p.protocol)}</td><td>${esc(p.backend)}</td><td class="${p.healthy?'ok':'warn'}">${p.healthy?'ready':'needs key'}</td><td class="mono">${models}</td>`;
       pb.appendChild(tr);
     });
-    sel.value = curSel || status.active_provider || "";
+    sel.value = pinEdited ? curSel : (status.active_provider || "");
 
     const sb = document.getElementById("sessionsBody");
     sb.innerHTML = "";
@@ -220,6 +223,7 @@ async function refresh() {
 async function postRoute(body) {
   try {
     await apiFetch("/ui/api/route", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) });
+    if (!body.mode) pinEdited = false;
     await refresh();
   } catch (e) { showErr(e.message); }
 }
@@ -227,6 +231,8 @@ async function postRoute(body) {
 document.querySelectorAll("#modeSwitch button").forEach(btn => {
   btn.addEventListener("click", () => postRoute({ mode: btn.dataset.mode }));
 });
+document.getElementById("providerSelect").addEventListener("change", () => { pinEdited = true; });
+
 document.getElementById("applyPin").addEventListener("click", () => {
   const prov = document.getElementById("providerSelect").value;
   const mod = document.getElementById("modelOverride").value.trim();
