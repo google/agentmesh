@@ -37,9 +37,9 @@ agentmesh-node init --service
 
 `agentmesh-node init` detects installed coding CLIs (`agy`, `claude`, `codex`,
 `gemini`), checks for provider environment keys or local Ollama, installs the
-Agent Mesh skill across `~/.claude/skills/`, `~/.gemini/config/skills/`, and
-`~/.codex/skills/`, configures the Claude Code status line without touching
-existing settings, and starts the local gateway daemon. Passing `--service`
+Agent Mesh skill across `~/.claude/skills/`, `~/.gemini/config/skills/`,
+`~/.gemini/skills/`, and `~/.codex/skills/`, configures the Claude Code status
+line without touching existing settings, and starts the local gateway daemon. Passing `--service`
 registers it as a persistent user-level OS background service (`launchd` on
 macOS, `systemd --user` on Linux, or a limited-privilege logon task in Windows
 Task Scheduler) so the gateway is always running before any agent starts.

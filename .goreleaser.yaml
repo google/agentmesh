@@ -144,6 +144,14 @@ archives:
         dst: agents/plugin.json
       - src: agents/mcp.json
         dst: agents/mcp.json
+      - src: agents/mcp_config.json
+        dst: agents/mcp_config.json
+      - src: agents/gemini-extension.json
+        dst: agents/gemini-extension.json
+      - src: agents/.mcp.json
+        dst: agents/.mcp.json
+      - src: agents/.claude-plugin/plugin.json
+        dst: agents/.claude-plugin/plugin.json
       - src: agents/skills/agentmesh/SKILL.md
         dst: agents/skills/agentmesh/SKILL.md
   - id: tray
@@ -196,6 +204,14 @@ nfpms:
         dst: /usr/share/agentmesh/plugin/plugin.json
       - src: agents/mcp.json
         dst: /usr/share/agentmesh/plugin/mcp.json
+      - src: agents/mcp_config.json
+        dst: /usr/share/agentmesh/plugin/mcp_config.json
+      - src: agents/gemini-extension.json
+        dst: /usr/share/agentmesh/plugin/gemini-extension.json
+      - src: agents/.mcp.json
+        dst: /usr/share/agentmesh/plugin/.mcp.json
+      - src: agents/.claude-plugin/plugin.json
+        dst: /usr/share/agentmesh/plugin/.claude-plugin/plugin.json
       - src: agents/skills/agentmesh/SKILL.md
         dst: /usr/share/agentmesh/plugin/skills/agentmesh/SKILL.md
       - src: deploy/mdm/managed-policy.yaml

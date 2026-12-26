@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agentmesh": {
+      "command": "agentmesh-node",
+      "args": [
+        "mcp-stdio"
+      ]
+    }
+  }
+}

@@ -856,7 +856,7 @@ func newInitCmd() *cobra.Command {
 				ew.println("Detected Providers:   none yet (export OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY, start Ollama, or join a mesh)")
 			}
 
-			// 3. Install embedded agent skill into Claude, Antigravity, and Codex directories.
+			// 3. Install embedded agent skill into Claude, Antigravity, Gemini CLI, and Codex directories.
 			if !noSkills && home != "" {
 				installed := 0
 				for _, t := range skill.UserTargets(home) {
