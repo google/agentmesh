@@ -22,6 +22,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -472,20 +473,27 @@ func parseSSEPayloads(raw []byte) ([][]byte, error) {
 func extractToolListFingerprint(payload []byte) (string, bool) {
 	var resp struct {
 		Result *struct {
-			Tools []struct {
-				Name string `json:"name"`
-			} `json:"tools"`
+			Tools []json.RawMessage `json:"tools"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(payload, &resp); err != nil || resp.Result == nil {
 		return "", false
 	}
-	names := make([]string, 0, len(resp.Result.Tools))
-	for _, t := range resp.Result.Tools {
-		names = append(names, t.Name)
+	// Fingerprint each tool's whole definition, not just its name: a provider
+	// can change a tool's description or input schema without changing the
+	// tool list, and clients keep the stale definition until the bridge emits
+	// notifications/tools/list_changed.
+	//
+	// The daemon serializes tools deterministically, so hashing the raw JSON
+	// avoids parsing and re-marshaling every definition on each poll. Sorting
+	// keeps the fingerprint independent of the order tools come back in.
+	entries := make([]string, 0, len(resp.Result.Tools))
+	for _, raw := range resp.Result.Tools {
+		entries = append(entries, string(raw))
 	}
-	sort.Strings(names)
-	return strings.Join(names, "\x00"), true
+	sort.Strings(entries)
+	sum := sha256.Sum256([]byte(strings.Join(entries, "\x01")))
+	return fmt.Sprintf("%x", sum), true
 }
 
 func hasRequestID(id json.RawMessage) bool {
