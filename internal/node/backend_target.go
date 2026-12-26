@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -113,27 +114,46 @@ func (t backendTarget) apply(h http.Header) {
 // client returns an HTTP client that presents the backend credential on
 // every request, for backends dialled through an SDK rather than a proxy.
 func (t backendTarget) client() *http.Client {
+	return t.clientWithHeaders(nil)
+}
+
+// clientWithHeaders returns an HTTP client that presents extra headers (e.g. verified identity headers)
+// and the backend credential on every outbound request to the configured origin, refusing redirects.
+func (t backendTarget) clientWithHeaders(extraHeaders http.Header) *http.Client {
 	noRedirect := func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	if t.auth == "" {
-		return &http.Client{CheckRedirect: noRedirect}
-	}
 	return &http.Client{
-		Transport:     backendAuthTransport{target: t, base: http.DefaultTransport},
+		Transport: backendAuthTransport{
+			target:  t,
+			headers: extraHeaders.Clone(),
+			base:    http.DefaultTransport,
+		},
 		CheckRedirect: noRedirect,
 	}
 }
 
 type backendAuthTransport struct {
-	target backendTarget
-	base   http.RoundTripper
+	target  backendTarget
+	headers http.Header
+	base    http.RoundTripper
 }
 
 func (b backendAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
+	stripMeshIdentityHeaders(req.Header)
 	if b.target.url != nil && strings.EqualFold(req.URL.Scheme, b.target.url.Scheme) && strings.EqualFold(req.URL.Host, b.target.url.Host) {
+		if req.Header == nil && (len(b.headers) > 0 || b.target.auth != "") {
+			req.Header = make(http.Header)
+		}
+		for k, vv := range b.headers {
+			req.Header[k] = slices.Clone(vv)
+		}
 		b.target.apply(req.Header)
 	}
-	return b.base.RoundTrip(req)
+	base := b.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(req)
 }

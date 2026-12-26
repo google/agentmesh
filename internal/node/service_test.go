@@ -99,7 +99,7 @@ func TestNewReverseProxyHandler_RewritesRequests(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			handler, err := newReverseProxyHandler(tc.targetURL)
+			handler, err := newReverseProxyHandler(tc.targetURL, false)
 			if err != nil {
 				t.Fatalf("newReverseProxyHandler: %v", err)
 			}

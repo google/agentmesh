@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os/exec"
 	"sort"
 	"strings"
@@ -138,14 +139,40 @@ func (m *MCPService) Teardown() error {
 // case's fresh-transport-per-session shape rather than giving the bridge a
 // per-session id space. Cost: a fresh process per call instead of one
 // long-lived one, so slow-starting backends pay startup repeatedly.
+// backendTransport builds a fresh MCP transport to this service's backend
+// without caller identity context (used for discovery and health probes).
 func (m *MCPService) backendTransport() (mcp.Transport, error) {
+	return m.backendTransportForStream(RequestContext{})
+}
+
+// backendTransportForStream builds a fresh MCP transport to this service's backend.
+// When dialing an HTTP target_url, it attaches verified caller identity headers if
+// the target is a loopback URL or if forward_context is enabled on the service.
+// Command backends get their own subprocess per call (mcp.CommandTransport),
+// not a shared one: the go-sdk client numbers requests from 1 per
+// connection, so a shared process risked one session reading another's
+// reply. Stdio MCP is single-session by spec, so this mirrors the URL
+// case's fresh-transport-per-session shape rather than giving the bridge a
+// per-session id space. Cost: a fresh process per call instead of one
+// long-lived one, so slow-starting backends pay startup repeatedly.
+func (m *MCPService) backendTransportForStream(reqCtx RequestContext) (mcp.Transport, error) {
 	switch x := m.backend.(type) {
 	case *api.RegisterServiceRequest_TargetUrl:
 		target, err := parseBackendTarget(x.TargetUrl)
 		if err != nil {
 			return nil, err
 		}
-		return &mcp.StreamableClientTransport{Endpoint: target.url.String(), HTTPClient: target.client()}, nil
+		allowIdentityForwarding := allowsIdentityForwarding(x.TargetUrl, m.forwardContext)
+		var headers http.Header
+		if reqCtx.PeerID != "" || reqCtx.CallerClaims != nil {
+			if allowIdentityForwarding {
+				headers = make(http.Header)
+				populateVerifiedIdentityHeaders(headers, reqCtx.PeerID, reqCtx.CallerClaims)
+			} else {
+				logger.Debugf("[MCPService] %s: withholding verified identity headers for non-loopback target_url %q (forward_context=false)", m.info.GetName(), target.url.Redacted())
+			}
+		}
+		return &mcp.StreamableClientTransport{Endpoint: target.url.String(), HTTPClient: target.clientWithHeaders(headers)}, nil
 	case *api.RegisterServiceRequest_Command:
 		if x.Command == nil || len(x.Command.Command) == 0 {
 			return nil, fmt.Errorf("missing command for command-backed MCP service %q", m.info.GetName())
@@ -235,7 +262,7 @@ func (m *MCPService) HandleStreamPassThroughWithRevocation(s network.Stream, req
 		}
 	}()
 
-	backendTransport, err := m.backendTransport()
+	backendTransport, err := m.backendTransportForStream(reqCtx)
 	if err != nil {
 		logger.Errorf("[MCPService] %s: %v", m.info.Name, err)
 		return

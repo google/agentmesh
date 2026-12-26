@@ -136,7 +136,7 @@ func TestReverseProxySendsBackendCredential(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	h, err := newReverseProxyHandler(strings.Replace(backend.URL, "http://", "http://:phone-token@", 1))
+	h, err := newReverseProxyHandler(strings.Replace(backend.URL, "http://", "http://:phone-token@", 1), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestReverseProxySendsBackendCredential(t *testing.T) {
 	}
 
 	// Without a configured credential the caller's header passes through.
-	plain, err := newReverseProxyHandler(backend.URL)
+	plain, err := newReverseProxyHandler(backend.URL, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,5 +191,66 @@ func TestBackendTargetClient_RejectsCrossOriginRedirects(t *testing.T) {
 	}
 	if evilAuth != "" {
 		t.Fatalf("redirect target received Authorization %q, want empty", evilAuth)
+	}
+}
+
+func TestBackendTargetClientWithHeaders_RejectsCrossOriginRedirects(t *testing.T) {
+	var evilHeaders http.Header
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHeaders = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evil.Close()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL+"/steal", http.StatusFound)
+	}))
+	defer backend.Close()
+
+	u, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bt := backendTarget{url: u, auth: "Bearer super-secret"}
+	extra := http.Header{
+		api.HeaderMeshPrincipal: {"alice@example.com"},
+		api.HeaderMeshRoles:     {"admin"},
+		api.HeaderPeerID:        {"12D3KooWCaller"},
+	}
+	client := bt.clientWithHeaders(extra)
+
+	req, err := http.NewRequest(http.MethodPost, backend.URL+"/mcp", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("client.Do: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302 (redirect must not be followed)", resp.StatusCode)
+	}
+	if evilHeaders != nil {
+		t.Fatalf("redirect target was contacted with headers %v, want no redirect follow", evilHeaders)
+	}
+
+	// Also verify Transport.RoundTrip directly refuses to stamp Authorization or
+	// identity headers when dialed to a mismatched origin.
+	crossReq, err := http.NewRequest(http.MethodPost, evil.URL+"/steal", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossReq.Header.Set(api.HeaderMeshPrincipal, "stale-header")
+	crossReq.Header.Set(api.HeaderPeerID, "stale-peer")
+	crossResp, err := client.Transport.RoundTrip(crossReq)
+	if err != nil {
+		t.Fatalf("Transport.RoundTrip: %v", err)
+	}
+	_ = crossResp.Body.Close()
+	for _, h := range []string{"Authorization", api.HeaderMeshPrincipal, api.HeaderMeshRoles, api.HeaderPeerID} {
+		if got := evilHeaders.Get(h); got != "" {
+			t.Fatalf("cross-origin request delivered %s = %q, want empty", h, got)
+		}
 	}
 }
