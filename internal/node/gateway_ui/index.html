@@ -132,7 +132,7 @@ async function apiFetch(path, opts) {
   return res.json();
 }
 
-// A provider picked but not applied yet, which a refresh must not replace.
+// A provider or model entered but not applied yet, which a refresh must not replace.
 let pinEdited = false;
 
 async function refresh() {
@@ -194,6 +194,7 @@ async function refresh() {
       pb.appendChild(tr);
     });
     sel.value = pinEdited ? curSel : (status.active_provider || "");
+    if (!pinEdited) document.getElementById("modelOverride").value = status.active_model || "";
 
     const sb = document.getElementById("sessionsBody");
     sb.innerHTML = "";
@@ -231,7 +232,12 @@ async function postRoute(body) {
 document.querySelectorAll("#modeSwitch button").forEach(btn => {
   btn.addEventListener("click", () => postRoute({ mode: btn.dataset.mode }));
 });
-document.getElementById("providerSelect").addEventListener("change", () => { pinEdited = true; });
+document.getElementById("providerSelect").addEventListener("change", () => {
+  // The model shown belongs to the old provider, unless the user typed it.
+  if (!pinEdited) document.getElementById("modelOverride").value = "";
+  pinEdited = true;
+});
+document.getElementById("modelOverride").addEventListener("input", () => { pinEdited = true; });
 
 document.getElementById("applyPin").addEventListener("click", () => {
   const prov = document.getElementById("providerSelect").value;
