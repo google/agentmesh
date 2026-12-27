@@ -352,8 +352,17 @@ func convertGeminiResponse(resp *genai.GenerateContentResponse, reqModel string,
 		if sawToolCall && out.StopReason == StopEndTurn {
 			out.StopReason = StopToolUse
 		}
+	} else if geminiPromptBlocked(resp) {
+		out.StopReason = StopContentFilter
 	}
 	return out
+}
+
+// geminiPromptBlocked reports whether Gemini refused the prompt itself. It then
+// returns no candidate, so there is no finishReason to map and the refusal is
+// only in promptFeedback.
+func geminiPromptBlocked(resp *genai.GenerateContentResponse) bool {
+	return resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != ""
 }
 
 func convertGeminiUsage(u *genai.GenerateContentResponseUsageMetadata) usage.TokenUsage {
@@ -502,6 +511,12 @@ func (s *geminiStream) Next() bool {
 					StopReason: stop,
 				})
 			}
+		} else if geminiPromptBlocked(resp) {
+			s.pending = append(s.pending, StreamEvent{
+				Type:       EventMessageDelta,
+				Model:      s.model,
+				StopReason: StopContentFilter,
+			})
 		}
 		if resp.UsageMetadata != nil {
 			u := convertGeminiUsage(resp.UsageMetadata)

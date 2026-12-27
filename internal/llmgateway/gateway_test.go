@@ -33,6 +33,7 @@ import (
 	"github.com/google/agentmesh/internal/usage"
 	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"google.golang.org/genai"
 )
 
 func testPeerID(t *testing.T) string {
@@ -1503,6 +1504,106 @@ func TestCrossProtocolGeminiBlockedFinishReasonsSurfaceAsOpenAIContentFilter(t *
 						t.Fatalf("Gemini finishReason=%s did not reach the OpenAI client as finish_reason=content_filter, got:\n%s", reason, got)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestCrossProtocolGeminiBlockedPromptSurfacesAsContentFilter(t *testing.T) {
+	// When Gemini blocks the prompt itself it answers 200 with a
+	// promptFeedback.blockReason and no candidate, so there is no finishReason
+	// to map. A client has to see that as a filtered answer and not as an empty
+	// turn that ended normally.
+	gemServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// One line, so the streaming branch can send it as a single SSE frame.
+		body := `{"modelVersion":"gemini-2.5-pro","promptFeedback":{"blockReason":"PROHIBITED_CONTENT"},"usageMetadata":{"promptTokenCount":10}}`
+		if strings.Contains(r.URL.Path, "streamGenerateContent") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", body)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(gemServer.Close)
+
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "gemini",
+				Protocol:  api.GatewayProtocolGemini,
+				BaseURL:   gemServer.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gemini-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+		want string
+	}{
+		{
+			name: "openai_non_streaming",
+			path: "/v1/chat/completions",
+			body: `{"model":"gemini:gemini-2.5-pro","messages":[{"role":"user","content":"hi"}]}`,
+			want: `"finish_reason":"content_filter"`,
+		},
+		{
+			name: "openai_streaming",
+			path: "/v1/chat/completions",
+			body: `{"model":"gemini:gemini-2.5-pro","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			want: `"finish_reason":"content_filter"`,
+		},
+		{
+			name: "anthropic_non_streaming",
+			path: "/v1/messages",
+			body: `{"model":"gemini:gemini-2.5-pro","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+			want: `"stop_reason":"refusal"`,
+		},
+		{
+			name: "anthropic_streaming",
+			path: "/v1/messages",
+			body: `{"model":"gemini:gemini-2.5-pro","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+			want: `"stop_reason":"refusal"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			if tc.path == "/v1/messages" {
+				gw.HandleAnthropicMessages(rec, req)
+			} else {
+				gw.HandleOpenAIChat(rec, req)
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			if got := rec.Body.String(); !strings.Contains(got, tc.want) {
+				t.Fatalf("Gemini blockReason=PROHIBITED_CONTENT: want %s, got:\n%s", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestConvertGeminiResponseWithoutBlockReasonIsNotFiltered(t *testing.T) {
+	// An answer with no candidate is only a filtered one when Gemini names a
+	// blockReason. Safety ratings alone do not mean the prompt was blocked.
+	for name, feedback := range map[string]*genai.GenerateContentResponsePromptFeedback{
+		"no_feedback":  nil,
+		"ratings_only": {SafetyRatings: []*genai.SafetyRating{{Category: genai.HarmCategoryHarassment}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp := &genai.GenerateContentResponse{PromptFeedback: feedback}
+			if got := convertGeminiResponse(resp, "gemini-2.5-pro", nil, "", "").StopReason; got != StopEndTurn {
+				t.Fatalf("StopReason: want %q, got %q", StopEndTurn, got)
 			}
 		})
 	}
