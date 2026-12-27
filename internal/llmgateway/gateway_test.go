@@ -1269,6 +1269,76 @@ func TestCrossProtocolOpenAIContentFilterSurfacesAsAnthropicRefusal(t *testing.T
 	}
 }
 
+func TestCrossProtocolOpenAIForcedToolCallSurfacesAsAnthropicToolUse(t *testing.T) {
+	// OpenAI-style servers report an ordinary "stop" for a forced named tool.
+	// Only that stop is renamed: a cut-off or blocked answer keeps its reason.
+	for _, tc := range []struct {
+		finishReason string
+		want         string
+	}{
+		{finishReason: "stop", want: `"stop_reason":"tool_use"`},
+		{finishReason: "length", want: `"stop_reason":"max_tokens"`},
+		{finishReason: "content_filter", want: `"stop_reason":"refusal"`},
+	} {
+		t.Run(tc.finishReason, func(t *testing.T) {
+			oaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("reading openai request body: %v", err)
+					return
+				}
+				const call = `"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"k\":\"v\"}"}}]`
+				if bytes.Contains(b, []byte(`"stream":true`)) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprintf(w, `data: {"id":"chatcmpl_1","model":"gpt-4.1","choices":[{"index":0,"delta":{"role":"assistant",%s}}]}
+
+data: {"id":"chatcmpl_1","model":"gpt-4.1","choices":[{"index":0,"delta":{},"finish_reason":%q}]}
+
+data: [DONE]
+
+`, call, tc.finishReason)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"id":"chatcmpl_1","model":"gpt-4.1","choices":[{"index":0,"finish_reason":%q,"message":{"role":"assistant",%s}}]}`, tc.finishReason, call)
+			}))
+			t.Cleanup(oaServer.Close)
+
+			gw, err := New(t.Context(), Options{
+				Config: api.GatewayConfig{
+					Mode: "public",
+					Providers: []api.GatewayProviderConfig{{
+						Name:      "openai",
+						Protocol:  api.GatewayProtocolOpenAIChat,
+						BaseURL:   oaServer.URL,
+						TrustZone: api.TrustZonePublic,
+						Auth:      api.GatewayAuthNone,
+						Models:    []string{"gpt-*"},
+					}},
+				},
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			for _, stream := range []bool{false, true} {
+				t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+					body := fmt.Sprintf(`{"model":"openai:gpt-4.1","max_tokens":64,"stream":%t,"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"lookup"},"messages":[{"role":"user","content":"hi"}]}`, stream)
+					req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+					rec := httptest.NewRecorder()
+					gw.HandleAnthropicMessages(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+					}
+					if got := rec.Body.String(); !strings.Contains(got, tc.want) {
+						t.Fatalf("OpenAI finish_reason=%s with a tool call: want %s, got:\n%s", tc.finishReason, tc.want, got)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestCrossProtocolGeminiContinuationSurfacesAsTruncated(t *testing.T) {
 	// CONTINUATION means Gemini stopped at the per-request token limit with
 	// more to say, offering a continuation_token the gateway does not carry.

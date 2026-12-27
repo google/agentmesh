@@ -256,6 +256,10 @@ func convertOpenAIChatResponse(resp *openai.ChatCompletion) *CanonicalResponse {
 			})
 		}
 		out.StopReason = mapOpenAIFinishReason(ch.FinishReason)
+		// A forced named tool call finishes with an ordinary "stop".
+		if ch.FinishReason == "stop" && len(ch.Message.ToolCalls) > 0 {
+			out.StopReason = StopToolUse
+		}
 	}
 	return out
 }
@@ -381,10 +385,14 @@ func (s *openAIChatStream) Next() bool {
 			}
 			if c.FinishReason != "" {
 				s.closeOpenTools()
+				stop := mapOpenAIFinishReason(c.FinishReason)
+				if c.FinishReason == "stop" && len(s.toolOrder) > 0 {
+					stop = StopToolUse
+				}
 				s.pending = append(s.pending, StreamEvent{
 					Type:       EventMessageDelta,
 					Model:      s.model,
-					StopReason: mapOpenAIFinishReason(c.FinishReason),
+					StopReason: stop,
 				})
 			}
 		}
