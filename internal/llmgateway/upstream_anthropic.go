@@ -157,6 +157,34 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 			}
 		}
 	}
+	// A caller that asked for a schema gets one. The OpenAI and Gemini legs
+	// already forward this (upstream_openai.go, upstream_gemini.go); without
+	// it here the same client gets prose back the moment routing picks
+	// Anthropic, and finds out in its own JSON parser.
+	if rf := req.ResponseFormat; rf != nil {
+		switch rf.Type {
+		case "json_schema":
+			var schema map[string]any
+			switch {
+			case len(rf.Schema) == 0:
+				logger.Warnw("[Gateway] json_schema response format carries no schema; sending the Anthropic request unconstrained", "schema_name", rf.SchemaName)
+			case json.Unmarshal(rf.Schema, &schema) != nil:
+				logger.Warnw("[Gateway] json_schema response format is not valid JSON; sending the Anthropic request unconstrained", "schema_name", rf.SchemaName)
+			default:
+				// Anthropic has no name for the schema and ignores one, so
+				// SchemaName is not carried over.
+				params.OutputConfig = anthropic.OutputConfigParam{
+					Format: anthropic.JSONOutputFormatParam{Schema: schema},
+				}
+			}
+		case "json_object":
+			// Anthropic's output format takes a schema and nothing else, so
+			// "any JSON object" has no equivalent to send. Say so rather than
+			// let the caller discover it from the answer.
+			logger.Warnw("[Gateway] Anthropic has no equivalent of json_object; sending the request unconstrained")
+		}
+	}
+
 	// Anthropic rejects temperature and top_p when extended thinking is enabled.
 	if !thinkingEnabled {
 		if req.Temperature != nil {
