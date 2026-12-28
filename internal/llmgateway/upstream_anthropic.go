@@ -165,12 +165,13 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 		switch rf.Type {
 		case "json_schema":
 			var schema map[string]any
-			switch {
-			case len(rf.Schema) == 0:
+			if len(rf.Schema) == 0 {
 				logger.Warnw("[Gateway] json_schema response format carries no schema; sending the Anthropic request unconstrained", "schema_name", rf.SchemaName)
-			case json.Unmarshal(rf.Schema, &schema) != nil:
-				logger.Warnw("[Gateway] json_schema response format is not valid JSON; sending the Anthropic request unconstrained", "schema_name", rf.SchemaName)
-			default:
+			} else if err := json.Unmarshal(rf.Schema, &schema); err != nil {
+				// The error says where the schema is malformed, which is the
+				// only thing that tells an operator what to fix.
+				logger.Warnw("[Gateway] json_schema response format is not valid JSON; sending the Anthropic request unconstrained", "schema_name", rf.SchemaName, "error", err)
+			} else {
 				// Anthropic has no name for the schema and ignores one, so
 				// SchemaName is not carried over.
 				params.OutputConfig = anthropic.OutputConfigParam{

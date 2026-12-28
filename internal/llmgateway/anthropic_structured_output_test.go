@@ -61,7 +61,7 @@ func TestAnthropicParamsCarryTheJSONSchema(t *testing.T) {
 		t.Fatalf("unmarshal params: %v", err)
 	}
 	if got.OutputConfig == nil || got.OutputConfig.Format == nil {
-		t.Fatalf("no output_config on the Anthropic request, so the schema never left the gateway:\n%s", body)
+		t.Fatalf("output_config.format: got none, want the requested schema, so the schema never left the gateway; request body:\n%s", body)
 	}
 	// Anthropic names this format json_schema; the SDK fills it in on marshal
 	// rather than at assignment, which is why it is checked here.
@@ -70,7 +70,7 @@ func TestAnthropicParamsCarryTheJSONSchema(t *testing.T) {
 	}
 	props, ok := got.OutputConfig.Format.Schema["properties"].(map[string]any)
 	if !ok || props["total"] == nil {
-		t.Errorf("the schema sent is not the one asked for:\n%s", body)
+		t.Errorf("output_config.format.schema properties: got %v (ok=%t), want one holding %q; request body:\n%s", props, ok, "total", body)
 	}
 }
 
@@ -85,13 +85,24 @@ func TestAnthropicUnsendableResponseFormatsAreTraced(t *testing.T) {
 		name    string
 		format  *ResponseFormat
 		wantLog bool
+		// wantInLine is text the trace must carry, for a case where the line
+		// alone does not tell an operator what to fix.
+		wantInLine string
 	}{
-		{"schema sent", &ResponseFormat{Type: "json_schema", Schema: json.RawMessage(`{"type":"object"}`)}, false},
-		{"no response format", nil, false},
-		{"plain text", &ResponseFormat{Type: "text"}, false},
-		{"json_object has no Anthropic equivalent", &ResponseFormat{Type: "json_object"}, true},
-		{"json_schema with no schema", &ResponseFormat{Type: "json_schema"}, true},
-		{"json_schema that is not JSON", &ResponseFormat{Type: "json_schema", Schema: json.RawMessage(`{"type":`)}, true},
+		{name: "schema sent", format: &ResponseFormat{Type: "json_schema", Schema: json.RawMessage(`{"type":"object"}`)}},
+		{name: "no response format"},
+		{name: "plain text", format: &ResponseFormat{Type: "text"}},
+		{name: "json_object has no Anthropic equivalent", format: &ResponseFormat{Type: "json_object"}, wantLog: true},
+		{name: "json_schema with no schema", format: &ResponseFormat{Type: "json_schema"}, wantLog: true},
+		{
+			name:   "json_schema that is not JSON",
+			format: &ResponseFormat{Type: "json_schema", Schema: json.RawMessage(`{"type":`)},
+			// The parse error is the only part that says where the schema is
+			// malformed, so it has to reach the line rather than be dropped
+			// at the branch that detected it.
+			wantLog:    true,
+			wantInLine: "unexpected end of JSON input",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := len(unconstrainedLines(logging.RecentLogs()))
@@ -101,8 +112,15 @@ func TestAnthropicUnsendableResponseFormatsAreTraced(t *testing.T) {
 			if tc.wantLog {
 				want = 1
 			}
-			if traced := len(unconstrainedLines(logging.RecentLogs())) - before; traced != want {
+			lines := unconstrainedLines(logging.RecentLogs())
+			if traced := len(lines) - before; traced != want {
 				t.Errorf("traces emitted: got %d, want %d", traced, want)
+			}
+			if tc.wantInLine == "" || len(lines) == before {
+				return
+			}
+			if last := lines[len(lines)-1]; !strings.Contains(last, tc.wantInLine) {
+				t.Errorf("trace line: got %q, want one containing %q", last, tc.wantInLine)
 			}
 		})
 	}
