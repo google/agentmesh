@@ -142,9 +142,33 @@ func buildGeminiContentsAndConfig(req *CanonicalRequest, cache *CorrelationCache
 	if len(req.StopSequences) > 0 {
 		genCfg.StopSequences = req.StopSequences
 	}
-	if req.Reasoning != nil && req.Reasoning.BudgetToken > 0 {
-		b := int32(req.Reasoning.BudgetToken)
-		genCfg.ThinkingConfig = &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &b}
+	if r := req.Reasoning; r != nil {
+		budget := r.BudgetToken
+		if budget == 0 && r.Effort != "" {
+			// An OpenAI client says how hard to think, not for how long.
+			// Resolve it through the budgets buildAnthropicParams already
+			// maps effort to, so the two mean the same thing here.
+			if budget = budgetForEffort(r.Effort); budget == 0 {
+				// An effort the table does not name. Leave the size to the
+				// model rather than read it as a request for no thinking.
+				budget = -1
+			}
+		}
+		switch {
+		case budget > 0:
+			b := int32(budget)
+			genCfg.ThinkingConfig = &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &b}
+		case budget == 0:
+			// A Gemini client turns thinking off by asking for a budget of
+			// zero. Leaving ThinkingConfig unset does not say that: the
+			// model then applies its own default, which on 2.5 Flash is to
+			// think, and bills the caller for thoughts it declined.
+			off := int32(0)
+			genCfg.ThinkingConfig = &genai.ThinkingConfig{ThinkingBudget: &off}
+		default:
+			// A negative budget leaves the size to the model, which is what
+			// an unset ThinkingConfig already asks for.
+		}
 	}
 
 	if len(req.Tools) > 0 {
