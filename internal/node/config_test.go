@@ -491,3 +491,45 @@ func TestLoadNodeConfigRejectsNonFiniteUsagePricing(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadNodeConfigForwardContextValidation(t *testing.T) {
+	t.Run("forward_context without target_url is rejected", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "node.yaml")
+		cfgYAML := `
+version: "v1alpha1"
+services:
+  - type: "mcp"
+    name: "stdio-svc"
+    command: ["echo", "hello"]
+    forward_context: true
+`
+		if err := os.WriteFile(p, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := LoadNodeConfig(p); err == nil {
+			t.Fatal("expected error when forward_context is set without target_url")
+		}
+	})
+
+	t.Run("forward_context with target_url is accepted", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "node.yaml")
+		cfgYAML := `
+version: "v1alpha1"
+services:
+  - type: "mcp"
+    name: "remote-svc"
+    target_url: "https://mcp.example.com/mcp"
+    forward_context: true
+`
+		if err := os.WriteFile(p, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		cfg, err := LoadNodeConfig(p)
+		if err != nil {
+			t.Fatalf("LoadNodeConfig: %v", err)
+		}
+		if len(cfg.Services) != 1 || !cfg.Services[0].ForwardContext {
+			t.Fatalf("expected ForwardContext=true, got %+v", cfg.Services)
+		}
+	})
+}

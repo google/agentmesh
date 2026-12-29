@@ -190,30 +190,45 @@ func (s *InferenceService) newInferenceProxy() http.Handler {
 	if s.info != nil && s.info.GetName() != "" {
 		serviceName = s.info.GetName()
 	}
+	targetURL := ""
+	redactedURL := ""
+	if s.backendURL != nil {
+		targetURL = s.backendURL.String()
+		redactedURL = s.backendURL.Redacted()
+	}
+	allowIdentityForwarding := allowsIdentityForwarding(targetURL, s.forwardContext)
+	if !allowIdentityForwarding {
+		logger.Debugf("[InferenceService] %s: withholding verified identity headers for non-loopback target_url %q (forward_context=false)", serviceName, redactedURL)
+	}
 	return &httputil.ReverseProxy{
 		// The transport addresses the backend; the proxy itself strips the
 		// inbound Forwarded and X-Forwarded-* headers and blanks a missing
 		// User-Agent.
 		Rewrite: func(*httputil.ProxyRequest) {},
 		Transport: &inferenceTransport{
-			service: serviceName,
-			backend: s.backendURL,
-			auth:    s.backendAuth,
-			base:    http.DefaultTransport,
+			service:                 serviceName,
+			backend:                 s.backendURL,
+			auth:                    s.backendAuth,
+			allowIdentityForwarding: allowIdentityForwarding,
+			base:                    http.DefaultTransport,
 		},
 	}
 }
 
 type inferenceTransport struct {
-	service string
-	backend *url.URL
-	auth    backendTarget
-	base    http.RoundTripper
+	service                 string
+	backend                 *url.URL
+	auth                    backendTarget
+	allowIdentityForwarding bool
+	base                    http.RoundTripper
 }
 
 func (t *inferenceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	attemptReq := req.Clone(req.Context())
 	attemptReq.Header.Del("Accept-Encoding") // Prevent gzipped response from breaking token tracking
+	if !t.allowIdentityForwarding {
+		stripMeshIdentityHeaders(attemptReq.Header)
+	}
 	t.auth.apply(attemptReq.Header)
 
 	attemptReq.URL.Scheme = t.backend.Scheme

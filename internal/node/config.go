@@ -186,6 +186,9 @@ func CompleteNodeConfig(config api.NodeConfig) (*NodeConfigComplete, error) {
 		if svc.TargetAuthPath != "" && svc.TargetURL == "" {
 			return nil, fmt.Errorf("service %q: target_auth_path needs a target_url", svc.Name)
 		}
+		if svc.ForwardContext && svc.TargetURL == "" {
+			return nil, fmt.Errorf("service %q: forward_context needs a target_url", svc.Name)
+		}
 	}
 
 	for _, pStr := range config.Attenuation.Policies {
