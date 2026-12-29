@@ -166,11 +166,11 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 		case "json_schema":
 			var schema map[string]any
 			if len(rf.Schema) == 0 {
-				logger.Warnw("[Gateway] json_schema response format carries no schema; sending the Anthropic request unconstrained", "schema_name", rf.SchemaName)
+				logger.Warnw("[Gateway] json_schema response format carries no schema; sending the Anthropic request unconstrained", "model", req.Model, "schema_name", rf.SchemaName)
 			} else if err := json.Unmarshal(rf.Schema, &schema); err != nil {
 				// The error says where the schema is malformed, which is the
 				// only thing that tells an operator what to fix.
-				logger.Warnw("[Gateway] json_schema response format is not valid JSON; sending the Anthropic request unconstrained", "schema_name", rf.SchemaName, "error", err)
+				logger.Warnw("[Gateway] json_schema response format is not valid JSON; sending the Anthropic request unconstrained", "model", req.Model, "schema_name", rf.SchemaName, "error", err)
 			} else {
 				// Anthropic has no name for the schema and ignores one, so
 				// SchemaName is not carried over.
@@ -182,7 +182,7 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 			// Anthropic's output format takes a schema and nothing else, so
 			// "any JSON object" has no equivalent to send. Say so rather than
 			// let the caller discover it from the answer.
-			logger.Warnw("[Gateway] Anthropic has no equivalent of json_object; sending the request unconstrained")
+			logger.Warnw("[Gateway] Anthropic has no equivalent of json_object; sending the request unconstrained", "model", req.Model)
 		}
 	}
 

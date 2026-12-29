@@ -116,10 +116,19 @@ func TestAnthropicUnsendableResponseFormatsAreTraced(t *testing.T) {
 			if traced := len(lines) - before; traced != want {
 				t.Errorf("traces emitted: got %d, want %d", traced, want)
 			}
-			if tc.wantInLine == "" || len(lines) == before {
+			if len(lines) == before {
 				return
 			}
-			if last := lines[len(lines)-1]; !strings.Contains(last, tc.wantInLine) {
+			last := lines[len(lines)-1]
+			// Styleguide 6.4: a line says what happened to whom. Without the
+			// model, an operator cannot tell which request went unconstrained.
+			if !strings.Contains(last, "claude-x") {
+				t.Errorf("trace line: got %q, want it to name the model %q it is about", last, "claude-x")
+			}
+			if tc.wantInLine == "" {
+				return
+			}
+			if !strings.Contains(last, tc.wantInLine) {
 				t.Errorf("trace line: got %q, want one containing %q", last, tc.wantInLine)
 			}
 		})
