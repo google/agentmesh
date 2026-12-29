@@ -64,11 +64,12 @@ func effortForBudget(budget int) string {
 	return ""
 }
 
-// openAIReasoningEffort is the effort to send to an OpenAI upstream. An
-// Anthropic or Gemini client says how many tokens to think for instead, so a
-// budget resolves to the effort whose budget it reaches. An empty result
-// leaves the field unset and the model applies its own effort.
-func openAIReasoningEffort(r *ReasoningConfig) string {
+// openAIReasoningEffort is the effort to send to an OpenAI upstream for a
+// request bound for model. An Anthropic or Gemini client says how many tokens
+// to think for instead, so a budget resolves to the effort whose budget it
+// reaches. An empty result leaves the field unset and the model applies its
+// own effort.
+func openAIReasoningEffort(r *ReasoningConfig, model string) string {
 	if r == nil {
 		return ""
 	}
@@ -82,7 +83,7 @@ func openAIReasoningEffort(r *ReasoningConfig) string {
 		// A Gemini client asking for no thinking at all. The OpenAI effort
 		// enum has no portable way to say that, so the model decides; say
 		// so here rather than leave it to be read off the bill.
-		logger.Warnw("[Gateway] a request for no thinking has no equivalent on the OpenAI upstream; sending it at the model's own effort")
+		logger.Warnw("[Gateway] a request for no thinking has no equivalent on the OpenAI upstream; sending it at the model's own effort", "model", model)
 	}
 	return effort
 }
