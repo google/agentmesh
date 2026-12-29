@@ -133,14 +133,7 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 	if req.Reasoning != nil {
 		budget := req.Reasoning.BudgetToken
 		if budget <= 0 {
-			switch strings.ToLower(req.Reasoning.Effort) {
-			case "low":
-				budget = 1024
-			case "medium":
-				budget = 4096
-			case "high":
-				budget = 16384
-			}
+			budget = budgetForEffort(req.Reasoning.Effort)
 		}
 		if budget > 0 {
 			if int64(budget) >= maxTok {
