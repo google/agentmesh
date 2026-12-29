@@ -628,6 +628,67 @@ func TestOTLPSinkSecurityProtoJSONAndConcurrency(t *testing.T) {
 	wg.Wait()
 }
 
+// TestPricerDefaultRates checks the built-in rates against the providers' price
+// pages, for model IDs as clients send them and as upstreams report them.
+func TestPricerDefaultRates(t *testing.T) {
+	pricer := NewPricer(nil)
+	// 100K uncached input, 10K output, 1M cache reads and 10K cache writes.
+	usage := TokenUsage{InputTokens: 100_000, OutputTokens: 10_000, CacheReadTokens: 1_000_000, CacheCreationTokens: 10_000}
+
+	for _, tc := range []struct {
+		model string
+		want  float64
+	}{
+		{"claude-fable-5-2", 1.50},
+		{"claude-fable-5-1", 1.875},
+		{"claude-opus-5-6", 0.85},
+		{"claude-opus-5", 1.3125},
+		{"claude-opus-4-8", 1.3125},
+		{"claude-opus-4-6", 1.3125},
+		{"claude-opus-4-5-20251101", 1.3125},
+		{"us.anthropic.claude-opus-4-6-v1:0", 1.3125},
+		{"claude-opus-4-1-20250805", 3.9375}, // Opus 4 and 4.1 keep the older rate.
+		{"claude-opus-4-20250514", 3.9375},
+		{"claude-sonnet-5-6", 0.425},
+		{"claude-sonnet-5", 0.525},
+		{"claude-sonnet-4-6", 0.7875},
+		{"claude-haiku-5-5", 0.02625},
+		{"claude-haiku-4-5-20251001", 0.2625},
+
+		{"gpt-6.3-astra", 1.60},
+		{"gpt-6-astra", 2.50},
+		{"gpt-6.2-sol", 0.40},
+		{"gpt-6-sol", 0.50},
+		{"gpt-6.1-terra", 0.20},
+		{"gpt-6-luna", 0.025},
+		{"gpt-5.6-sol", 1.30},
+		{"gpt-5.6-terra", 0.52},
+		{"gpt-5.5-2026-04-23", 1.30},
+		{"gpt-5.4", 0.65},
+		{"gpt-5.4-mini", 0.195},
+		{"gpt-5.4-nano", 0.0525},
+		{"gpt-5.3-codex", 0.49},
+		{"gpt-5.1", 0.35}, // Same rate as gpt-5.
+
+		{"gemini-4-carbon", 0.80},
+		{"gemini-4-neon", 0.60},
+		{"gemini-3.8-flash", 0.375},
+		{"models/gemini-3.5-flash-lite", 0.085},
+		{"gemini-3.1-pro-preview", 0.52},
+		{"gemini-3-flash-preview", 0.13},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			got, ok := pricer.Estimate(tc.model, usage)
+			if !ok {
+				t.Fatalf("Estimate(%q) found no rate, want $%v", tc.model, tc.want)
+			}
+			if math.Abs(got-tc.want) > 1e-9 {
+				t.Errorf("Estimate(%q) = $%v, want $%v", tc.model, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPricerBedrockAndPrefixBoundaries(t *testing.T) {
 	pricer := NewPricer(nil)
 
