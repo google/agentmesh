@@ -34,6 +34,10 @@ if [[ "${1:-}" == "down" ]]; then
   exit 0
 fi
 
+# Ensure a clean slate from any previous runs
+"${COMPOSE[@]}" --profile cases down --volumes --remove-orphans >/dev/null 2>&1 || true
+rm -rf "${RUN_DIR}"
+
 failures=0
 
 expect() {
