@@ -1144,7 +1144,7 @@ func (n *AgentMeshNode) Start(ctx context.Context) (startErr error) {
 	// A member is a leaf of the gossip: it speaks floodsub, so a router
 	// delivers every event to it outright and it takes no part in the
 	// routers' gossipsub mesh, its heartbeats, grafts and peer exchange.
-	ps, err := pubsub.NewFloodSub(nodeCtx, gated, pubsub.WithMessageSignaturePolicy(pubsub.StrictSign))
+	ps, err := pubsub.NewFloodSub(nodeCtx, &gossipHost{*gated}, pubsub.WithMessageSignaturePolicy(pubsub.StrictSign))
 	if err != nil {
 		return err
 	}

@@ -18,10 +18,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
@@ -163,5 +166,99 @@ func TestNodeServesOnlyAuthenticatedPeers(t *testing.T) {
 	}
 	if string(buf) != "hello" {
 		t.Fatalf("got %q, want %q", buf, "hello")
+	}
+}
+
+// Pubsub opens one stream per peer when it connects. The router must still
+// deliver mesh events to a node whose handshake it accepts only later: a
+// joining node it refused first, as it does when it has not synced the key
+// that signed the credential, and an attached node that reconnects.
+func TestNodeHearsMeshEventsOnceARouterAdmitsIt(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		dropped      bool
+		refuseFirst  bool
+		minHandshake int32
+	}{
+		{name: "joining, refused first", refuseFirst: true, minHandshake: 2},
+		{name: "reconnecting", dropped: true, minHandshake: 2},
+		{name: "reconnecting, refused first", dropped: true, refuseFirst: true, minHandshake: 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			r := newFakeRouter(t, "/ip4/127.0.0.1/tcp/0")
+			events := meshEventsOf(t, ctx, r)
+			redialSoon := func(o *Options) { o.RouterRedialDelay = 100 * time.Millisecond }
+			refuse := func() {
+				var refused atomic.Bool
+				r.h.SetStreamHandler(api.AuthProtocolID, func(s network.Stream) {
+					if refused.CompareAndSwap(false, true) {
+						r.handshakes.Add(1)
+						_ = s.Reset()
+						return
+					}
+					r.admit(s)
+				})
+			}
+
+			var node *AgentMeshNode
+			if tt.dropped {
+				node = r.startNode(t, ctx, r.routerAddrs, redialSoon)
+				waitForSubscriber(t, events, node.Host.ID())
+				if tt.refuseFirst {
+					refuse()
+				}
+				dropFromRouter(t, r.h, node)
+			} else {
+				// The node is up before it knows a router, as one that enrolls later.
+				node = r.startNode(t, ctx, nil, redialSoon)
+				refuse()
+				node.mu.Lock()
+				node.routerCatalog = []routerCandidate{{AddrInfo: peer.AddrInfo{ID: r.h.ID(), Addrs: r.h.Addrs()}}}
+				node.mu.Unlock()
+				if ok, err := node.admitByRouters(ctx); err != nil || !ok {
+					t.Fatalf("admitByRouters = %v, %v; want the router to admit the node", ok, err)
+				}
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for r.handshakes.Load() < tt.minHandshake || !node.isAuthenticatedAndConnected(r.h.ID()) {
+				if time.Now().After(deadline) {
+					t.Fatalf("not authenticated after %d handshakes, want it by %d", r.handshakes.Load(), tt.minHandshake)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			waitForSubscriber(t, events, node.Host.ID())
+		})
+	}
+}
+
+// meshEventsOf runs gossipsub on the router, subscribed to the mesh events.
+func meshEventsOf(t *testing.T, ctx context.Context, r *fakeRouter) *pubsub.PubSub {
+	t.Helper()
+	ps, err := pubsub.NewGossipSub(ctx, r.h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topic, err := ps.Join(api.GossipEvents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := topic.Subscribe(); err != nil {
+		t.Fatal(err)
+	}
+	return ps
+}
+
+// waitForSubscriber waits until the router counts p among the peers it
+// delivers mesh events to.
+func waitForSubscriber(t *testing.T, ps *pubsub.PubSub, p peer.ID) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !slices.Contains(ps.ListPeers(api.GossipEvents), p) {
+		if time.Now().After(deadline) {
+			t.Fatal("the router does not deliver mesh events to the node")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
