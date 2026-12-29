@@ -1,0 +1,22 @@
+{
+  "roles": [
+    { "name": "status-reader", "allowed_services": ["mcp://status"], "allowed_targets": ["*"] },
+    { "name": "calc-user", "allowed_services": ["mcp://calc"], "allowed_targets": ["*"] }
+  ],
+  "bindings": [
+    {
+      "role": "status-reader",
+      "members": ["mesh:system:authenticated"],
+      "claims": { "iss": "https://login.example.com/", "sub": "auth0|sam" }
+    },
+    {
+      "role": "calc-user",
+      "members": ["mesh:system:authenticated"],
+      "claims": {
+        "iss": "https://login.example.com/",
+        "org_id": "org_North",
+        "https://tools.example.com/roles": "analyst"
+      }
+    }
+  ]
+}
