@@ -218,23 +218,33 @@ func TestNoThinkingOnOpenAIIsTraced(t *testing.T) {
 	t.Cleanup(func() { golog.SetupLogging(prev) })
 
 	const marker = "no equivalent on the OpenAI upstream"
-	count := func() int {
-		n := 0
+	// A sentinel, so a line naming it can only be this test's request.
+	const model = "model-under-test-7f3a"
+	lines := func() []string {
+		var out []string
 		for _, line := range logging.RecentLogs() {
 			if strings.Contains(line, marker) {
-				n++
+				out = append(out, line)
 			}
 		}
-		return n
+		return out
 	}
-	before := count()
+	before := len(lines())
 	// A request that carries reasoning the upstream can express is not traced.
-	_, _ = openAIEfforts(t, &CanonicalRequest{Model: "m", Reasoning: &ReasoningConfig{BudgetToken: highThinkingBudget}})
-	if got := count() - before; got != 0 {
+	_, _ = openAIEfforts(t, &CanonicalRequest{Model: model, Reasoning: &ReasoningConfig{BudgetToken: highThinkingBudget}})
+	if got := len(lines()) - before; got != 0 {
 		t.Fatalf("lines matching %q after a request with a budget the effort enum can carry: got %d, want 0", marker, got)
 	}
-	_, _ = openAIEfforts(t, &CanonicalRequest{Model: "m", Reasoning: &ReasoningConfig{BudgetToken: 0}})
-	if got := count() - before; got == 0 {
-		t.Errorf("lines matching %q after a request asking for no thinking: got 0, want at least one; the ask is dropped and nothing says so", marker)
+	_, _ = openAIEfforts(t, &CanonicalRequest{Model: model, Reasoning: &ReasoningConfig{BudgetToken: 0}})
+	got := lines()[before:]
+	if len(got) == 0 {
+		t.Fatalf("lines matching %q after a request asking for no thinking: got 0, want at least one; the ask is dropped and nothing says so", marker)
+	}
+	// Styleguide 6.4: a line says what happened to whom. Without the model,
+	// an operator reading this cannot tell which request lost its ask.
+	for _, line := range got {
+		if !strings.Contains(line, model) {
+			t.Errorf("the traced line: got %q, want it to name the model %q it is about", line, model)
+		}
 	}
 }
