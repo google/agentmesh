@@ -75,7 +75,7 @@ var defaultModelRates = map[string]api.GatewayModelPricing{
 	"claude-3-7-sonnet": {InputPerMillion: 3.0, OutputPerMillion: 15.0, CacheReadPerMillion: 0.30, CacheWritePerMillion: 3.75},
 	"claude-3-5-sonnet": {InputPerMillion: 3.0, OutputPerMillion: 15.0, CacheReadPerMillion: 0.30, CacheWritePerMillion: 3.75},
 	"claude-haiku-5-5":  {InputPerMillion: 0.10, OutputPerMillion: 0.50, CacheReadPerMillion: 0.01, CacheWritePerMillion: 0.125},
-	"claude-haiku-4-5":  {InputPerMillion: 1.0, OutputPerMillion: 5.0, CacheReadPerMillion: 0.10, CacheWritePerMillion: 1.25},
+	"claude-haiku-4":    {InputPerMillion: 1.0, OutputPerMillion: 5.0, CacheReadPerMillion: 0.10, CacheWritePerMillion: 1.25},
 	"claude-3-5-haiku":  {InputPerMillion: 0.80, OutputPerMillion: 4.0, CacheReadPerMillion: 0.08, CacheWritePerMillion: 1.0},
 
 	// OpenAI GPT / o-series / Codex

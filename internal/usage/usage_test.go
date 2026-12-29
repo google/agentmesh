@@ -654,6 +654,7 @@ func TestPricerDefaultRates(t *testing.T) {
 		{"claude-sonnet-4-6", 0.7875},
 		{"claude-haiku-5-5", 0.02625},
 		{"claude-haiku-4-5-20251001", 0.2625},
+		{"claude-haiku-4.5", 0.2625},
 
 		{"gpt-6.3-astra", 1.60},
 		{"gpt-6-astra", 2.50},
