@@ -180,7 +180,7 @@ jobs:
           path: dist
       - name: Google Auth
         id: auth
-        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ vars.WIF_PROVIDER_NAME_APP_STORE }}
           service_account: ${{ vars.SERVICE_ACCOUNT_EMAIL_APP_STORE }}
