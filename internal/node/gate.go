@@ -29,6 +29,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
+	fipsp2p "github.com/google/agentmesh/internal/fipsmode/p2p"
+	"github.com/libp2p/go-libp2p/core/peerstore"
 )
 
 var _ connmgr.ConnectionGater = (*nodeConnGate)(nil)
@@ -65,6 +68,16 @@ func (g *nodeConnGate) InterceptSecured(dir network.Direction, p peer.ID, n netw
 	if g.node.revokedPeers != nil && g.node.revokedPeers.Contains(p.String()) {
 		logger.Warnf("[Gater] InterceptSecured denying %s: in revoked cache", p)
 		return false
+	}
+	if g.node.config.FIPS || fipsmode.Active() {
+		var ps peerstore.Peerstore
+		if g.node.Host != nil {
+			ps = g.node.Host.Peerstore()
+		}
+		if err := fipsp2p.ValidatePeerID(p, ps, true); err != nil {
+			logger.Warnf("[Gater] InterceptSecured denying %s: %v", p, err)
+			return false
+		}
 	}
 	logger.Debugf("[Gater] InterceptSecured allowing %s", p)
 	return true

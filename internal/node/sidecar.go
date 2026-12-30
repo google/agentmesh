@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -224,6 +225,11 @@ func serveTCP(server *http.Server, node *AgentMeshNode, addr, token, certFile, k
 			return fmt.Errorf("token is mandatory when not using mTLS")
 		}
 
+		hardenedTLS, err := fipsmode.TLSConfigForMode(tlsConfig, node.config.FIPS || fipsmode.Active())
+		if err != nil {
+			return fmt.Errorf("failed to configure sidecar TLS: %w", err)
+		}
+
 		listener, err := net.Listen("tcp", addr)
 		if err != nil {
 			return fmt.Errorf("failed to listen on %s: %w", addr, err)
@@ -231,11 +237,10 @@ func serveTCP(server *http.Server, node *AgentMeshNode, addr, token, certFile, k
 		actualAddr := listener.Addr().String()
 		node.BoundHTTPAddr = actualAddr
 
-		server.TLSConfig = tlsConfig
+		server.TLSConfig = hardenedTLS
 		reloaderCtx, cancelReloader := context.WithCancel(context.Background())
 		server.RegisterOnShutdown(cancelReloader)
 		go reloader.Start(reloaderCtx)
-
 		logger.Infof("Starting MCP server on TCP address %s (with TLS Sidecar)", actualAddr)
 		go func() {
 			defer cancelReloader()
@@ -404,11 +409,18 @@ func StartUnauthSidecarServer(controlPlaneURL, addr, socketPath, certFile, keyFi
 
 		actualAddr := listener.Addr().String()
 		if reloader != nil {
-			server.TLSConfig = reloader.ServerTLSConfig()
+			hardenedTLS, err := fipsmode.TLSConfig(reloader.ServerTLSConfig())
+			if err != nil {
+				_ = listener.Close()
+				if socketListener != nil {
+					_ = socketListener.Close()
+				}
+				return nil, fmt.Errorf("failed to configure sidecar TLS: %w", err)
+			}
+			server.TLSConfig = hardenedTLS
 			reloaderCtx, cancelReloader := context.WithCancel(context.Background())
 			server.RegisterOnShutdown(cancelReloader)
 			go reloader.Start(reloaderCtx)
-
 			logger.Infof("Starting Unauthenticated MCP server on TCP address %s (with TLS Sidecar)", actualAddr)
 			go func() {
 				defer cancelReloader()

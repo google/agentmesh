@@ -39,6 +39,8 @@ import (
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
 	cpclient "github.com/google/agentmesh/internal/controlplane/client"
+	"github.com/google/agentmesh/internal/fipsmode"
+	fipsp2p "github.com/google/agentmesh/internal/fipsmode/p2p"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/p2plimits"
 	"github.com/google/agentmesh/internal/ratelimit"
@@ -53,16 +55,10 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	"github.com/libp2p/go-libp2p/p2p/net/connmgr"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
-	"github.com/libp2p/go-libp2p/p2p/security/noise"
-	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
-	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
-	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
-	libp2pwebrtc "github.com/libp2p/go-libp2p/p2p/transport/webrtc"
-	ws "github.com/libp2p/go-libp2p/p2p/transport/websocket"
-	libp2pwebtransport "github.com/libp2p/go-libp2p/p2p/transport/webtransport"
 	"github.com/libp2p/go-msgio"
 	"github.com/multiformats/go-multiaddr"
 	madns "github.com/multiformats/go-multiaddr-dns"
@@ -121,6 +117,16 @@ func (g *routerConnGate) InterceptAccept(network.ConnMultiaddrs) bool {
 func (g *routerConnGate) InterceptSecured(_ network.Direction, p peer.ID, _ network.ConnMultiaddrs) bool {
 	if _, banned := g.r.bannedPeers.Load(p); banned {
 		return false
+	}
+	if g.r.fipsActive() {
+		var ps peerstore.Peerstore
+		if g.r.Host != nil {
+			ps = g.r.Host.Peerstore()
+		}
+		if err := fipsp2p.ValidatePeerID(p, ps, true); err != nil {
+			logger.Warnf("[Gater] Rejecting peer %s: %v", p, err)
+			return false
+		}
 	}
 	return true
 }
@@ -534,32 +540,16 @@ func NewRouter(ctx context.Context, config Options) (*Router, error) {
 	}, nil
 }
 
-// transportOptions mirrors libp2p.DefaultTransports, attaching the HTTP
-// fallback handler to the WebSocket transport in single-port mode. The
-// explicit list is required because combining DefaultTransports with an
-// extra Transport(websocket.New, ...) registers the WS transport twice and
-// fails host construction.
+func (r *Router) fipsActive() bool {
+	return r.config.FIPS || fipsmode.Active()
+}
+
+// transportOptions selects FIPS-hardened transports (TCP, QUIC, WebSocket over
+// libp2p TLS 1.3; no WebRTC or WebTransport) when FIPS mode is active, or
+// mirrors libp2p.DefaultTransports otherwise, attaching HTTPFallbackHandler
+// to the WebSocket transport in single-port mode.
 func (r *Router) transportOptions() libp2p.Option {
-	var wsOpts []any
-	if r.config.HTTPFallbackHandler != nil {
-		wsOpts = append(wsOpts, ws.WithHTTPHandler(r.config.HTTPFallbackHandler))
-	}
-	if r.config.HTTPFallbackTLSConfig != nil {
-		wsOpts = append(wsOpts, ws.WithTLSConfig(r.config.HTTPFallbackTLSConfig))
-	}
-	if r.cpTLSConfig != nil {
-		wsOpts = append(wsOpts, ws.WithTLSClientConfig(r.cpTLSConfig.Clone()))
-	}
-	if len(wsOpts) == 0 {
-		return libp2p.DefaultTransports
-	}
-	return libp2p.ChainOptions(
-		libp2p.Transport(tcp.NewTCPTransport),
-		libp2p.Transport(libp2pquic.NewTransport),
-		libp2p.Transport(ws.New, wsOpts...),
-		libp2p.Transport(libp2pwebtransport.New),
-		libp2p.Transport(libp2pwebrtc.New),
-	)
+	return fipsp2p.TransportOptionsWithTLS(r.fipsActive(), r.config.HTTPFallbackHandler, r.config.HTTPFallbackTLSConfig, r.cpTLSConfig)
 }
 
 // Start performs enrollment, syncs keys, launches libp2p host, and starts tasks.
@@ -582,6 +572,9 @@ func (r *Router) Start() (retErr error) {
 	priv, err := getOrGeneratePeerKey(r.config.KeysDBPath)
 	if err != nil {
 		return fmt.Errorf("failed to load/generate peer identity: %w", err)
+	}
+	if err := fipsp2p.ValidatePrivateKey(priv, r.fipsActive()); err != nil {
+		return err
 	}
 	r.privKey = priv
 
@@ -616,10 +609,10 @@ func (r *Router) Start() (retErr error) {
 		libp2p.Identity(r.privKey),
 		r.transportOptions(),
 		libp2p.ListenAddrStrings(r.config.ListenAddrs...),
-		// TLS first: Go peers and the Node/Python SDKs land on it. Noise is
-		// what a browser can speak; both bind the connection to the peer ID.
-		libp2p.Security(libp2ptls.ID, libp2ptls.New),
-		libp2p.Security(noise.ID, noise.New),
+		// TLS first: Go peers and the Node/Python SDKs land on it. In FIPS
+		// 140-3 mode, Noise is disabled completely so only libp2p TLS 1.3 is
+		// negotiated.
+		fipsp2p.SecurityOptions(r.fipsActive()),
 		libp2p.ConnectionManager(cm),
 		libp2p.ConnectionGater(&routerConnGate{r: r}),
 		libp2p.EnableAutoNATv2(),

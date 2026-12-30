@@ -1,0 +1,292 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package p2p
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"io"
+	"testing"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
+	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
+	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
+)
+
+func TestValidatePublicKey(t *testing.T) {
+	_, edPub, err := crypto.GenerateKeyPair(crypto.Ed25519, -1)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(Ed25519): %v", err)
+	}
+	_, ecPub, err := crypto.GenerateKeyPair(crypto.ECDSA, -1)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(ECDSA): %v", err)
+	}
+	_, secpPub, err := crypto.GenerateKeyPair(crypto.Secp256k1, -1)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(Secp256k1): %v", err)
+	}
+	_, rsaPub, err := crypto.GenerateKeyPair(crypto.RSA, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(RSA): %v", err)
+	}
+	p224Raw, err := ecdsa.GenerateKey(elliptic.P224(), rand.Reader)
+	if err != nil && !Active() {
+		t.Fatalf("GenerateKey(P224): %v", err)
+	}
+	var p224Pub crypto.PubKey
+	if p224Raw != nil {
+		_, p224Pub, err = crypto.ECDSAKeyPairFromKey(p224Raw)
+		if err != nil {
+			t.Fatalf("ECDSAKeyPairFromKey(P224): %v", err)
+		}
+	}
+
+	tests := []struct {
+		name       string
+		pub        crypto.PubKey
+		fipsActive bool
+		wantErr    bool
+	}{
+		{name: "non-fips allows secp256k1", pub: secpPub, fipsActive: false, wantErr: false},
+		{name: "fips allows ed25519", pub: edPub, fipsActive: true, wantErr: false},
+		{name: "fips allows ecdsa p256", pub: ecPub, fipsActive: true, wantErr: false},
+		{name: "fips rejects secp256k1", pub: secpPub, fipsActive: true, wantErr: true},
+		{name: "fips rejects rsa", pub: rsaPub, fipsActive: true, wantErr: true},
+		{name: "fips rejects nil", pub: nil, fipsActive: true, wantErr: true},
+	}
+	if p224Pub != nil {
+		tests = append(tests, struct {
+			name       string
+			pub        crypto.PubKey
+			fipsActive bool
+			wantErr    bool
+		}{name: "fips rejects ecdsa p224", pub: p224Pub, fipsActive: true, wantErr: true})
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidatePublicKey(tc.pub, tc.fipsActive)
+			if tc.wantErr && err == nil {
+				t.Fatalf("ValidatePublicKey(%s, %t) = nil, want error", tc.name, tc.fipsActive)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("ValidatePublicKey(%s, %t) unexpected error: %v", tc.name, tc.fipsActive, err)
+			}
+		})
+	}
+}
+
+func TestValidatePrivateKey(t *testing.T) {
+	edPriv, _, err := crypto.GenerateKeyPair(crypto.Ed25519, -1)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(Ed25519): %v", err)
+	}
+	secpPriv, _, err := crypto.GenerateKeyPair(crypto.Secp256k1, -1)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(Secp256k1): %v", err)
+	}
+	tests := []struct {
+		name       string
+		priv       crypto.PrivKey
+		fipsActive bool
+		wantErr    bool
+	}{
+		{name: "non-fips allows secp256k1", priv: secpPriv, fipsActive: false},
+		{name: "fips allows ed25519", priv: edPriv, fipsActive: true},
+		{name: "fips rejects secp256k1", priv: secpPriv, fipsActive: true, wantErr: true},
+		{name: "fips rejects nil", priv: nil, fipsActive: true, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidatePrivateKey(tc.priv, tc.fipsActive)
+			if tc.wantErr && err == nil {
+				t.Fatalf("ValidatePrivateKey(%s) = nil, want error", tc.name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("ValidatePrivateKey(%s) unexpected error: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestValidatePeerID(t *testing.T) {
+	_, edPub, err := crypto.GenerateKeyPair(crypto.Ed25519, -1)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(Ed25519): %v", err)
+	}
+	edID, err := peer.IDFromPublicKey(edPub)
+	if err != nil {
+		t.Fatalf("IDFromPublicKey(Ed25519): %v", err)
+	}
+	_, secpPub, err := crypto.GenerateKeyPair(crypto.Secp256k1, -1)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(Secp256k1): %v", err)
+	}
+	secpID, err := peer.IDFromPublicKey(secpPub)
+	if err != nil {
+		t.Fatalf("IDFromPublicKey(Secp256k1): %v", err)
+	}
+
+	if err := ValidatePeerID(edID, nil, true); err != nil {
+		t.Fatalf("ValidatePeerID(Ed25519, true) unexpected error: %v", err)
+	}
+	if err := ValidatePeerID(secpID, nil, true); err == nil {
+		t.Fatal("ValidatePeerID(Secp256k1, true) = nil, want error")
+	}
+	if err := ValidatePeerID(secpID, nil, false); err != nil {
+		t.Fatalf("ValidatePeerID(Secp256k1, false) unexpected error: %v", err)
+	}
+}
+
+func TestValidateListenAddrs(t *testing.T) {
+	tests := []struct {
+		name       string
+		addrs      []string
+		fipsActive bool
+		wantErr    bool
+	}{
+		{name: "fips allows tcp/ws/quic", addrs: []string{"/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/tcp/0/ws", "/ip4/127.0.0.1/udp/0/quic-v1"}, fipsActive: true},
+		{name: "fips rejects webtransport", addrs: []string{"/ip4/127.0.0.1/udp/0/quic-v1/webtransport"}, fipsActive: true, wantErr: true},
+		{name: "fips rejects webrtc-direct", addrs: []string{"/ip4/127.0.0.1/udp/0/webrtc-direct"}, fipsActive: true, wantErr: true},
+		{name: "non-fips allows webtransport", addrs: []string{"/ip4/127.0.0.1/udp/0/quic-v1/webtransport"}, fipsActive: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateListenAddrs(tc.addrs, tc.fipsActive)
+			if tc.wantErr && err == nil {
+				t.Fatalf("ValidateListenAddrs(%v, %t) = nil, want error", tc.addrs, tc.fipsActive)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("ValidateListenAddrs(%v, %t) unexpected error: %v", tc.addrs, tc.fipsActive, err)
+			}
+		})
+	}
+}
+
+func TestSecurityAndTransportsFIPSMode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// FIPS host: TLS only, explicit FIPS transports.
+	server, err := libp2p.New(
+		TransportOptions(true, nil),
+		SecurityOptions(true),
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+	)
+	if err != nil {
+		t.Fatalf("libp2p.New(fips server): %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	// Noise-only peer MUST fail to connect to the FIPS host.
+	noiseClient, err := libp2p.New(
+		libp2p.NoListenAddrs,
+		libp2p.Security(noise.ID, noise.New),
+	)
+	if err != nil {
+		t.Fatalf("libp2p.New(noise client): %v", err)
+	}
+	t.Cleanup(func() { _ = noiseClient.Close() })
+
+	if err := noiseClient.Connect(ctx, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err == nil {
+		t.Fatal("Noise-only client connected to FIPS host; expected rejection")
+	}
+
+	// FIPS TLS client MUST connect and negotiate libp2ptls.
+	fipsClient, err := libp2p.New(
+		libp2p.NoListenAddrs,
+		TransportOptions(true, nil),
+		SecurityOptions(true),
+	)
+	if err != nil {
+		t.Fatalf("libp2p.New(fips client): %v", err)
+	}
+	t.Cleanup(func() { _ = fipsClient.Close() })
+
+	if err := fipsClient.Connect(ctx, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err != nil {
+		t.Fatalf("FIPS client connect failed: %v", err)
+	}
+	conns := fipsClient.Network().ConnsToPeer(server.ID())
+	if len(conns) == 0 {
+		t.Fatal("no connection recorded to FIPS server")
+	}
+	if got := conns[0].ConnState().Security; got != libp2ptls.ID {
+		t.Fatalf("negotiated security = %q, want %q", got, libp2ptls.ID)
+	}
+}
+
+func TestQUICLiveHandshakeAndTransfer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	const echoProto = "/agentmesh/fips-quic-probe/1.0.0"
+
+	server, err := libp2p.New(
+		libp2p.Transport(libp2pquic.NewTransport),
+		SecurityOptions(true),
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/udp/0/quic-v1"),
+	)
+	if err != nil {
+		t.Fatalf("libp2p.New(quic server): %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	server.SetStreamHandler(echoProto, func(s network.Stream) {
+		defer func() { _ = s.Close() }()
+		_, _ = io.Copy(s, s)
+	})
+
+	client, err := libp2p.New(
+		libp2p.NoListenAddrs,
+		libp2p.Transport(libp2pquic.NewTransport),
+		SecurityOptions(true),
+	)
+	if err != nil {
+		t.Fatalf("libp2p.New(quic client): %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	if err := client.Connect(ctx, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()}); err != nil {
+		t.Fatalf("QUIC Connect failed: %v", err)
+	}
+	stream, err := client.NewStream(ctx, server.ID(), echoProto)
+	if err != nil {
+		t.Fatalf("QUIC NewStream failed: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	want := "fips-140-3-quic-live-payload"
+	if _, err := io.WriteString(stream, want); err != nil {
+		t.Fatalf("QUIC stream write: %v", err)
+	}
+	if err := stream.CloseWrite(); err != nil {
+		t.Fatalf("QUIC stream CloseWrite: %v", err)
+	}
+	gotBytes, err := io.ReadAll(stream)
+	if err != nil {
+		t.Fatalf("QUIC stream read: %v", err)
+	}
+	if string(gotBytes) != want {
+		t.Fatalf("QUIC echo = %q, want %q", string(gotBytes), want)
+	}
+}

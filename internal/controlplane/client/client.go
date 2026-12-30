@@ -36,6 +36,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/version"
 )
 
@@ -185,6 +186,18 @@ func NewHTTPClient(timeout time.Duration, allowInsecure func() bool, component s
 func NewHTTPClientWithTransport(timeout time.Duration, base http.RoundTripper, allowInsecure func() bool, component string) *http.Client {
 	if allowInsecure == nil {
 		allowInsecure = func() bool { return false }
+	}
+	if fipsmode.Active() {
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		if dt, ok := base.(*http.Transport); ok {
+			tr := dt.Clone()
+			if tlsCfg, err := fipsmode.TLSConfig(tr.TLSClientConfig); err == nil {
+				tr.TLSClientConfig = tlsCfg
+			}
+			base = tr
+		}
 	}
 	return &http.Client{
 		Timeout: timeout,

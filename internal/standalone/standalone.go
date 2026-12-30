@@ -21,8 +21,8 @@
 package standalone
 
 import (
-	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -128,6 +128,9 @@ type Options struct {
 	// components; zero values keep each component's defaults.
 	ControlPlane ControlPlaneTunables
 	Router       RouterTunables
+	// FIPS enables strict FIPS 140-3 transport, TLS, and key-type enforcement
+	// across the embedded control plane and router.
+	FIPS bool
 }
 
 // ControlPlaneTunables are the embedded control plane's operator knobs.
@@ -370,6 +373,7 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 		AdminToken:                  s.adminToken,
 		AutoApproveEnrollment:       !s.opts.ControlPlane.ManualEnrollment,
 		STSIssuerURL:                s.opts.ExternalURL,
+		FIPS:                        s.opts.FIPS,
 	}, store)
 	if err != nil {
 		return fmt.Errorf("failed to create control plane: %w", err)
@@ -478,6 +482,7 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 		ControlPlaneSyncInterval: s.opts.Router.ControlPlaneSyncInterval,
 		LowWaterMark:             s.opts.Router.LowWaterMark,
 		HighWaterMark:            s.opts.Router.HighWaterMark,
+		FIPS:                     s.opts.FIPS,
 		RelayLimitDuration:       s.opts.Router.RelayLimitDuration,
 		RelayLimitData:           int64(s.opts.Router.RelayLimitData),
 		ShutdownLeaseTTL:         s.opts.Router.ShutdownLeaseTTL,
@@ -891,7 +896,8 @@ func ensureRouterKey(keyPath, adminToken string) error {
 		return nil
 	}
 	seed := sha256.Sum256([]byte("agentmesh-one-router-ed25519-v1:" + strings.TrimSpace(adminToken)))
-	priv, _, err := crypto.GenerateEd25519Key(bytes.NewReader(seed[:]))
+	stdPriv := ed25519.NewKeyFromSeed(seed[:])
+	priv, err := crypto.UnmarshalEd25519PrivateKey(stdPriv)
 	if err != nil {
 		return err
 	}

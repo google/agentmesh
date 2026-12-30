@@ -36,6 +36,7 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/google/agentmesh/api"
 	cpclient "github.com/google/agentmesh/internal/controlplane/client"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/google/agentmesh/internal/version"
 	"golang.org/x/oauth2"
@@ -165,14 +166,32 @@ func NewServer(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cpTLSConfig != nil {
+		cpTLSConfig, err = fipsmode.TLSConfig(cpTLSConfig)
+		if err != nil {
+			return nil, fmt.Errorf("console control-plane TLS config: %w", err)
+		}
+	}
 	cpTransport := cpclient.NewBaseTransport(cpTLSConfig)
 
 	var provider *oidc.Provider
 	var clientID string
 
+	httpTransport := http.DefaultTransport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := dt.Clone()
+		tlsCfg, err := fipsmode.TLSConfig(tr.TLSClientConfig)
+		if err != nil {
+			return nil, fmt.Errorf("console TLS config: %w", err)
+		}
+		tr.TLSClientConfig = tlsCfg
+		httpTransport = tr
+	}
+
 	const maxControlPlaneInfoBytes = 1 << 20
 	client := &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:   10 * time.Second,
+		Transport: httpTransport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -208,7 +227,7 @@ func NewServer(cfg Config) (*Server, error) {
 			fmt.Fprintf(os.Stderr, "Warning: ignoring unsafe OIDC issuer %q: %v\n", info.OidcIssuer, err)
 		} else {
 			// Bound the discovery client so an unresponsive issuer can't hang startup.
-			oidcClient := &http.Client{Timeout: 10 * time.Second}
+			oidcClient := &http.Client{Timeout: 10 * time.Second, Transport: httpTransport}
 			discoveryCtx := oidc.ClientContext(context.Background(), oidcClient)
 			provider, err = discoverProviderWithRetry(discoveryCtx, info.OidcIssuer, oidcDiscoveryMaxAttempts, oidcDiscoveryBaseDelay, oidcDiscoveryMaxDelay)
 			if err != nil {
@@ -239,6 +258,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	// Create reverse proxy to the control plane
 	proxy := &httputil.ReverseProxy{
+		Transport: httpTransport,
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(controlPlaneURL)
 			// Preserve the upstream control plane host so virtual-hosted, Cloud Run,

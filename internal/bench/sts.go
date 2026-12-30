@@ -388,10 +388,9 @@ func newSTSEnv(ctx context.Context) (*stsBenchEnv, error) {
 		OIDCIssuer:            issuer,
 		AllowedAudiences:      []string{"agentmesh-audience"},
 		LeaseDuration:         time.Minute,
-		KeyRotationInterval:   12 * time.Hour,
-		KeyGracePeriod:        10 * time.Minute,
-		InsecureSkipTLSVerify: true,
-		BiscuitTimeout:        10 * time.Second,
+		KeyRotationInterval: 12 * time.Hour,
+		KeyGracePeriod:      10 * time.Minute,
+		BiscuitTimeout:      10 * time.Second,
 		STSRateLimit:          100000,
 		STSRateBurst:          100000,
 	}, store)

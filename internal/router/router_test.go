@@ -126,10 +126,9 @@ func setupControlPlane(t *testing.T, oidcIssuer string) (*controlplane.Server, s
 		OIDCIssuer:            oidcIssuer,
 		AllowedAudiences:      []string{"agentmesh-audience"},
 		LeaseDuration:         5 * time.Second,
-		KeyRotationInterval:   12 * time.Hour,
-		KeyGracePeriod:        10 * time.Minute,
-		InsecureSkipTLSVerify: true,
-		BiscuitTimeout:        1 * time.Second,
+		KeyRotationInterval: 12 * time.Hour,
+		KeyGracePeriod:      10 * time.Minute,
+		BiscuitTimeout:      1 * time.Second,
 	}
 
 	// Bootstrap Policy granting 'router' role to group 'routers'

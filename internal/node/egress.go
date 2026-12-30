@@ -33,6 +33,7 @@ import (
 	cpclient "github.com/google/agentmesh/internal/controlplane/client"
 	"github.com/google/agentmesh/internal/credprovider"
 	"github.com/google/agentmesh/internal/envoy"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -232,12 +233,22 @@ func (s *EgressService) Init(ctx context.Context) error {
 	var baseTransport *http.Transport
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 		cloned := dt.Clone()
+		tlsCfg, err := fipsmode.TLSConfig(cloned.TLSClientConfig)
+		if err != nil {
+			return fmt.Errorf("egress TLS config: %w", err)
+		}
+		cloned.TLSClientConfig = tlsCfg
 		cloned.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
 			return dialSafeEgressTCP(ctx, addr, allowLocal)
 		}
 		baseTransport = cloned
 	} else {
+		tlsCfg, err := fipsmode.TLSConfig(nil)
+		if err != nil {
+			return fmt.Errorf("egress TLS config: %w", err)
+		}
 		baseTransport = &http.Transport{
+			TLSClientConfig: tlsCfg,
 			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 				return dialSafeEgressTCP(ctx, addr, allowLocal)
 			},
