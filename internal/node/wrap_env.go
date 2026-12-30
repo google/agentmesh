@@ -76,6 +76,7 @@ func buildWrapEnvWithCase(baseEnv []string, client, gwURL, sessionID, llmTok, pr
 			"GOOGLE_API_KEY":       true,
 			"AZURE_OPENAI_API_KEY": true,
 			"OPENROUTER_API_KEY":   true,
+			"AIMLAPI_API_KEY":      true,
 		}
 		if client != "claude" || !oauthPassthrough {
 			providerRemove["CLAUDE_CODE_OAUTH_TOKEN"] = true

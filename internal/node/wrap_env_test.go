@@ -126,4 +126,17 @@ func TestBuildWrapEnvWithExtraScrub(t *testing.T) {
 			t.Fatalf("HTTP_PROXY = %q, want https scheme", got["HTTP_PROXY"])
 		}
 	})
+
+	t.Run("scrubs AIMLAPI_API_KEY only when gateway URL is active", func(t *testing.T) {
+		envWithAIMLAPI := append(append([]string(nil), base...), "AIMLAPI_API_KEY=aiml-secret")
+		got := envToMap(BuildWrapEnvWithExtraScrub(envWithAIMLAPI, "codex", "http://127.0.0.1:8080", "ws_aiml", "amw_llm_aiml", "amw_proxy_aiml", false, nil))
+		if _, ok := got["AIMLAPI_API_KEY"]; ok {
+			t.Fatalf("AIMLAPI_API_KEY must be scrubbed when gateway URL is active, got %q", got["AIMLAPI_API_KEY"])
+		}
+
+		noGateway := envToMap(BuildWrapEnvWithExtraScrub(envWithAIMLAPI, "codex", "", "ws_aiml", "", "", false, nil))
+		if noGateway["AIMLAPI_API_KEY"] != "aiml-secret" {
+			t.Fatalf("AIMLAPI_API_KEY must be kept when no gateway URL is injected, got %q", noGateway["AIMLAPI_API_KEY"])
+		}
+	})
 }

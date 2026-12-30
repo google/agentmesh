@@ -662,6 +662,17 @@ func TestPricerBedrockAndPrefixBoundaries(t *testing.T) {
 	if match.EstimatedCostUSD <= 0 {
 		t.Fatalf("gpt-4o-2024-08-06 did not match gpt-4o pricing")
 	}
+
+	// AI/ML API gateway route prefix is stripped like other provider prefixes.
+	aimlapi := Record{
+		TrustZone:   api.TrustZonePublic,
+		ServedModel: "aimlapi:gpt-4o",
+		Usage:       TokenUsage{InputTokens: 1_000_000},
+	}
+	pricer.Apply(&aimlapi)
+	if aimlapi.EstimatedCostUSD != match.EstimatedCostUSD {
+		t.Fatalf("aimlapi:gpt-4o cost = %v, want gpt-4o cost %v", aimlapi.EstimatedCostUSD, match.EstimatedCostUSD)
+	}
 }
 
 func TestOTLPPrivateNetworkPolicyQueryURLAndErrorRedaction(t *testing.T) {

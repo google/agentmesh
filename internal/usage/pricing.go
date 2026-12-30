@@ -196,7 +196,7 @@ func normalizeModelKey(model string) string {
 		// only strip gateway prefixes like "mesh:", "anthropic:", "openai:", "gemini:".
 		prefix := strings.TrimSuffix(m, ":"+rest)
 		switch prefix {
-		case "mesh", "anthropic", "openai", "gemini", "vertex", "bedrock", "azure", "openrouter":
+		case "mesh", "anthropic", "openai", "gemini", "vertex", "bedrock", "azure", "openrouter", "aimlapi":
 			m = rest
 		}
 	}

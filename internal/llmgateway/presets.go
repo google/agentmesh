@@ -99,6 +99,19 @@ func BuiltinPresets(ctx context.Context, includeOllamaProbe bool) []api.GatewayP
 		})
 	}
 
+	if strings.TrimSpace(os.Getenv("AIMLAPI_API_KEY")) != "" {
+		out = append(out, api.GatewayProviderConfig{
+			Name:           "aimlapi",
+			Protocol:       api.GatewayProtocolOpenAIChat,
+			Backend:        api.GatewayBackendDirect,
+			TrustZone:      api.TrustZonePublic,
+			BaseURL:        "https://api.aimlapi.com",
+			Auth:           api.GatewayAuthAPIKey,
+			APIKeyEnv:      "AIMLAPI_API_KEY",
+			DiscoverModels: true,
+		})
+	}
+
 	if includeOllamaProbe && probeLoopbackEndpoint(ctx, "http://127.0.0.1:11434/v1/models") {
 		out = append(out, api.GatewayProviderConfig{
 			Name:           "ollama",
