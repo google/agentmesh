@@ -16,13 +16,16 @@ package tunnel
 
 import (
 	"context"
+	"crypto/tls"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/google/agentmesh/internal/fipsmode"
 )
 
 func codespaceEnv(name, domain string) func(string) string {
@@ -37,18 +40,22 @@ func codespaceEnv(name, domain string) func(string) string {
 	}
 }
 
-// rewriteTo sends every request to the test server standing in for GitHub's
-// proxy, whatever host the request names.
-type rewriteTo string
-
-func (r rewriteTo) RoundTrip(req *http.Request) (*http.Response, error) {
-	u, err := url.Parse(string(r))
-	if err != nil {
-		return nil, err
+// proxyTransport returns an *http.Transport that routes every HTTPS request to
+// the test TLS server standing in for GitHub's proxy, regardless of hostname,
+// so fipsmode.HTTPTransport can inspect and enforce TLS 1.3 on it.
+func proxyTransport(srv *httptest.Server) *http.Transport {
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	addr := srv.Listener.Addr().String()
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
 	}
-	req = req.Clone(req.Context())
-	req.URL.Scheme, req.URL.Host = u.Scheme, u.Host
-	return http.DefaultTransport.RoundTrip(req)
+	if tr.TLSClientConfig == nil {
+		tr.TLSClientConfig = &tls.Config{}
+	} else {
+		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+	}
+	tr.TLSClientConfig.ServerName = "example.com"
+	return tr
 }
 
 // scriptedProxy answers /healthz with the given statuses in order and the
@@ -56,7 +63,7 @@ func (r rewriteTo) RoundTrip(req *http.Request) (*http.Response, error) {
 func scriptedProxy(t *testing.T, statuses ...int) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	var n atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/healthz" {
 			t.Errorf("probe requested %s, want /healthz", r.URL.Path)
 		}
@@ -75,8 +82,12 @@ func scriptedProxy(t *testing.T, statuses ...int) (*httptest.Server, *atomic.Int
 
 func TestCodespacesOpenDerivesURLFromPlatformEnv(t *testing.T) {
 	c := &Codespaces{
-		Getenv:       codespaceEnv("octocat-agentmesh-abc123", "app.github.dev"),
-		Transport:    rewriteTo("http://127.0.0.1:0"),
+		Getenv: codespaceEnv("octocat-agentmesh-abc123", "app.github.dev"),
+		Transport: &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return nil, net.ErrClosed
+			},
+		},
 		ProbeTimeout: 10 * time.Millisecond,
 	}
 	tun, err := c.Open(context.Background(), "http://127.0.0.1:8080")
@@ -129,7 +140,7 @@ func TestCodespacesOpenRejectsOtherPlatforms(t *testing.T) {
 func TestCodespacesProbeWaitsForTheMeshBehindThePublicPort(t *testing.T) {
 	// 502 is what the proxy returns while agentmesh-one is still binding.
 	proxy, n := scriptedProxy(t, http.StatusBadGateway, http.StatusBadGateway, http.StatusOK)
-	c := &Codespaces{Transport: rewriteTo(proxy.URL), ProbeInterval: time.Millisecond}
+	c := &Codespaces{Transport: proxyTransport(proxy), ProbeInterval: time.Millisecond}
 	if got := c.probe(context.Background(), "https://name-8080.app.github.dev", time.Now().Add(5*time.Second), true); got != probeReachable {
 		t.Fatalf("probe = %v, want probeReachable", got)
 	}
@@ -140,7 +151,7 @@ func TestCodespacesProbeWaitsForTheMeshBehindThePublicPort(t *testing.T) {
 
 func TestCodespacesProbeReportsGitHubLoginGateOnce(t *testing.T) {
 	proxy, n := scriptedProxy(t, http.StatusFound, http.StatusUnauthorized, http.StatusOK)
-	c := &Codespaces{Transport: rewriteTo(proxy.URL), ProbeInterval: time.Millisecond}
+	c := &Codespaces{Transport: proxyTransport(proxy), ProbeInterval: time.Millisecond}
 	if got := c.probe(context.Background(), "https://name-8080.app.github.dev", time.Now().Add(5*time.Second), true); got != probePrivate {
 		t.Fatalf("first probe = %v, want probePrivate", got)
 	}
@@ -158,7 +169,7 @@ func TestCodespacesProbeReportsGitHubLoginGateOnce(t *testing.T) {
 
 func TestCodespacesProbeGivesUpAtDeadlineAndOnCancel(t *testing.T) {
 	proxy, _ := scriptedProxy(t, http.StatusBadGateway)
-	c := &Codespaces{Transport: rewriteTo(proxy.URL), ProbeInterval: time.Millisecond}
+	c := &Codespaces{Transport: proxyTransport(proxy), ProbeInterval: time.Millisecond}
 	if got := c.probe(context.Background(), "https://name-8080.app.github.dev", time.Now().Add(20*time.Millisecond), true); got != probeTimeout {
 		t.Fatalf("probe = %v, want probeTimeout", got)
 	}
@@ -166,6 +177,25 @@ func TestCodespacesProbeGivesUpAtDeadlineAndOnCancel(t *testing.T) {
 	cancel()
 	if got := c.probe(ctx, "https://name-8080.app.github.dev", time.Time{}, true); got != probeCancelled {
 		t.Fatalf("probe = %v, want probeCancelled", got)
+	}
+}
+
+func TestCodespacesProbeEnforcesFIPSOnCustomTransport(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	c := &Codespaces{Transport: proxyTransport(srv), ProbeInterval: 5 * time.Millisecond}
+	got := c.probe(context.Background(), "https://name-8080.app.github.dev", time.Now().Add(50*time.Millisecond), true)
+	want := probeReachable
+	if fipsmode.Active() {
+		want = probeTimeout
+	}
+	if got != want {
+		t.Fatalf("probe against TLS 1.2-only server (fips=%v) = %v, want %v", fipsmode.Active(), got, want)
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -544,7 +545,8 @@ func TestControlPlaneFIPSRejectsPreExistingNonFIPSNodeInAdmittedNodeAndOAuth(t *
 	}
 
 	// 4. POST /sts/token presented by a valid Ed25519 egress node on behalf of a
-	// pre-existing Secp256k1 caller Biscuit MUST be rejected by checkBiscuitRevocationAndBans.
+	// pre-existing Secp256k1 caller Biscuit MUST reach checkBiscuitRevocationAndBans
+	// and be rejected with a FIPS 140-3 error.
 	egPriv, egPub, err := crypto.GenerateKeyPair(crypto.Ed25519, -1)
 	if err != nil {
 		t.Fatalf("GenerateKeyPair(Ed25519): %v", err)
@@ -576,7 +578,7 @@ func TestControlPlaneFIPSRejectsPreExistingNonFIPSNodeInAdmittedNodeAndOAuth(t *
 		[]*api.PolicyBinding{{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}}},
 		[]*api.EgressDestination{{
 			Name:     "bigquery.googleapis.com",
-			ServedBy: []string{egPID.String()},
+			ServedBy: []string{api.RoleNode},
 			Broker: &api.CredentialBroker{
 				Kind: &api.CredentialBroker_OidcFederation{
 					OidcFederation: &api.OIDCFederation{
@@ -589,33 +591,229 @@ func TestControlPlaneFIPSRejectsPreExistingNonFIPSNodeInAdmittedNodeAndOAuth(t *
 	); err != nil {
 		t.Fatalf("SavePolicyDocument: %v", err)
 	}
-	ts := time.Now().UnixMilli()
-	sig, err := egPriv.Sign(api.STSTokenChallenge(egPID.String(), ts))
-	if err != nil {
-		t.Fatalf("Sign(sts): %v", err)
+
+	callSTS := func(callerBiscuit []byte) (int, string) {
+		t.Helper()
+		ts := time.Now().UnixMilli()
+		sig, signErr := egPriv.Sign(api.STSTokenChallenge(egPID.String(), ts))
+		if signErr != nil {
+			t.Fatalf("Sign(sts): %v", signErr)
+		}
+		stsReqBytes, mErr := proto.Marshal(&api.STSTokenRequest{
+			Biscuit:            callerBiscuit,
+			Destination:        "bigquery.googleapis.com",
+			Audience:           "https://sts.example.com",
+			ChallengeUnixMs:    ts,
+			ChallengeSignature: sig,
+		})
+		if mErr != nil {
+			t.Fatalf("proto.Marshal(STSTokenRequest): %v", mErr)
+		}
+		stsReq, reqErr := http.NewRequest(http.MethodPost, baseURL+"/sts/token", bytes.NewReader(stsReqBytes))
+		if reqErr != nil {
+			t.Fatalf("NewRequest(/sts/token): %v", reqErr)
+		}
+		stsReq.Header.Set("Content-Type", "application/x-protobuf")
+		stsReq.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(egBiscuit))
+		stsResp, doErr := client.Do(stsReq)
+		if doErr != nil {
+			t.Fatalf("POST /sts/token: %v", doErr)
+		}
+		body, _ := io.ReadAll(stsResp.Body)
+		_ = stsResp.Body.Close()
+		return stsResp.StatusCode, string(body)
 	}
-	stsReqBytes, err := proto.Marshal(&api.STSTokenRequest{
-		Biscuit:            attenuatedSecp,
-		Destination:        "bigquery.googleapis.com",
-		Audience:           "https://sts.example.com",
-		ChallengeUnixMs:    ts,
-		ChallengeSignature: sig,
+
+	if code, body := callSTS(attenuatedSecp); code != http.StatusForbidden || !strings.Contains(body, "FIPS 140-3") {
+		t.Fatalf("POST /sts/token with Secp256k1 caller Biscuit = %d (%q), want 403 containing %q", code, body, "FIPS 140-3")
+	}
+
+	// 5. Pre-existing non-inline non-FIPS key (RSA-2048, whose peer ID is a SHA-256
+	// multihash rather than an inline key) MUST also be rejected via nodeRec.PublicKey
+	// validation in checkBiscuitRevocationAndBans on both /oauth/token and /sts/token.
+	_, rsaPub, err := crypto.GenerateKeyPair(crypto.RSA, 2048)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(RSA): %v", err)
+	}
+	rsaPID, err := peer.IDFromPublicKey(rsaPub)
+	if err != nil {
+		t.Fatalf("IDFromPublicKey(RSA): %v", err)
+	}
+	rsaPubBytes, err := crypto.MarshalPublicKey(rsaPub)
+	if err != nil {
+		t.Fatalf("MarshalPublicKey(RSA): %v", err)
+	}
+	rsaBiscuit, err := identity.MintBootstrapBiscuitToken(signingKey, rsaPID, api.RoleNode, time.Now().Add(time.Hour), nil, nil)
+	if err != nil {
+		t.Fatalf("MintBootstrapBiscuitToken(RSA): %v", err)
+	}
+	if err := store.EnrollNode(ctx, &storage.EnrolledNode{
+		PeerID:         rsaPID.String(),
+		PublicKey:      rsaPubBytes,
+		Biscuit:        rsaBiscuit,
+		Role:           api.RoleNode,
+		EnrollmentType: "BOOTSTRAP",
+		EnrolledAt:     time.Now(),
+	}); err != nil {
+		t.Fatalf("EnrollNode(RSA): %v", err)
+	}
+	attenuatedRSA, err := identity.AttenuateBiscuit(rsaBiscuit, &api.TaskAuthorizationRule{
+		Name:       "rsa-bypass-attempt",
+		ExpireTime: timestamppb.New(time.Now().Add(30 * time.Minute)),
+		Rules:      []*api.TaskRule{{AllowedServices: []string{"*"}}},
 	})
 	if err != nil {
-		t.Fatalf("proto.Marshal(STSTokenRequest): %v", err)
+		t.Fatalf("AttenuateBiscuit(RSA): %v", err)
 	}
-	stsReq, err := http.NewRequest(http.MethodPost, baseURL+"/sts/token", bytes.NewReader(stsReqBytes))
+	rsaForm := url.Values{
+		"grant_type":         {"urn:ietf:params:oauth:grant-type:token-exchange"},
+		"subject_token":      {base64.RawURLEncoding.EncodeToString(attenuatedRSA)},
+		"subject_token_type": {"urn:agentmesh:params:oauth:token-type:biscuit"},
+	}
+	rsaReq, err := http.NewRequest(http.MethodPost, baseURL+"/oauth/token", strings.NewReader(rsaForm.Encode()))
 	if err != nil {
-		t.Fatalf("NewRequest(/sts/token): %v", err)
+		t.Fatalf("NewRequest(/oauth/token RSA): %v", err)
 	}
-	stsReq.Header.Set("Content-Type", "application/x-protobuf")
-	stsReq.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(egBiscuit))
-	stsResp, err := client.Do(stsReq)
+	rsaReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rsaResp, err := client.Do(rsaReq)
 	if err != nil {
-		t.Fatalf("POST /sts/token: %v", err)
+		t.Fatalf("POST /oauth/token (RSA): %v", err)
 	}
-	_ = stsResp.Body.Close()
-	if stsResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("POST /sts/token with Secp256k1 caller Biscuit = %d, want 403", stsResp.StatusCode)
+	rsaOAuthBody, _ := io.ReadAll(rsaResp.Body)
+	_ = rsaResp.Body.Close()
+	if rsaResp.StatusCode != http.StatusForbidden || !strings.Contains(string(rsaOAuthBody), "FIPS 140-3") {
+		t.Fatalf("POST /oauth/token with offline-attenuated RSA Biscuit = %d (%q), want 403 containing %q", rsaResp.StatusCode, string(rsaOAuthBody), "FIPS 140-3")
+	}
+	if code, body := callSTS(attenuatedRSA); code != http.StatusForbidden || !strings.Contains(body, "FIPS 140-3") {
+		t.Fatalf("POST /sts/token with RSA caller Biscuit = %d (%q), want 403 containing %q", code, body, "FIPS 140-3")
+	}
+
+	// 6. Positive control: a valid Ed25519 caller Biscuit MUST succeed (200 OK)
+	// on the exact same POST /sts/token path.
+	attenuatedEd25519, err := identity.AttenuateBiscuit(egBiscuit, &api.TaskAuthorizationRule{
+		Name:       "valid-ed25519-task",
+		ExpireTime: timestamppb.New(time.Now().Add(30 * time.Minute)),
+		Rules:      []*api.TaskRule{{AllowedServices: []string{"egress://bigquery.googleapis.com"}}},
+	})
+	if err != nil {
+		t.Fatalf("AttenuateBiscuit(Ed25519): %v", err)
+	}
+	if code, body := callSTS(attenuatedEd25519); code != http.StatusOK {
+		t.Fatalf("POST /sts/token with valid Ed25519 caller Biscuit = %d (%q), want 200", code, body)
+	}
+}
+
+func TestControlPlaneFIPSRouterLeaseRejectsNonFIPSMultiaddrs(t *testing.T) {
+	ctx := context.Background()
+	srv, store, baseURL := setupTestServer(t, "", func(o *Options) {
+		o.FIPS = true
+	})
+	defer func() {
+		_ = srv.Close()
+		_ = store.Close()
+	}()
+	signingKey, _, err := store.GetCurrentKey(ctx)
+	if err != nil {
+		t.Fatalf("GetCurrentKey: %v", err)
+	}
+
+	rPriv, rPub, err := crypto.GenerateKeyPair(crypto.Ed25519, -1)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(Ed25519): %v", err)
+	}
+	rPID, err := peer.IDFromPublicKey(rPub)
+	if err != nil {
+		t.Fatalf("IDFromPublicKey: %v", err)
+	}
+	rPubBytes, err := crypto.MarshalPublicKey(rPub)
+	if err != nil {
+		t.Fatalf("MarshalPublicKey: %v", err)
+	}
+	rBiscuit, err := identity.MintBootstrapBiscuitToken(signingKey, rPID, api.RoleRouter, time.Now().Add(time.Hour), nil, nil)
+	if err != nil {
+		t.Fatalf("MintBootstrapBiscuitToken(router): %v", err)
+	}
+	if err := store.EnrollNode(ctx, &storage.EnrolledNode{
+		PeerID:         rPID.String(),
+		PublicKey:      rPubBytes,
+		Biscuit:        rBiscuit,
+		Role:           api.RoleRouter,
+		EnrollmentType: "BOOTSTRAP",
+		EnrolledAt:     time.Now(),
+	}); err != nil {
+		t.Fatalf("EnrollNode(router): %v", err)
+	}
+
+	tests := []struct {
+		name       string
+		addrs      []string
+		wantStatus int
+		wantSubstr string
+	}{
+		{
+			name:       "reject ws multiaddr",
+			addrs:      []string{"/ip4/127.0.0.1/tcp/4001/ws/p2p/" + rPID.String()},
+			wantStatus: http.StatusBadRequest,
+			wantSubstr: "FIPS 140-3",
+		},
+		{
+			name:       "reject wss multiaddr",
+			addrs:      []string{"/ip4/127.0.0.1/tcp/443/wss/p2p/" + rPID.String()},
+			wantStatus: http.StatusBadRequest,
+			wantSubstr: "FIPS 140-3",
+		},
+		{
+			name:       "reject webtransport multiaddr",
+			addrs:      []string{"/ip4/127.0.0.1/udp/4001/quic-v1/webtransport/p2p/" + rPID.String()},
+			wantStatus: http.StatusBadRequest,
+			wantSubstr: "FIPS 140-3",
+		},
+		{
+			name: "accept tcp and quic-v1 multiaddrs",
+			addrs: []string{
+				"/ip4/127.0.0.1/tcp/4001/p2p/" + rPID.String(),
+				"/ip4/127.0.0.1/udp/4001/quic-v1/p2p/" + rPID.String(),
+			},
+			wantStatus: http.StatusOK,
+		},
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := time.Now().UnixMilli()
+			sig, sErr := rPriv.Sign(api.RouterLeaseChallenge(rPID.String(), ts))
+			if sErr != nil {
+				t.Fatalf("Sign: %v", sErr)
+			}
+			bodyBytes, mErr := proto.Marshal(&api.RouterLeaseRequest{
+				PeerId:             rPID.String(),
+				Biscuit:            rBiscuit,
+				Addresses:          tc.addrs,
+				ChallengeUnixMs:    ts,
+				ChallengeSignature: sig,
+			})
+			if mErr != nil {
+				t.Fatalf("proto.Marshal: %v", mErr)
+			}
+			req, rErr := http.NewRequest(http.MethodPost, baseURL+"/routers/lease", bytes.NewReader(bodyBytes))
+			if rErr != nil {
+				t.Fatalf("NewRequest: %v", rErr)
+			}
+			req.Header.Set("Content-Type", "application/x-protobuf")
+			req.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(rBiscuit))
+			resp, dErr := client.Do(req)
+			if dErr != nil {
+				t.Fatalf("POST /routers/lease: %v", dErr)
+			}
+			respBody, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("POST /routers/lease = %d (%q), want %d", resp.StatusCode, string(respBody), tc.wantStatus)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(string(respBody), tc.wantSubstr) {
+				t.Fatalf("response body %q does not contain %q", string(respBody), tc.wantSubstr)
+			}
+		})
 	}
 }

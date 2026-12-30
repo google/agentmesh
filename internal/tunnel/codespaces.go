@@ -123,10 +123,7 @@ func (c *Codespaces) probe(ctx context.Context, base string, deadline time.Time,
 	if interval <= 0 {
 		interval = 2 * time.Second
 	}
-	tr := c.Transport
-	if tr == nil {
-		tr = fipsmode.HTTPTransport(nil)
-	}
+	tr := fipsmode.HTTPTransport(c.Transport)
 	client := &http.Client{
 		Transport: tr,
 		Timeout:   5 * time.Second,
