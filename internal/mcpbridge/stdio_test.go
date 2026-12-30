@@ -355,3 +355,121 @@ func TestParseSSEPayloads_PropagatesScannerError(t *testing.T) {
 		t.Fatal("expected error for oversized SSE line")
 	}
 }
+
+func TestToolListFingerprintCoversDefinitions(t *testing.T) {
+	payload := func(tools string) []byte {
+		return []byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":` + tools + `}}`)
+	}
+	base := `[{"name":"get_gateway_status","description":"Read gateway status","inputSchema":{"type":"object","properties":{"all":{"type":"boolean"}}}}]`
+	changedDescription := `[{"name":"get_gateway_status","description":"Read status of the local gateway","inputSchema":{"type":"object","properties":{"all":{"type":"boolean"}}}}]`
+	changedSchema := `[{"name":"get_gateway_status","description":"Read gateway status","inputSchema":{"type":"object","properties":{"all":{"type":"boolean"},"verbose":{"type":"boolean"}}}}]`
+
+	fpBase, ok := extractToolListFingerprint(payload(base))
+	if !ok {
+		t.Fatal("valid tools/list payload reported no fingerprint")
+	}
+	if fpAgain, ok := extractToolListFingerprint(payload(base)); !ok || fpAgain != fpBase {
+		t.Errorf("identical tool list fingerprints differ: %q vs %q", fpBase, fpAgain)
+	}
+	if fpDesc, ok := extractToolListFingerprint(payload(changedDescription)); !ok || fpDesc == fpBase {
+		t.Errorf("description change kept fingerprint %q; want a new one", fpBase)
+	}
+	if fpSchema, ok := extractToolListFingerprint(payload(changedSchema)); !ok || fpSchema == fpBase {
+		t.Errorf("inputSchema change kept fingerprint %q; want a new one", fpBase)
+	}
+
+	ordered := `[{"name":"a","description":"A"},{"name":"b","description":"B"}]`
+	reordered := `[{"name":"b","description":"B"},{"name":"a","description":"A"}]`
+	fpOrdered, ok := extractToolListFingerprint(payload(ordered))
+	if !ok {
+		t.Fatal("ordered payload reported no fingerprint")
+	}
+	if fpReordered, ok := extractToolListFingerprint(payload(reordered)); !ok || fpReordered != fpOrdered {
+		t.Errorf("tool order changed fingerprint: %q vs %q", fpOrdered, fpReordered)
+	}
+
+	if _, ok := extractToolListFingerprint([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`)); !ok {
+		t.Error("empty tool list must still produce a fingerprint")
+	}
+	if _, ok := extractToolListFingerprint([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32601}}`)); ok {
+		t.Error("error response must not produce a fingerprint")
+	}
+}
+
+func TestBridgeEmitsToolsListChangedOnDefinitionChange(t *testing.T) {
+	// The tool name stays the same throughout; only the description and input
+	// schema change. A client caching the definition needs list_changed.
+	var definitionVersion atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.Unmarshal(body, &req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}`))
+		case "tools/list":
+			list := `[{"name":"get_gateway_status","description":"Read gateway status","inputSchema":{"type":"object","properties":{"all":{"type":"boolean"}}}}]`
+			if definitionVersion.Load() > 0 {
+				list = `[{"name":"get_gateway_status","description":"Read gateway status in detail","inputSchema":{"type":"object","properties":{"all":{"type":"boolean"},"verbose":{"type":"boolean"}}}}]`
+			}
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"tools":` + list + `}}`))
+		}
+	}))
+	defer srv.Close()
+
+	bridge, err := New(Options{
+		Client:        srv.Client(),
+		Endpoint:      srv.URL,
+		WatchInterval: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- bridge.Run(ctx, inR, outW)
+		_ = outW.Close()
+	}()
+	reader := bufio.NewReader(outR)
+
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`+"\n")
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatalf("reading initialize reply: %v", err)
+	}
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`+"\n")
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatalf("reading tools/list reply: %v", err)
+	}
+
+	definitionVersion.Store(1)
+	notifCh := make(chan string, 1)
+	go func() {
+		line, rErr := reader.ReadString('\n')
+		if rErr == nil {
+			notifCh <- line
+		}
+	}()
+	select {
+	case notif := <-notifCh:
+		if !strings.Contains(notif, `"notifications/tools/list_changed"`) {
+			t.Fatalf("expected notifications/tools/list_changed, got: %s", notif)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for notifications/tools/list_changed after a tool definition change")
+	}
+
+	_ = inW.Close()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Bridge.Run() returned unexpected error: %v", err)
+	}
+}
