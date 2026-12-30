@@ -94,17 +94,7 @@ func main() {
 		cancel()
 	}()
 
-	baseTransport := http.DefaultTransport
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-		tr := dt.Clone()
-		tlsCfg, err := fipsmode.TLSConfig(tr.TLSClientConfig)
-		if err != nil {
-			log.Fatalf("Failed to configure TLS: %v", err)
-		}
-		tr.TLSClientConfig = tlsCfg
-		baseTransport = tr
-	}
-	httpClient := &http.Client{Transport: baseTransport}
+	baseTransport := fipsmode.HTTPTransport(http.DefaultTransport)
 
 	if *streamOpt {
 		var args map[string]string

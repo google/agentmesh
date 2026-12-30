@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/node"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/spf13/cobra"
@@ -115,7 +116,10 @@ func buildForwardDialer(apiAddr, caCertPath string, warnOut io.Writer) (func(con
 			return nil, fmt.Errorf("configuring TLS for --api-addr %q: %w", apiAddr, err)
 		}
 		if tlsCfg == nil {
-			tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+			tlsCfg, err = fipsmode.TLSConfig(&tls.Config{MinVersion: tls.VersionTLS12})
+			if err != nil {
+				return nil, fmt.Errorf("configuring TLS for --api-addr %q: %w", apiAddr, err)
+			}
 		}
 		if tlsCfg.ServerName == "" {
 			tlsCfg.ServerName = host

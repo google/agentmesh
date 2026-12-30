@@ -27,8 +27,11 @@ import (
 
 	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/connmgr"
+	"github.com/libp2p/go-libp2p/core/control"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	pb "github.com/libp2p/go-libp2p/core/crypto/pb"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
@@ -95,15 +98,26 @@ func TransportOptionsWithTLS(fipsActive bool, httpFallback http.Handler, wsTLSSe
 	if err != nil {
 		return func(*libp2p.Config) error { return err }
 	}
-	wsOpts := []any{ws.WithTLSClientConfig(clientTLS)}
-	if httpFallback != nil {
-		wsOpts = append(wsOpts, ws.WithHTTPHandler(httpFallback))
-	}
+	var serverTLS *tls.Config
 	if wsTLSServer != nil {
-		serverTLS, err := fipsmode.TLSConfigForMode(wsTLSServer, true)
+		serverTLS, err = fipsmode.TLSConfigForMode(wsTLSServer, true)
 		if err != nil {
 			return func(*libp2p.Config) error { return err }
 		}
+	}
+	// RFC 6455 WebSocket handshakes mandate SHA-1 (Sec-WebSocket-Accept), which
+	// Go's GODEBUG=fips140=only runtime forbids (gorilla/websocket panics on
+	// crypto/sha1). Omit ws.New for pure P2P hosts in FIPS mode; keep it ONLY
+	// when httpFallback is set so agentmesh-one can continue serving plain HTTP
+	// (non-WebSocket) API traffic on its single-port listener.
+	if httpFallback == nil {
+		return libp2p.ChainOptions(
+			libp2p.Transport(tcp.NewTCPTransport),
+			libp2p.Transport(libp2pquic.NewTransport),
+		)
+	}
+	wsOpts := []any{ws.WithTLSClientConfig(clientTLS), ws.WithHTTPHandler(httpFallback)}
+	if serverTLS != nil {
 		wsOpts = append(wsOpts, ws.WithTLSConfig(serverTLS))
 	}
 	return libp2p.ChainOptions(
@@ -163,6 +177,22 @@ func ValidatePrivateKey(priv crypto.PrivKey, fipsActive bool) error {
 	return ValidatePublicKey(priv.GetPublic(), true)
 }
 
+// ValidateInlinePeerID checks an inline-embedded public key (such as Ed25519
+// or Secp256k1) during InterceptSecured before stream muxing begins. Non-inline
+// peer IDs (such as SHA-256 multihash ECDSA P-256/384/521 keys) return nil here
+// and MUST be verified via ValidatePublicKey(conn.RemotePublicKey(), true) in
+// InterceptUpgraded.
+func ValidateInlinePeerID(p peer.ID, fipsActive bool) error {
+	if !fipsActive {
+		return nil
+	}
+	pub, err := p.ExtractPublicKey()
+	if err != nil || pub == nil {
+		return nil
+	}
+	return ValidatePublicKey(pub, true)
+}
+
 // ValidatePeerID checks the remote peer's identity key (extracted inline from
 // peer.ID or looked up in ps) when fipsActive is true.
 func ValidatePeerID(p peer.ID, ps peerstore.Peerstore, fipsActive bool) error {
@@ -179,9 +209,16 @@ func ValidatePeerID(p peer.ID, ps peerstore.Peerstore, fipsActive bool) error {
 	return ValidatePublicKey(pub, true)
 }
 
-// ValidateListenAddrs rejects non-FIPS listen multiaddrs (such as WebRTC or
-// WebTransport) when fipsActive is true.
+// ValidateListenAddrs rejects non-FIPS listen multiaddrs (WebRTC, WebTransport,
+// and WebSocket, whose RFC 6455 handshake requires SHA-1) when fipsActive is true.
 func ValidateListenAddrs(addrs []string, fipsActive bool) error {
+	return ValidateListenAddrsWithHTTPFallback(addrs, fipsActive, false)
+}
+
+// ValidateListenAddrsWithHTTPFallback is like ValidateListenAddrs, permitting
+// /ws and /wss when allowHTTPFallback is true (used by agentmesh-one to serve
+// ordinary non-WebSocket HTTP traffic on a shared port).
+func ValidateListenAddrsWithHTTPFallback(addrs []string, fipsActive, allowHTTPFallback bool) error {
 	if !fipsActive {
 		return nil
 	}
@@ -194,6 +231,10 @@ func ValidateListenAddrs(addrs []string, fipsActive bool) error {
 			switch p.Code {
 			case multiaddr.P_WEBRTC, multiaddr.P_WEBRTC_DIRECT, multiaddr.P_WEBTRANSPORT:
 				return fmt.Errorf("FIPS 140-3 mode forbids non-FIPS transport %s in listen address %q", p.Name, s)
+			case multiaddr.P_WS, multiaddr.P_WSS:
+				if !allowHTTPFallback {
+					return fmt.Errorf("FIPS 140-3 mode forbids WebSocket transport %s in listen address %q (RFC 6455 Sec-WebSocket-Accept requires SHA-1, which fips140=only forbids; use TCP or QUIC)", p.Name, s)
+				}
 			}
 		}
 	}
@@ -203,4 +244,35 @@ func ValidateListenAddrs(addrs []string, fipsActive bool) error {
 // Active reports whether process-wide FIPS 140-3 mode is active.
 func Active() bool {
 	return fipsmode.Active()
+}
+
+// NewConnGater returns a libp2p ConnectionGater that enforces FIPS peer
+// identity key policy on every secured and upgraded connection when fipsActive
+// is true.
+func NewConnGater(fipsActive bool) connmgr.ConnectionGater {
+	return &fipsConnGate{fipsActive: fipsActive}
+}
+
+type fipsConnGate struct {
+	fipsActive bool
+}
+
+func (*fipsConnGate) InterceptPeerDial(peer.ID) bool                      { return true }
+func (*fipsConnGate) InterceptAddrDial(peer.ID, multiaddr.Multiaddr) bool { return true }
+func (*fipsConnGate) InterceptAccept(network.ConnMultiaddrs) bool         { return true }
+func (g *fipsConnGate) InterceptSecured(_ network.Direction, p peer.ID, _ network.ConnMultiaddrs) bool {
+	if g.fipsActive {
+		if err := ValidateInlinePeerID(p, true); err != nil {
+			return false
+		}
+	}
+	return true
+}
+func (g *fipsConnGate) InterceptUpgraded(c network.Conn) (bool, control.DisconnectReason) {
+	if g.fipsActive {
+		if err := ValidatePublicKey(c.RemotePublicKey(), true); err != nil {
+			return false, 0
+		}
+	}
+	return true, 0
 }

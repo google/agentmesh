@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/mcpbridge"
 	"github.com/google/agentmesh/internal/node"
 	"github.com/google/agentmesh/internal/tlsconfig"
@@ -179,10 +180,8 @@ func buildMCPBridgeTransport(explicitEndpoint, agentSock, dataDir, caCertPath st
 	}
 	client := &http.Client{
 		Timeout:       60 * time.Second,
+		Transport:     fipsmode.HTTPTransport(transport),
 		CheckRedirect: noRedirect,
-	}
-	if transport != nil {
-		client.Transport = transport
 	}
 	return client, endpoint, token, nil
 }

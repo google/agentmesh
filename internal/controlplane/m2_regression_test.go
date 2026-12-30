@@ -45,6 +45,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/logging"
 	"github.com/google/agentmesh/internal/storage"
@@ -311,7 +312,7 @@ func TestM2_OversizedPeerIDAndIssuerLogsTruncated(t *testing.T) {
 		"sub": "attacker",
 		"exp": time.Now().Add(time.Hour).Unix(),
 	})
-	tokStr, _ := tok.SignedString([]byte("secret"))
+	tokStr, _ := tok.SignedString([]byte("test-hmac-secret-key-at-least-32b"))
 	uReq, _ := http.NewRequest(http.MethodGet, baseURL+"/user/status", nil)
 	uReq.Header.Set("Authorization", "Bearer "+tokStr)
 	uResp, err := http.DefaultClient.Do(uReq)
@@ -815,6 +816,18 @@ func TestM2_MeshPublisherWSSPrivateCA(t *testing.T) {
 		t.Fatalf("NewMeshPublisher: %v", err)
 	}
 	defer func() { _ = publisher.Close() }()
+
+	if fipsmode.Active() {
+		// In strict FIPS 140-3 mode, RFC 6455 WebSocket handshakes are disabled
+		// because Sec-WebSocket-Accept mandates SHA-1 (forbidden under fips140=only).
+		// Verify the publisher refuses to dial the /tls/ws router directly.
+		dialCtx, dialCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer dialCancel()
+		if err := publisher.host.Connect(dialCtx, peer.AddrInfo{ID: routerHost.ID(), Addrs: routerHost.Addrs()}); err == nil {
+			t.Fatal("FIPS mesh publisher connected over /tls/ws; expected WebSocket rejection under fips140=only")
+		}
+		return
+	}
 
 	select {
 	case <-admitted:

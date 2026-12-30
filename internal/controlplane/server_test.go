@@ -129,12 +129,12 @@ func setupTestServer(t *testing.T, oidcIssuer string, overrides ...func(*Options
 	}
 
 	opts := Options{
-		ListenAddr:            "127.0.0.1:0", // Auto-allocate port
-		DriverName:            "sqlite",
-		DataSourceName:        dbPath,
-		OIDCIssuer:            oidcIssuer,
-		AllowedAudiences:      []string{"agentmesh-audience"},
-		LeaseDuration:         10 * time.Second,
+		ListenAddr:          "127.0.0.1:0", // Auto-allocate port
+		DriverName:          "sqlite",
+		DataSourceName:      dbPath,
+		OIDCIssuer:          oidcIssuer,
+		AllowedAudiences:    []string{"agentmesh-audience"},
+		LeaseDuration:       10 * time.Second,
 		KeyRotationInterval: 12 * time.Hour,
 		KeyGracePeriod:      10 * time.Minute,
 		BiscuitTimeout:      10 * time.Second,

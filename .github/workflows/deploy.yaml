@@ -129,6 +129,30 @@ jobs:
           type=raw,value=latest${{ matrix.fips && '-fips' || '' }},enable={{is_default_branch}}
           type=raw,value=stable${{ matrix.fips && '-fips' || '' }},enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
+    - name: Build local image for pre-push vulnerability gate
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        file: ${{ matrix.dockerfile }}
+        build-args: |
+          VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          REVISION=${{ github.sha }}
+          CREATED=${{ steps.build-meta.outputs.created }}
+          FIPS=${{ matrix.fips && '1' || '0' }}
+          GOFIPS140_VERSION=v1.26.0
+        platforms: linux/amd64
+        load: true
+        tags: ${{ matrix.name }}${{ matrix.fips && '-fips' || '' }}:scan
+
+    - name: Gate on Critical/High fixable CVEs before publishing
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        image-ref: ${{ matrix.name }}${{ matrix.fips && '-fips' || '' }}:scan
+        format: table
+        severity: CRITICAL,HIGH
+        ignore-unfixed: true
+        exit-code: '1'
+
     - name: Build and push ${{ matrix.name }}${{ matrix.fips && ' (FIPS)' || '' }} image
       id: build
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -147,15 +171,6 @@ jobs:
         sbom: true
         tags: ${{ steps.meta.outputs.tags }}
         labels: ${{ steps.meta.outputs.labels }}
-
-    - name: Scan published image for Critical/High fixable CVEs
-      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-      with:
-        image-ref: ${{ env.REGISTRY }}/google/${{ matrix.name }}@${{ steps.build.outputs.digest }}
-        format: table
-        severity: CRITICAL,HIGH
-        ignore-unfixed: true
-        exit-code: '1'
 
     - name: Generate SPDX SBOM for ${{ matrix.name }}${{ matrix.fips && ' (FIPS)' || '' }}
       uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4

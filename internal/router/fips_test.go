@@ -23,7 +23,6 @@ import (
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
-	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
@@ -38,7 +37,7 @@ func TestRouterOptionsFIPSValidation(t *testing.T) {
 		wantErr     bool
 	}{
 		{name: "TCP and QUIC allowed", listenAddrs: []string{"/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1"}},
-		{name: "WebSocket allowed", listenAddrs: []string{"/ip4/127.0.0.1/tcp/0/ws"}},
+		{name: "WebSocket rejected without HTTP fallback", listenAddrs: []string{"/ip4/127.0.0.1/tcp/0/ws"}, wantErr: true},
 		{name: "WebTransport rejected", listenAddrs: []string{"/ip4/127.0.0.1/udp/0/quic-v1/webtransport"}, wantErr: true},
 		{name: "WebRTC rejected", listenAddrs: []string{"/ip4/127.0.0.1/udp/0/webrtc-direct"}, wantErr: true},
 	}
@@ -63,29 +62,90 @@ func TestRouterOptionsFIPSValidation(t *testing.T) {
 }
 
 func TestRouterConnGateFIPSKeyCheck(t *testing.T) {
-	_, edPub, err := crypto.GenerateKeyPair(crypto.Ed25519, -1)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	oidcIssuer, mintToken := startCustomMockOIDC(t)
+	cpSrv, store, cpURL := setupControlPlane(t, oidcIssuer)
+	t.Cleanup(func() {
+		_ = cpSrv.Close()
+		_ = store.Close()
+	})
+
+	routerJWT := mintToken(map[string]any{
+		"sub":            "fips-router-gater",
+		"email":          "router@example.com",
+		"email_verified": true,
+		"groups":         []string{"routers"},
+	})
+
+	r, err := NewRouter(ctx, Options{
+		ControlPlaneURL: cpURL,
+		ListenAddrs:     []string{"/ip4/127.0.0.1/tcp/0"},
+		OIDCToken:       routerJWT,
+		KeysDBPath:      filepath.Join(t.TempDir(), "router.key"),
+		AllowLoopback:   true,
+		FIPS:            true,
+	})
 	if err != nil {
-		t.Fatalf("GenerateKeyPair(Ed25519): %v", err)
+		t.Fatalf("NewRouter: %v", err)
 	}
-	edPeer, err := peer.IDFromPublicKey(edPub)
-	if err != nil {
-		t.Fatalf("IDFromPublicKey(Ed25519): %v", err)
+	if err := r.Start(); err != nil {
+		t.Fatalf("router.Start: %v", err)
 	}
-	_, secpPub, err := crypto.GenerateKeyPair(crypto.Secp256k1, -1)
-	if err != nil {
-		t.Fatalf("GenerateKeyPair(Secp256k1): %v", err)
-	}
-	secpPeer, err := peer.IDFromPublicKey(secpPub)
-	if err != nil {
-		t.Fatalf("IDFromPublicKey(Secp256k1): %v", err)
+	t.Cleanup(func() { _ = r.Close() })
+
+	routerInfo := peer.AddrInfo{ID: r.Host.ID(), Addrs: r.Host.Addrs()}
+
+	tests := []struct {
+		name    string
+		keyType int
+		wantErr bool
+	}{
+		{name: "Ed25519 peer allowed", keyType: crypto.Ed25519, wantErr: false},
+		{name: "ECDSA P-256 peer allowed", keyType: crypto.ECDSA, wantErr: false},
+		{name: "Secp256k1 peer rejected", keyType: crypto.Secp256k1, wantErr: true},
 	}
 
-	g := &routerConnGate{r: &Router{config: Options{FIPS: true}}}
-	if !g.InterceptSecured(network.DirInbound, edPeer, nil) {
-		t.Fatal("InterceptSecured denied Ed25519 peer in FIPS mode")
-	}
-	if g.InterceptSecured(network.DirInbound, secpPeer, nil) {
-		t.Fatal("InterceptSecured allowed Secp256k1 peer in FIPS mode")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			peerPriv, _, err := crypto.GenerateKeyPair(tc.keyType, -1)
+			if err != nil {
+				t.Fatalf("GenerateKeyPair(%d): %v", tc.keyType, err)
+			}
+			dialer, err := libp2p.New(
+				libp2p.Identity(peerPriv),
+				libp2p.NoListenAddrs,
+				libp2p.Transport(tcp.NewTCPTransport),
+				libp2p.Security(libp2ptls.ID, libp2ptls.New),
+			)
+			if err != nil {
+				t.Fatalf("libp2p.New: %v", err)
+			}
+			t.Cleanup(func() { _ = dialer.Close() })
+
+			dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer dialCancel()
+			err = dialer.Connect(dialCtx, routerInfo)
+			if tc.wantErr {
+				if err == nil {
+					deadline := time.Now().Add(2 * time.Second)
+					for len(r.Host.Network().ConnsToPeer(dialer.ID())) > 0 && time.Now().Before(deadline) {
+						time.Sleep(10 * time.Millisecond)
+					}
+					if len(r.Host.Network().ConnsToPeer(dialer.ID())) > 0 {
+						t.Fatalf("FIPS router retained connection from %s", tc.name)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("dialer.Connect(%s) unexpected error: %v", tc.name, err)
+			}
+			if len(r.Host.Network().ConnsToPeer(dialer.ID())) == 0 {
+				t.Fatalf("FIPS router dropped valid %s connection", tc.name)
+			}
+		})
 	}
 }
 

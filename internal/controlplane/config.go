@@ -190,6 +190,11 @@ func (o *Options) Validate() error {
 			return fmt.Errorf("invalid OAuthAllowedRedirectOrigins entry: %w", err)
 		}
 	}
+	if fipsmode.BuildStrict() {
+		if err := fipsmode.Validate(true); err != nil {
+			return err
+		}
+	}
 	if (o.FIPS || fipsmode.Active()) && o.InsecureSkipTLSVerify {
 		return fmt.Errorf("FIPS 140-3 mode forbids InsecureSkipTLSVerify")
 	}

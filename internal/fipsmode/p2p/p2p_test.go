@@ -19,6 +19,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"io"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
 	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
@@ -162,24 +164,33 @@ func TestValidatePeerID(t *testing.T) {
 
 func TestValidateListenAddrs(t *testing.T) {
 	tests := []struct {
-		name       string
-		addrs      []string
-		fipsActive bool
-		wantErr    bool
+		name              string
+		addrs             []string
+		fipsActive        bool
+		allowHTTPFallback bool
+		wantErr           bool
 	}{
-		{name: "fips allows tcp/ws/quic", addrs: []string{"/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/tcp/0/ws", "/ip4/127.0.0.1/udp/0/quic-v1"}, fipsActive: true},
+		{name: "fips allows tcp/quic", addrs: []string{"/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1"}, fipsActive: true},
+		{name: "fips rejects ws without HTTP fallback", addrs: []string{"/ip4/127.0.0.1/tcp/0/ws"}, fipsActive: true, wantErr: true},
+		{name: "fips rejects wss without HTTP fallback", addrs: []string{"/ip4/127.0.0.1/tcp/0/wss"}, fipsActive: true, wantErr: true},
+		{name: "fips allows ws when HTTP fallback is mounted", addrs: []string{"/ip4/127.0.0.1/tcp/0/ws"}, fipsActive: true, allowHTTPFallback: true},
 		{name: "fips rejects webtransport", addrs: []string{"/ip4/127.0.0.1/udp/0/quic-v1/webtransport"}, fipsActive: true, wantErr: true},
 		{name: "fips rejects webrtc-direct", addrs: []string{"/ip4/127.0.0.1/udp/0/webrtc-direct"}, fipsActive: true, wantErr: true},
-		{name: "non-fips allows webtransport", addrs: []string{"/ip4/127.0.0.1/udp/0/quic-v1/webtransport"}, fipsActive: false},
+		{name: "non-fips allows webtransport and ws", addrs: []string{"/ip4/127.0.0.1/udp/0/quic-v1/webtransport", "/ip4/127.0.0.1/tcp/0/ws"}, fipsActive: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := ValidateListenAddrs(tc.addrs, tc.fipsActive)
+			var err error
+			if tc.allowHTTPFallback {
+				err = ValidateListenAddrsWithHTTPFallback(tc.addrs, tc.fipsActive, true)
+			} else {
+				err = ValidateListenAddrs(tc.addrs, tc.fipsActive)
+			}
 			if tc.wantErr && err == nil {
-				t.Fatalf("ValidateListenAddrs(%v, %t) = nil, want error", tc.addrs, tc.fipsActive)
+				t.Fatalf("ValidateListenAddrs(%v, %t, fallback=%t) = nil, want error", tc.addrs, tc.fipsActive, tc.allowHTTPFallback)
 			}
 			if !tc.wantErr && err != nil {
-				t.Fatalf("ValidateListenAddrs(%v, %t) unexpected error: %v", tc.addrs, tc.fipsActive, err)
+				t.Fatalf("ValidateListenAddrs(%v, %t, fallback=%t) unexpected error: %v", tc.addrs, tc.fipsActive, tc.allowHTTPFallback, err)
 			}
 		})
 	}
@@ -293,5 +304,200 @@ func TestQUICLiveHandshakeAndTransfer(t *testing.T) {
 	}
 	if string(gotBytes) != want {
 		t.Fatalf("QUIC echo = %q, want %q", string(gotBytes), want)
+	}
+}
+
+func TestConnGaterECDSAAndSecp256k1Live(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	server, err := libp2p.New(
+		TransportOptions(true, nil),
+		SecurityOptions(true),
+		libp2p.ConnectionGater(NewConnGater(true)),
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+	)
+	if err != nil {
+		t.Fatalf("libp2p.New(server): %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	const testProto = protocol.ID("/agentmesh/fips-gater-test/1.0.0")
+	server.SetStreamHandler(testProto, func(s network.Stream) {
+		defer func() { _ = s.Close() }()
+		_, _ = s.Write([]byte("ok"))
+	})
+
+	tests := []struct {
+		name    string
+		keyType int
+		bits    int
+		wantOK  bool
+	}{
+		{name: "Ed25519 accepted", keyType: crypto.Ed25519, bits: -1, wantOK: true},
+		{name: "ECDSA P-256 accepted", keyType: crypto.ECDSA, bits: -1, wantOK: true},
+		{name: "Secp256k1 rejected (inline InterceptSecured)", keyType: crypto.Secp256k1, bits: -1, wantOK: false},
+		{name: "RSA-2048 rejected (non-inline InterceptUpgraded)", keyType: crypto.RSA, bits: 2048, wantOK: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			priv, _, err := crypto.GenerateKeyPair(tc.keyType, tc.bits)
+			if err != nil {
+				t.Fatalf("GenerateKeyPair: %v", err)
+			}
+			client, err := libp2p.New(
+				libp2p.Identity(priv),
+				libp2p.NoListenAddrs,
+				libp2p.Transport(tcp.NewTCPTransport),
+				libp2p.Security(libp2ptls.ID, libp2ptls.New),
+			)
+			if err != nil {
+				t.Fatalf("libp2p.New(client): %v", err)
+			}
+			t.Cleanup(func() { _ = client.Close() })
+
+			dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer dialCancel()
+			connErr := client.Connect(dialCtx, peer.AddrInfo{ID: server.ID(), Addrs: server.Addrs()})
+			if tc.wantOK {
+				if connErr != nil {
+					t.Fatalf("Connect(%s) failed: %v", tc.name, connErr)
+				}
+				s, err := client.NewStream(dialCtx, server.ID(), testProto)
+				if err != nil {
+					t.Fatalf("NewStream(%s) failed: %v", tc.name, err)
+				}
+				body, err := io.ReadAll(s)
+				_ = s.Close()
+				if err != nil || string(body) != "ok" {
+					t.Fatalf("stream read = (%q, %v), want (\"ok\", nil)", string(body), err)
+				}
+				return
+			}
+
+			// For rejected peers, yamux client Connect() may return before the
+			// server's RST arrives, so verify that opening/reading a stream fails
+			// and the server retains zero connections to the rejected peer.
+			if connErr == nil {
+				s, err := client.NewStream(dialCtx, server.ID(), testProto)
+				if err == nil {
+					body, readErr := io.ReadAll(s)
+					_ = s.Close()
+					if readErr == nil && string(body) == "ok" {
+						t.Fatalf("%s unexpectedly completed stream exchange against FIPS server", tc.name)
+					}
+				}
+			}
+			if got := len(server.Network().ConnsToPeer(client.ID())); got != 0 {
+				t.Fatalf("FIPS server retained %d connection(s) from rejected peer %s", got, tc.name)
+			}
+		})
+	}
+}
+
+func TestValidateInlinePeerID(t *testing.T) {
+	_, edPub, err := crypto.GenerateKeyPair(crypto.Ed25519, -1)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(Ed25519): %v", err)
+	}
+	edPeer, err := peer.IDFromPublicKey(edPub)
+	if err != nil {
+		t.Fatalf("IDFromPublicKey(Ed25519): %v", err)
+	}
+	_, ecPub, err := crypto.GenerateKeyPair(crypto.ECDSA, -1)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(ECDSA): %v", err)
+	}
+	ecPeer, err := peer.IDFromPublicKey(ecPub)
+	if err != nil {
+		t.Fatalf("IDFromPublicKey(ECDSA): %v", err)
+	}
+	_, secpPub, err := crypto.GenerateKeyPair(crypto.Secp256k1, -1)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(Secp256k1): %v", err)
+	}
+	secpPeer, err := peer.IDFromPublicKey(secpPub)
+	if err != nil {
+		t.Fatalf("IDFromPublicKey(Secp256k1): %v", err)
+	}
+
+	tests := []struct {
+		name       string
+		peerID     peer.ID
+		fipsActive bool
+		wantErr    bool
+	}{
+		{name: "Ed25519 inline allowed in FIPS", peerID: edPeer, fipsActive: true, wantErr: false},
+		{name: "ECDSA SHA-256 multihash deferred to InterceptUpgraded", peerID: ecPeer, fipsActive: true, wantErr: false},
+		{name: "Secp256k1 inline rejected in FIPS", peerID: secpPeer, fipsActive: true, wantErr: true},
+		{name: "Secp256k1 inline allowed when FIPS inactive", peerID: secpPeer, fipsActive: false, wantErr: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateInlinePeerID(tc.peerID, tc.fipsActive)
+			if tc.wantErr && err == nil {
+				t.Fatalf("ValidateInlinePeerID(%s, %v) = nil, want error", tc.name, tc.fipsActive)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("ValidateInlinePeerID(%s, %v) unexpected error: %v", tc.name, tc.fipsActive, err)
+			}
+		})
+	}
+}
+
+func TestTransportOptionsWithTLS(t *testing.T) {
+	tests := []struct {
+		name        string
+		fipsActive  bool
+		wsTLSServer *tls.Config
+		wsTLSClient *tls.Config
+		wantErr     bool
+	}{
+		{
+			name:        "FIPS rejects InsecureSkipVerify on WSS client TLS",
+			fipsActive:  true,
+			wsTLSClient: &tls.Config{InsecureSkipVerify: true},
+			wantErr:     true,
+		},
+		{
+			name:        "FIPS rejects MaxVersion below TLS 1.3 on WSS server TLS",
+			fipsActive:  true,
+			wsTLSServer: &tls.Config{MaxVersion: tls.VersionTLS12},
+			wantErr:     true,
+		},
+		{
+			name:        "FIPS accepts valid WSS TLS 1.3 configs",
+			fipsActive:  true,
+			wsTLSServer: &tls.Config{MinVersion: tls.VersionTLS12},
+			wsTLSClient: &tls.Config{MinVersion: tls.VersionTLS12},
+			wantErr:     false,
+		},
+		{
+			name:        "Non-FIPS accepts custom client TLS config",
+			fipsActive:  false,
+			wsTLSClient: &tls.Config{MinVersion: tls.VersionTLS12},
+			wantErr:     false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := libp2p.New(
+				libp2p.NoListenAddrs,
+				TransportOptionsWithTLS(tc.fipsActive, nil, tc.wsTLSServer, tc.wsTLSClient),
+				SecurityOptions(tc.fipsActive),
+			)
+			if h != nil {
+				t.Cleanup(func() { _ = h.Close() })
+			}
+			if tc.wantErr && err == nil {
+				t.Fatalf("libp2p.New(%s) = nil, want error", tc.name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("libp2p.New(%s) unexpected error: %v", tc.name, err)
+			}
+		})
 	}
 }

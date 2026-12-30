@@ -258,7 +258,12 @@ func (o *Options) Validate() error {
 	if err := tlsconfig.ValidateCACertURL(o.CACertPath, o.ControlPlaneURL); err != nil {
 		return err
 	}
-	if err := fipsp2p.ValidateListenAddrs(o.ListenAddrs, o.FIPS || fipsmode.Active()); err != nil {
+	if fipsmode.BuildStrict() {
+		if err := fipsmode.Validate(true); err != nil {
+			return err
+		}
+	}
+	if err := fipsp2p.ValidateListenAddrsWithHTTPFallback(o.ListenAddrs, o.FIPS || fipsmode.Active(), o.HTTPFallbackHandler != nil); err != nil {
 		return err
 	}
 	return api.ValidateControlPlaneTransport(o.ControlPlaneURL, o.AllowInsecureControlPlane)

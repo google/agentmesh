@@ -70,7 +70,7 @@ func TestBiscuitMintAttenuateSealFIPSCompatibility(t *testing.T) {
 	// FIPS 140-only mode is enforced.
 	if fipsmode.Enforced() {
 		customRNG := bytes.NewReader(bytes.Repeat([]byte{0x42}, 256))
-		if _, err := mintBiscuitWithBindingAndRand(customRNG, priv, peerID, false, []string{api.RoleNode}, time.Now().Add(time.Hour), nil, nil, nil); err == nil || !strings.Contains(err.Error(), "FIPS 140-3") {
+		if _, err := mintBiscuitWithBindingAndRand(customRNG, priv, peerID, false, []string{api.RoleNode}, time.Now().Add(time.Hour), nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "FIPS 140-3") {
 			t.Fatalf("mint with custom RNG under fips140=only: err = %v, want FIPS error", err)
 		}
 		if _, err := AttenuateBiscuitWithRand(customRNG, raw, rule); err == nil || !strings.Contains(err.Error(), "FIPS 140-3") {

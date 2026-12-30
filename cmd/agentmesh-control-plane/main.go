@@ -190,7 +190,7 @@ func main() {
 			if err != nil {
 				logger.Fatalf("Invalid --ca-cert: %v", err)
 			}
-			mesh, err := controlplane.NewMeshPublisher(cmd.Context(), store, meshReconnectInterval, controlplane.WithMeshPublisherTLSClientConfig(wsTLSConfig))
+			mesh, err := controlplane.NewMeshPublisherWithFIPS(cmd.Context(), store, meshReconnectInterval, fipsFlag || fipsmode.Active(), controlplane.WithMeshPublisherTLSClientConfig(wsTLSConfig))
 			if err != nil {
 				logger.Fatalf("Failed to start mesh event publisher: %v", err)
 			}

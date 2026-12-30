@@ -7,9 +7,8 @@ Agent Mesh supports strict FIPS 140-3 cryptographic operation and verifiable SLS
 - **Validated module:** Go 1.27 pure-Go FIPS 140-3 Cryptographic Module (`GOFIPS140=v1.26.0`, NIST CMVP Certificate #5581).
 - **Zero bypasses:** No runtime, authentication, or transport code calls `crypto/fips140.WithoutEnforcement`.
 - **Fail-closed startup guard:** Binaries compiled with `-tags fips` embed `//go:debug fips140=only` in `package main`, enabling strict enforcement by default even if `GODEBUG=fips140=only` is omitted from the environment. Passing `--fips` or `AGENTMESH_FIPS=true` fails closed at startup unless `fips140.Enforced()` is `true` and `fips140.Version()` matches a validated frozen module (`v1.26.0` or `v1.0.0`).
-- **Hardened libp2p transports:** In FIPS mode, Noise (`/noise`), WebRTC (`pion/dtls`, `pion/srtp`), and WebTransport are disabled completely. Peers communicate exclusively over:
+- **Hardened libp2p transports:** In FIPS mode, Noise (`/noise`), WebRTC (`pion/dtls`, `pion/srtp`), WebTransport (X25519 static keypair rejected by `fips140=only`), and pure P2P WebSocket (`/ws`, `/wss`, whose RFC 6455 `Sec-WebSocket-Accept` handshake mandates SHA-1, forbidden by `fips140=only`) are disabled. Peers communicate exclusively over:
   - TCP + `libp2ptls` (TLS 1.3 with Go's FIPS AES-128-GCM / AES-256-GCM suites; zero ChaCha20-Poly1305)
-  - WebSocket + `libp2ptls` (TLS 1.3)
   - QUIC (`quic-v1`, verified live under `GOFIPS140=v1.26.0 GODEBUG=fips140=only` using Go's FIPS TLS 1.3 AES-GCM AEAD)
 - **Peer identity key policy:** FIPS mode accepts Ed25519 and ECDSA NIST P-256/P-384/P-521 peer identity keys and rejects non-FIPS key types (such as `secp256k1` and P-224) across enrollment, registration, control-plane challenges, and libp2p connection gating.
 - **Hardened HTTP/gRPC TLS:** All control-plane, sidecar, router ingress, egress proxy, console, `mcp-client`, and Envoy `ext_proc` TLS configs pass through `internal/fipsmode.TLSConfig`, enforcing `MinVersion: tls.VersionTLS13` and failing closed on `InsecureSkipVerify=true` or non-FIPS curves.
@@ -44,7 +43,7 @@ docker build --load \
   -t agentmesh-node:fips .
 ```
 
-Each Dockerfile uses digest-pinned `golang:1.27.4` for building and `gcr.io/distroless/static:nonroot` for runtime (`USER nonroot:nonroot`, compatible with `--read-only` root filesystems and standard `org.opencontainers.image.*` annotations). The build fails automatically if `go version -m` does not confirm `CGO_ENABLED=0`, `GOFIPS140=v1.26.0`, and `fips140=only`.
+Each Dockerfile uses digest-pinned `golang:1.27.5` for building and `gcr.io/distroless/static:nonroot` for runtime (`USER nonroot:nonroot`, compatible with `--read-only` root filesystems and standard `org.opencontainers.image.*` annotations). The build fails automatically if `go version -m` does not confirm `CGO_ENABLED=0`, `GOFIPS140=v1.26.0`, and `fips140=only`.
 
 ## Deploying in FIPS Mode
 

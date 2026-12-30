@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -457,7 +458,14 @@ func TestRouterRenewLeaseSendsADialableWebTransportAddr(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse the leased address %s: %v", got[1], err)
 	}
-	if err := dialer.Connect(ctx, *info); err != nil {
+	err = dialer.Connect(ctx, *info)
+	if fipsmode.Enforced() {
+		if err == nil {
+			t.Fatalf("WebTransport dial %s succeeded under FIPS 140-only enforcement; expected non-FIPS X25519/Noise rejection", got[1])
+		}
+		return
+	}
+	if err != nil {
 		t.Fatalf("dial the leased address %s: %v", got[1], err)
 	}
 }

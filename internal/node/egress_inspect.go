@@ -954,19 +954,14 @@ func (s *EgressService) newSafeModelArmorTransport() http.RoundTripper {
 	dial := func(ctx context.Context, _, addr string) (net.Conn, error) {
 		return dialSafeEgressTCP(ctx, addr, s.allowsLocalTarget() || s.modelArmorBaseURL != "")
 	}
+	var tr *http.Transport
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-		cloned := dt.Clone()
-		if tlsCfg, err := fipsmode.TLSConfig(cloned.TLSClientConfig); err == nil {
-			cloned.TLSClientConfig = tlsCfg
-		}
-		cloned.DialContext = dial
-		return cloned
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
 	}
-	tr := &http.Transport{DialContext: dial}
-	if tlsCfg, err := fipsmode.TLSConfig(nil); err == nil {
-		tr.TLSClientConfig = tlsCfg
-	}
-	return tr
+	tr.DialContext = dial
+	return fipsmode.HTTPTransport(tr)
 }
 
 func (s *EgressService) resolveModelArmorEndpoint(ctx context.Context, template string) (string, string, error) {

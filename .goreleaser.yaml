@@ -148,6 +148,9 @@ builds:
       - arm64
     ldflags:
       - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+    hooks:
+      post:
+        - sh -eu -c 'info=$(go version -m "$1"); printf "%s\n" "$info" | grep -q "CGO_ENABLED=0"; printf "%s\n" "$info" | grep -q "GOFIPS140=v1.26.0"; printf "%s\n" "$info" | grep -q "fips140=only"' _ "{{ .Path }}"
   - id: agentmesh-control-plane-fips
     main: ./cmd/agentmesh-control-plane
     binary: agentmesh-control-plane
@@ -167,6 +170,9 @@ builds:
       - arm64
     ldflags:
       - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+    hooks:
+      post:
+        - sh -eu -c 'info=$(go version -m "$1"); printf "%s\n" "$info" | grep -q "CGO_ENABLED=0"; printf "%s\n" "$info" | grep -q "GOFIPS140=v1.26.0"; printf "%s\n" "$info" | grep -q "fips140=only"' _ "{{ .Path }}"
   - id: agentmesh-router-fips
     main: ./cmd/agentmesh-router
     binary: agentmesh-router
@@ -186,6 +192,9 @@ builds:
       - arm64
     ldflags:
       - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+    hooks:
+      post:
+        - sh -eu -c 'info=$(go version -m "$1"); printf "%s\n" "$info" | grep -q "CGO_ENABLED=0"; printf "%s\n" "$info" | grep -q "GOFIPS140=v1.26.0"; printf "%s\n" "$info" | grep -q "fips140=only"' _ "{{ .Path }}"
   - id: mcp-client-fips
     main: ./cmd/mcp-client
     binary: mcp-client
@@ -205,6 +214,9 @@ builds:
       - arm64
     ldflags:
       - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+    hooks:
+      post:
+        - sh -eu -c 'info=$(go version -m "$1"); printf "%s\n" "$info" | grep -q "CGO_ENABLED=0"; printf "%s\n" "$info" | grep -q "GOFIPS140=v1.26.0"; printf "%s\n" "$info" | grep -q "fips140=only"' _ "{{ .Path }}"
   - id: agentmesh-console-fips
     main: ./cmd/agentmesh-console
     binary: agentmesh-console
@@ -224,6 +236,9 @@ builds:
       - arm64
     ldflags:
       - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+    hooks:
+      post:
+        - sh -eu -c 'info=$(go version -m "$1"); printf "%s\n" "$info" | grep -q "CGO_ENABLED=0"; printf "%s\n" "$info" | grep -q "GOFIPS140=v1.26.0"; printf "%s\n" "$info" | grep -q "fips140=only"' _ "{{ .Path }}"
   - id: agentmesh-one-fips
     main: ./cmd/agentmesh-one
     binary: agentmesh-one
@@ -243,6 +258,10 @@ builds:
       - arm64
     ldflags:
       - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+    hooks:
+      post:
+        - sh -eu -c 'info=$(go version -m "$1"); printf "%s\n" "$info" | grep -q "CGO_ENABLED=0"; printf "%s\n" "$info" | grep -q "GOFIPS140=v1.26.0"; printf "%s\n" "$info" | grep -q "fips140=only"' _ "{{ .Path }}"
+
 archives:
   - id: default
     ids:

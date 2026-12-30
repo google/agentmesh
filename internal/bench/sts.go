@@ -382,17 +382,17 @@ func newSTSEnv(ctx context.Context) (*stsBenchEnv, error) {
 	}
 
 	cpSrv, err := controlplane.NewServer(controlplane.Options{
-		ListenAddr:            "127.0.0.1:0",
-		DriverName:            "sqlite",
-		DataSourceName:        dbPath,
-		OIDCIssuer:            issuer,
-		AllowedAudiences:      []string{"agentmesh-audience"},
-		LeaseDuration:         time.Minute,
+		ListenAddr:          "127.0.0.1:0",
+		DriverName:          "sqlite",
+		DataSourceName:      dbPath,
+		OIDCIssuer:          issuer,
+		AllowedAudiences:    []string{"agentmesh-audience"},
+		LeaseDuration:       time.Minute,
 		KeyRotationInterval: 12 * time.Hour,
 		KeyGracePeriod:      10 * time.Minute,
 		BiscuitTimeout:      10 * time.Second,
-		STSRateLimit:          100000,
-		STSRateBurst:          100000,
+		STSRateLimit:        100000,
+		STSRateBurst:        100000,
 	}, store)
 	if err != nil {
 		env.Close()

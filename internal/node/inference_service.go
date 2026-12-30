@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/usage"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -199,7 +200,7 @@ func (s *InferenceService) newInferenceProxy() http.Handler {
 			service: serviceName,
 			backend: s.backendURL,
 			auth:    s.backendAuth,
-			base:    http.DefaultTransport,
+			base:    fipsmode.HTTPTransport(nil),
 		},
 	}
 }

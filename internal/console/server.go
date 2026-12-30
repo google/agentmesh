@@ -111,10 +111,11 @@ func (s *Server) secureCookies(r *http.Request) bool {
 }
 
 type Server struct {
-	cfg      Config
-	mux      *http.ServeMux
-	provider *oidc.Provider
-	clientID string
+	cfg           Config
+	mux           *http.ServeMux
+	provider      *oidc.Provider
+	clientID      string
+	httpTransport http.RoundTripper
 	// external is the parsed Config.ExternalURL, nil when unset.
 	external *url.URL
 }
@@ -250,11 +251,12 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:      cfg,
-		mux:      http.NewServeMux(),
-		provider: provider,
-		clientID: clientID,
-		external: external,
+		cfg:           cfg,
+		mux:           http.NewServeMux(),
+		provider:      provider,
+		clientID:      clientID,
+		httpTransport: httpTransport,
+		external:      external,
 	}
 	// Create reverse proxy to the control plane
 	proxy := &httputil.ReverseProxy{
@@ -545,7 +547,8 @@ func (s *Server) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	// Disable HTTP redirects during OAuth2 token exchange so authorization
 	// codes and PKCE verifiers are never replayed to an unexpected host.
 	exchangeHTTPClient := &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:   10 * time.Second,
+		Transport: s.httpTransport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

@@ -188,6 +188,13 @@ func meshPublisherTransportOptions(tlsCfg *tls.Config) libp2p.Option {
 // know about the mesh's shape, and it already has it. Close stops the loop
 // and the host.
 func NewMeshPublisher(ctx context.Context, store storage.Store, reconnect time.Duration, opts ...MeshPublisherOption) (*P2PMeshAdapter, error) {
+	return NewMeshPublisherWithFIPS(ctx, store, reconnect, fipsmode.Active(), opts...)
+}
+
+// NewMeshPublisherWithFIPS is like NewMeshPublisher with an explicit FIPS
+// transport/security/key-gater toggle (also forced on whenever fipsmode.Active()
+// is true).
+func NewMeshPublisherWithFIPS(ctx context.Context, store storage.Store, reconnect time.Duration, fipsActive bool, opts ...MeshPublisherOption) (*P2PMeshAdapter, error) {
 	if store == nil {
 		return nil, fmt.Errorf("store cannot be nil")
 	}
@@ -200,7 +207,7 @@ func NewMeshPublisher(ctx context.Context, store storage.Store, reconnect time.D
 			opt(&cfg)
 		}
 	}
-	fipsActive := fipsmode.Active()
+	fipsActive = fipsActive || fipsmode.Active()
 	var transportOpt libp2p.Option
 	if fipsActive {
 		transportOpt = fipsp2p.TransportOptionsWithTLS(true, nil, nil, cfg.tlsClientConfig)
@@ -210,6 +217,7 @@ func NewMeshPublisher(ctx context.Context, store storage.Store, reconnect time.D
 	h, err := libp2p.New(
 		libp2p.NoListenAddrs,
 		libp2p.DisableRelay(),
+		libp2p.ConnectionGater(fipsp2p.NewConnGater(fipsActive)),
 		transportOpt,
 		fipsp2p.SecurityOptions(fipsActive),
 	)

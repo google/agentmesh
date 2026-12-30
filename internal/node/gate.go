@@ -31,7 +31,6 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/fipsmode"
 	fipsp2p "github.com/google/agentmesh/internal/fipsmode/p2p"
-	"github.com/libp2p/go-libp2p/core/peerstore"
 )
 
 var _ connmgr.ConnectionGater = (*nodeConnGate)(nil)
@@ -70,11 +69,7 @@ func (g *nodeConnGate) InterceptSecured(dir network.Direction, p peer.ID, n netw
 		return false
 	}
 	if g.node.config.FIPS || fipsmode.Active() {
-		var ps peerstore.Peerstore
-		if g.node.Host != nil {
-			ps = g.node.Host.Peerstore()
-		}
-		if err := fipsp2p.ValidatePeerID(p, ps, true); err != nil {
+		if err := fipsp2p.ValidateInlinePeerID(p, true); err != nil {
 			logger.Warnf("[Gater] InterceptSecured denying %s: %v", p, err)
 			return false
 		}
@@ -195,6 +190,12 @@ func (n *AgentMeshNode) catalogServer() *mcp.Server {
 	return n.catalogMCPServer
 }
 func (g *nodeConnGate) InterceptUpgraded(n network.Conn) (allow bool, cc control.DisconnectReason) {
+	if g.node.config.FIPS || fipsmode.Active() {
+		if err := fipsp2p.ValidatePublicKey(n.RemotePublicKey(), true); err != nil {
+			logger.Warnf("[Gater] InterceptUpgraded denying %s: %v", n.RemotePeer(), err)
+			return false, 0
+		}
+	}
 	return true, 0
 }
 

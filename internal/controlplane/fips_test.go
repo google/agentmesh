@@ -18,16 +18,23 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/storage"
+	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
+	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	ws "github.com/libp2p/go-libp2p/p2p/transport/websocket"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -180,6 +187,218 @@ func TestControlPlaneFIPSKeyTypeEnforcement(t *testing.T) {
 			}
 			if tc.wantEnroll == api.EnrollmentStatus_ENROLLMENT_STATUS_REJECTED && !strings.Contains(parsed.ErrorMessage, "FIPS 140-3") {
 				t.Fatalf("POST /enroll rejection message = %q, want FIPS 140-3 reason", parsed.ErrorMessage)
+			}
+		})
+	}
+}
+
+func TestControlPlaneFIPSRejectsPendingNonFIPSApproveAndStatus(t *testing.T) {
+	issuer, _ := startCustomMockOIDC(t)
+	const adminTok = "fips-admin-token"
+	srv, store, baseURL := setupTestServer(t, issuer, func(o *Options) {
+		o.FIPS = true
+		o.AdminToken = adminTok
+	})
+	defer func() {
+		_ = srv.Close()
+		_ = store.Close()
+	}()
+
+	ctx := context.Background()
+	roles := []*api.PolicyRole{
+		{Name: api.RoleNode, AllowedServices: []string{"*"}, AllowedTargets: []string{"*"}},
+	}
+	bindings := []*api.PolicyBinding{
+		{Role: api.RoleNode, Members: []string{"mesh:system:authenticated"}},
+	}
+	if err := store.SaveMeshPolicy(ctx, roles, bindings); err != nil {
+		t.Fatalf("SaveMeshPolicy: %v", err)
+	}
+
+	const bootToken = "fips-pending-test-token"
+	tokenID := fmt.Sprintf("%x", sha256.Sum256([]byte(bootToken)))
+	if err := store.SaveBootstrapToken(ctx, &storage.BootstrapToken{
+		ID:        tokenID,
+		TokenHash: tokenID,
+		Role:      api.RoleNode,
+		MaxUsages: 5,
+		CreatedAt: time.Now(),
+		ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveBootstrapToken: %v", err)
+	}
+
+	tests := []struct {
+		name           string
+		keyType        int
+		wantStatusCode int
+		wantApprove    int
+		wantConsumed   int
+	}{
+		{name: "Secp256k1 pending blocked on status and approve", keyType: crypto.Secp256k1, wantStatusCode: http.StatusUnauthorized, wantApprove: http.StatusBadRequest, wantConsumed: 0},
+		{name: "ECDSA P-256 pending allowed on status and approve", keyType: crypto.ECDSA, wantStatusCode: http.StatusOK, wantApprove: http.StatusOK, wantConsumed: 1},
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	consumedBefore := 0
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			priv, pub, err := crypto.GenerateKeyPair(tc.keyType, -1)
+			if err != nil {
+				t.Fatalf("GenerateKeyPair: %v", err)
+			}
+			pID, err := peer.IDFromPublicKey(pub)
+			if err != nil {
+				t.Fatalf("IDFromPublicKey: %v", err)
+			}
+			pubBytes, err := crypto.MarshalPublicKey(pub)
+			if err != nil {
+				t.Fatalf("MarshalPublicKey: %v", err)
+			}
+			reqID := "req-" + pID.String()
+			if err := store.CreateEnrollmentRequest(ctx, &storage.EnrollmentRequest{
+				ID:        reqID,
+				PeerID:    pID.String(),
+				PublicKey: pubBytes,
+				TokenID:   tokenID,
+				Status:    api.EnrollmentStatus_ENROLLMENT_STATUS_PENDING,
+				CreatedAt: time.Now(),
+			}); err != nil {
+				t.Fatalf("CreateEnrollmentRequest: %v", err)
+			}
+
+			// Check GET /enroll/status
+			ts := time.Now().UnixMilli()
+			sig, err := priv.Sign(api.EnrollStatusChallenge(pID.String(), ts))
+			if err != nil {
+				t.Fatalf("Sign(enroll/status): %v", err)
+			}
+			q := url.Values{
+				"peer_id": {pID.String()},
+			}
+			statusReq, err := http.NewRequest(http.MethodGet, baseURL+"/enroll/status?"+q.Encode(), nil)
+			if err != nil {
+				t.Fatalf("NewRequest(/enroll/status): %v", err)
+			}
+			statusReq.Header.Set(api.HeaderChallengeTimestamp, fmt.Sprintf("%d", ts))
+			statusReq.Header.Set(api.HeaderChallengeSignature, base64.RawURLEncoding.EncodeToString(sig))
+			statusResp, err := client.Do(statusReq)
+			if err != nil {
+				t.Fatalf("GET /enroll/status: %v", err)
+			}
+			_ = statusResp.Body.Close()
+			if statusResp.StatusCode != tc.wantStatusCode {
+				t.Fatalf("GET /enroll/status status = %d, want %d", statusResp.StatusCode, tc.wantStatusCode)
+			}
+
+			// Check POST /admin/enrollments/{id}/approve
+			approveReq, err := http.NewRequest(http.MethodPost, baseURL+"/admin/enrollments/"+reqID+"/approve", nil)
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			approveReq.Header.Set("Authorization", "Bearer "+adminTok)
+			approveResp, err := client.Do(approveReq)
+			if err != nil {
+				t.Fatalf("POST /approve: %v", err)
+			}
+			_ = approveResp.Body.Close()
+			if approveResp.StatusCode != tc.wantApprove {
+				t.Fatalf("POST /approve status = %d, want %d", approveResp.StatusCode, tc.wantApprove)
+			}
+
+			tok, err := store.GetBootstrapToken(ctx, tokenID)
+			if err != nil {
+				t.Fatalf("GetBootstrapToken: %v", err)
+			}
+			if got := tok.UsagesCount - consumedBefore; got != tc.wantConsumed {
+				t.Fatalf("bootstrap token usages delta = %d, want %d", got, tc.wantConsumed)
+			}
+			consumedBefore = tok.UsagesCount
+		})
+	}
+}
+
+func TestNewMeshPublisherWithFIPS(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	store, err := storage.NewSQLStore("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	pub, err := NewMeshPublisherWithFIPS(ctx, store, time.Hour, true)
+	if err != nil {
+		t.Fatalf("NewMeshPublisherWithFIPS: %v", err)
+	}
+	t.Cleanup(func() { _ = pub.Close() })
+
+	tests := []struct {
+		name    string
+		opts    []libp2p.Option
+		wantErr bool
+	}{
+		{
+			name: "Noise-only peer rejected",
+			opts: []libp2p.Option{
+				libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+				libp2p.Transport(tcp.NewTCPTransport),
+				libp2p.Transport(ws.New),
+				libp2p.Security(noise.ID, noise.New),
+			},
+			wantErr: true,
+		},
+		{
+			name: "Secp256k1 TLS peer rejected by FIPS gater",
+			opts: func() []libp2p.Option {
+				priv, _, err := crypto.GenerateKeyPair(crypto.Secp256k1, -1)
+				if err != nil {
+					t.Fatalf("GenerateKeyPair(Secp256k1): %v", err)
+				}
+				return []libp2p.Option{
+					libp2p.Identity(priv),
+					libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+					libp2p.Transport(tcp.NewTCPTransport),
+					libp2p.Security(libp2ptls.ID, libp2ptls.New),
+				}
+			}(),
+			wantErr: true,
+		},
+		{
+			name: "ECDSA P-256 TLS peer accepted",
+			opts: func() []libp2p.Option {
+				priv, _, err := crypto.GenerateKeyPair(crypto.ECDSA, -1)
+				if err != nil {
+					t.Fatalf("GenerateKeyPair(ECDSA): %v", err)
+				}
+				return []libp2p.Option{
+					libp2p.Identity(priv),
+					libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+					libp2p.Transport(tcp.NewTCPTransport),
+					libp2p.Security(libp2ptls.ID, libp2ptls.New),
+				}
+			}(),
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			target, err := libp2p.New(tc.opts...)
+			if err != nil {
+				t.Fatalf("libp2p.New: %v", err)
+			}
+			t.Cleanup(func() { _ = target.Close() })
+
+			dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer dialCancel()
+			err = pub.host.Connect(dialCtx, peer.AddrInfo{ID: target.ID(), Addrs: target.Addrs()})
+			if tc.wantErr && err == nil {
+				t.Fatalf("publisher.Connect(%s) = nil, want FIPS rejection", tc.name)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("publisher.Connect(%s) unexpected error: %v", tc.name, err)
 			}
 		})
 	}
