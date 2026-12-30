@@ -17,6 +17,7 @@ package fipsmode
 import (
 	"crypto/fips140"
 	"crypto/tls"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -97,9 +98,10 @@ func TestResolveFlag(t *testing.T) {
 		{name: "env 1", flagVal: false, envVal: "1", strictBuild: false, want: true},
 		{name: "env false", flagVal: false, envVal: "false", strictBuild: false, want: false},
 		{name: "flag overrides env false on non-fips build", flagVal: true, envVal: "false", strictBuild: false, want: true},
-		{name: "strict build defaults true", flagVal: false, envVal: "", strictBuild: true, want: true},
-		{name: "strict build rejects env false", flagVal: false, envVal: "false", strictBuild: true, wantErr: true},
-		{name: "strict build rejects env 0", flagVal: false, envVal: "0", strictBuild: true, wantErr: true},
+		{name: "strict build defaults true", flagVal: true, envVal: "", strictBuild: true, want: true},
+		{name: "strict build rejects explicit flag false", flagVal: false, envVal: "", strictBuild: true, wantErr: true},
+		{name: "strict build rejects env false", flagVal: true, envVal: "false", strictBuild: true, wantErr: true},
+		{name: "strict build rejects env 0", flagVal: true, envVal: "0", strictBuild: true, wantErr: true},
 		{name: "invalid env fails closed", flagVal: false, envVal: "maybe", strictBuild: false, wantErr: true},
 	}
 
@@ -124,12 +126,12 @@ func TestResolveFlag(t *testing.T) {
 
 func TestResolveFlagEnv(t *testing.T) {
 	t.Setenv(EnvVar, "true")
-	got, err := ResolveFlag(false)
+	got, err := ResolveFlag(BuildStrict())
 	if err != nil {
-		t.Fatalf("ResolveFlag(false) with %s=true failed: %v", EnvVar, err)
+		t.Fatalf("ResolveFlag(%t) with %s=true failed: %v", BuildStrict(), EnvVar, err)
 	}
 	if !got {
-		t.Fatalf("ResolveFlag(false) with %s=true = false, want true", EnvVar)
+		t.Fatalf("ResolveFlag(%t) with %s=true = false, want true", BuildStrict(), EnvVar)
 	}
 }
 
@@ -343,4 +345,74 @@ func TestFIPSInfoMetricRegistered(t *testing.T) {
 		}
 	}
 	t.Fatal("agentmesh_fips_info metric not registered on default Prometheus registry")
+}
+
+func TestHTTPTransportForMode(t *testing.T) {
+	t.Run("fips enforces TLS 1.3 on default transport", func(t *testing.T) {
+		rt := HTTPTransportForMode(nil, true)
+		tr, ok := rt.(*http.Transport)
+		if !ok {
+			t.Fatalf("got %T, want *http.Transport", rt)
+		}
+		if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS13 {
+			t.Fatalf("TLSClientConfig = %+v, want MinVersion TLS 1.3", tr.TLSClientConfig)
+		}
+	})
+
+	t.Run("fips fails closed when base transport has InsecureSkipVerify", func(t *testing.T) {
+		poisoned := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+		rt := HTTPTransportForMode(poisoned, true)
+		req, err := http.NewRequest(http.MethodGet, "https://example.invalid", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := rt.RoundTrip(req)
+		if err == nil {
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			t.Fatal("expected fail-closed error for InsecureSkipVerify transport in FIPS mode")
+		}
+		if !strings.Contains(err.Error(), "InsecureSkipVerify") {
+			t.Fatalf("error = %q, want InsecureSkipVerify reason", err.Error())
+		}
+	})
+
+	t.Run("non-fips preserves base transport", func(t *testing.T) {
+		base := &http.Transport{}
+		if got := HTTPTransportForMode(base, false); got != base {
+			t.Fatalf("got %v, want original base transport", got)
+		}
+	})
+
+	t.Run("typed-nil *http.Transport falls back safely without panicking", func(t *testing.T) {
+		var typedNil *http.Transport
+		rt := HTTPTransportForMode(typedNil, true)
+		tr, ok := rt.(*http.Transport)
+		if !ok || tr == nil {
+			t.Fatalf("got (%T, %v), want non-nil *http.Transport", rt, rt)
+		}
+		if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS13 {
+			t.Fatalf("TLSClientConfig = %+v, want MinVersion TLS 1.3", tr.TLSClientConfig)
+		}
+	})
+
+	t.Run("already-hardened custom transport is reused without cloning", func(t *testing.T) {
+		tlsCfg, err := TLSConfigForMode(nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shared := &http.Transport{TLSClientConfig: tlsCfg}
+		if got := HTTPTransportForMode(shared, true); got != shared {
+			t.Fatalf("got %p, want original hardened transport %p for connection reuse", got, shared)
+		}
+	})
+
+	t.Run("default transport is shared across calls in FIPS mode", func(t *testing.T) {
+		a := HTTPTransportForMode(nil, true)
+		b := HTTPTransportForMode(http.DefaultTransport, true)
+		if a != b {
+			t.Fatalf("got distinct default FIPS transports (%p vs %p), want shared pool", a, b)
+		}
+	})
 }

@@ -170,8 +170,8 @@ func startReadmissionMesh(t *testing.T, ctx context.Context) *readmissionMesh {
 		t.Fatalf("failed to save policy: %v", err)
 	}
 	cp, err := controlplane.NewServer(controlplane.Options{
-		ListenAddr:            "127.0.0.1:0",
-		OIDCIssuer:            oidcURL,
+		ListenAddr:       "127.0.0.1:0",
+		OIDCIssuer:       oidcURL,
 		AllowedAudiences: []string{"agentmesh-audience"},
 		LeaseDuration:    5 * time.Second,
 	}, store)

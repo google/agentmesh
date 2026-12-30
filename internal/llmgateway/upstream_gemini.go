@@ -27,6 +27,7 @@ import (
 	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/auth/httptransport"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/usage"
 	"google.golang.org/genai"
 )
@@ -80,7 +81,7 @@ func buildGeminiClient(ctx context.Context, cfg api.GatewayProviderConfig, apiKe
 				cloned := *httpClient
 				baseRT := cloned.Transport
 				if baseRT == nil {
-					baseRT = http.DefaultTransport
+					baseRT = fipsmode.HTTPTransport(nil)
 				}
 				cloned.Transport = &stripHeaderRoundTripper{base: baseRT, header: "x-goog-api-key"}
 				cc.HTTPClient = &cloned

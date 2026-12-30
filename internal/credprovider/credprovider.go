@@ -44,6 +44,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 )
 
 const (
@@ -64,10 +65,12 @@ func hardenBrokerHTTPClient(c *http.Client, defaultTimeout time.Duration) *http.
 	if c == nil {
 		return &http.Client{
 			Timeout:       defaultTimeout,
+			Transport:     fipsmode.HTTPTransport(nil),
 			CheckRedirect: refuseHTTPRedirect,
 		}
 	}
 	cp := *c
+	cp.Transport = fipsmode.HTTPTransport(cp.Transport)
 	cp.CheckRedirect = refuseHTTPRedirect
 	return &cp
 }

@@ -33,6 +33,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/google/agentmesh/internal/fipsmode"
 )
 
 // DefaultReloadInterval is how often CertReloader checks the certificate and
@@ -120,10 +122,10 @@ func ClientTLSConfig(caCertPath string) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &tls.Config{
+	return fipsmode.TLSConfig(&tls.Config{
 		MinVersion: tls.VersionTLS12,
 		RootCAs:    pool,
-	}, nil
+	})
 }
 
 // ReloaderOptions customizes CertReloader behavior and observability hooks.
@@ -195,8 +197,12 @@ func NewCertReloader(certPath, keyPath string, opts ReloaderOptions) (*CertReloa
 // It works identically with http.Server.ServeTLS(l, "", "") and go-libp2p's
 // websocket.WithTLSConfig(cfg).
 func (r *CertReloader) ServerTLSConfig() *tls.Config {
+	minVersion := uint16(tls.VersionTLS12)
+	if fipsmode.Active() {
+		minVersion = tls.VersionTLS13
+	}
 	return &tls.Config{
-		MinVersion:     tls.VersionTLS12,
+		MinVersion:     minVersion,
 		GetCertificate: r.GetCertificate,
 	}
 }

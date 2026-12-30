@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/node"
 	"github.com/libp2p/go-libp2p/core/crypto"
@@ -118,6 +119,11 @@ type Server struct {
 	// CACertPath names a PEM CA certificate bundle used strictly to verify the
 	// mesh control plane HTTPS and router /wss TLS certificates (custom-only pool).
 	CACertPath string
+
+	// FIPS enables strict FIPS 140-3 transport, TLS 1.3, and peer key-type
+	// enforcement for this embedded Server. Automatically activated when the
+	// binary is built with -tags fips or run under GODEBUG=fips140=only.
+	FIPS bool
 
 	// Registerer, when non-nil, registers per-Server state gauges and refusal
 	// counters wrapped with peer_id="<id>" so multiple Servers can share one
@@ -331,6 +337,9 @@ func (s *Server) Up(ctx context.Context) (*Status, error) {
 		return &st, nil
 	}
 
+	if err := fipsmode.Validate(s.FIPS || fipsmode.BuildStrict()); err != nil {
+		return nil, fmt.Errorf("meshnet: %w", err)
+	}
 	if err := api.ValidateLabels(s.Labels); err != nil {
 		return nil, fmt.Errorf("meshnet: invalid Labels: %w", err)
 	}

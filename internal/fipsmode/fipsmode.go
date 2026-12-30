@@ -21,9 +21,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // EnvVar is the environment variable that activates strict FIPS 140-3 mode.
@@ -97,6 +99,9 @@ func resolveFlag(flagVal bool, envVal string, strictBuild bool) (bool, error) {
 			return false, fmt.Errorf("invalid %s=%q: must be a boolean (true/false/1/0)", EnvVar, envVal)
 		}
 		envBool = parsed
+	}
+	if strictBuild && !flagVal {
+		return false, errors.New("cannot disable FIPS mode with --fips=false on a -tags fips binary")
 	}
 	if strictBuild && envSet && !envBool {
 		return false, fmt.Errorf("cannot disable FIPS mode with %s=%q on a -tags fips binary", EnvVar, envVal)
@@ -210,4 +215,96 @@ func isApprovedCurve(c tls.CurveID) bool {
 	default:
 		return false
 	}
+}
+
+// HTTPTransport returns an http.RoundTripper hardened with TLSConfig when
+// FIPS mode is active. If hardening fails (for example because the base
+// transport carries InsecureSkipVerify=true), the returned RoundTripper fails
+// closed on every request instead of falling back to an unhardened transport.
+func HTTPTransport(base http.RoundTripper) http.RoundTripper {
+	return HTTPTransportForMode(base, Active())
+}
+
+var (
+	fipsDefaultTransportOnce sync.Once
+	fipsDefaultTransportRT   http.RoundTripper
+)
+
+func defaultFIPSTransport() http.RoundTripper {
+	fipsDefaultTransportOnce.Do(func() {
+		tr, ok := http.DefaultTransport.(*http.Transport)
+		if !ok || tr == nil {
+			fipsDefaultTransportRT = errRoundTripper{err: fmt.Errorf("FIPS 140-3 mode cannot verify TLS configuration on http.DefaultTransport %T", http.DefaultTransport)}
+			return
+		}
+		cloned := tr.Clone()
+		tlsCfg, err := TLSConfigForMode(cloned.TLSClientConfig, true)
+		if err != nil {
+			fipsDefaultTransportRT = errRoundTripper{err: err}
+			return
+		}
+		cloned.TLSClientConfig = tlsCfg
+		fipsDefaultTransportRT = cloned
+	})
+	return fipsDefaultTransportRT
+}
+
+func isHardenedFIPSConfig(cfg *tls.Config) bool {
+	if cfg == nil || cfg.InsecureSkipVerify || cfg.MinVersion < tls.VersionTLS13 {
+		return false
+	}
+	if cfg.MaxVersion != 0 && cfg.MaxVersion < tls.VersionTLS13 {
+		return false
+	}
+	if len(cfg.CipherSuites) != 0 {
+		return false
+	}
+	for _, curve := range cfg.CurvePreferences {
+		if !isApprovedCurve(curve) {
+			return false
+		}
+	}
+	return true
+}
+
+// HTTPTransportForMode returns an http.RoundTripper hardened with
+// TLSConfigForMode when fipsActive is true. It handles typed-nil *http.Transport
+// inputs safely, shares a single hardened default transport for nil /
+// http.DefaultTransport to avoid leaking connection pools, and returns an
+// already-hardened custom *http.Transport directly to preserve its pool.
+func HTTPTransportForMode(base http.RoundTripper, fipsActive bool) http.RoundTripper {
+	if dt, ok := base.(*http.Transport); ok && dt == nil {
+		base = nil
+	}
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if !fipsActive {
+		return base
+	}
+	if base == http.DefaultTransport {
+		return defaultFIPSTransport()
+	}
+	tr, ok := base.(*http.Transport)
+	if !ok {
+		return errRoundTripper{err: fmt.Errorf("FIPS 140-3 mode cannot verify TLS configuration on custom RoundTripper %T", base)}
+	}
+	if isHardenedFIPSConfig(tr.TLSClientConfig) {
+		return tr
+	}
+	cloned := tr.Clone()
+	tlsCfg, err := TLSConfigForMode(cloned.TLSClientConfig, true)
+	if err != nil {
+		return errRoundTripper{err: err}
+	}
+	cloned.TLSClientConfig = tlsCfg
+	return cloned
+}
+
+type errRoundTripper struct {
+	err error
+}
+
+func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, e.err
 }

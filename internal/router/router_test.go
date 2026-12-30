@@ -120,12 +120,12 @@ func setupControlPlane(t *testing.T, oidcIssuer string) (*controlplane.Server, s
 	}
 
 	opts := controlplane.Options{
-		ListenAddr:            "127.0.0.1:0", // Auto-allocate
-		DriverName:            "sqlite",
-		DataSourceName:        dbPath,
-		OIDCIssuer:            oidcIssuer,
-		AllowedAudiences:      []string{"agentmesh-audience"},
-		LeaseDuration:         5 * time.Second,
+		ListenAddr:          "127.0.0.1:0", // Auto-allocate
+		DriverName:          "sqlite",
+		DataSourceName:      dbPath,
+		OIDCIssuer:          oidcIssuer,
+		AllowedAudiences:    []string{"agentmesh-audience"},
+		LeaseDuration:       5 * time.Second,
 		KeyRotationInterval: 12 * time.Hour,
 		KeyGracePeriod:      10 * time.Minute,
 		BiscuitTimeout:      1 * time.Second,

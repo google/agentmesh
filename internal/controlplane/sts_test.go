@@ -1616,7 +1616,7 @@ func TestSTSTokenRefusesWhenEgressPolicyReadFails(t *testing.T) {
 	srv, err := NewServer(Options{
 		ListenAddr: "127.0.0.1:0", DriverName: "sqlite", DataSourceName: dbPath,
 		OIDCIssuer: issuer, AllowedAudiences: []string{"agentmesh-audience"},
-		InsecureSkipTLSVerify: true, BiscuitTimeout: 10 * time.Second,
+		BiscuitTimeout: 10 * time.Second,
 	}, store)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -1909,16 +1909,15 @@ func TestSTSRevocationAndOIDCKeyringFailClosedOnStoreErrors(t *testing.T) {
 	// 2. Start control plane backed by failingRevocationStore and verify /sts/token fails closed (500).
 	store := &failingRevocationStore{Store: sqlStore}
 	srv, err := NewServer(Options{
-		ListenAddr:            "127.0.0.1:0",
-		DriverName:            "sqlite",
-		DataSourceName:        dbPath,
-		OIDCIssuer:            issuer,
-		AllowedAudiences:      []string{"agentmesh-audience"},
-		LeaseDuration:         10 * time.Second,
-		KeyRotationInterval:   12 * time.Hour,
-		KeyGracePeriod:        10 * time.Minute,
-		InsecureSkipTLSVerify: true,
-		BiscuitTimeout:        10 * time.Second,
+		ListenAddr:          "127.0.0.1:0",
+		DriverName:          "sqlite",
+		DataSourceName:      dbPath,
+		OIDCIssuer:          issuer,
+		AllowedAudiences:    []string{"agentmesh-audience"},
+		LeaseDuration:       10 * time.Second,
+		KeyRotationInterval: 12 * time.Hour,
+		KeyGracePeriod:      10 * time.Minute,
+		BiscuitTimeout:      10 * time.Second,
 	}, store)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)

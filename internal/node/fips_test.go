@@ -23,7 +23,6 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
-	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
@@ -84,29 +83,89 @@ func TestNodeOptionsFIPSValidation(t *testing.T) {
 }
 
 func TestNodeConnGateFIPSKeyCheck(t *testing.T) {
-	_, edPub, err := crypto.GenerateKeyPair(crypto.Ed25519, -1)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	priv, _, err := crypto.GenerateKeyPair(crypto.Ed25519, -1)
 	if err != nil {
 		t.Fatalf("GenerateKeyPair(Ed25519): %v", err)
 	}
-	edPeer, err := peer.IDFromPublicKey(edPub)
+	store, err := NewStore(t.TempDir())
 	if err != nil {
-		t.Fatalf("IDFromPublicKey(Ed25519): %v", err)
+		t.Fatalf("NewStore: %v", err)
 	}
-	_, secpPub, err := crypto.GenerateKeyPair(crypto.Secp256k1, -1)
+	t.Cleanup(func() { _ = store.Close() })
+
+	n, err := NewAgentMeshNode(Options{
+		PrivKey:                  priv,
+		Store:                    store,
+		ListenAddrs:              []string{"/ip4/127.0.0.1/tcp/0"},
+		AllowLoopback:            true,
+		ControlPlaneSyncInterval: -1,
+		FIPS:                     true,
+	})
 	if err != nil {
-		t.Fatalf("GenerateKeyPair(Secp256k1): %v", err)
+		t.Fatalf("NewAgentMeshNode: %v", err)
 	}
-	secpPeer, err := peer.IDFromPublicKey(secpPub)
-	if err != nil {
-		t.Fatalf("IDFromPublicKey(Secp256k1): %v", err)
+	if err := n.Start(ctx); err != nil {
+		t.Fatalf("node.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = n.Teardown() })
+
+	nodeInfo := peer.AddrInfo{ID: n.Host.ID(), Addrs: n.Host.Addrs()}
+
+	tests := []struct {
+		name    string
+		keyType int
+		wantErr bool
+	}{
+		{name: "Ed25519 peer allowed", keyType: crypto.Ed25519, wantErr: false},
+		{name: "ECDSA P-256 peer allowed", keyType: crypto.ECDSA, wantErr: false},
+		{name: "Secp256k1 peer rejected", keyType: crypto.Secp256k1, wantErr: true},
 	}
 
-	gater := &nodeConnGate{node: &AgentMeshNode{config: Options{FIPS: true}}}
-	if !gater.InterceptSecured(network.DirInbound, edPeer, nil) {
-		t.Fatal("InterceptSecured denied Ed25519 peer in FIPS mode")
-	}
-	if gater.InterceptSecured(network.DirInbound, secpPeer, nil) {
-		t.Fatal("InterceptSecured allowed Secp256k1 peer in FIPS mode")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			peerPriv, _, err := crypto.GenerateKeyPair(tc.keyType, -1)
+			if err != nil {
+				t.Fatalf("GenerateKeyPair(%d): %v", tc.keyType, err)
+			}
+			dialer, err := libp2p.New(
+				libp2p.Identity(peerPriv),
+				libp2p.NoListenAddrs,
+				libp2p.Transport(tcp.NewTCPTransport),
+				libp2p.Security(libp2ptls.ID, libp2ptls.New),
+			)
+			if err != nil {
+				t.Fatalf("libp2p.New: %v", err)
+			}
+			t.Cleanup(func() { _ = dialer.Close() })
+
+			dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer dialCancel()
+			err = dialer.Connect(dialCtx, nodeInfo)
+			if tc.wantErr {
+				// InterceptUpgraded runs on the server right after TLS handshake,
+				// so the dialer either fails Connect or loses the connection as soon
+				// as the server drops it.
+				if err == nil {
+					deadline := time.Now().Add(2 * time.Second)
+					for len(n.Host.Network().ConnsToPeer(dialer.ID())) > 0 && time.Now().Before(deadline) {
+						time.Sleep(10 * time.Millisecond)
+					}
+					if len(n.Host.Network().ConnsToPeer(dialer.ID())) > 0 {
+						t.Fatalf("FIPS node retained connection from %s", tc.name)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("dialer.Connect(%s) unexpected error: %v", tc.name, err)
+			}
+			if len(n.Host.Network().ConnsToPeer(dialer.ID())) == 0 {
+				t.Fatalf("FIPS node dropped valid %s connection", tc.name)
+			}
+		})
 	}
 }
 

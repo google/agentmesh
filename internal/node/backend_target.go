@@ -22,6 +22,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+
+	"github.com/google/agentmesh/internal/fipsmode"
 )
 
 // backendTarget is a service's target_url split into the address the node
@@ -116,11 +118,12 @@ func (t backendTarget) client() *http.Client {
 	noRedirect := func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
+	base := fipsmode.HTTPTransport(nil)
 	if t.auth == "" {
-		return &http.Client{CheckRedirect: noRedirect}
+		return &http.Client{Transport: base, CheckRedirect: noRedirect}
 	}
 	return &http.Client{
-		Transport:     backendAuthTransport{target: t, base: http.DefaultTransport},
+		Transport:     backendAuthTransport{target: t, base: base},
 		CheckRedirect: noRedirect,
 	}
 }

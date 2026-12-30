@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 )
 
 // HardenedHTTPClient builds an *http.Client that defends against credential
@@ -48,6 +49,9 @@ func HardenedHTTPClient(allowLocal bool, stripTelemetry bool) *http.Client {
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialSafeUpstreamTCP(ctx, addr, allowLocal)
 		},
+	}
+	if tlsCfg, err := fipsmode.TLSConfig(nil); err == nil {
+		baseTransport.TLSClientConfig = tlsCfg
 	}
 
 	var rt http.RoundTripper = baseTransport

@@ -342,7 +342,12 @@ func (s *Server) Start() error {
 	}
 
 	if s.tlsReloader != nil {
-		s.httpServer.TLSConfig = s.tlsReloader.ServerTLSConfig()
+		tlsCfg, err := fipsmode.TLSConfigForMode(s.tlsReloader.ServerTLSConfig(), s.fipsActive())
+		if err != nil {
+			_ = l.Close()
+			return fmt.Errorf("control plane TLS config: %w", err)
+		}
+		s.httpServer.TLSConfig = tlsCfg
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
@@ -2762,6 +2767,11 @@ func (s *Server) HandleEnrollStatus(w http.ResponseWriter, r *http.Request) {
 		writeChallengeError(w, "Unauthorized")
 		return
 	}
+	if err := fipsp2p.ValidatePublicKey(pubKey, s.fipsActive()); err != nil {
+		logger.Warnw("Rejected enroll status poll for non-FIPS public key", "peer_id", canonical, "error", err)
+		writeChallengeError(w, "Unauthorized")
+		return
+	}
 	if err := verifyFreshChallenge(pubKey, api.EnrollStatusChallenge(canonical, ts), ts, sig); err != nil {
 		logger.Warnw("Enroll status challenge verification failed", "peer_id", canonical, "error", err)
 		writeChallengeError(w, "Unauthorized")
@@ -3178,6 +3188,18 @@ func (s *Server) HandleAdminEnrollmentAction(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		canonical := pID.String()
+
+		enrollPubKey, err := crypto.UnmarshalPublicKey(enrollReq.PublicKey)
+		if err != nil {
+			logger.Errorf("Corrupted public key stored for enrollment %s: %v", canonical, err)
+			http.Error(w, "Invalid public key stored in request", http.StatusInternalServerError)
+			return
+		}
+		if err := fipsp2p.ValidatePublicKey(enrollPubKey, s.fipsActive()); err != nil {
+			logger.Warnw("Refused to approve enrollment with non-FIPS public key", "peer_id", canonical, "error", err)
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 
 		// Advisory fail-closed ban check before minting; ApproveEnrollmentRequest
 		// enforces the authoritative check inside the transaction.

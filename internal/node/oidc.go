@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/mattn/go-isatty"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
@@ -56,6 +57,12 @@ func (n *AgentMeshNode) FetchJWT(ctx context.Context, tokenURL, clientID, client
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
 		TokenURL:     tokenURL,
+	}
+	if ctx.Value(oauth2.HTTPClient) == nil {
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, &http.Client{
+			Timeout:   30 * time.Second,
+			Transport: fipsmode.HTTPTransport(nil),
+		})
 	}
 	token, err := config.Token(ctx)
 	if err != nil {

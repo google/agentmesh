@@ -145,7 +145,12 @@ func NewBaseTransport(tlsCfg *tls.Config) *http.Transport {
 		return nil
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.TLSClientConfig = tlsCfg.Clone()
+	if hardened, err := fipsmode.TLSConfig(tlsCfg); err == nil {
+		tr.TLSClientConfig = hardened
+	} else {
+		// Leave invalid TLS config attached so fipsmode.HTTPTransport fails closed.
+		tr.TLSClientConfig = tlsCfg.Clone()
+	}
 	return tr
 }
 
@@ -187,18 +192,7 @@ func NewHTTPClientWithTransport(timeout time.Duration, base http.RoundTripper, a
 	if allowInsecure == nil {
 		allowInsecure = func() bool { return false }
 	}
-	if fipsmode.Active() {
-		if base == nil {
-			base = http.DefaultTransport
-		}
-		if dt, ok := base.(*http.Transport); ok {
-			tr := dt.Clone()
-			if tlsCfg, err := fipsmode.TLSConfig(tr.TLSClientConfig); err == nil {
-				tr.TLSClientConfig = tlsCfg
-			}
-			base = tr
-		}
-	}
+	base = fipsmode.HTTPTransport(base)
 	return &http.Client{
 		Timeout: timeout,
 		Transport: transport{

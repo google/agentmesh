@@ -309,6 +309,11 @@ func (o *Options) Validate() error {
 	if len(o.ControlPlanePubKey) > 0 && len(o.ControlPlanePubKey) != ed25519.PublicKeySize {
 		return fmt.Errorf("control plane public key must be %d bytes, got %d", ed25519.PublicKeySize, len(o.ControlPlanePubKey))
 	}
+	if fipsmode.BuildStrict() {
+		if err := fipsmode.Validate(true); err != nil {
+			return err
+		}
+	}
 	fipsActive := o.FIPS || fipsmode.Active()
 	if err := fipsp2p.ValidatePrivateKey(o.PrivKey, fipsActive); err != nil {
 		return err

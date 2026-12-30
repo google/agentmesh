@@ -55,7 +55,6 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
-	"github.com/libp2p/go-libp2p/core/peerstore"
 	rcmgr "github.com/libp2p/go-libp2p/p2p/host/resource-manager"
 	"github.com/libp2p/go-libp2p/p2p/net/connmgr"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
@@ -119,11 +118,7 @@ func (g *routerConnGate) InterceptSecured(_ network.Direction, p peer.ID, _ netw
 		return false
 	}
 	if g.r.fipsActive() {
-		var ps peerstore.Peerstore
-		if g.r.Host != nil {
-			ps = g.r.Host.Peerstore()
-		}
-		if err := fipsp2p.ValidatePeerID(p, ps, true); err != nil {
+		if err := fipsp2p.ValidateInlinePeerID(p, true); err != nil {
 			logger.Warnf("[Gater] Rejecting peer %s: %v", p, err)
 			return false
 		}
@@ -131,7 +126,13 @@ func (g *routerConnGate) InterceptSecured(_ network.Direction, p peer.ID, _ netw
 	return true
 }
 
-func (g *routerConnGate) InterceptUpgraded(network.Conn) (bool, control.DisconnectReason) {
+func (g *routerConnGate) InterceptUpgraded(c network.Conn) (bool, control.DisconnectReason) {
+	if g.r.fipsActive() {
+		if err := fipsp2p.ValidatePublicKey(c.RemotePublicKey(), true); err != nil {
+			logger.Warnf("[Gater] Rejecting peer %s: %v", c.RemotePeer(), err)
+			return false, 0
+		}
+	}
 	return true, 0
 }
 
