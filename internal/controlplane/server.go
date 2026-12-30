@@ -1768,6 +1768,11 @@ func (s *Server) HandleRouterLease(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if err := fipsp2p.ValidateListenAddrs(req.Addresses, s.fipsActive()); err != nil {
+		logger.Warnw("Router lease rejected non-FIPS multiaddr", "peer_id", canonical, "error", err)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if req.Connections < 0 || req.ConnectionLimit < 0 {
 		http.Error(w, "Invalid load: connections and connection_limit must not be negative", http.StatusBadRequest)
 		return

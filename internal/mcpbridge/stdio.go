@@ -109,9 +109,7 @@ func New(opts Options) (*Bridge, error) {
 		client = &http.Client{Timeout: defaultHTTPTimeout, Transport: fipsmode.HTTPTransport(nil)}
 	} else {
 		cloned := *opts.Client
-		if cloned.Transport == nil {
-			cloned.Transport = fipsmode.HTTPTransport(nil)
-		}
+		cloned.Transport = fipsmode.HTTPTransport(cloned.Transport)
 		client = &cloned
 	}
 	// Never follow HTTP redirects automatically so bearer credentials in

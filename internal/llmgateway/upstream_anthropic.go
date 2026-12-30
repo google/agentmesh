@@ -32,6 +32,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/vertex"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/usage"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -74,8 +75,15 @@ func buildAnthropicClient(ctx context.Context, cfg api.GatewayProviderConfig, ap
 		if cfg.Auth == api.GatewayAuthBorderJWT {
 			return anthropic.Client{}, fmt.Errorf("provider %q: border_jwt auth is not supported on bedrock backend (refusing ambient AWS credential fallback)", cfg.Name)
 		}
-		awsOpts := []func(*config.LoadOptions) error{
-			config.WithHTTPClient(cloudCredentialHTTPClient()),
+		var awsOpts []func(*config.LoadOptions) error
+		// Enforce FIPS TLS 1.3 on AWS STS/SSO credential hops when no custom
+		// AWS CA bundle is configured. When AWS_CA_BUNDLE or profile ca_bundle
+		// is set, aws-sdk-go-v2/config's resolveCustomCABundle requires its
+		// internal *awshttp.BuildableClient (which already restricts TLS curves
+		// to NIST curves when crypto/fips140.Enabled() and runs under
+		// GODEBUG=fips140=only).
+		if fipsmode.Active() && !hasAWSCustomCABundle(ctx, cfg.AWSProfile) {
+			awsOpts = append(awsOpts, config.WithHTTPClient(cloudCredentialHTTPClient()))
 		}
 		if cfg.AWSRegion != "" {
 			awsOpts = append(awsOpts, config.WithRegion(cfg.AWSRegion))
@@ -99,6 +107,36 @@ func buildAnthropicClient(ctx context.Context, cfg api.GatewayProviderConfig, ap
 		}
 	}
 	return anthropic.NewClient(opts...), nil
+}
+
+// hasAWSCustomCABundle reports whether AWS_CA_BUNDLE or the active shared
+// config profile configures a custom CA bundle PEM file.
+func hasAWSCustomCABundle(ctx context.Context, profile string) bool {
+	envCfg, envErr := config.NewEnvConfig()
+	if envErr == nil && envCfg.CustomCABundle != "" {
+		return true
+	}
+	if profile == "" && envErr == nil {
+		profile = envCfg.SharedConfigProfile
+	}
+	if profile == "" {
+		profile = config.DefaultSharedConfigProfile
+	}
+	var sharedOpts []func(*config.LoadSharedConfigOptions)
+	if envErr == nil && (envCfg.SharedConfigFile != "" || envCfg.SharedCredentialsFile != "") {
+		sharedOpts = append(sharedOpts, func(o *config.LoadSharedConfigOptions) {
+			if envCfg.SharedConfigFile != "" {
+				o.ConfigFiles = []string{envCfg.SharedConfigFile}
+			}
+			if envCfg.SharedCredentialsFile != "" {
+				o.CredentialsFiles = []string{envCfg.SharedCredentialsFile}
+			}
+		})
+	}
+	if sharedCfg, err := config.LoadSharedConfigProfile(ctx, profile, sharedOpts...); err == nil && sharedCfg.CustomCABundle != "" {
+		return true
+	}
+	return false
 }
 
 func invokeAnthropic(ctx context.Context, client anthropic.Client, req *CanonicalRequest) (*CanonicalResponse, UpstreamStream, error) {
