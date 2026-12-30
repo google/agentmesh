@@ -169,11 +169,31 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 				logger.Warnw("[Gateway] json_schema response format carries no schema; sending the Anthropic request unconstrained", "model", req.Model, "schema_name", rf.SchemaName)
 			} else if err := json.Unmarshal(rf.Schema, &schema); err != nil {
 				// The error says where the schema is malformed, which is the
-				// only thing that tells an operator what to fix.
-				logger.Warnw("[Gateway] json_schema response format is not valid JSON; sending the Anthropic request unconstrained", "model", req.Model, "schema_name", rf.SchemaName, "error", err)
+				// only thing that tells an operator what to fix. A bare array
+				// or string is valid JSON and still lands here, so the line
+				// says "not a JSON object" rather than "not valid JSON".
+				logger.Warnw("[Gateway] json_schema response format is not a JSON object; sending the Anthropic request unconstrained", "model", req.Model, "schema_name", rf.SchemaName, "error", err)
+			} else if len(schema) == 0 {
+				// A schema of null parses to a nil map and one of {} to an
+				// empty map. Neither constrains anything, and a nil map makes
+				// the SDK drop output_config on marshal, because its fields
+				// are omitzero -- so without this arm the request goes out
+				// unconstrained and says nothing, which is the failure this
+				// whole branch exists to remove.
+				logger.Warnw("[Gateway] json_schema response format carries an empty schema; sending the Anthropic request unconstrained", "model", req.Model, "schema_name", rf.SchemaName)
 			} else {
 				// Anthropic has no name for the schema and ignores one, so
 				// SchemaName is not carried over.
+				//
+				// The schema goes up as the caller wrote it. Anthropic's
+				// schema rules reject some perfectly valid JSON Schema --
+				// minimum and maximum, oneOf, not, nullable, and
+				// additionalProperties set to anything but false -- with a 400
+				// that is not retried and reaches the client. Such a request
+				// used to come back 200 with prose. That is a deliberate
+				// trade: a named 400 beats an answer that only fails later in
+				// the caller's own parser, and rewriting a schema to fit would
+				// send something other than what the caller asked for.
 				params.OutputConfig = anthropic.OutputConfigParam{
 					Format: anthropic.JSONOutputFormatParam{Schema: schema},
 				}
@@ -182,7 +202,13 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 			// Anthropic's output format takes a schema and nothing else, so
 			// "any JSON object" has no equivalent to send. Say so rather than
 			// let the caller discover it from the answer.
-			logger.Warnw("[Gateway] Anthropic has no equivalent of json_object; sending the request unconstrained", "model", req.Model)
+			//
+			// Info, not Warn: the arms above report a request an operator can
+			// go and fix, while this one is a permanent gap between the two
+			// protocols that fires on every call from a client configured in
+			// a perfectly ordinary way. At Warn it would be the loudest line
+			// in the log and the first one people learn to ignore.
+			logger.Infow("[Gateway] Anthropic has no equivalent of json_object; sending the request unconstrained", "model", req.Model)
 		}
 	}
 

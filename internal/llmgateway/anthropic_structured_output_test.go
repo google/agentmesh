@@ -32,7 +32,7 @@ func TestAnthropicParamsCarryTheJSONSchema(t *testing.T) {
 	schema := `{"type":"object","properties":{"total":{"type":"number"}},"required":["total"]}`
 	req := &CanonicalRequest{
 		Model:     "claude-x",
-		MaxTokens: ptr(64),
+		MaxTokens: new(64),
 		Messages:  []Message{{Role: "user", Content: []ContentBlock{{Type: ContentText, Text: "hi"}}}},
 		ResponseFormat: &ResponseFormat{
 			Type:       "json_schema",
@@ -74,7 +74,7 @@ func TestAnthropicParamsCarryTheJSONSchema(t *testing.T) {
 	}
 }
 
-// The two shapes Anthropic cannot be given have to say so. Left quiet they are
+// Every format Anthropic cannot be given has to say so. Left quiet, each is
 // indistinguishable from a constrained answer that the model ignored.
 func TestAnthropicUnsendableResponseFormatsAreTraced(t *testing.T) {
 	prev := golog.GetConfig()
@@ -94,6 +94,31 @@ func TestAnthropicUnsendableResponseFormatsAreTraced(t *testing.T) {
 		{name: "plain text", format: &ResponseFormat{Type: "text"}},
 		{name: "json_object has no Anthropic equivalent", format: &ResponseFormat{Type: "json_object"}, wantLog: true},
 		{name: "json_schema with no schema", format: &ResponseFormat{Type: "json_schema"}, wantLog: true},
+		{
+			// null parses without error into a nil map, which the SDK then
+			// drops from the request entirely. Unreported, this is the silent
+			// unconstrained request the fix is for.
+			name:       "json_schema whose schema is null",
+			format:     &ResponseFormat{Type: "json_schema", Schema: json.RawMessage(`null`)},
+			wantLog:    true,
+			wantInLine: "empty schema",
+		},
+		{
+			// {} parses to an empty map, which does reach the upstream and
+			// constrains nothing once it arrives.
+			name:       "json_schema whose schema is empty",
+			format:     &ResponseFormat{Type: "json_schema", Schema: json.RawMessage(`{}`)},
+			wantLog:    true,
+			wantInLine: "empty schema",
+		},
+		{
+			// A bare array is valid JSON, so the line has to fault it for not
+			// being an object rather than for not parsing.
+			name:       "json_schema that is a JSON array",
+			format:     &ResponseFormat{Type: "json_schema", Schema: json.RawMessage(`[]`)},
+			wantLog:    true,
+			wantInLine: "not a JSON object",
+		},
 		{
 			name:   "json_schema that is not JSON",
 			format: &ResponseFormat{Type: "json_schema", Schema: json.RawMessage(`{"type":`)},
@@ -148,5 +173,3 @@ func unconstrainedLines(lines []string) []string {
 	}
 	return out
 }
-
-func ptr[T any](v T) *T { return &v }
