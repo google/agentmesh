@@ -15,6 +15,8 @@
 package llmgateway
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/google/agentmesh/api"
@@ -70,6 +72,19 @@ func TestGeminiThinkingOffSurvivesTranslation(t *testing.T) {
 	}
 	if includeThoughts {
 		t.Errorf("include thoughts: got true, want false for a caller who asked for no thinking")
+	}
+
+	// The config is what the SDK marshals, not what Vertex receives. A zero
+	// dropped as an empty value on the way out would leave the request
+	// looking exactly like one that named no budget, so pin the wire form
+	// too.
+	_, cfg := buildGeminiContentsAndConfig(req, nil, "", "")
+	wire, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal generate config: %v", err)
+	}
+	if !strings.Contains(string(wire), `"thinkingBudget":0`) {
+		t.Errorf("serialized config: got %s, want one carrying \"thinkingBudget\":0", wire)
 	}
 }
 
@@ -131,5 +146,81 @@ func TestAnthropicThinkingWithoutABudgetIsNotOff(t *testing.T) {
 	}
 	if _, _, set := thinkingBudgetOf(t, req); set {
 		t.Errorf("thinking config: got one, want none, so a thinking request is not translated into a request to stop")
+	}
+}
+
+// anthropicThinkingOf builds the Anthropic request for req and reports the
+// thinking block as it is marshalled, since the SDK fills the union in on
+// marshal rather than at assignment.
+func anthropicThinkingOf(t *testing.T, req *CanonicalRequest) (kind string, budget int64, set bool) {
+	t.Helper()
+	body, err := json.Marshal(buildAnthropicParams(req))
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+	var got struct {
+		Thinking *struct {
+			Type         string `json:"type"`
+			BudgetTokens int64  `json:"budget_tokens"`
+		} `json:"thinking"`
+	}
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("unmarshal params: %v", err)
+	}
+	if got.Thinking == nil {
+		return "", 0, false
+	}
+	return got.Thinking.Type, got.Thinking.BudgetTokens, true
+}
+
+// The Anthropic upstream reads the same field, so the contract has to hold
+// there too: only an unnamed budget falls back to effort.
+func TestAnthropicParamsHonourTheBudgetContract(t *testing.T) {
+	maxTokens := 20000
+	for _, tc := range []struct {
+		name       string
+		budget     *int
+		effort     string
+		wantSet    bool
+		wantBudget int64
+	}{
+		{name: "no budget named, no effort"},
+		{name: "no budget named falls back to effort", effort: "high", wantSet: true, wantBudget: 16384},
+		{name: "an explicit budget is sent", budget: new(8000), wantSet: true, wantBudget: 8000},
+		{
+			// The case the pointer exists for: zero is a request not to
+			// think, so it must not reach the effort table behind it.
+			name:   "a budget of zero asks for no thinking",
+			budget: new(0),
+			effort: "high",
+		},
+		{
+			// Negative leaves the size to the model. Anthropic has no way to
+			// say that, so it sends no thinking block rather than guessing a
+			// size from effort.
+			name:   "a negative budget is not an unnamed one",
+			budget: new(-1),
+			effort: "high",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, budget, set := anthropicThinkingOf(t, &CanonicalRequest{
+				Model:     "claude-x",
+				MaxTokens: &maxTokens,
+				Reasoning: &ReasoningConfig{Effort: tc.effort, BudgetToken: tc.budget},
+			})
+			if set != tc.wantSet {
+				t.Fatalf("thinking block present: got %t, want %t", set, tc.wantSet)
+			}
+			if !tc.wantSet {
+				return
+			}
+			if kind != "enabled" {
+				t.Errorf("thinking type: got %q, want %q", kind, "enabled")
+			}
+			if budget != tc.wantBudget {
+				t.Errorf("thinking budget: got %d, want %d", budget, tc.wantBudget)
+			}
+		})
 	}
 }
