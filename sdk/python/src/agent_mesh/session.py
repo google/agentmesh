@@ -147,6 +147,14 @@ class _Trigger:
         self._event = trio.Event()
 
 
+class _Redial:
+    """A redial of a router in progress, for whoever else needs that router."""
+
+    def __init__(self) -> None:
+        self.done = trio.Event()
+        self.error: Optional[Exception] = None
+
+
 @dataclass(frozen=True)
 class AdmittedRouter:
     peer_id: str
@@ -324,6 +332,8 @@ class MeshSession:
     _held_router_ids: set[str] = field(default_factory=set, repr=False)
     _router_lock: trio.Lock = field(default_factory=trio.Lock, repr=False)
     _router_trigger: _Trigger = field(default_factory=_Trigger, repr=False)
+    # Redials in progress, by router peer ID.
+    _redials: dict[str, _Redial] = field(default_factory=dict, repr=False)
     _nursery: Optional[trio.Nursery] = field(default=None, repr=False)
     _policy_rules: list[str] = field(default_factory=list, repr=False)
     _sync_lock: trio.Lock = field(default_factory=trio.Lock, repr=False)
@@ -631,6 +641,33 @@ class MeshSession:
             self.routers.append(router)
         return router
 
+    async def _reconnect_router(self, router: AdmittedRouter) -> None:
+        """Dials and authenticates an admitted router again when its
+        connection is gone: the router forgot this member with the connection
+        and refuses it circuits until the next handshake. One redial of a
+        router at a time, shared by all who need it: the connection is up
+        before the handshake is done, and a router that does not answer costs
+        them one dial timeout, not one each. A redial that was cancelled says
+        nothing about the router, so the next in line starts its own."""
+        while (redial := self._redials.get(router.peer_id)) is not None:
+            await redial.done.wait()
+            if redial.error is not None:
+                raise ConnectionError(f"redial of router {router.peer_id} failed: {redial.error}") from redial.error
+        if ID.from_base58(router.peer_id) in self.host.get_connected_peers():
+            return
+        redial = self._redials[router.peer_id] = _Redial()
+        try:
+            updated = await _redial_router(self.host, self.mesh, router)
+            idx = next((i for i, cur in enumerate(self.routers) if cur.peer_id == router.peer_id), None)
+            if idx is not None:
+                self.routers[idx] = updated
+        except Exception as err:
+            redial.error = err
+            raise
+        finally:
+            del self._redials[router.peer_id]
+            redial.done.set()
+
     async def _connect_addr(self, ma: multiaddr.Multiaddr) -> ID:
         """Dials one multiaddr, through a relay when it says `/p2p-circuit`."""
         if "/p2p-circuit" in str(ma):
@@ -638,7 +675,10 @@ class MeshSession:
             self._refuse_banned(target)
             relay = info_from_p2p_addr(relay_addr)
             self._refuse_banned(relay.peer_id)
-            if relay.peer_id not in self.host.get_connected_peers():
+            router = next((r for r in self.routers if r.peer_id == str(relay.peer_id)), None)
+            if router is not None:
+                await self._reconnect_router(router)
+            elif relay.peer_id not in self.host.get_connected_peers():
                 await dial(self.host, await peer_info(relay_addr))
             if target not in self.host.get_connected_peers():
                 await dial_through_relay(self.host, relay.peer_id, target)
@@ -865,10 +905,7 @@ class MeshSession:
                 reconnected = False
                 last_err: Optional[Exception] = None
                 try:
-                    updated = await _redial_router(self.host, self.mesh, r)
-                    idx = next((i for i, cur in enumerate(self.routers) if cur.peer_id == r.peer_id), None)
-                    if idx is not None:
-                        self.routers[idx] = updated
+                    await self._reconnect_router(r)
                     reconnected = True
                 except Exception as err:  # noqa: BLE001
                     last_err = err
@@ -880,10 +917,7 @@ class MeshSession:
                             reconnected = True
                             break
                         try:
-                            updated = await _redial_router(self.host, self.mesh, r)
-                            idx = next((i for i, cur in enumerate(self.routers) if cur.peer_id == r.peer_id), None)
-                            if idx is not None:
-                                self.routers[idx] = updated
+                            await self._reconnect_router(r)
                             reconnected = True
                             break
                         except Exception as err:  # noqa: BLE001
