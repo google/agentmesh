@@ -53,6 +53,7 @@ func buildGeminiClient(ctx context.Context, cfg api.GatewayProviderConfig, apiKe
 			var err error
 			creds, err = credentials.DetectDefault(&credentials.DetectOptions{
 				Scopes: []string{"https://www.googleapis.com/auth/cloud-platform"},
+				Client: cloudCredentialHTTPClient(),
 			})
 			if err != nil {
 				return nil, fmt.Errorf("vertex credentials: %w", err)

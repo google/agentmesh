@@ -33,6 +33,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/usage"
+	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
 
@@ -62,17 +63,20 @@ func buildAnthropicClient(ctx context.Context, cfg api.GatewayProviderConfig, ap
 			if cfg.Auth == api.GatewayAuthBorderJWT {
 				return anthropic.Client{}, fmt.Errorf("provider %q: border_jwt auth requires mesh border credentials (refusing ambient ADC fallback)", cfg.Name)
 			}
-			gCreds, err := google.FindDefaultCredentials(ctx, "https://www.googleapis.com/auth/cloud-platform")
+			credCtx := context.WithValue(ctx, oauth2.HTTPClient, cloudCredentialHTTPClient())
+			gCreds, err := google.FindDefaultCredentials(credCtx, "https://www.googleapis.com/auth/cloud-platform")
 			if err != nil {
 				return anthropic.Client{}, fmt.Errorf("vertex default credentials: %w", err)
 			}
-			opts = append(opts, vertex.WithCredentials(ctx, region, cfg.Project, gCreds))
+			opts = append(opts, vertex.WithCredentials(credCtx, region, cfg.Project, gCreds))
 		}
 	case api.GatewayBackendBedrock:
 		if cfg.Auth == api.GatewayAuthBorderJWT {
 			return anthropic.Client{}, fmt.Errorf("provider %q: border_jwt auth is not supported on bedrock backend (refusing ambient AWS credential fallback)", cfg.Name)
 		}
-		var awsOpts []func(*config.LoadOptions) error
+		awsOpts := []func(*config.LoadOptions) error{
+			config.WithHTTPClient(cloudCredentialHTTPClient()),
+		}
 		if cfg.AWSRegion != "" {
 			awsOpts = append(awsOpts, config.WithRegion(cfg.AWSRegion))
 		}

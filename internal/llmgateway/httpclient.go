@@ -31,6 +31,17 @@ import (
 	"github.com/google/agentmesh/internal/fipsmode"
 )
 
+// cloudCredentialHTTPClient builds an *http.Client for cloud SDK ADC / AWS
+// STS credential fetches. Unlike HardenedHTTPClient, it does not block link-local
+// GCE/EC2 IMDS (169.254.169.254), while enforcing FIPS 140-3 TLS 1.3 on every
+// HTTPS hop (such as oauth2.googleapis.com or AWS STS/SSO).
+func cloudCredentialHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: fipsmode.HTTPTransport(nil),
+	}
+}
+
 // HardenedHTTPClient builds an *http.Client that defends against credential
 // theft via HTTP redirects and post-DNS SSRF / DNS-rebinding into loopback,
 // RFC1918, or cloud IMDS (169.254.169.254).
