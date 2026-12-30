@@ -15,6 +15,7 @@
 package llmgateway
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -116,7 +117,13 @@ func TestAIMLAPIPresetDoesNotLeakKeyOnRedirect(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	_, _, _, _, _, _, _ = gw.StatusSnapshot(t.Context())
-	_, _, _ = gw.resolveCandidates(t.Context(), "stolen-model", RequestMeta{})
+	// The redirected model listing must be refused, so the model advertised
+	// only by the foreign host is not routable.
+	_, _, err = gw.resolveCandidates(t.Context(), "stolen-model", RequestMeta{})
+	var ce *CanonicalError
+	if !errors.As(err, &ce) || ce.Code != "model_not_found" {
+		t.Fatalf("resolveCandidates(stolen-model) error = %v, want model_not_found", err)
+	}
 
 	if v, _ := gotAuth.Load().(string); v != "Bearer aiml-redirect-secret" {
 		t.Fatalf("configured upstream Authorization = %q, want the AIMLAPI_API_KEY bearer", v)
