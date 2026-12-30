@@ -10,6 +10,8 @@ builds:
     binary: agentmesh-node
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     goos:
       - linux
       - windows
@@ -49,6 +51,8 @@ builds:
     binary: agentmesh-control-plane
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     goos:
       - linux
       - windows
@@ -63,6 +67,8 @@ builds:
     binary: agentmesh-router
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     goos:
       - linux
       - windows
@@ -77,6 +83,8 @@ builds:
     binary: mcp-client
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     goos:
       - linux
       - windows
@@ -91,6 +99,8 @@ builds:
     binary: agentmesh-console
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     goos:
       - linux
       - windows
@@ -105,6 +115,8 @@ builds:
     binary: agentmesh-one
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     goos:
       - linux
       - windows
@@ -115,6 +127,122 @@ builds:
     ldflags:
       - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
 
+  # FIPS 140-3 builds using Go's NIST-validated pure-Go Cryptographic Module
+  # (GOFIPS140=v1.26.0, CMVP #5581) and -tags fips (DefaultGODEBUG=fips140=only).
+  - id: agentmesh-node-fips
+    main: ./cmd/agentmesh-node
+    binary: agentmesh-node
+    env:
+      - CGO_ENABLED=0
+      - GOFIPS140=v1.26.0
+    flags:
+      - -trimpath
+    tags:
+      - fips
+    goos:
+      - linux
+      - windows
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+  - id: agentmesh-control-plane-fips
+    main: ./cmd/agentmesh-control-plane
+    binary: agentmesh-control-plane
+    env:
+      - CGO_ENABLED=0
+      - GOFIPS140=v1.26.0
+    flags:
+      - -trimpath
+    tags:
+      - fips
+    goos:
+      - linux
+      - windows
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+  - id: agentmesh-router-fips
+    main: ./cmd/agentmesh-router
+    binary: agentmesh-router
+    env:
+      - CGO_ENABLED=0
+      - GOFIPS140=v1.26.0
+    flags:
+      - -trimpath
+    tags:
+      - fips
+    goos:
+      - linux
+      - windows
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+  - id: mcp-client-fips
+    main: ./cmd/mcp-client
+    binary: mcp-client
+    env:
+      - CGO_ENABLED=0
+      - GOFIPS140=v1.26.0
+    flags:
+      - -trimpath
+    tags:
+      - fips
+    goos:
+      - linux
+      - windows
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+  - id: agentmesh-console-fips
+    main: ./cmd/agentmesh-console
+    binary: agentmesh-console
+    env:
+      - CGO_ENABLED=0
+      - GOFIPS140=v1.26.0
+    flags:
+      - -trimpath
+    tags:
+      - fips
+    goos:
+      - linux
+      - windows
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
+  - id: agentmesh-one-fips
+    main: ./cmd/agentmesh-one
+    binary: agentmesh-one
+    env:
+      - CGO_ENABLED=0
+      - GOFIPS140=v1.26.0
+    flags:
+      - -trimpath
+    tags:
+      - fips
+    goos:
+      - linux
+      - windows
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/google/agentmesh/internal/version.Version={{ .Tag }}
 archives:
   - id: default
     ids:
@@ -133,6 +261,36 @@ archives:
       {{- else if eq .Arch "386" }}i386
       {{- else }}{{ .Arch }}{{ end }}
       {{- if .Arm }}v{{ .Arm }}{{ end }}
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - LICENSE
+      - README.md
+      - src: agents/plugin.json
+        dst: agents/plugin.json
+      - src: agents/mcp.json
+        dst: agents/mcp.json
+      - src: agents/skills/agentmesh/SKILL.md
+        dst: agents/skills/agentmesh/SKILL.md
+  - id: fips
+    ids:
+      - agentmesh-node-fips
+      - agentmesh-control-plane-fips
+      - agentmesh-router-fips
+      - mcp-client-fips
+      - agentmesh-console-fips
+      - agentmesh-one-fips
+    formats:
+      - tar.gz
+    name_template: >-
+      {{ .ProjectName }}_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else if eq .Arch "386" }}i386
+      {{- else }}{{ .Arch }}{{ end }}
+      {{- if .Arm }}v{{ .Arm }}{{ end }}-fips
     format_overrides:
       - goos: windows
         formats:
@@ -200,6 +358,17 @@ nfpms:
         dst: /usr/share/agentmesh/plugin/skills/agentmesh/SKILL.md
       - src: deploy/mdm/managed-policy.yaml
         dst: /usr/share/doc/agentmesh/examples/managed-policy.yaml
+
+sboms:
+  - id: archive-spdx
+    artifacts: archive
+    cmd: syft
+    args:
+      - "$artifact"
+      - "--output"
+      - "spdx-json=$document"
+    documents:
+      - "{{ .ArtifactName }}.spdx.json"
 
 checksum:
   # install.sh downloads releases/download/<tag>/checksums.txt; keep the name

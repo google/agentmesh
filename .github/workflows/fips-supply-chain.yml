@@ -1,0 +1,162 @@
+name: FIPS 140-3 and Supply Chain Verification
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  GO_VERSION: "1.27.4"
+  GOFIPS140_VERSION: "v1.26.0"
+
+jobs:
+  fips-build-and-test:
+    name: FIPS 140-3 Build, Binary Audit, and Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Verify zero fips140.WithoutEnforcement bypasses
+        run: |
+          if grep -rn "WithoutEnforcement" api/ cmd/ internal/ sdk/ tests/; then
+            echo "::error::fips140.WithoutEnforcement is forbidden in runtime, auth, and test paths"
+            exit 1
+          fi
+
+      - name: Build and audit FIPS binaries
+        run: |
+          make build-fips GOFIPS140_VERSION="${GOFIPS140_VERSION}"
+          make verify-fips-binaries GOFIPS140_VERSION="${GOFIPS140_VERSION}"
+
+      - name: Run strict FIPS 140-3 test suite
+        run: make test-fips GOFIPS140_VERSION="${GOFIPS140_VERSION}"
+
+  govulncheck-gate:
+    name: Vulnerability Gate (govulncheck)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: govulncheck
+        continue-on-error: true
+        uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
+        with:
+          go-version-input: ${{ env.GO_VERSION }}
+          go-package: ./...
+          output-file: govulncheck.txt
+
+      - name: Fail on unaccepted Go vulnerabilities
+        env:
+          GOVULNCHECK_OUTCOME: ${{ steps.govulncheck.outcome }}
+        run: |
+          set -euo pipefail
+          cat govulncheck.txt
+          # GO-2024-3218 has no upstream fix (structural Kademlia DHT advisory).
+          accepted=("GO-2024-3218")
+          found=$(grep -oE '^Vulnerability #[0-9]+: GO-[0-9]{4}-[0-9]+' govulncheck.txt | awk '{print $3}' | sort -u || true)
+          unaccepted=""
+          for id in $found; do
+            skip=false
+            for a in "${accepted[@]}"; do
+              [ "$a" = "$id" ] && skip=true && break
+            done
+            if [ "$skip" = false ]; then
+              unaccepted="$unaccepted $id"
+            fi
+          done
+          if [ -n "$unaccepted" ]; then
+            echo "::error::Unaccepted Go vulnerabilities found:$unaccepted"
+            exit 1
+          fi
+          if [ "$GOVULNCHECK_OUTCOME" = "failure" ] && [ -z "$found" ]; then
+            echo "::error::govulncheck failed unexpectedly"
+            exit 1
+          fi
+
+  container-fips-cve-gate:
+    name: FIPS Container Build, SBOM, and Trivy Gate (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: agentmesh-control-plane
+            dockerfile: Dockerfile.agentmesh-control-plane
+          - name: agentmesh-router
+            dockerfile: Dockerfile.agentmesh-router
+          - name: agentmesh-node
+            dockerfile: Dockerfile.agentmesh-node
+          - name: agentmesh-one
+            dockerfile: Dockerfile.agentmesh-one
+          - name: agentmesh-console
+            dockerfile: Dockerfile.agentmesh-console
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+
+      - name: Build local FIPS image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          build-args: |
+            VERSION=${{ github.sha }}
+            REVISION=${{ github.sha }}
+            FIPS=1
+            GOFIPS140_VERSION=${{ env.GOFIPS140_VERSION }}
+          load: true
+          tags: ${{ matrix.name }}:pr-fips
+
+      - name: Verify nonroot read-only FIPS runtime
+        run: |
+          out="$(docker run --rm --read-only ${{ matrix.name }}:pr-fips --version)"
+          echo "$out"
+          echo "$out" | grep -q "enforced=true"
+          echo "$out" | grep -q "build_fips=true"
+          echo "$out" | grep -q "module=${GOFIPS140_VERSION}"
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ matrix.name }}:pr-fips
+          format: spdx-json
+          output-file: ${{ matrix.name }}-fips.spdx.json
+          upload-artifact: false
+
+      - name: Scan image for Critical/High fixable CVEs (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ matrix.name }}:pr-fips
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
