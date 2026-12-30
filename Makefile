@@ -1,7 +1,10 @@
 REPO_ROOT:=${CURDIR}
 OUT_DIR=$(REPO_ROOT)/bin
+FIPS_OUT_DIR=$(OUT_DIR)/fips
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo devel)
 VERSION_LDFLAGS = -X github.com/google/agentmesh/internal/version.Version=$(VERSION)
+GOFIPS140_VERSION ?= v1.26.0
+FIPS_BINARIES = agentmesh-node agentmesh-control-plane agentmesh-router agentmesh-one mcp-client agentmesh-console
 
 .DEFAULT_GOAL := build
 
@@ -33,6 +36,36 @@ build:
 all:
 	$(MAKE) app
 	$(MAKE) build
+
+.PHONY: build-fips verify-fips-binaries test-fips
+build-fips:
+	mkdir -p "$(FIPS_OUT_DIR)"
+	@for bin in $(FIPS_BINARIES); do \
+		echo "Building FIPS binary $$bin (GOFIPS140=$(GOFIPS140_VERSION))..."; \
+		CGO_ENABLED=0 GOFIPS140=$(GOFIPS140_VERSION) go build -trimpath -tags fips -buildvcs=false \
+			-ldflags "-s -w $(VERSION_LDFLAGS)" \
+			-o "$(FIPS_OUT_DIR)/$$bin" "./cmd/$$bin" || exit 1; \
+	done
+
+verify-fips-binaries:
+	@for bin in $(FIPS_BINARIES); do \
+		path="$(FIPS_OUT_DIR)/$$bin"; \
+		if [ ! -f "$$path" ]; then \
+			echo "ERROR: missing FIPS binary $$path (run 'make build-fips' first)" >&2; \
+			exit 1; \
+		fi; \
+		meta="$$(go version -m "$$path")"; \
+		echo "$$meta" | grep -q "CGO_ENABLED=0" || { echo "ERROR: $$bin missing CGO_ENABLED=0" >&2; exit 1; }; \
+		echo "$$meta" | grep -q "GOFIPS140=$(GOFIPS140_VERSION)" || { echo "ERROR: $$bin missing GOFIPS140=$(GOFIPS140_VERSION)" >&2; exit 1; }; \
+		echo "$$meta" | grep -q "fips140=only" || { echo "ERROR: $$bin missing DefaultGODEBUG fips140=only" >&2; exit 1; }; \
+		echo "OK: $$bin (CGO_ENABLED=0, GOFIPS140=$(GOFIPS140_VERSION), fips140=only)"; \
+	done
+
+test-fips:
+	CGO_ENABLED=1 GOFIPS140=$(GOFIPS140_VERSION) GODEBUG=fips140=only go test -tags fips -race -count 1 \
+		./internal/fipsmode/... ./internal/identity/... ./internal/node/... ./internal/router/... ./internal/controlplane/... ./internal/envoy/... ./internal/standalone/...
+	CGO_ENABLED=1 GOFIPS140=$(GOFIPS140_VERSION) GODEBUG=fips140=only go test -tags fips -race -count 1 -run TestFIPS ./tests/integration/...
+
 
 .PHONY: proto
 proto:
@@ -256,4 +289,10 @@ docker-build-agentmesh-webapp:
 
 docker-build: docker-build-control-plane docker-build-router docker-build-node docker-build-one docker-build-mock-oidc docker-build-e2e-runtime docker-build-agentmesh-console docker-build-agentmesh-webapp
 
-.PHONY: docker-build-control-plane docker-build-router docker-build-node docker-build-one docker-build-mock-oidc docker-build-e2e-runtime docker-build-agentmesh-console docker-build-agentmesh-webapp docker-build
+docker-build-fips:
+	@for comp in control-plane router node one console; do \
+		docker build --load --build-arg VERSION="$(VERSION)" --build-arg FIPS=1 --build-arg GOFIPS140_VERSION="$(GOFIPS140_VERSION)" \
+			-t "agentmesh-$$comp:local-fips" -f "Dockerfile.agentmesh-$$comp" . || exit 1; \
+	done
+
+.PHONY: docker-build-control-plane docker-build-router docker-build-node docker-build-one docker-build-mock-oidc docker-build-e2e-runtime docker-build-agentmesh-console docker-build-agentmesh-webapp docker-build docker-build-fips
