@@ -82,7 +82,7 @@ type gossipHost struct {
 
 func (h *gossipHost) NewStream(ctx context.Context, p peer.ID, pids ...protocol.ID) (network.Stream, error) {
 	if err := h.n.ensurePeerAuthenticated(ctx, p); err != nil {
-		if !h.n.isCatalogRouter(p) {
+		if ctx.Err() != nil || !h.n.isCatalogRouter(p) {
 			return nil, err
 		}
 		logger.Infof("[Mesh Event] Router %s has not admitted this node yet (%v); its mesh events start once it does", p, err)
