@@ -28,6 +28,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"time"
+
+	"github.com/google/agentmesh/internal/fipsmode"
 )
 
 // CloudflaredVersion is the cloudflared release this build knows how to
@@ -253,5 +255,5 @@ func tarballEntry(r io.Reader, name string) (io.Reader, io.Closer, error) {
 
 // defaultDownloadClient bounds a ~40 MiB fetch generously.
 func defaultDownloadClient() *http.Client {
-	return &http.Client{Timeout: 10 * time.Minute}
+	return &http.Client{Timeout: 10 * time.Minute, Transport: fipsmode.HTTPTransport(nil)}
 }

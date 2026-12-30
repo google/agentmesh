@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	golog "github.com/ipfs/go-log/v2"
 )
@@ -84,6 +85,12 @@ func NewOTLPHTTPClient(allowLoopback bool, caCertPath string) (*http.Client, err
 		tlsCfg, err := tlsconfig.ClientTLSConfig(caCertPath)
 		if err != nil {
 			return nil, fmt.Errorf("loading OTLP ca_cert_path: %w", err)
+		}
+		tr.TLSClientConfig = tlsCfg
+	} else {
+		tlsCfg, err := fipsmode.TLSConfig(nil)
+		if err != nil {
+			return nil, fmt.Errorf("configuring OTLP TLS: %w", err)
 		}
 		tr.TLSClientConfig = tlsCfg
 	}

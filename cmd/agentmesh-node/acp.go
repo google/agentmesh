@@ -35,6 +35,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/acp"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/mcpbridge"
 	"github.com/libp2p/go-libp2p/core/peer"
 	qrcode "github.com/skip2/go-qrcode"
@@ -508,6 +509,7 @@ func newLocalSidecarHTTPClient(cmd *cobra.Command, sockFlag, apiAddrFlag string)
 			return nil, "", fmt.Errorf("invalid --api-addr %q: %w", apiAddr, err)
 		}
 		return &http.Client{
+			Transport: fipsmode.HTTPTransport(nil),
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},

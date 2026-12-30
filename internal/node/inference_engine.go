@@ -21,6 +21,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+
+	"github.com/google/agentmesh/internal/fipsmode"
 )
 
 // InferenceEngine is the connector between Agent Mesh and an inference backend.
@@ -40,7 +42,7 @@ type openAIEngine struct {
 
 func newOpenAIEngine(baseURL *url.URL, client *http.Client) *openAIEngine {
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Transport: fipsmode.HTTPTransport(nil)}
 	}
 	return &openAIEngine{baseURL: baseURL, client: client}
 }

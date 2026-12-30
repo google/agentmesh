@@ -94,36 +94,23 @@ func TransportOptionsWithTLS(fipsActive bool, httpFallback http.Handler, wsTLSSe
 		)
 	}
 
-	clientTLS, err := fipsmode.TLSConfigForMode(wsTLSClient, true)
-	if err != nil {
-		return func(*libp2p.Config) error { return err }
+	if wsTLSClient != nil {
+		if _, err := fipsmode.TLSConfigForMode(wsTLSClient, true); err != nil {
+			return func(*libp2p.Config) error { return err }
+		}
 	}
-	var serverTLS *tls.Config
 	if wsTLSServer != nil {
-		serverTLS, err = fipsmode.TLSConfigForMode(wsTLSServer, true)
-		if err != nil {
+		if _, err := fipsmode.TLSConfigForMode(wsTLSServer, true); err != nil {
 			return func(*libp2p.Config) error { return err }
 		}
 	}
 	// RFC 6455 WebSocket handshakes mandate SHA-1 (Sec-WebSocket-Accept), which
 	// Go's GODEBUG=fips140=only runtime forbids (gorilla/websocket panics on
-	// crypto/sha1). Omit ws.New for pure P2P hosts in FIPS mode; keep it ONLY
-	// when httpFallback is set so agentmesh-one can continue serving plain HTTP
-	// (non-WebSocket) API traffic on its single-port listener.
-	if httpFallback == nil {
-		return libp2p.ChainOptions(
-			libp2p.Transport(tcp.NewTCPTransport),
-			libp2p.Transport(libp2pquic.NewTransport),
-		)
-	}
-	wsOpts := []any{ws.WithTLSClientConfig(clientTLS), ws.WithHTTPHandler(httpFallback)}
-	if serverTLS != nil {
-		wsOpts = append(wsOpts, ws.WithTLSConfig(serverTLS))
-	}
+	// crypto/sha1). Unconditionally omit ws.New in FIPS mode so only FIPS TLS 1.3
+	// TCP and QUIC transports are registered.
 	return libp2p.ChainOptions(
 		libp2p.Transport(tcp.NewTCPTransport),
 		libp2p.Transport(libp2pquic.NewTransport),
-		libp2p.Transport(ws.New, wsOpts...),
 	)
 }
 
@@ -209,16 +196,10 @@ func ValidatePeerID(p peer.ID, ps peerstore.Peerstore, fipsActive bool) error {
 	return ValidatePublicKey(pub, true)
 }
 
-// ValidateListenAddrs rejects non-FIPS listen multiaddrs (WebRTC, WebTransport,
-// and WebSocket, whose RFC 6455 handshake requires SHA-1) when fipsActive is true.
+// ValidateListenAddrs rejects non-FIPS listen/external multiaddrs (WebRTC,
+// WebTransport, and WebSocket, whose RFC 6455 handshake requires SHA-1) when
+// fipsActive is true.
 func ValidateListenAddrs(addrs []string, fipsActive bool) error {
-	return ValidateListenAddrsWithHTTPFallback(addrs, fipsActive, false)
-}
-
-// ValidateListenAddrsWithHTTPFallback is like ValidateListenAddrs, permitting
-// /ws and /wss when allowHTTPFallback is true (used by agentmesh-one to serve
-// ordinary non-WebSocket HTTP traffic on a shared port).
-func ValidateListenAddrsWithHTTPFallback(addrs []string, fipsActive, allowHTTPFallback bool) error {
 	if !fipsActive {
 		return nil
 	}
@@ -230,11 +211,9 @@ func ValidateListenAddrsWithHTTPFallback(addrs []string, fipsActive, allowHTTPFa
 		for _, p := range ma.Protocols() {
 			switch p.Code {
 			case multiaddr.P_WEBRTC, multiaddr.P_WEBRTC_DIRECT, multiaddr.P_WEBTRANSPORT:
-				return fmt.Errorf("FIPS 140-3 mode forbids non-FIPS transport %s in listen address %q", p.Name, s)
+				return fmt.Errorf("FIPS 140-3 mode forbids non-FIPS transport %s in address %q", p.Name, s)
 			case multiaddr.P_WS, multiaddr.P_WSS:
-				if !allowHTTPFallback {
-					return fmt.Errorf("FIPS 140-3 mode forbids WebSocket transport %s in listen address %q (RFC 6455 Sec-WebSocket-Accept requires SHA-1, which fips140=only forbids; use TCP or QUIC)", p.Name, s)
-				}
+				return fmt.Errorf("FIPS 140-3 mode forbids WebSocket transport %s in address %q (RFC 6455 Sec-WebSocket-Accept requires SHA-1, which fips140=only forbids; use TCP or QUIC)", p.Name, s)
 			}
 		}
 	}

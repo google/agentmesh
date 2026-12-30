@@ -149,12 +149,16 @@ func TestNodeConnGateFIPSKeyCheck(t *testing.T) {
 				// so the dialer either fails Connect or loses the connection as soon
 				// as the server drops it.
 				if err == nil {
-					deadline := time.Now().Add(2 * time.Second)
-					for len(n.Host.Network().ConnsToPeer(dialer.ID())) > 0 && time.Now().Before(deadline) {
-						time.Sleep(10 * time.Millisecond)
-					}
-					if len(n.Host.Network().ConnsToPeer(dialer.ID())) > 0 {
-						t.Fatalf("FIPS node retained connection from %s", tc.name)
+					ticker := time.NewTicker(10 * time.Millisecond)
+					defer ticker.Stop()
+					deadline := time.NewTimer(2 * time.Second)
+					defer deadline.Stop()
+					for len(n.Host.Network().ConnsToPeer(dialer.ID())) > 0 {
+						select {
+						case <-ticker.C:
+						case <-deadline.C:
+							t.Fatalf("FIPS node retained connection from %s", tc.name)
+						}
 					}
 				}
 				return

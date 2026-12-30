@@ -164,33 +164,26 @@ func TestValidatePeerID(t *testing.T) {
 
 func TestValidateListenAddrs(t *testing.T) {
 	tests := []struct {
-		name              string
-		addrs             []string
-		fipsActive        bool
-		allowHTTPFallback bool
-		wantErr           bool
+		name       string
+		addrs      []string
+		fipsActive bool
+		wantErr    bool
 	}{
 		{name: "fips allows tcp/quic", addrs: []string{"/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1"}, fipsActive: true},
-		{name: "fips rejects ws without HTTP fallback", addrs: []string{"/ip4/127.0.0.1/tcp/0/ws"}, fipsActive: true, wantErr: true},
-		{name: "fips rejects wss without HTTP fallback", addrs: []string{"/ip4/127.0.0.1/tcp/0/wss"}, fipsActive: true, wantErr: true},
-		{name: "fips allows ws when HTTP fallback is mounted", addrs: []string{"/ip4/127.0.0.1/tcp/0/ws"}, fipsActive: true, allowHTTPFallback: true},
+		{name: "fips rejects ws", addrs: []string{"/ip4/127.0.0.1/tcp/0/ws"}, fipsActive: true, wantErr: true},
+		{name: "fips rejects wss", addrs: []string{"/ip4/127.0.0.1/tcp/0/wss"}, fipsActive: true, wantErr: true},
 		{name: "fips rejects webtransport", addrs: []string{"/ip4/127.0.0.1/udp/0/quic-v1/webtransport"}, fipsActive: true, wantErr: true},
 		{name: "fips rejects webrtc-direct", addrs: []string{"/ip4/127.0.0.1/udp/0/webrtc-direct"}, fipsActive: true, wantErr: true},
 		{name: "non-fips allows webtransport and ws", addrs: []string{"/ip4/127.0.0.1/udp/0/quic-v1/webtransport", "/ip4/127.0.0.1/tcp/0/ws"}, fipsActive: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var err error
-			if tc.allowHTTPFallback {
-				err = ValidateListenAddrsWithHTTPFallback(tc.addrs, tc.fipsActive, true)
-			} else {
-				err = ValidateListenAddrs(tc.addrs, tc.fipsActive)
-			}
+			err := ValidateListenAddrs(tc.addrs, tc.fipsActive)
 			if tc.wantErr && err == nil {
-				t.Fatalf("ValidateListenAddrs(%v, %t, fallback=%t) = nil, want error", tc.addrs, tc.fipsActive, tc.allowHTTPFallback)
+				t.Fatalf("ValidateListenAddrs(%v, %t) = nil, want error", tc.addrs, tc.fipsActive)
 			}
 			if !tc.wantErr && err != nil {
-				t.Fatalf("ValidateListenAddrs(%v, %t, fallback=%t) unexpected error: %v", tc.addrs, tc.fipsActive, tc.allowHTTPFallback, err)
+				t.Fatalf("ValidateListenAddrs(%v, %t) unexpected error: %v", tc.addrs, tc.fipsActive, err)
 			}
 		})
 	}

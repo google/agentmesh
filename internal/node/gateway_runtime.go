@@ -35,6 +35,7 @@ import (
 	"cloud.google.com/go/auth"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/credprovider"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/llmgateway"
 	"github.com/google/agentmesh/internal/usage"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -252,35 +253,39 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 	}
 	effPolicy := api.EffectiveGatewayPolicy(opts.ManagedPolicy, cpPolicy)
 
-	rt := &GatewayRuntime{
-		baseCtx:       ctx,
-		dataDir:       opts.DataDir,
-		homeDir:       opts.HomeDir,
-		store:         opts.Store,
-		nodeConfig:    opts.NodeConfig,
-		managedPolicy: opts.ManagedPolicy,
-		ledger:        ledger,
-		otlp:          otlpSink,
-		sink:          sink,
-		pricer:        pricer,
-		forwardTransport: &http.Transport{
-			DialContext: func(dialCtx context.Context, _, addr string) (net.Conn, error) {
-				return dialSafeEgressTCP(dialCtx, addr, false)
-			},
-			MaxIdleConns:          32,
-			MaxIdleConnsPerHost:   8,
-			IdleConnTimeout:       60 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
+	forwardTransport := &http.Transport{
+		DialContext: func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+			return dialSafeEgressTCP(dialCtx, addr, false)
 		},
-		attachFn:    opts.AttachFn,
-		sessions:    map[string]*wrapSession{},
-		llmTokens:   map[[32]byte]*wrapSession{},
-		proxyTokens: map[[32]byte]*wrapSession{},
-		wrappedPIDs: map[int]int{},
-		wrapperPIDs: map[int]int{},
-		uiHandoffs:  map[[32]byte]time.Time{},
-		uiCookies:   map[[32]byte]time.Time{},
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+	if tlsCfg, err := fipsmode.TLSConfig(nil); err == nil {
+		forwardTransport.TLSClientConfig = tlsCfg
+	}
+	rt := &GatewayRuntime{
+		baseCtx:          ctx,
+		dataDir:          opts.DataDir,
+		homeDir:          opts.HomeDir,
+		store:            opts.Store,
+		nodeConfig:       opts.NodeConfig,
+		managedPolicy:    opts.ManagedPolicy,
+		ledger:           ledger,
+		otlp:             otlpSink,
+		sink:             sink,
+		pricer:           pricer,
+		forwardTransport: forwardTransport,
+		attachFn:         opts.AttachFn,
+		sessions:         map[string]*wrapSession{},
+		llmTokens:        map[[32]byte]*wrapSession{},
+		proxyTokens:      map[[32]byte]*wrapSession{},
+		wrappedPIDs:      map[int]int{},
+		wrapperPIDs:      map[int]int{},
+		uiHandoffs:       map[[32]byte]time.Time{},
+		uiCookies:        map[[32]byte]time.Time{},
 	}
 
 	var allowedModes []string

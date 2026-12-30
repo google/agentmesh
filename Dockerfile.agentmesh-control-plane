@@ -5,8 +5,6 @@ COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 ARG VERSION=devel
-ARG REVISION=unknown
-ARG CREATED=unknown
 ARG TARGETOS=linux
 ARG TARGETARCH
 ARG FIPS=0
@@ -14,21 +12,28 @@ ARG GOFIPS140_VERSION=v1.26.0
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     set -eu; \
-    if [ "${FIPS}" = "1" ]; then \
-      CGO_ENABLED=0 GOFIPS140="${GOFIPS140_VERSION}" GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
-        go build -trimpath -tags fips -buildvcs=false \
-        -ldflags="-s -w -X github.com/google/agentmesh/internal/version.Version=${VERSION}" \
-        -o agentmesh-control-plane ./cmd/agentmesh-control-plane; \
-      meta="$(go version -m agentmesh-control-plane)"; \
-      echo "${meta}" | grep -q "CGO_ENABLED=0"; \
-      echo "${meta}" | grep -q "GOFIPS140=${GOFIPS140_VERSION}"; \
-      echo "${meta}" | grep -q "fips140=only"; \
-    else \
-      CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
-        go build -trimpath -buildvcs=false \
-        -ldflags="-s -w -X github.com/google/agentmesh/internal/version.Version=${VERSION}" \
-        -o agentmesh-control-plane ./cmd/agentmesh-control-plane; \
-    fi
+    case "${FIPS}" in \
+      1) \
+        CGO_ENABLED=0 GOFIPS140="${GOFIPS140_VERSION}" GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+          go build -trimpath -tags fips -buildvcs=false \
+          -ldflags="-s -w -X github.com/google/agentmesh/internal/version.Version=${VERSION}" \
+          -o agentmesh-control-plane ./cmd/agentmesh-control-plane; \
+        meta="$(go version -m agentmesh-control-plane)"; \
+        echo "${meta}" | grep -q "CGO_ENABLED=0"; \
+        echo "${meta}" | grep -q "GOFIPS140=${GOFIPS140_VERSION}"; \
+        echo "${meta}" | grep -q "fips140=only"; \
+        ;; \
+      0) \
+        CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+          go build -trimpath -buildvcs=false \
+          -ldflags="-s -w -X github.com/google/agentmesh/internal/version.Version=${VERSION}" \
+          -o agentmesh-control-plane ./cmd/agentmesh-control-plane; \
+        ;; \
+      *) \
+        echo "ERROR: invalid FIPS build-arg '${FIPS}' (must be 0 or 1)" >&2; \
+        exit 1; \
+        ;; \
+    esac
 # Pre-create the sqlite data dir owned by the nonroot UID so that a fresh
 # named/anonymous volume mounted over it inherits writable ownership instead
 # of defaulting to root.

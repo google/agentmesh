@@ -2112,6 +2112,17 @@ func (s *Server) admittedNode(r *http.Request) (*storage.EnrolledNode, error) {
 		refuseMember(r, reason, peerID.String(), err)
 		return nil, nil
 	}
+	if s.fipsActive() {
+		pubKey, err := crypto.UnmarshalPublicKey(nodeRecord.PublicKey)
+		if err != nil {
+			refuseMember(r, refusalNonFIPSKey, peerID.String(), fmt.Errorf("invalid stored public key: %w", err))
+			return nil, nil
+		}
+		if err := fipsp2p.ValidatePublicKey(pubKey, true); err != nil {
+			refuseMember(r, refusalNonFIPSKey, peerID.String(), err)
+			return nil, nil
+		}
+	}
 	return nodeRecord, nil
 }
 
@@ -2122,7 +2133,7 @@ func (s *Server) admittedNode(r *http.Request) (*storage.EnrolledNode, error) {
 func refuseMember(r *http.Request, reason, peerID string, err error) {
 	memberAuthRefusalsTotal.WithLabelValues(reason).Inc()
 	switch reason {
-	case refusalUnknownNode, refusalBanned:
+	case refusalUnknownNode, refusalBanned, refusalNonFIPSKey:
 		logger.Warnw("Member credential refused", "reason", reason, "path", r.URL.Path, "peer_id", peerID, "error", err)
 	case refusalMalformed:
 		logger.Debugw("Member credential refused", "reason", reason, "path", r.URL.Path, "error", err)

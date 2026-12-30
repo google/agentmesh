@@ -151,6 +151,7 @@ jobs:
           format: spdx-json
           output-file: ${{ matrix.name }}-fips.spdx.json
           upload-artifact: false
+          upload-release-assets: false
 
       - name: Scan image for Critical/High fixable CVEs (Trivy)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0

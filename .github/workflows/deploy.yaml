@@ -179,6 +179,7 @@ jobs:
         format: spdx-json
         output-file: ${{ matrix.name }}${{ matrix.fips && '-fips' || '' }}.spdx.json
         upload-artifact: false
+        upload-release-assets: false
 
     - name: Upload SPDX SBOM artifact
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -192,7 +193,6 @@ jobs:
       with:
         subject-name: ${{ env.REGISTRY }}/google/${{ matrix.name }}
         subject-digest: ${{ steps.build.outputs.digest }}
-        push-to-registry: true
 
     - name: Install Cosign
       uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4

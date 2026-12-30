@@ -42,6 +42,7 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/console"
 	"github.com/google/agentmesh/internal/controlplane"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/router"
 	"github.com/google/agentmesh/internal/storage"
 	"github.com/google/agentmesh/internal/tlsconfig"
@@ -259,16 +260,18 @@ func (o *Options) Validate() error {
 type Server struct {
 	opts Options
 
-	store          storage.Store
-	cp             *controlplane.Server
-	router         *router.Router
-	mesh           *controlplane.P2PMeshAdapter
-	tlsReloader    *tlsconfig.CertReloader
-	reloaderCancel context.CancelFunc
-	reloaderWg     sync.WaitGroup
-	adminToken     string
-	joinToken      string
-	publicAddr     string
+	store            storage.Store
+	cp               *controlplane.Server
+	router           *router.Router
+	mesh             *controlplane.P2PMeshAdapter
+	publicHTTPServer *http.Server
+	publicHTTPWg     sync.WaitGroup
+	tlsReloader      *tlsconfig.CertReloader
+	reloaderCancel   context.CancelFunc
+	reloaderWg       sync.WaitGroup
+	adminToken       string
+	joinToken        string
+	publicAddr       string
 }
 
 // New validates the options and prepares a standalone server.
@@ -440,10 +443,6 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 		(*h).ServeHTTP(w, r)
 	}))
 
-	wsAddr, err := wsListenMultiaddr(s.opts.BindAddress, s.tlsReloader != nil)
-	if err != nil {
-		return err
-	}
 	bindHost, _, err := net.SplitHostPort(s.opts.BindAddress)
 	if err != nil {
 		return err
@@ -451,30 +450,101 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 	if bindHost == "" {
 		bindHost = "0.0.0.0"
 	}
-	var externalAddrs []string
-	var ingressURL string
-	var publicControlPlaneURL string
+	fipsActive := s.opts.FIPS || fipsmode.Active()
+
+	var (
+		routerListenAddrs          []string
+		externalAddrs              []string
+		ingressURL                 string
+		publicControlPlaneURL      string
+		httpFallbackHandler        http.Handler
+		httpFallbackTLS            *tls.Config
+		advertiseSinglePortIngress bool
+		publicListener             net.Listener
+	)
 	allowInsecureIngress := s.tlsReloader == nil
 	if s.opts.ExternalURL != "" {
-		ext, err := externalMultiaddr(s.opts.ExternalURL)
-		if err != nil {
-			return err
-		}
-		externalAddrs = []string{ext}
 		publicControlPlaneURL = strings.TrimRight(s.opts.ExternalURL, "/")
 		ingressURL = publicControlPlaneURL + "/ingress"
 		allowInsecureIngress = strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.opts.ExternalURL)), "http://")
 	}
 
+	if fipsActive {
+		// In strict FIPS 140-3 mode, RFC 6455 WebSocket upgrades require SHA-1
+		// (forbidden under fips140=only). Serve the public HTTP/HTTPS API on a
+		// dedicated standard *http.Server that rejects Upgrade: websocket
+		// cleanly, and bind the embedded router strictly to FIPS TCP/QUIC.
+		ln, err := net.Listen("tcp", s.opts.BindAddress)
+		if err != nil {
+			return fmt.Errorf("failed to listen on %s: %w", s.opts.BindAddress, err)
+		}
+		publicListener = ln
+		if publicControlPlaneURL == "" || ingressURL == "" {
+			_, port, err := net.SplitHostPort(publicListener.Addr().String())
+			if err != nil {
+				_ = publicListener.Close()
+				return err
+			}
+			scheme := "http"
+			if s.tlsReloader != nil {
+				scheme = "https"
+			}
+			ingressHost := bindHost
+			if ip := net.ParseIP(ingressHost); ip != nil && ip.IsUnspecified() {
+				if ip.To4() != nil {
+					ingressHost = "127.0.0.1"
+				} else {
+					ingressHost = "::1"
+				}
+			}
+			base := scheme + "://" + net.JoinHostPort(ingressHost, port)
+			if publicControlPlaneURL == "" {
+				publicControlPlaneURL = base
+			}
+			if ingressURL == "" {
+				ingressURL = base + "/ingress"
+			}
+		}
+		if len(s.opts.P2PListen) > 0 {
+			routerListenAddrs = append([]string(nil), s.opts.P2PListen...)
+		} else {
+			p2pDefaults, err := defaultFIPSP2PListenAddrs(bindHost)
+			if err != nil {
+				_ = publicListener.Close()
+				return err
+			}
+			routerListenAddrs = p2pDefaults
+		}
+	} else {
+		wsAddr, err := wsListenMultiaddr(s.opts.BindAddress, s.tlsReloader != nil)
+		if err != nil {
+			return err
+		}
+		routerListenAddrs = append([]string{wsAddr}, s.opts.P2PListen...)
+		if s.opts.ExternalURL != "" {
+			ext, err := externalMultiaddr(s.opts.ExternalURL)
+			if err != nil {
+				return err
+			}
+			externalAddrs = []string{ext}
+		}
+		httpFallbackHandler = s.wrapPublicHTTPHandler(mux)
+		httpFallbackTLS = fallbackTLSConfig
+		advertiseSinglePortIngress = true
+	}
+
 	routerKeyPath := filepath.Join(s.opts.DataDir, routerKeyFile)
 	if err := ensureRouterKey(routerKeyPath, s.opts.AdminToken); err != nil {
+		if publicListener != nil {
+			_ = publicListener.Close()
+		}
 		return fmt.Errorf("failed to provision router key: %w", err)
 	}
 
 	rtr, err := router.NewRouter(ctx, router.Options{
 		ControlPlaneURL:          "http://" + cp.Addr(),
 		PublicControlPlaneURL:    publicControlPlaneURL,
-		ListenAddrs:              append([]string{wsAddr}, s.opts.P2PListen...),
+		ListenAddrs:              routerListenAddrs,
 		ExternalAddrs:            externalAddrs,
 		AllowLoopback:            !s.opts.Router.DisallowLoopback,
 		KeysDBPath:               routerKeyPath,
@@ -482,7 +552,7 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 		ControlPlaneSyncInterval: s.opts.Router.ControlPlaneSyncInterval,
 		LowWaterMark:             s.opts.Router.LowWaterMark,
 		HighWaterMark:            s.opts.Router.HighWaterMark,
-		FIPS:                     s.opts.FIPS,
+		FIPS:                     fipsActive,
 		RelayLimitDuration:       s.opts.Router.RelayLimitDuration,
 		RelayLimitData:           int64(s.opts.Router.RelayLimitData),
 		ShutdownLeaseTTL:         s.opts.Router.ShutdownLeaseTTL,
@@ -492,19 +562,25 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 		// source IPs; libp2p's default 8-conns-per-IP cap would throttle
 		// the whole listener.
 		ConnsPerSourceIP:           s.opts.Router.ConnsPerSourceIP,
-		HTTPFallbackHandler:        s.wrapPublicHTTPHandler(mux),
-		HTTPFallbackTLSConfig:      fallbackTLSConfig,
+		HTTPFallbackHandler:        httpFallbackHandler,
+		HTTPFallbackTLSConfig:      httpFallbackTLS,
 		IngressURL:                 ingressURL,
 		AllowInsecureIngressHTTP:   allowInsecureIngress,
-		AdvertiseSinglePortIngress: true,
+		AdvertiseSinglePortIngress: advertiseSinglePortIngress,
 		SinglePortBindHost:         bindHost,
 	})
 	if err != nil {
+		if publicListener != nil {
+			_ = publicListener.Close()
+		}
 		return fmt.Errorf("failed to create router: %w", err)
 	}
 	ingH := rtr.IngressHandler()
 	ingressHandler.Store(&ingH)
 	if err := rtr.Start(); err != nil {
+		if publicListener != nil {
+			_ = publicListener.Close()
+		}
 		_ = rtr.Close()
 		return fmt.Errorf("failed to start router: %w", err)
 	}
@@ -513,10 +589,53 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 	// the embedded router's own topic instead of dialing itself.
 	mesh, err := controlplane.NewP2PMeshAdapter(rtr.Host, rtr.EventTopic, store)
 	if err != nil {
+		if publicListener != nil {
+			_ = publicListener.Close()
+		}
 		return fmt.Errorf("failed to attach control plane to the mesh: %w", err)
 	}
 	s.mesh = mesh
 	cp.SetMeshAdapter(mesh)
+
+	if publicListener != nil {
+		srv := &http.Server{
+			Handler:           rejectWebSocketUpgradesInFIPS(s.wrapPublicHTTPHandler(mux)),
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+		if fallbackTLSConfig != nil {
+			hardenedTLS, err := fipsmode.TLSConfigForMode(fallbackTLSConfig, true)
+			if err != nil {
+				_ = publicListener.Close()
+				return fmt.Errorf("standalone FIPS TLS config: %w", err)
+			}
+			srv.TLSConfig = hardenedTLS
+		}
+		s.publicHTTPServer = srv
+		_, port, err := net.SplitHostPort(publicListener.Addr().String())
+		if err != nil {
+			_ = publicListener.Close()
+			return err
+		}
+		s.publicAddr = net.JoinHostPort(bindHost, port)
+		s.publicHTTPWg.Add(1)
+		go func() {
+			defer s.publicHTTPWg.Done()
+			var serveErr error
+			if srv.TLSConfig != nil {
+				serveErr = srv.ServeTLS(publicListener, "", "")
+			} else {
+				serveErr = srv.Serve(publicListener)
+			}
+			if serveErr != nil && serveErr != http.ErrServerClosed {
+				logger.Errorw("Standalone FIPS public HTTP server error", "error", serveErr)
+			}
+		}()
+		return nil
+	}
+
 	if s.publicAddr, err = s.resolvePublicAddr(); err != nil {
 		return err
 	}
@@ -526,6 +645,15 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 // Close shuts down the router, control plane and store.
 func (s *Server) Close() error {
 	var errs []string
+	if s.publicHTTPServer != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := s.publicHTTPServer.Shutdown(shutdownCtx); err != nil {
+			errs = append(errs, err.Error())
+		}
+		cancel()
+		s.publicHTTPWg.Wait()
+		s.publicHTTPServer = nil
+	}
 	if s.reloaderCancel != nil {
 		s.reloaderCancel()
 		s.reloaderWg.Wait()
@@ -815,6 +943,38 @@ func loadOrCreateTokenFile(path, prefix string) (string, error) {
 		return "", fmt.Errorf("failed to persist token: %w", err)
 	}
 	return tok, nil
+}
+
+// defaultFIPSP2PListenAddrs returns FIPS-compliant TCP + QUIC ephemeral
+// listen multiaddrs on bindHost when agentmesh-one runs in FIPS mode without
+// explicit --p2p-listen addresses.
+func defaultFIPSP2PListenAddrs(bindHost string) ([]string, error) {
+	ip := net.ParseIP(bindHost)
+	if ip == nil {
+		return nil, fmt.Errorf("bind host %q must be an IP literal", bindHost)
+	}
+	if ip.To4() != nil {
+		return []string{
+			fmt.Sprintf("/ip4/%s/tcp/0", ip),
+			fmt.Sprintf("/ip4/%s/udp/0/quic-v1", ip),
+		}, nil
+	}
+	return []string{
+		fmt.Sprintf("/ip6/%s/tcp/0", ip),
+		fmt.Sprintf("/ip6/%s/udp/0/quic-v1", ip),
+	}, nil
+}
+
+// rejectWebSocketUpgradesInFIPS refuses RFC 6455 WebSocket upgrade requests
+// cleanly with 426 Upgrade Required instead of invoking SHA-1.
+func rejectWebSocketUpgradesInFIPS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
+			http.Error(w, "WebSocket P2P transport is disabled in FIPS 140-3 mode (RFC 6455 requires SHA-1); connect over TCP or QUIC TLS 1.3", http.StatusUpgradeRequired)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // wsListenMultiaddr turns a host:port bind address into a WebSocket listen

@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/tlsinspect"
 	"github.com/google/agentmesh/internal/usage"
 )
@@ -387,13 +388,16 @@ func (rt *GatewayRuntime) handleGatewayForwardHTTP(w http.ResponseWriter, r *htt
 		return
 	}
 
-	transport := rt.forwardTransport
-	if transport == nil {
-		transport = &http.Transport{
+	var transport http.RoundTripper
+	if rt.forwardTransport == nil {
+		tr := &http.Transport{
 			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 				return dialSafeEgressTCP(ctx, addr, false)
 			},
 		}
+		transport = fipsmode.HTTPTransport(tr)
+	} else {
+		transport = fipsmode.HTTPTransport(rt.forwardTransport)
 	}
 	client := &http.Client{
 		Transport: transport,

@@ -26,6 +26,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	cpclient "github.com/google/agentmesh/internal/controlplane/client"
+	"github.com/google/agentmesh/internal/fipsmode"
 )
 
 const (
@@ -121,7 +122,7 @@ func NewGCPMetadataTokenSource(audience, endpoint string, httpClient *http.Clien
 		endpoint = defaultGCEMetadataIdentityEndpoint
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 5 * time.Second}
+		httpClient = &http.Client{Timeout: 5 * time.Second, Transport: fipsmode.HTTPTransport(nil)}
 	}
 	return &GCPMetadataTokenSource{
 		audience:   strings.TrimSpace(audience),
@@ -172,7 +173,7 @@ func ProbeGCPMetadata(ctx context.Context, endpoint string, httpClient *http.Cli
 		endpoint = defaultGCEMetadataIdentityEndpoint
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 1500 * time.Millisecond}
+		httpClient = &http.Client{Timeout: 1500 * time.Millisecond, Transport: fipsmode.HTTPTransport(nil)}
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()

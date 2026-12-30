@@ -203,7 +203,7 @@ func (s *Server) newAgentMeshNode(store *node.Store, privKey crypto.PrivKey) (*n
 		TokenSource:               s.tokenSource(),
 		AllowInsecureControlPlane: s.AllowInsecure,
 		CACertPath:                strings.TrimSpace(s.CACertPath),
-		FIPS:                      s.FIPS || fipsmode.Active(),
+		FIPS:                      s.fipsResolved || s.FIPS || fipsmode.Active(),
 		DisableFatalExit:          true,
 		OnStreamRefused:           s.onStreamRefused,
 		BiscuitTimeout:            s.biscuitTimeout,
