@@ -174,10 +174,11 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 	thinkingEnabled := false
 	if req.Reasoning != nil {
 		budget := 0
-		if req.Reasoning.BudgetToken != nil {
-			budget = *req.Reasoning.BudgetToken
-		}
-		if budget <= 0 {
+		if req.Reasoning.BudgetToken == nil {
+			// Only a caller who named no budget falls back to effort. A
+			// budget of zero asks for no thinking and a negative one leaves
+			// the size to the model; reading either as "unnamed" would make
+			// this think for a caller who asked it not to.
 			switch strings.ToLower(req.Reasoning.Effort) {
 			case "low":
 				budget = 1024
@@ -186,6 +187,8 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 			case "high":
 				budget = 16384
 			}
+		} else {
+			budget = *req.Reasoning.BudgetToken
 		}
 		if budget > 0 {
 			if int64(budget) >= maxTok {
