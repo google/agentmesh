@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
+	fipsp2p "github.com/google/agentmesh/internal/fipsmode/p2p"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/multiformats/go-multiaddr"
@@ -192,6 +194,9 @@ type Options struct {
 	// OnStreamRefused, when non-nil, is invoked whenever the libp2p auth gate
 	// refuses an unauthenticated or non-router stream.
 	OnStreamRefused func(scope, protocol string)
+	// FIPS enables strict FIPS 140-3 transport, TLS, and key-type enforcement
+	// for this node. Also activated automatically when fipsmode.Active() is true.
+	FIPS bool
 }
 
 // Default applies default values to Options if they are not specified.
@@ -303,6 +308,13 @@ func (o *Options) Validate() error {
 	// from a flag or the store.
 	if len(o.ControlPlanePubKey) > 0 && len(o.ControlPlanePubKey) != ed25519.PublicKeySize {
 		return fmt.Errorf("control plane public key must be %d bytes, got %d", ed25519.PublicKeySize, len(o.ControlPlanePubKey))
+	}
+	fipsActive := o.FIPS || fipsmode.Active()
+	if err := fipsp2p.ValidatePrivateKey(o.PrivKey, fipsActive); err != nil {
+		return err
+	}
+	if err := fipsp2p.ValidateListenAddrs(o.ListenAddrs, fipsActive); err != nil {
+		return err
 	}
 	return nil
 }

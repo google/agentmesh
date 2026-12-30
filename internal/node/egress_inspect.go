@@ -35,6 +35,7 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/envoy"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -955,10 +956,17 @@ func (s *EgressService) newSafeModelArmorTransport() http.RoundTripper {
 	}
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 		cloned := dt.Clone()
+		if tlsCfg, err := fipsmode.TLSConfig(cloned.TLSClientConfig); err == nil {
+			cloned.TLSClientConfig = tlsCfg
+		}
 		cloned.DialContext = dial
 		return cloned
 	}
-	return &http.Transport{DialContext: dial}
+	tr := &http.Transport{DialContext: dial}
+	if tlsCfg, err := fipsmode.TLSConfig(nil); err == nil {
+		tr.TLSClientConfig = tlsCfg
+	}
+	return tr
 }
 
 func (s *EgressService) resolveModelArmorEndpoint(ctx context.Context, template string) (string, string, error) {

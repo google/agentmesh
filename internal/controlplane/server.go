@@ -42,6 +42,8 @@ import (
 	"github.com/eclipse-biscuit/biscuit-go/v2/parser"
 	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
+	fipsp2p "github.com/google/agentmesh/internal/fipsmode/p2p"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/google/agentmesh/internal/storage"
@@ -629,11 +631,19 @@ func (s *Server) markResolving(iss string) bool {
 	return true
 }
 
+func (s *Server) fipsActive() bool {
+	return s.config.FIPS || fipsmode.Active()
+}
+
 // discoverProvider runs one bounded discovery of iss with the server's HTTP
 // settings.
 func (s *Server) discoverProvider(iss string) (*oidc.Provider, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: s.config.InsecureSkipTLSVerify}
+	tlsCfg, err := fipsmode.TLSConfigForMode(&tls.Config{InsecureSkipVerify: s.config.InsecureSkipTLSVerify}, s.fipsActive())
+	if err != nil {
+		return nil, fmt.Errorf("OIDC discovery TLS config: %w", err)
+	}
+	tr.TLSClientConfig = tlsCfg
 	// The transport is per attempt and the resolver calls this for as long
 	// as the issuer stays down; release its idle connections each time.
 	defer tr.CloseIdleConnections()
@@ -1050,6 +1060,11 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid public key", http.StatusBadRequest)
 		return
 	}
+	if err := fipsp2p.ValidatePublicKey(enrolleeKey, s.fipsActive()); err != nil {
+		logger.Warnw("Registration rejected non-FIPS public key", "peer_id", canonical, "error", err)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if !pID.MatchesPublicKey(enrolleeKey) {
 		logger.Warnw("Registration peer_id does not match public_key", "peer_id", canonical)
 		http.Error(w, "peer_id is not derived from public_key", http.StatusBadRequest)
@@ -1359,6 +1374,11 @@ func (s *Server) HandleRefresh(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		logger.Errorw("Corrupted public key stored for node", "peer_id", nodeRecord.PeerID, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	if err := fipsp2p.ValidatePublicKey(pubKey, s.fipsActive()); err != nil {
+		logger.Warnw("Refresh rejected non-FIPS public key", "peer_id", canonical, "error", err)
+		unauthorized(err.Error())
 		return
 	}
 
@@ -1718,6 +1738,11 @@ func (s *Server) HandleRouterLease(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
+	if err := fipsp2p.ValidatePublicKey(routerKey, s.fipsActive()); err != nil {
+		logger.Warnw("Router lease rejected non-FIPS public key", "peer_id", canonical, "error", err)
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	if err := verifyFreshChallenge(routerKey, api.RouterLeaseChallenge(canonical, req.ChallengeUnixMs), req.ChallengeUnixMs, req.ChallengeSignature); err != nil {
 		logger.Warnw("Router lease challenge verification failed", "peer_id", canonical, "error", err)
 		writeChallengeError(w, "Invalid lease challenge: "+err.Error())
@@ -2019,6 +2044,11 @@ func (s *Server) admittedNodeWithChallenge(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		logger.Errorw("Corrupted public key stored for node", "peer_id", nodeRecord.PeerID, "error", err)
 		writeChallengeError(w, "Unauthorized")
+		return nil
+	}
+	if err := fipsp2p.ValidatePublicKey(pubKey, s.fipsActive()); err != nil {
+		logger.Warnw("Node challenge rejected non-FIPS public key", "path", r.URL.Path, "peer_id", nodeRecord.PeerID, "error", err)
+		writeChallengeError(w, err.Error())
 		return nil
 	}
 	if err := verifyFreshChallenge(pubKey, challengeFn(nodeRecord.PeerID, ts), ts, sig); err != nil {
@@ -2424,6 +2454,11 @@ func (s *Server) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 	enrolleeKey, err := crypto.UnmarshalPublicKey(req.PublicKey)
 	if err != nil {
 		s.writeEnrollError(w, api.EnrollmentStatus_ENROLLMENT_STATUS_REJECTED, "Invalid public key")
+		return
+	}
+	if err := fipsp2p.ValidatePublicKey(enrolleeKey, s.fipsActive()); err != nil {
+		logger.Warnw("Enrollment rejected non-FIPS public key", "peer_id", canonical, "error", err)
+		s.writeEnrollError(w, api.EnrollmentStatus_ENROLLMENT_STATUS_REJECTED, err.Error())
 		return
 	}
 	if !pID.MatchesPublicKey(enrolleeKey) {

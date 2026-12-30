@@ -31,6 +31,7 @@ import (
 	"github.com/eclipse-biscuit/biscuit-go/v2/pb"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"google.golang.org/protobuf/proto"
 )
@@ -166,6 +167,12 @@ func AttenuateBiscuit(biscuitData []byte, rule *api.TaskAuthorizationRule) ([]by
 // AttenuateBiscuitWithRand is AttenuateBiscuit with an explicit random source
 // (used by deterministic conformance vector generators).
 func AttenuateBiscuitWithRand(rng io.Reader, biscuitData []byte, rule *api.TaskAuthorizationRule) ([]byte, error) {
+	if rng == nil {
+		rng = rand.Reader
+	}
+	if rng != rand.Reader && fipsmode.Enforced() {
+		return nil, errors.New("FIPS 140-3 mode forbids custom non-FIPS RNG for Biscuit attenuation")
+	}
 	b, existingRules, err := UnmarshalInbound(biscuitData)
 	if err != nil {
 		return nil, err
@@ -206,6 +213,12 @@ func SealBiscuit(biscuitData []byte) ([]byte, error) {
 // SealBiscuitWithRand is SealBiscuit with an explicit random source (used by
 // deterministic conformance vector generators).
 func SealBiscuitWithRand(rng io.Reader, biscuitData []byte) ([]byte, error) {
+	if rng == nil {
+		rng = rand.Reader
+	}
+	if rng != rand.Reader && fipsmode.Enforced() {
+		return nil, errors.New("FIPS 140-3 mode forbids custom non-FIPS RNG for Biscuit sealing")
+	}
 	b, _, err := UnmarshalInbound(biscuitData)
 	if err != nil {
 		return nil, err
@@ -460,7 +473,18 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 		return nil, fmt.Errorf("cannot mint biscuit: %w", err)
 	}
 
-	builder := biscuit.NewBuilder(signingKey, biscuit.WithRNG(rng))
+	// biscuit-go's WithRNG wraps the reader in a private rngOption struct, which
+	// fails Go's fips140only.ApprovedRandomReader type check under GODEBUG=fips140=only.
+	// Omit WithRNG when using crypto/rand.Reader so biscuit-go uses rand.Reader directly.
+	var builder biscuit.Builder
+	if rng == nil || rng == rand.Reader {
+		builder = biscuit.NewBuilder(signingKey)
+	} else {
+		if fipsmode.Enforced() {
+			return nil, errors.New("FIPS 140-3 mode forbids custom non-FIPS RNG for Biscuit minting")
+		}
+		builder = biscuit.NewBuilder(signingKey, biscuit.WithRNG(rng))
+	}
 	addedFacts := make(map[string]bool)
 	addFact := func(fact biscuit.Fact) error {
 		factStr := fact.String()

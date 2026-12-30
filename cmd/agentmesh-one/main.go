@@ -180,6 +180,7 @@ func main() {
 				AllowedAudiences: auds,
 				ControlPlane:     cpTunables,
 				Router:           routerTunables,
+				FIPS:             fipsFlag || fipsmode.Active(),
 			})
 			if err != nil {
 				if tun != nil {

@@ -535,6 +535,7 @@ func main() {
 					MonitorBootstrap:         monitorBootstrapFlag,
 					MonitorInterval:          monitorCheckIntervalFlag,
 					AutoRelayMinInterval:     autoRelayMinIntervalFlag,
+					FIPS:                     fipsFlag || fipsmode.Active(),
 					AutoRelayBootDelay:       autoRelayBootDelayFlag,
 					AutoRelayBackoff:         autoRelayBackoffFlag,
 					RouterConnectTimeout:     routerConnectTimeoutFlag,
@@ -1103,6 +1104,7 @@ func main() {
 				ControlPlaneSyncInterval: controlPlaneSyncIntervalFlag,
 				BootstrapTokenPath:       bootstrapTokenPathFlag,
 				CACertPath:               caCertFlag,
+				FIPS:                     fipsFlag || fipsmode.Active(),
 			})
 			if err != nil {
 				logger.Fatalf("Failed to initialize node for enrollment: %v", err)

@@ -40,6 +40,8 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
+	fipsp2p "github.com/google/agentmesh/internal/fipsmode/p2p"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/storage"
 )
@@ -198,10 +200,18 @@ func NewMeshPublisher(ctx context.Context, store storage.Store, reconnect time.D
 			opt(&cfg)
 		}
 	}
+	fipsActive := fipsmode.Active()
+	var transportOpt libp2p.Option
+	if fipsActive {
+		transportOpt = fipsp2p.TransportOptionsWithTLS(true, nil, nil, cfg.tlsClientConfig)
+	} else {
+		transportOpt = meshPublisherTransportOptions(cfg.tlsClientConfig)
+	}
 	h, err := libp2p.New(
 		libp2p.NoListenAddrs,
 		libp2p.DisableRelay(),
-		meshPublisherTransportOptions(cfg.tlsClientConfig),
+		transportOpt,
+		fipsp2p.SecurityOptions(fipsActive),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("mesh publisher host: %w", err)

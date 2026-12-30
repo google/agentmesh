@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/tlsconfig"
 )
 
@@ -94,6 +95,9 @@ type Options struct {
 	// as redirect_uri targets on /oauth/authorize. When empty, only loopback
 	// http:// and https:// redirect URIs are accepted.
 	OAuthAllowedRedirectOrigins []string
+	// FIPS enables strict FIPS 140-3 TLS and peer key-type enforcement for this
+	// control plane. Also activated automatically when fipsmode.Active() is true.
+	FIPS bool
 }
 
 const (
@@ -185,6 +189,9 @@ func (o *Options) Validate() error {
 		if _, err := normalizeHTTPSOrigin(origin); err != nil {
 			return fmt.Errorf("invalid OAuthAllowedRedirectOrigins entry: %w", err)
 		}
+	}
+	if (o.FIPS || fipsmode.Active()) && o.InsecureSkipTLSVerify {
+		return fmt.Errorf("FIPS 140-3 mode forbids InsecureSkipTLSVerify")
 	}
 	return nil
 }

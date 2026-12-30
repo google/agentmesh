@@ -42,6 +42,8 @@ import (
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
 	cpclient "github.com/google/agentmesh/internal/controlplane/client"
+	"github.com/google/agentmesh/internal/fipsmode"
+	fipsp2p "github.com/google/agentmesh/internal/fipsmode/p2p"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/p2plimits"
 	"github.com/google/agentmesh/internal/ratelimit"
@@ -60,13 +62,6 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/host/autorelay"
 	"github.com/libp2p/go-libp2p/p2p/net/connmgr"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
-	"github.com/libp2p/go-libp2p/p2p/security/noise"
-	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
-	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
-	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
-	libp2pwebrtc "github.com/libp2p/go-libp2p/p2p/transport/webrtc"
-	ws "github.com/libp2p/go-libp2p/p2p/transport/websocket"
-	libp2pwebtransport "github.com/libp2p/go-libp2p/p2p/transport/webtransport"
 	"github.com/libp2p/go-msgio"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/multiformats/go-multiaddr"
@@ -991,14 +986,20 @@ func (n *AgentMeshNode) Start(ctx context.Context) (startErr error) {
 	}
 
 	// Layer 1: Transports & NAT Services. TLS first: Go peers and the
-	// Node/Python SDKs land on it. Noise is what a browser can speak, and a
-	// relayed connection from one is upgraded here, end to end; both bind
-	// the connection to the peer ID.
+	// Node/Python SDKs land on it. In FIPS 140-3 mode, Noise, WebRTC, and
+	// WebTransport are disabled completely so only libp2p TLS 1.3 over
+	// FIPS-validated transports is negotiated.
+	fipsActive := n.config.FIPS || fipsmode.Active()
+	if err := fipsp2p.ValidatePrivateKey(n.config.PrivKey, fipsActive); err != nil {
+		return err
+	}
+	if err := fipsp2p.ValidateListenAddrs(n.config.ListenAddrs, fipsActive); err != nil {
+		return err
+	}
 	opts := []libp2p.Option{
 		libp2p.Identity(n.config.PrivKey),
 		n.transportOptions(),
-		libp2p.Security(libp2ptls.ID, libp2ptls.New),
-		libp2p.Security(noise.ID, noise.New),
+		fipsp2p.SecurityOptions(fipsActive),
 		libp2p.ConnectionGater(gater),
 		libp2p.ListenAddrStrings(n.config.ListenAddrs...),
 		libp2p.EnableNATService(),
@@ -2784,17 +2785,8 @@ func (n *AgentMeshNode) Teardown() error {
 // custom-CA TLS client config on the WebSocket dialer when --ca-cert is set
 // so /tls/ws and /wss dials to agentmesh-one verify against the same CA.
 func (n *AgentMeshNode) transportOptions() libp2p.Option {
-	tlsCfg := n.meshTLSConfig()
-	if tlsCfg == nil {
-		return libp2p.DefaultTransports
-	}
-	return libp2p.ChainOptions(
-		libp2p.Transport(tcp.NewTCPTransport),
-		libp2p.Transport(libp2pquic.NewTransport),
-		libp2p.Transport(ws.New, ws.WithTLSClientConfig(tlsCfg.Clone())),
-		libp2p.Transport(libp2pwebtransport.New),
-		libp2p.Transport(libp2pwebrtc.New),
-	)
+	fipsActive := n.config.FIPS || fipsmode.Active()
+	return fipsp2p.TransportOptionsWithTLS(fipsActive, nil, nil, n.meshTLSConfig())
 }
 
 func (n *AgentMeshNode) IsServiceRegistered(serviceName string) bool {

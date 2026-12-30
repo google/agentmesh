@@ -45,6 +45,7 @@ import (
 	"github.com/eclipse-biscuit/biscuit-go/v2/parser"
 	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/google/agentmesh/api"
+	fipsp2p "github.com/google/agentmesh/internal/fipsmode/p2p"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/storage"
 	"github.com/libp2p/go-libp2p/core/crypto"
@@ -918,6 +919,11 @@ func (s *Server) HandleTokenExchange(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
+	if err := fipsp2p.ValidatePublicKey(nodePubKey, s.fipsActive()); err != nil {
+		logger.Warnw("Token exchange rejected non-FIPS public key", "peer_id", nodeRecord.PeerID, "error", err)
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
 	challengePayload := api.TokenExchangeChallenge(nodeRecord.PeerID, req.ChallengeUnixMs)
 	if err := verifyFreshChallenge(nodePubKey, challengePayload, req.ChallengeUnixMs, req.ChallengeSignature); err != nil {
 		logger.Warnw("Token exchange challenge verification failed", "peer_id", nodeRecord.PeerID, "error", err)
@@ -1132,6 +1138,11 @@ func (s *Server) HandleSTSToken(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		logger.Errorw("Corrupted public key stored for node", "peer_id", nodeRecord.PeerID, "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	if err := fipsp2p.ValidatePublicKey(nodePubKey, s.fipsActive()); err != nil {
+		logger.Warnw("STS token rejected non-FIPS public key", "peer_id", nodeRecord.PeerID, "error", err)
+		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
 	challengePayload := api.STSTokenChallenge(nodeRecord.PeerID, req.ChallengeUnixMs)

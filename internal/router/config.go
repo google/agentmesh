@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
+	fipsp2p "github.com/google/agentmesh/internal/fipsmode/p2p"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/multiformats/go-multiaddr"
@@ -154,6 +156,9 @@ type Options struct {
 	// SinglePortBindHost is the configured bind host paired with the bound WS
 	// port when AdvertiseSinglePortIngress is set and IngressURL is empty.
 	SinglePortBindHost string
+	// FIPS enables strict FIPS 140-3 transport, TLS, and key-type enforcement
+	// for this router. Also activated automatically when fipsmode.Active() is true.
+	FIPS bool
 }
 
 // Default sets default values for options.
@@ -251,6 +256,9 @@ func (o *Options) Validate() error {
 		o.PublicControlPlaneURL = normalizedPublicCP
 	}
 	if err := tlsconfig.ValidateCACertURL(o.CACertPath, o.ControlPlaneURL); err != nil {
+		return err
+	}
+	if err := fipsp2p.ValidateListenAddrs(o.ListenAddrs, o.FIPS || fipsmode.Active()); err != nil {
 		return err
 	}
 	return api.ValidateControlPlaneTransport(o.ControlPlaneURL, o.AllowInsecureControlPlane)

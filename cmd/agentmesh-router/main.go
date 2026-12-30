@@ -164,6 +164,7 @@ func main() {
 				IngressTLSKeyPath:         ingressTLSKeyPath,
 				AllowInsecureIngressHTTP:  allowInsecureIngressHTTP,
 				PublicControlPlaneURL:     publicControlPlaneURL,
+				FIPS:                      fipsRequired,
 			}
 			labels, err := api.ParseLabelFlags(labelFlags)
 			if err != nil {

@@ -135,10 +135,9 @@ func setupTestServer(t *testing.T, oidcIssuer string, overrides ...func(*Options
 		OIDCIssuer:            oidcIssuer,
 		AllowedAudiences:      []string{"agentmesh-audience"},
 		LeaseDuration:         10 * time.Second,
-		KeyRotationInterval:   12 * time.Hour,
-		KeyGracePeriod:        10 * time.Minute,
-		InsecureSkipTLSVerify: true,
-		BiscuitTimeout:        10 * time.Second,
+		KeyRotationInterval: 12 * time.Hour,
+		KeyGracePeriod:      10 * time.Minute,
+		BiscuitTimeout:      10 * time.Second,
 	}
 	for _, fn := range overrides {
 		fn(&opts)

@@ -94,6 +94,18 @@ func main() {
 		cancel()
 	}()
 
+	baseTransport := http.DefaultTransport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr := dt.Clone()
+		tlsCfg, err := fipsmode.TLSConfig(tr.TLSClientConfig)
+		if err != nil {
+			log.Fatalf("Failed to configure TLS: %v", err)
+		}
+		tr.TLSClientConfig = tlsCfg
+		baseTransport = tr
+	}
+	httpClient := &http.Client{Transport: baseTransport}
+
 	if *streamOpt {
 		var args map[string]string
 		if *toolArgs != "" {
@@ -140,6 +152,7 @@ func main() {
 		}
 
 		streamClient := &http.Client{
+			Transport: baseTransport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -195,7 +208,7 @@ func main() {
 	}
 	var mcpTransport mcp.Transport = &mcp.StreamableClientTransport{
 		Endpoint:   *serverURL,
-		HTTPClient: &http.Client{CheckRedirect: noRedirect},
+		HTTPClient: &http.Client{Transport: baseTransport, CheckRedirect: noRedirect},
 	}
 	if resolvedToken != "" {
 		mcpTransport = &mcp.StreamableClientTransport{
@@ -204,7 +217,7 @@ func main() {
 				CheckRedirect: noRedirect,
 				Transport: &authTransport{
 					token:      resolvedToken,
-					underlying: http.DefaultTransport,
+					underlying: baseTransport,
 				},
 			},
 		}

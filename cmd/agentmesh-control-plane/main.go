@@ -171,6 +171,7 @@ func main() {
 				AdminToken:                  adminToken,
 				AutoApproveEnrollment:       autoApproveEnrollment,
 				STSIssuerURL:                stsIssuerURL,
+				FIPS:                        fipsFlag || fipsmode.Active(),
 			}
 
 			srv, err := controlplane.NewServer(opts, store)

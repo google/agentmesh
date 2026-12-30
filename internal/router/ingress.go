@@ -36,6 +36,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/httpsig"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/p2plimits"
@@ -142,7 +143,12 @@ func (r *Router) serveIngress(addr string) error {
 	}
 	r.ingressAddr = listener.Addr()
 	if reloader != nil {
-		r.ingressServer.TLSConfig = reloader.ServerTLSConfig()
+		tlsCfg, err := fipsmode.TLSConfigForMode(reloader.ServerTLSConfig(), r.fipsActive())
+		if err != nil {
+			_ = listener.Close()
+			return fmt.Errorf("router ingress TLS config: %w", err)
+		}
+		r.ingressServer.TLSConfig = tlsCfg
 		r.wg.Add(1)
 		go func() {
 			defer r.wg.Done()
