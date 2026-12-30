@@ -17,6 +17,7 @@ package usage
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -81,19 +82,19 @@ func NewOTLPHTTPClient(allowLoopback bool, caCertPath string) (*http.Client, err
 			return dialSafeOTLPTCP(ctx, addr, allowLoopback)
 		},
 	}
+	var tlsCfg *tls.Config
 	if strings.TrimSpace(caCertPath) != "" {
-		tlsCfg, err := tlsconfig.ClientTLSConfig(caCertPath)
+		var err error
+		tlsCfg, err = tlsconfig.ClientTLSConfig(caCertPath)
 		if err != nil {
 			return nil, fmt.Errorf("loading OTLP ca_cert_path: %w", err)
 		}
-		tr.TLSClientConfig = tlsCfg
-	} else {
-		tlsCfg, err := fipsmode.TLSConfig(nil)
-		if err != nil {
-			return nil, fmt.Errorf("configuring OTLP TLS: %w", err)
-		}
-		tr.TLSClientConfig = tlsCfg
 	}
+	hardenedTLS, err := fipsmode.TLSConfig(tlsCfg)
+	if err != nil {
+		return nil, fmt.Errorf("configuring OTLP TLS: %w", err)
+	}
+	tr.TLSClientConfig = hardenedTLS
 	return &http.Client{
 		Timeout:   otlpAttemptTimeout,
 		Transport: tr,
