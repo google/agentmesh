@@ -100,6 +100,10 @@ func TestMCPService_TaskCheckAllowsOnlyANotificationWithNoID(t *testing.T) {
 	}{
 		{name: "initialized notification", method: "notifications/initialized", wantAllowed: true},
 		{name: "cancelled notification", method: "notifications/cancelled", params: `{"requestId":1}`, wantAllowed: true},
+		{name: "custom notification", method: "notifications/admin/delete-all", params: `{}`},
+		{name: "progress notification", method: "notifications/progress", params: `{"progressToken":1,"progress":1}`},
+		{name: "roots list changed notification", method: "notifications/roots/list_changed"},
+		{name: "server tools list changed notification", method: "notifications/tools/list_changed"},
 		{name: "call of a forbidden tool", method: "tools/call", params: `{"name":"drop_table"}`},
 		{name: "call of an allowed tool", method: "tools/call", params: `{"name":"get_weather"}`},
 		{name: "method that the task denies with an id", method: "resources/read", params: `{"uri":"file:///etc/passwd"}`},
@@ -111,6 +115,19 @@ func TestMCPService_TaskCheckAllowsOnlyANotificationWithNoID(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("allowed notification denied when task rules do not match service", func(t *testing.T) {
+		otherSvcCtx := RequestContext{TaskRules: []*api.TaskAuthorizationRule{{
+			Name: "other-service",
+			Rules: []*api.TaskRule{{
+				AllowedServices: []string{"mcp://other"},
+				Operation:       &api.TaskOperation{AllowedTools: []string{"get_weather"}},
+			}},
+		}}}
+		if resp := svc.authorizeMCPRequest(&jsonrpc.Request{Method: "notifications/initialized"}, otherSvcCtx); resp == nil {
+			t.Fatal("notifications/initialized with non-matching service task rule was allowed, want denied")
+		}
+	})
 }
 
 // A task rule with allowed_tools decides a request in the same way on a

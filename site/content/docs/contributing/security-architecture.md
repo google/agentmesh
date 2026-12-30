@@ -313,7 +313,9 @@ the request on HTTP. On a `/mesh/mcp` stream, the node answers such a
 `tools/call` under a task-scoped credential with JSON-RPC `-32602` (invalid
 params) and does not send it to the backend. Under such a credential, the
 node sends a message with no `id` on that stream to the backend only when its
-method starts with `notifications/`; it drops any other and logs a warning,
+method is an explicitly allowed client session notification
+(`notifications/initialized` or `notifications/cancelled`, matching HTTP
+inspection); it drops any other and logs a warning,
 because JSON-RPC allows no answer to a message with no `id`. A command-backed
 MCP service reads one message for each line of its standard input, so the
 node removes the line breaks between the JSON tokens of a message before it
