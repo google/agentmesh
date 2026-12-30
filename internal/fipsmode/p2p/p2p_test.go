@@ -30,6 +30,8 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
 	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	ws "github.com/libp2p/go-libp2p/p2p/transport/websocket"
 )
 
 func TestValidatePublicKey(t *testing.T) {
@@ -198,9 +200,12 @@ func TestSecurityAndTransportsFIPSMode(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = server.Close() })
 
-	// Noise-only peer MUST fail to connect to the FIPS host.
+	// True Noise-only peer (TCP + WebSocket with Noise only, no QUIC TLS 1.3)
+	// MUST fail to connect to the FIPS host.
 	noiseClient, err := libp2p.New(
 		libp2p.NoListenAddrs,
+		libp2p.Transport(tcp.NewTCPTransport),
+		libp2p.Transport(ws.New),
 		libp2p.Security(noise.ID, noise.New),
 	)
 	if err != nil {
