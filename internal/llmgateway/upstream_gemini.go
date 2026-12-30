@@ -142,19 +142,8 @@ func buildGeminiContentsAndConfig(req *CanonicalRequest, cache *CorrelationCache
 	if len(req.StopSequences) > 0 {
 		genCfg.StopSequences = req.StopSequences
 	}
-	if r := req.Reasoning; r != nil {
-		budget := r.BudgetToken
-		if budget == 0 && r.Effort != "" {
-			// An OpenAI client says how hard to think, not for how long.
-			// Resolve it through the budgets buildAnthropicParams already
-			// maps effort to, so the two mean the same thing here.
-			if budget = budgetForEffort(r.Effort); budget == 0 {
-				// An effort the table does not name. Leave the size to the
-				// model rather than read it as a request for no thinking.
-				budget = -1
-			}
-		}
-		switch {
+	if r := req.Reasoning; r != nil && r.BudgetToken != nil {
+		switch budget := *r.BudgetToken; {
 		case budget > 0:
 			b := int32(budget)
 			genCfg.ThinkingConfig = &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &b}

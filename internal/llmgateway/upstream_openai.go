@@ -179,8 +179,8 @@ func buildOpenAIChatParams(req *CanonicalRequest) openai.ChatCompletionNewParams
 	if len(req.StopSequences) > 0 {
 		params.Stop = openai.ChatCompletionNewParamsStopUnion{OfStringArray: req.StopSequences}
 	}
-	if effort := openAIReasoningEffort(req.Reasoning, req.Model); effort != "" {
-		params.ReasoningEffort = shared.ReasoningEffort(effort)
+	if req.Reasoning != nil && req.Reasoning.Effort != "" {
+		params.ReasoningEffort = shared.ReasoningEffort(req.Reasoning.Effort)
 	}
 	for _, t := range req.Tools {
 		var fnParams shared.FunctionParameters
@@ -522,8 +522,8 @@ func buildOpenAIResponsesParams(req *CanonicalRequest, privateZone bool) respons
 	} else if req.Store != nil {
 		params.Store = openai.Bool(*req.Store)
 	}
-	if effort := openAIReasoningEffort(req.Reasoning, req.Model); effort != "" {
-		params.Reasoning = shared.ReasoningParam{Effort: shared.ReasoningEffort(effort)}
+	if req.Reasoning != nil && req.Reasoning.Effort != "" {
+		params.Reasoning = shared.ReasoningParam{Effort: shared.ReasoningEffort(req.Reasoning.Effort)}
 	}
 	for _, t := range req.Tools {
 		var fnParams map[string]any
