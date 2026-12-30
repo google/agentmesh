@@ -116,10 +116,11 @@ func buildForwardDialer(apiAddr, caCertPath string, warnOut io.Writer) (func(con
 			return nil, fmt.Errorf("configuring TLS for --api-addr %q: %w", apiAddr, err)
 		}
 		if tlsCfg == nil {
-			tlsCfg, err = fipsmode.TLSConfig(&tls.Config{MinVersion: tls.VersionTLS12})
-			if err != nil {
-				return nil, fmt.Errorf("configuring TLS for --api-addr %q: %w", apiAddr, err)
-			}
+			tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		tlsCfg, err = fipsmode.TLSConfig(tlsCfg)
+		if err != nil {
+			return nil, fmt.Errorf("configuring TLS for --api-addr %q: %w", apiAddr, err)
 		}
 		if tlsCfg.ServerName == "" {
 			tlsCfg.ServerName = host
