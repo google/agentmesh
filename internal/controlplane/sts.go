@@ -764,6 +764,11 @@ func (s *Server) checkBiscuitRevocationAndBans(ctx context.Context, claims *iden
 			continue
 		}
 		seenPeers[canonical] = struct{}{}
+		if s.fipsActive() {
+			if err := fipsp2p.ValidateInlinePeerID(pID, true); err != nil {
+				return http.StatusForbidden, fmt.Errorf("peer %s public key is not FIPS 140-3 compliant: %w", canonical, err)
+			}
+		}
 		banned, err := s.store.IsNodeBanned(ctx, canonical)
 		if err != nil {
 			return http.StatusInternalServerError, fmt.Errorf("failed to check node ban: %w", err)
@@ -780,6 +785,15 @@ func (s *Server) checkBiscuitRevocationAndBans(ctx context.Context, claims *iden
 		}
 		if err := nodeRec.CheckAdmission(now); err != nil {
 			return http.StatusForbidden, fmt.Errorf("peer %s is not admitted: %w", canonical, err)
+		}
+		if s.fipsActive() {
+			pubKey, keyErr := crypto.UnmarshalPublicKey(nodeRec.PublicKey)
+			if keyErr != nil {
+				return http.StatusForbidden, fmt.Errorf("peer %s has invalid stored public key: %w", canonical, keyErr)
+			}
+			if keyErr := fipsp2p.ValidatePublicKey(pubKey, true); keyErr != nil {
+				return http.StatusForbidden, fmt.Errorf("peer %s public key is not FIPS 140-3 compliant: %w", canonical, keyErr)
+			}
 		}
 		if nodeRec.OwnerID != "" {
 			owner, uErr := s.store.GetUser(ctx, nodeRec.OwnerID)

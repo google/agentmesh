@@ -37,6 +37,7 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	ws "github.com/libp2p/go-libp2p/p2p/transport/websocket"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestControlPlaneFIPSRejectsInsecureSkipTLSVerify(t *testing.T) {
@@ -511,5 +512,110 @@ func TestControlPlaneFIPSRejectsPreExistingNonFIPSNodeInAdmittedNodeAndOAuth(t *
 	_ = authResp.Body.Close()
 	if authResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("GET /oauth/authorize with pre-existing Secp256k1 actor_peer_id = %d, want 403", authResp.StatusCode)
+	}
+
+	// 3. Offline-attenuated Secp256k1 Biscuit MUST also be rejected on POST /oauth/token
+	// (cannot bypass admittedNode via len(TaskRules) > 0).
+	attenuatedSecp, err := identity.AttenuateBiscuit(secpBiscuit, &api.TaskAuthorizationRule{
+		Name:       "bypass-attempt",
+		ExpireTime: timestamppb.New(time.Now().Add(30 * time.Minute)),
+		Rules:      []*api.TaskRule{{AllowedServices: []string{"*"}}},
+	})
+	if err != nil {
+		t.Fatalf("AttenuateBiscuit: %v", err)
+	}
+	attForm := url.Values{
+		"grant_type":         {"urn:ietf:params:oauth:grant-type:token-exchange"},
+		"subject_token":      {base64.RawURLEncoding.EncodeToString(attenuatedSecp)},
+		"subject_token_type": {"urn:agentmesh:params:oauth:token-type:biscuit"},
+	}
+	attReq, err := http.NewRequest(http.MethodPost, baseURL+"/oauth/token", strings.NewReader(attForm.Encode()))
+	if err != nil {
+		t.Fatalf("NewRequest(/oauth/token attenuated): %v", err)
+	}
+	attReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	attResp, err := client.Do(attReq)
+	if err != nil {
+		t.Fatalf("POST /oauth/token (attenuated): %v", err)
+	}
+	_ = attResp.Body.Close()
+	if attResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /oauth/token with offline-attenuated Secp256k1 Biscuit = %d, want 403", attResp.StatusCode)
+	}
+
+	// 4. POST /sts/token presented by a valid Ed25519 egress node on behalf of a
+	// pre-existing Secp256k1 caller Biscuit MUST be rejected by checkBiscuitRevocationAndBans.
+	egPriv, egPub, err := crypto.GenerateKeyPair(crypto.Ed25519, -1)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(Ed25519): %v", err)
+	}
+	egPID, err := peer.IDFromPublicKey(egPub)
+	if err != nil {
+		t.Fatalf("IDFromPublicKey(Ed25519): %v", err)
+	}
+	egPubBytes, err := crypto.MarshalPublicKey(egPub)
+	if err != nil {
+		t.Fatalf("MarshalPublicKey(Ed25519): %v", err)
+	}
+	egBiscuit, err := identity.MintBootstrapBiscuitToken(signingKey, egPID, api.RoleNode, time.Now().Add(time.Hour), nil, nil)
+	if err != nil {
+		t.Fatalf("MintBootstrapBiscuitToken(egress): %v", err)
+	}
+	if err := store.EnrollNode(ctx, &storage.EnrolledNode{
+		PeerID:         egPID.String(),
+		PublicKey:      egPubBytes,
+		Biscuit:        egBiscuit,
+		Role:           api.RoleNode,
+		EnrollmentType: "BOOTSTRAP",
+		EnrolledAt:     time.Now(),
+	}); err != nil {
+		t.Fatalf("EnrollNode(egress): %v", err)
+	}
+	if err := store.SavePolicyDocument(ctx,
+		[]*api.PolicyRole{{Name: api.RoleNode, AllowedServices: []string{"egress://bigquery.googleapis.com"}, AllowedTargets: []string{"*"}}},
+		[]*api.PolicyBinding{{Role: api.RoleNode, Members: []string{api.SystemAuthenticated}}},
+		[]*api.EgressDestination{{
+			Name:     "bigquery.googleapis.com",
+			ServedBy: []string{egPID.String()},
+			Broker: &api.CredentialBroker{
+				Kind: &api.CredentialBroker_OidcFederation{
+					OidcFederation: &api.OIDCFederation{
+						TokenEndpoint: "https://sts.googleapis.com/v1/token",
+						Audience:      "https://sts.example.com",
+					},
+				},
+			},
+		}},
+	); err != nil {
+		t.Fatalf("SavePolicyDocument: %v", err)
+	}
+	ts := time.Now().UnixMilli()
+	sig, err := egPriv.Sign(api.STSTokenChallenge(egPID.String(), ts))
+	if err != nil {
+		t.Fatalf("Sign(sts): %v", err)
+	}
+	stsReqBytes, err := proto.Marshal(&api.STSTokenRequest{
+		Biscuit:            attenuatedSecp,
+		Destination:        "bigquery.googleapis.com",
+		Audience:           "https://sts.example.com",
+		ChallengeUnixMs:    ts,
+		ChallengeSignature: sig,
+	})
+	if err != nil {
+		t.Fatalf("proto.Marshal(STSTokenRequest): %v", err)
+	}
+	stsReq, err := http.NewRequest(http.MethodPost, baseURL+"/sts/token", bytes.NewReader(stsReqBytes))
+	if err != nil {
+		t.Fatalf("NewRequest(/sts/token): %v", err)
+	}
+	stsReq.Header.Set("Content-Type", "application/x-protobuf")
+	stsReq.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(egBiscuit))
+	stsResp, err := client.Do(stsReq)
+	if err != nil {
+		t.Fatalf("POST /sts/token: %v", err)
+	}
+	_ = stsResp.Body.Close()
+	if stsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /sts/token with Secp256k1 caller Biscuit = %d, want 403", stsResp.StatusCode)
 	}
 }

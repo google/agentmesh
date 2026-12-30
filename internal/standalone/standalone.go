@@ -598,11 +598,12 @@ func (s *Server) Start(ctx context.Context) (retErr error) {
 	cp.SetMeshAdapter(mesh)
 
 	if publicListener != nil {
+		// Omit ReadTimeout and WriteTimeout so long-lived /ingress/ SSE and
+		// streaming MCP/A2A sessions are never cut off mid-stream (matching
+		// internal/router/ingress.go and internal/node/sidecar.go).
 		srv := &http.Server{
 			Handler:           rejectWebSocketUpgradesInFIPS(s.wrapPublicHTTPHandler(mux)),
 			ReadHeaderTimeout: 10 * time.Second,
-			ReadTimeout:       30 * time.Second,
-			WriteTimeout:      30 * time.Second,
 			IdleTimeout:       120 * time.Second,
 		}
 		if fallbackTLSConfig != nil {
