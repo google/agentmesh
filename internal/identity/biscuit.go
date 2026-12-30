@@ -105,24 +105,33 @@ func UnmarshalInbound(biscuitData []byte) (*biscuit.Biscuit, []*api.TaskAuthoriz
 	}
 
 	for i, sb := range container.GetBlocks() {
+		if sb.GetExternalSignature() != nil {
+			return nil, nil, fmt.Errorf("%w: block %d carries an external signature (not allowed)", ErrAppendedBlocks, i+1)
+		}
 		var blk pb.Block
 		if err := proto.Unmarshal(sb.GetBlock(), &blk); err != nil {
 			return nil, nil, fmt.Errorf("%w: block %d malformed: %w", ErrAppendedBlocks, i+1, err)
 		}
-		if len(blk.GetRulesV2()) != 0 {
-			return nil, nil, fmt.Errorf("%w: block %d contains %d rules (0 allowed)", ErrAppendedBlocks, i+1, len(blk.GetRulesV2()))
+		if len(blk.GetRules()) != 0 {
+			return nil, nil, fmt.Errorf("%w: block %d contains %d rules (0 allowed)", ErrAppendedBlocks, i+1, len(blk.GetRules()))
 		}
-		if len(blk.GetChecksV2()) != 0 {
-			return nil, nil, fmt.Errorf("%w: block %d contains %d checks (0 allowed)", ErrAppendedBlocks, i+1, len(blk.GetChecksV2()))
+		if len(blk.GetChecks()) != 0 {
+			return nil, nil, fmt.Errorf("%w: block %d contains %d checks (0 allowed)", ErrAppendedBlocks, i+1, len(blk.GetChecks()))
 		}
-		if len(blk.GetFactsV2()) != 1 {
-			return nil, nil, fmt.Errorf("%w: block %d contains %d facts (1 tar_block fact required)", ErrAppendedBlocks, i+1, len(blk.GetFactsV2()))
+		if len(blk.GetScope()) != 0 {
+			return nil, nil, fmt.Errorf("%w: block %d contains %d scopes (0 allowed)", ErrAppendedBlocks, i+1, len(blk.GetScope()))
 		}
-		pred := blk.GetFactsV2()[0].GetPredicate()
+		if len(blk.GetPublicKeys()) != 0 {
+			return nil, nil, fmt.Errorf("%w: block %d contains %d public keys (0 allowed)", ErrAppendedBlocks, i+1, len(blk.GetPublicKeys()))
+		}
+		if len(blk.GetFacts()) != 1 {
+			return nil, nil, fmt.Errorf("%w: block %d contains %d facts (1 tar_block fact required)", ErrAppendedBlocks, i+1, len(blk.GetFacts()))
+		}
+		pred := blk.GetFacts()[0].GetPredicate()
 		if pred == nil || len(pred.GetTerms()) != 1 {
 			return nil, nil, fmt.Errorf("%w: block %d fact must have exactly 1 term", ErrAppendedBlocks, i+1)
 		}
-		if _, ok := pred.GetTerms()[0].GetContent().(*pb.TermV2_String_); !ok {
+		if _, ok := pred.GetTerms()[0].GetContent().(*pb.Term_String_); !ok {
 			return nil, nil, fmt.Errorf("%w: block %d fact term must be a string", ErrAppendedBlocks, i+1)
 		}
 	}

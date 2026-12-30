@@ -474,21 +474,21 @@ func TestBuildServiceDatalogFacts(t *testing.T) {
 		{
 			name:     "single exact entry aggregates into one Set fact",
 			input:    []string{"mcp://calculator"},
-			expected: []string{`granted_service_set("mcp", ["calculator"])`},
+			expected: []string{`granted_service_set("mcp", {"calculator"})`},
 		},
 		{
 			name:  "multiple exact entries of the same type aggregate into one Set fact",
 			input: []string{"mcp://calculator", "mcp://jupyter"},
 			expected: []string{
-				`granted_service_set("mcp", ["calculator", "jupyter"])`,
+				`granted_service_set("mcp", {"calculator", "jupyter"})`,
 			},
 		},
 		{
 			name:  "exact entries of different types produce one Set fact per type",
 			input: []string{"mcp://calculator", "inference://model-a"},
 			expected: []string{
-				`granted_service_set("inference", ["model-a"])`,
-				`granted_service_set("mcp", ["calculator"])`,
+				`granted_service_set("inference", {"model-a"})`,
+				`granted_service_set("mcp", {"calculator"})`,
 			},
 		},
 		{
@@ -499,7 +499,7 @@ func TestBuildServiceDatalogFacts(t *testing.T) {
 				BuildServiceDatalogFact("mcp://*").String(),
 				BuildServiceDatalogFact("mcp://*.local").String(),
 				BuildServiceDatalogFact("mcp://calc.*").String(),
-				`granted_service_set("mcp", ["calculator"])`,
+				`granted_service_set("mcp", {"calculator"})`,
 			},
 		},
 	}
@@ -525,21 +525,21 @@ func TestBuildTargetDatalogFacts(t *testing.T) {
 		{
 			name:     "single exact entry aggregates into one Set fact",
 			input:    []string{"group:backend"},
-			expected: []string{`granted_target_set("group", ["backend"])`},
+			expected: []string{`granted_target_set("group", {"backend"})`},
 		},
 		{
 			name:  "multiple exact entries of the same fact name aggregate into one Set fact",
 			input: []string{"node:peer-abc", "legacy-peer"},
 			expected: []string{
-				`granted_target_set("node", ["legacy-peer", "peer-abc"])`,
+				`granted_target_set("node", {"legacy-peer", "peer-abc"})`,
 			},
 		},
 		{
 			name:  "exact entries of different fact names produce one Set fact each",
 			input: []string{"node:peer-abc", "group:backend"},
 			expected: []string{
-				`granted_target_set("group", ["backend"])`,
-				`granted_target_set("node", ["peer-abc"])`,
+				`granted_target_set("group", {"backend"})`,
+				`granted_target_set("node", {"peer-abc"})`,
 			},
 		},
 		{
@@ -550,7 +550,7 @@ func TestBuildTargetDatalogFacts(t *testing.T) {
 				BuildTargetDatalogFact("user:*").String(),
 				BuildTargetDatalogFact("group:*.internal").String(),
 				BuildTargetDatalogFact("group:backend.*").String(),
-				`granted_target_set("group", ["backend"])`,
+				`granted_target_set("group", {"backend"})`,
 			},
 		},
 	}

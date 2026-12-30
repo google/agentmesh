@@ -69,13 +69,13 @@ func TestBuildPolicyRules(t *testing.T) {
 		"granted_service_all(\"mcp\") <- role(\"test-role\")":                                        false,
 		"granted_service_suffix(\"mcp\", \".suffix\") <- role(\"test-role\")":                        false,
 		"granted_service_prefix(\"mcp\", \"prefix.\") <- role(\"test-role\")":                        false,
-		"granted_service_set(\"mcp\", [\"exact\"]) <- role(\"test-role\")":                           false,
+		"granted_service_set(\"mcp\", {\"exact\"}) <- role(\"test-role\")":                           false,
 		"granted_publish_all(\"mcp\") <- role(\"test-role\")":                                        false,
-		"granted_publish_set(\"a2a\", [\"echo\"]) <- role(\"test-role\")":                            false,
+		"granted_publish_set(\"a2a\", {\"echo\"}) <- role(\"test-role\")":                            false,
 		"target_unrestricted(true) <- role(\"test-role\")":                                           false,
 		"target_restricted(true) <- role(\"test-role\")":                                             false,
-		"granted_target_set(\"node\", [\"" + nodeID + "\", \"legacy-peer\"]) <- role(\"test-role\")": false,
-		"granted_target_set(\"custom-fact\", [\"custom-val\"]) <- role(\"test-role\")":               false,
+		"granted_target_set(\"node\", {\"" + nodeID + "\", \"legacy-peer\"}) <- role(\"test-role\")": false,
+		"granted_target_set(\"custom-fact\", {\"custom-val\"}) <- role(\"test-role\")":               false,
 		"custom_rule($x) <- role(\"test-role\"), fact($x), $x > 3":                                   false,
 		"custom_fact(\"hello\") <- role(\"test-role\")":                                              false,
 	}
@@ -372,8 +372,8 @@ func TestBuildPolicyRulesTargetWildcardAllFactsAndHTTPWarning(t *testing.T) {
 	}
 	conflictTexts := PolicyRuleTexts(conflictRules)
 	for _, want := range []string{
-		`role_http_method_ok("r1", "egress", "api.github.com") <- role("r1"), method($m), ["GET"].contains($m)`,
-		`role_http_method_ok("r2", "egress", "api.github.com") <- role("r2"), method($m), ["POST"].contains($m)`,
+		`role_http_method_ok("r1", "egress", "api.github.com") <- role("r1"), method($m), {"GET"}.contains($m)`,
+		`role_http_method_ok("r2", "egress", "api.github.com") <- role("r2"), method($m), {"POST"}.contains($m)`,
 	} {
 		if !slices.Contains(conflictTexts, want) {
 			t.Errorf("missing role-scoped HTTP rule %q in %v", want, conflictTexts)

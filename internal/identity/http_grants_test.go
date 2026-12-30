@@ -58,7 +58,7 @@ func TestMintNarrowedGrant(t *testing.T) {
 	code := b.String()
 
 	for _, want := range []string{
-		`granted_service_set("mcp", [`,
+		`granted_service_set("mcp", {"tools"})`,
 		`role_http_method_ok("contractor", "egress", "mam.internal.example.com")`,
 		`role_http_path_ok("contractor", "egress", "mam.internal.example.com")`,
 		`granted_service_exact("egress", "mam.internal.example.com") <-`,
