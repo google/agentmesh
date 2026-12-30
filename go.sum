@@ -92,8 +92,8 @@ github.com/dunglas/httpsfv v1.1.2 h1:432E+FKy2DLMbVcZeAnOuM7nhyJ4vTiH7b9iXJ/Dkmc
 github.com/dunglas/httpsfv v1.1.2/go.mod h1:zID2mqw9mFsnt7YC3vYQ9/cjq30q41W+1AnDwH8TiMg=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
-github.com/eclipse-biscuit/biscuit-go/v2 v2.2.3 h1:HNjd3HBXOYKkE0BD2wtZEtMSDSY86c2UR+R8oO0T2gQ=
-github.com/eclipse-biscuit/biscuit-go/v2 v2.2.3/go.mod h1:5tnid2rkeRyrG4lEax9uH/wl2TD+qqTWfmm/Op9ECUs=
+github.com/eclipse-biscuit/biscuit-go/v2 v2.2.4-0.20261230095055-1bcc0debf6f6 h1:mS5/t2mhWy+r9dY5ySpyVOxPruwOYh3Zykv+vEVr+Cc=
+github.com/eclipse-biscuit/biscuit-go/v2 v2.2.4-0.20261230095055-1bcc0debf6f6/go.mod h1:Hqc/eTuwL5HQHa8bYS0rI46wuYQIxGyeR7xmNJdO6Iw=
 github.com/envoyproxy/go-control-plane/envoy v1.40.1-0.20261014170222-9c4befd3c419 h1:DybMDTfb3z9UZasQ2vRKnt7VmhjR7HDaOdflhJt7SDI=
 github.com/envoyproxy/go-control-plane/envoy v1.40.1-0.20261014170222-9c4befd3c419/go.mod h1:UZVGjwWu2QV8PkGSlXmqWiSgqCGZe16TgIu4jDl3T5w=
 github.com/envoyproxy/protoc-gen-validate v1.3.3 h1:MVQghNeW+LZcmXe7SY1V36Z+WFMDjpqGAGacLe2T0ds=

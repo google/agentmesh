@@ -312,11 +312,14 @@ func BuildRoleHTTPGrantRules(roleName string, g *HTTPGrant) ([]PolicyRule, error
 
 func quoteStringSet(values []string) string {
 	sorted := canonicalStringSet(values)
+	if len(sorted) == 0 {
+		return "{,}"
+	}
 	quoted := make([]string, len(sorted))
 	for i, v := range sorted {
 		quoted[i] = strconv.Quote(v)
 	}
-	return "[" + strings.Join(quoted, ", ") + "]"
+	return "{" + strings.Join(quoted, ", ") + "}"
 }
 
 // stringSet builds a sorted, deduplicated Biscuit Set of strings.

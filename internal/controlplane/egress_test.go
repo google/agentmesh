@@ -212,7 +212,7 @@ func TestEgressPolicyIsDistributedToServingNodes(t *testing.T) {
 	for _, want := range []string{
 		`granted_service_exact("egress", "api.github.com") <- role("pep")`,
 		`granted_service_exact("egress", "mam.internal.example.com") <- label("site", "dc1")`,
-		`role_http_method_ok("mesh:role:node", "egress", "mam.internal.example.com") <- role("mesh:role:node"), method($m), ["GET"].contains($m)`,
+		`role_http_method_ok("mesh:role:node", "egress", "mam.internal.example.com") <- role("mesh:role:node"), method($m), {"GET"}.contains($m)`,
 		`role_http_path_ok("mesh:role:node", "egress", "mam.internal.example.com") <- role("mesh:role:node"), path($p), $p.starts_with("/v2/public/")`,
 		`granted_service_exact("egress", "mam.internal.example.com") <- role("mesh:role:node"), service("egress", "mam.internal.example.com"), role_http_method_ok("mesh:role:node", "egress", "mam.internal.example.com"), role_http_path_ok("mesh:role:node", "egress", "mam.internal.example.com")`,
 	} {

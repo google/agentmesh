@@ -285,6 +285,117 @@ func TestUnmarshalInboundRejectsInvalidAppendedBlocks(t *testing.T) {
 	}
 }
 
+func TestUnmarshalInboundRejectsV3AppendedBlockFeatures(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	thirdPub, thirdPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	thirdPK, err := biscuit.PublicKeyFrom(thirdPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	peerID := newTestPeer(t)
+	rootBytes, err := MintBootstrapBiscuitToken(priv, peerID, api.RoleNode, time.Now().Add(time.Hour), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootB, err := biscuit.Unmarshal(rootBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validFact, err := api.EncodeTARBlockFact(&api.TaskAuthorizationRule{
+		Name:  "valid",
+		Rules: []*api.TaskRule{{AllowedServices: []string{"mcp://calc"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name  string
+		build func(t *testing.T) []byte
+	}{
+		{
+			name: "block with trusting authority scope",
+			build: func(t *testing.T) []byte {
+				bb := rootB.CreateBlock()
+				if err := bb.AddFact(validFact); err != nil {
+					t.Fatal(err)
+				}
+				bb.AddScope(biscuit.TrustingAuthority())
+				tok, err := rootB.Append(rand.Reader, bb.Build())
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, err := tok.Serialize()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return out
+			},
+		},
+		{
+			name: "block with trusting public key scope",
+			build: func(t *testing.T) []byte {
+				bb := rootB.CreateBlock()
+				if err := bb.AddFact(validFact); err != nil {
+					t.Fatal(err)
+				}
+				bb.AddScope(biscuit.TrustingPublicKey(thirdPK))
+				tok, err := rootB.Append(rand.Reader, bb.Build())
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, err := tok.Serialize()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return out
+			},
+		},
+		{
+			name: "third-party block with external signature",
+			build: func(t *testing.T) []byte {
+				req, err := rootB.ThirdPartyBlockRequest()
+				if err != nil {
+					t.Fatal(err)
+				}
+				bb := biscuit.NewThirdPartyBlockBuilder()
+				if err := bb.AddFact(validFact); err != nil {
+					t.Fatal(err)
+				}
+				contents, err := req.SignRequest(thirdPriv, bb)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tok, err := rootB.AppendThirdPartyBlock(rand.Reader, thirdPub, contents)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out, err := tok.Serialize()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return out
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := tt.build(t)
+			if _, _, err := UnmarshalInbound(raw); !errors.Is(err, ErrAppendedBlocks) {
+				t.Fatalf("UnmarshalInbound(%s): err = %v, want ErrAppendedBlocks", tt.name, err)
+			}
+		})
+	}
+}
+
 func mustAddAuthorityFact(t *testing.T, builder biscuit.Builder, name string, term biscuit.Term) {
 	t.Helper()
 	if err := builder.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{
