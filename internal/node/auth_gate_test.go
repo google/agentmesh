@@ -188,7 +188,7 @@ func TestNodeHearsMeshEventsOnceARouterAdmitsIt(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			r := newFakeRouter(t, "/ip4/127.0.0.1/tcp/0")
-			events := meshEventsOf(t, ctx, r)
+			events, _ := meshEventsOf(t, ctx, r)
 			redialSoon := func(o *Options) { o.RouterRedialDelay = 100 * time.Millisecond }
 			refuse := func() {
 				var refused atomic.Bool
@@ -233,8 +233,9 @@ func TestNodeHearsMeshEventsOnceARouterAdmitsIt(t *testing.T) {
 	}
 }
 
-// meshEventsOf runs gossipsub on the router, subscribed to the mesh events.
-func meshEventsOf(t *testing.T, ctx context.Context, r *fakeRouter) *pubsub.PubSub {
+// meshEventsOf runs gossipsub on the router, subscribed to the mesh events,
+// and returns the topic to publish them on.
+func meshEventsOf(t *testing.T, ctx context.Context, r *fakeRouter) (*pubsub.PubSub, *pubsub.Topic) {
 	t.Helper()
 	ps, err := pubsub.NewGossipSub(ctx, r.h)
 	if err != nil {
@@ -247,7 +248,7 @@ func meshEventsOf(t *testing.T, ctx context.Context, r *fakeRouter) *pubsub.PubS
 	if _, err := topic.Subscribe(); err != nil {
 		t.Fatal(err)
 	}
-	return ps
+	return ps, topic
 }
 
 // waitForSubscriber waits until the router counts p among the peers it

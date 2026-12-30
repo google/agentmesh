@@ -76,8 +76,18 @@ func (h *meshHost) NewStream(ctx context.Context, p peer.ID, pids ...protocol.ID
 // a stream to a router waits for the handshake that admits this node, be it a
 // retry after a refusal or the redial of a dropped session, for as long as
 // the connection lasts. A router closes one that never authenticates.
+//
+// It also notes when a router's own stream ends, which ReconcilePubSub reads.
 type gossipHost struct {
 	meshHost
+}
+
+func (h *gossipHost) SetStreamHandler(pid protocol.ID, handler network.StreamHandler) {
+	h.meshHost.SetStreamHandler(pid, h.n.recordGossipEnd(handler))
+}
+
+func (h *gossipHost) SetStreamHandlerMatch(pid protocol.ID, match func(protocol.ID) bool, handler network.StreamHandler) {
+	h.meshHost.SetStreamHandlerMatch(pid, match, h.n.recordGossipEnd(handler))
 }
 
 func (h *gossipHost) NewStream(ctx context.Context, p peer.ID, pids ...protocol.ID) (network.Stream, error) {
