@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/logging"
 	"github.com/google/agentmesh/internal/pprofserver"
 	"github.com/google/agentmesh/internal/router"
@@ -84,6 +85,7 @@ var (
 	ingressTLSKeyPath        string
 	allowInsecureIngressHTTP bool
 	publicControlPlaneURL    string
+	fipsFlag                 bool
 )
 
 var logger = golog.Logger("agentmesh-router-cli")
@@ -106,9 +108,18 @@ func main() {
 	rootCmd := &cobra.Command{
 		Use:     "agentmesh-router",
 		Short:   "Agent Mesh - libp2p Router Node",
-		Version: version.String(),
+		Version: version.FullString(),
 		Run: func(cmd *cobra.Command, args []string) {
 			logging.Setup(logging.Options{Level: logLevel, Format: logFormat})
+
+			fipsRequired, err := fipsmode.ResolveFlag(fipsFlag)
+			if err != nil {
+				logger.Fatalf("Invalid FIPS configuration: %v", err)
+			}
+			if err := fipsmode.Validate(fipsRequired); err != nil {
+				logger.Fatalf("FIPS 140-3 startup check failed: %v", err)
+			}
+			logger.Infof("Agent Mesh Router starting (version=%s, fips: %s)", version.String(), fipsmode.Summary())
 
 			// --jwt-path is not merely the file form of --oidc-token: the
 			// router keeps it as a live token source for refresh
@@ -219,6 +230,7 @@ func main() {
 	rootCmd.Flags().StringVar(&ingressTLSKeyPath, "ingress-tls-key-path", "", "Path to TLS private key file for --ingress-addr")
 	rootCmd.Flags().BoolVar(&allowInsecureIngressHTTP, "allow-insecure-ingress-http", false, "Allow --ingress-addr on a non-loopback interface without TLS and allow http:// in --ingress-url. Risk: every caller's bearer Biscuit and request body then cross the network in plaintext between the client and this router; set it only when a TLS-terminating L7 load balancer in front of the router is the only thing that can reach --ingress-addr")
 	rootCmd.Flags().StringVar(&publicControlPlaneURL, "public-control-plane", "", "Optional public URL of the control plane advertised in RFC 9728 and A2A OAuth metadata when --control-plane uses a cluster-internal address")
+	rootCmd.Flags().BoolVar(&fipsFlag, "fips", fipsmode.BuildStrict(), "Require strict FIPS 140-3 runtime enforcement (or env AGENTMESH_FIPS=true); requires a validated Go cryptographic module (GOFIPS140=v1.26.0) and GODEBUG=fips140=only")
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

@@ -14,7 +14,12 @@
 
 package version
 
-import "runtime/debug"
+import (
+	"fmt"
+	"runtime/debug"
+
+	"github.com/google/agentmesh/internal/fipsmode"
+)
 
 var Version = "devel"
 
@@ -27,6 +32,16 @@ func String() string {
 		return "devel"
 	}
 	return fromBuildInfo(info)
+}
+
+// FIPSInfo returns the active FIPS 140-3 status and cryptographic module version.
+func FIPSInfo() string {
+	return fipsmode.Summary()
+}
+
+// FullString returns the binary version together with its active FIPS 140-3 state.
+func FullString() string {
+	return fmt.Sprintf("%s (fips: %s)", String(), FIPSInfo())
 }
 
 func fromBuildInfo(info *debug.BuildInfo) string {

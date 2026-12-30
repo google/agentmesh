@@ -16,6 +16,7 @@ package version
 
 import (
 	"runtime/debug"
+	"strings"
 	"testing"
 )
 
@@ -49,5 +50,16 @@ func TestString(t *testing.T) {
 	Version = "devel"
 	if String() == "" {
 		t.Fatal("development version must not be empty")
+	}
+}
+
+func TestFIPSInfoAndFullString(t *testing.T) {
+	info := FIPSInfo()
+	if !strings.Contains(info, "module=") || !strings.Contains(info, "enforced=") {
+		t.Fatalf("FIPSInfo() = %q, want module= and enforced= fields", info)
+	}
+	full := FullString()
+	if !strings.Contains(full, String()) || !strings.Contains(full, info) {
+		t.Fatalf("FullString() = %q, want version %q and fips info %q", full, String(), info)
 	}
 }

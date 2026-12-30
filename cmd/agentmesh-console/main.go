@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/internal/console"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/secrets"
 	"github.com/google/agentmesh/internal/version"
 )
@@ -41,12 +42,22 @@ func main() {
 		basePath             = flag.String("base-path", "", "Base path prefix for the console (e.g. /console)")
 		externalURL          = flag.String("external-url", "", "Origin browsers reach this console on, e.g. https://console.example. Sets the OIDC redirect_uri and cookie Secure flag instead of trusting the Host and X-Forwarded-Proto headers")
 		showVersion          = flag.Bool("version", false, "Print the version and exit")
+		fipsFlag             = flag.Bool("fips", fipsmode.BuildStrict(), "Require strict FIPS 140-3 runtime enforcement (or env AGENTMESH_FIPS=true); requires a validated Go cryptographic module (GOFIPS140=v1.26.0) and GODEBUG=fips140=only")
 	)
 	flag.Parse()
 	if *showVersion {
-		fmt.Println(version.String())
+		fmt.Println(version.FullString())
 		return
 	}
+
+	fipsRequired, err := fipsmode.ResolveFlag(*fipsFlag)
+	if err != nil {
+		log.Fatalf("Invalid FIPS configuration: %v", err)
+	}
+	if err := fipsmode.Validate(fipsRequired); err != nil {
+		log.Fatalf("FIPS 140-3 startup check failed: %v", err)
+	}
+	log.Printf("Agent Mesh Console starting (version=%s, fips: %s)", version.String(), fipsmode.Summary())
 
 	adminToken, err := secrets.FromPathOrEnv("admin-token", *adminTokenPath, "AGENTMESH_ADMIN_TOKEN")
 	if err != nil {

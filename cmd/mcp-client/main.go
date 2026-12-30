@@ -35,6 +35,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/version"
 )
 
@@ -49,10 +50,22 @@ func main() {
 	tokenOpt := flag.String("token", "", "Authorization Bearer token for protected sidecar endpoints (deprecated: prefer -token-path or AGENTMESH_API_TOKEN)")
 	tokenPathOpt := flag.String("token-path", "", "Path to file containing the Authorization Bearer token (or env AGENTMESH_API_TOKEN)")
 	showVersion := flag.Bool("version", false, "Print the version and exit")
+	fipsFlag := flag.Bool("fips", fipsmode.BuildStrict(), "Require strict FIPS 140-3 runtime enforcement (or env AGENTMESH_FIPS=true); requires a validated Go cryptographic module (GOFIPS140=v1.26.0) and GODEBUG=fips140=only")
 	flag.Parse()
 	if *showVersion {
-		fmt.Println(version.String())
+		fmt.Println(version.FullString())
 		return
+	}
+
+	fipsRequired, fipsErr := fipsmode.ResolveFlag(*fipsFlag)
+	if fipsErr != nil {
+		log.Fatalf("Invalid FIPS configuration: %v", fipsErr)
+	}
+	if fipsErr := fipsmode.Validate(fipsRequired); fipsErr != nil {
+		log.Fatalf("FIPS 140-3 startup check failed: %v", fipsErr)
+	}
+	if fipsRequired || fipsmode.Enabled() {
+		log.Printf("mcp-client FIPS 140-3 mode: %s", fipsmode.Summary())
 	}
 
 	resolvedToken := strings.TrimSpace(*tokenOpt)
