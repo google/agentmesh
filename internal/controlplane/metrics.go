@@ -118,10 +118,11 @@ const (
 	refusalUnknownNode    = "unknown_node"
 	refusalBanned         = "banned"
 	refusalSessionExpired = "session_expired"
+	refusalNonFIPSKey     = "non_fips_key"
 )
 
 func init() {
-	for _, reason := range []string{refusalMalformed, refusalInvalidBiscuit, refusalUnknownNode, refusalBanned, refusalSessionExpired} {
+	for _, reason := range []string{refusalMalformed, refusalInvalidBiscuit, refusalUnknownNode, refusalBanned, refusalSessionExpired, refusalNonFIPSKey} {
 		memberAuthRefusalsTotal.WithLabelValues(reason)
 	}
 }

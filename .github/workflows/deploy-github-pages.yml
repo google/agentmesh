@@ -168,7 +168,7 @@ jobs:
           echo "Building on-demand Linux packages for ${SHORT_SHA} as ${TAG}..."
           (
             cd pkg-src
-            GORELEASER_CURRENT_TAG="${TAG}" goreleaser release --clean --skip=publish,announce,validate
+            GORELEASER_CURRENT_TAG="${TAG}" goreleaser release --clean --skip=publish,announce,validate,sbom
           )
           mkdir -p "${RUNNER_TEMP}/ondemand-packages"
           cp pkg-src/dist/*.deb pkg-src/dist/*.rpm "${RUNNER_TEMP}/ondemand-packages/"

@@ -32,6 +32,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/envoy"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/llmgateway"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/google/agentmesh/internal/usage"
@@ -352,6 +353,15 @@ func prepareGatewayTCP(server *http.Server, rt *GatewayRuntime, addr, token, cer
 		if !isMTLS && token == "" {
 			return nil, nil, fmt.Errorf("token is mandatory when not using mTLS")
 		}
+		fipsActive := fipsmode.Active()
+		if activeNode, release := rt.ActiveNode(); activeNode != nil {
+			fipsActive = fipsActive || activeNode.config.FIPS
+			release()
+		}
+		hardenedTLS, err := fipsmode.TLSConfigForMode(tlsConfig, fipsActive)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to configure gateway TLS: %w", err)
+		}
 		listener, err := net.Listen("tcp", addr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to listen on %s: %w", addr, err)
@@ -359,7 +369,7 @@ func prepareGatewayTCP(server *http.Server, rt *GatewayRuntime, addr, token, cer
 		actualAddr := listener.Addr().String()
 		rt.BoundHTTPAddr = actualAddr
 		rt.BoundTLS = true
-		server.TLSConfig = tlsConfig
+		server.TLSConfig = hardenedTLS
 		reloaderCtx, cancelReloader := context.WithCancel(context.Background())
 		server.RegisterOnShutdown(cancelReloader)
 		start := func() {

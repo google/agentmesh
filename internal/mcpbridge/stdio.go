@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 )
 
 const (
@@ -105,9 +106,12 @@ func New(opts Options) (*Bridge, error) {
 	}
 	var client *http.Client
 	if opts.Client == nil {
-		client = &http.Client{Timeout: defaultHTTPTimeout}
+		client = &http.Client{Timeout: defaultHTTPTimeout, Transport: fipsmode.HTTPTransport(nil)}
 	} else {
 		cloned := *opts.Client
+		if cloned.Transport == nil {
+			cloned.Transport = fipsmode.HTTPTransport(nil)
+		}
 		client = &cloned
 	}
 	// Never follow HTTP redirects automatically so bearer credentials in

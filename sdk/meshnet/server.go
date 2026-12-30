@@ -145,11 +145,12 @@ type Server struct {
 	renewalInitialBackoff time.Duration
 	renewalMaxBackoff     time.Duration
 
-	lifecycleMu sync.Mutex
-	started     bool
-	closed      bool
-	runCancel   context.CancelFunc
-	renewalWG   sync.WaitGroup
+	lifecycleMu  sync.Mutex
+	started      bool
+	closed       bool
+	fipsResolved bool
+	runCancel    context.CancelFunc
+	renewalWG    sync.WaitGroup
 
 	privKey        crypto.PrivKey
 	peerID         peer.ID
@@ -337,9 +338,14 @@ func (s *Server) Up(ctx context.Context) (*Status, error) {
 		return &st, nil
 	}
 
-	if err := fipsmode.Validate(s.FIPS || fipsmode.BuildStrict()); err != nil {
+	fipsRequired, err := fipsmode.ResolveFlag(s.FIPS || fipsmode.BuildStrict())
+	if err != nil {
 		return nil, fmt.Errorf("meshnet: %w", err)
 	}
+	if err := fipsmode.Validate(fipsRequired); err != nil {
+		return nil, fmt.Errorf("meshnet: %w", err)
+	}
+	s.fipsResolved = fipsRequired || fipsmode.Active()
 	if err := api.ValidateLabels(s.Labels); err != nil {
 		return nil, fmt.Errorf("meshnet: invalid Labels: %w", err)
 	}

@@ -263,7 +263,11 @@ func (o *Options) Validate() error {
 			return err
 		}
 	}
-	if err := fipsp2p.ValidateListenAddrsWithHTTPFallback(o.ListenAddrs, o.FIPS || fipsmode.Active(), o.HTTPFallbackHandler != nil); err != nil {
+	fipsActive := o.FIPS || fipsmode.Active()
+	if err := fipsp2p.ValidateListenAddrs(o.ListenAddrs, fipsActive); err != nil {
+		return err
+	}
+	if err := fipsp2p.ValidateListenAddrs(o.ExternalAddrs, fipsActive); err != nil {
 		return err
 	}
 	return api.ValidateControlPlaneTransport(o.ControlPlaneURL, o.AllowInsecureControlPlane)

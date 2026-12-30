@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/storage"
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
@@ -401,5 +402,114 @@ func TestNewMeshPublisherWithFIPS(t *testing.T) {
 				t.Fatalf("publisher.Connect(%s) unexpected error: %v", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestControlPlaneFIPSRejectsPreExistingNonFIPSNodeInAdmittedNodeAndOAuth(t *testing.T) {
+	issuer, mintToken := startCustomMockOIDC(t)
+	srv, store, baseURL := setupTestServer(t, issuer, func(o *Options) {
+		o.FIPS = true
+	})
+	defer func() {
+		_ = srv.Close()
+		_ = store.Close()
+	}()
+
+	ctx := context.Background()
+	signingKey, _, err := store.GetCurrentKey(ctx)
+	if err != nil {
+		t.Fatalf("GetCurrentKey: %v", err)
+	}
+
+	_, secpPub, err := crypto.GenerateKeyPair(crypto.Secp256k1, -1)
+	if err != nil {
+		t.Fatalf("GenerateKeyPair(Secp256k1): %v", err)
+	}
+	secpPID, err := peer.IDFromPublicKey(secpPub)
+	if err != nil {
+		t.Fatalf("IDFromPublicKey: %v", err)
+	}
+	secpPubBytes, err := crypto.MarshalPublicKey(secpPub)
+	if err != nil {
+		t.Fatalf("MarshalPublicKey: %v", err)
+	}
+	secpBiscuit, err := identity.MintBootstrapBiscuitToken(signingKey, secpPID, api.RoleNode, time.Now().Add(time.Hour), nil, nil)
+	if err != nil {
+		t.Fatalf("MintBootstrapBiscuitToken: %v", err)
+	}
+	if err := store.EnrollNode(ctx, &storage.EnrolledNode{
+		PeerID:         secpPID.String(),
+		PublicKey:      secpPubBytes,
+		Biscuit:        secpBiscuit,
+		Role:           api.RoleNode,
+		EnrollmentType: "BOOTSTRAP",
+		EnrolledAt:     time.Now(),
+	}); err != nil {
+		t.Fatalf("EnrollNode: %v", err)
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. admittedNode MUST refuse the pre-existing Secp256k1 node's standing Biscuit
+	// on member endpoints (e.g. POST /nodes/catalog and POST /oauth/token).
+	catReq, err := http.NewRequest(http.MethodPost, baseURL+"/nodes/catalog", nil)
+	if err != nil {
+		t.Fatalf("NewRequest(/nodes/catalog): %v", err)
+	}
+	catReq.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(secpBiscuit))
+	catResp, err := client.Do(catReq)
+	if err != nil {
+		t.Fatalf("POST /nodes/catalog: %v", err)
+	}
+	_ = catResp.Body.Close()
+	if catResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("POST /nodes/catalog with pre-existing Secp256k1 Biscuit = %d, want 401", catResp.StatusCode)
+	}
+
+	form := url.Values{
+		"grant_type":         {"urn:ietf:params:oauth:grant-type:token-exchange"},
+		"subject_token":      {base64.RawURLEncoding.EncodeToString(secpBiscuit)},
+		"subject_token_type": {"urn:agentmesh:params:oauth:token-type:biscuit"},
+	}
+	tokReq, err := http.NewRequest(http.MethodPost, baseURL+"/oauth/token", strings.NewReader(form.Encode()))
+	if err != nil {
+		t.Fatalf("NewRequest(/oauth/token): %v", err)
+	}
+	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokReq.Header.Set("Authorization", "Bearer "+base64.StdEncoding.EncodeToString(secpBiscuit))
+	tokResp, err := client.Do(tokReq)
+	if err != nil {
+		t.Fatalf("POST /oauth/token: %v", err)
+	}
+	_ = tokResp.Body.Close()
+	if tokResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /oauth/token with pre-existing Secp256k1 Biscuit = %d, want 403", tokResp.StatusCode)
+	}
+
+	// 2. /oauth/authorize MUST reject a pre-existing Secp256k1 actor_peer_id.
+	authQ := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {"test-client"},
+		"redirect_uri":          {"http://127.0.0.1:9999/cb"},
+		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
+		"code_challenge_method": {"S256"},
+		"actor_peer_id":         {secpPID.String()},
+	}
+	authReq, err := http.NewRequest(http.MethodGet, baseURL+"/oauth/authorize?"+authQ.Encode(), nil)
+	if err != nil {
+		t.Fatalf("NewRequest(/oauth/authorize): %v", err)
+	}
+	authReq.Header.Set("Authorization", "Bearer "+mintToken(map[string]any{
+		"sub":            "user-fips-oauth",
+		"email":          "u@example.com",
+		"email_verified": true,
+	}))
+	authResp, err := client.Do(authReq)
+	if err != nil {
+		t.Fatalf("GET /oauth/authorize: %v", err)
+	}
+	_ = authResp.Body.Close()
+	if authResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("GET /oauth/authorize with pre-existing Secp256k1 actor_peer_id = %d, want 403", authResp.StatusCode)
 	}
 }

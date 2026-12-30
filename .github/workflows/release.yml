@@ -57,12 +57,15 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Attest SLSA v1 build provenance for release archives, SBOMs, and checksums
+      - name: Attest SLSA v1 build provenance for release archives, packages, SBOMs, and checksums
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.deb
+            dist/*.rpm
+            dist/*.apk
             dist/*.spdx.json
             dist/checksums.txt
 
@@ -72,6 +75,8 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       TAG: ${{ github.ref_name }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -105,6 +110,12 @@ jobs:
             dist-macos/agentmesh-tray_Darwin_x86_64.tar.gz \
             dist-macos/agentmesh-tray_Darwin_checksums.txt \
             --clobber
+      - name: Attest SLSA v1 build provenance for macOS tray archives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist-macos/agentmesh-tray_Darwin_*.tar.gz
+            dist-macos/agentmesh-tray_Darwin_checksums.txt
 
   publish-sdk-js:
     runs-on: ubuntu-latest

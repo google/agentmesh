@@ -23,18 +23,69 @@ import (
 )
 
 func TestServerFIPSStartupGuard(t *testing.T) {
-	s := &Server{FIPS: true}
-	_, err := s.Up(context.Background())
-	if err == nil {
-		t.Fatal("Server{FIPS: true}.Up() = nil, want error")
+	enforcedAndValid := fipsmode.Enforced() && fipsmode.IsValidatedModuleVersion(fipsmode.ModuleVersion())
+
+	tests := []struct {
+		name        string
+		serverFIPS  bool
+		envValue    string
+		setEnv      bool
+		wantFIPSErr bool
+		wantSubstr  string
+	}{
+		{
+			name:        "explicit Server.FIPS=true",
+			serverFIPS:  true,
+			wantFIPSErr: !enforcedAndValid,
+			wantSubstr:  "FIPS 140-3",
+		},
+		{
+			name:        "AGENTMESH_FIPS=true enforces fail-closed guard",
+			serverFIPS:  false,
+			envValue:    "true",
+			setEnv:      true,
+			wantFIPSErr: !enforcedAndValid,
+			wantSubstr:  "FIPS 140-3",
+		},
+		{
+			name:        "malformed AGENTMESH_FIPS fails closed",
+			serverFIPS:  false,
+			envValue:    "maybe",
+			setEnv:      true,
+			wantFIPSErr: true,
+			wantSubstr:  fipsmode.EnvVar,
+		},
+		{
+			name:        "AGENTMESH_FIPS=false fails closed on -tags fips build",
+			serverFIPS:  false,
+			envValue:    "false",
+			setEnv:      true,
+			wantFIPSErr: fipsmode.BuildStrict(),
+			wantSubstr:  "cannot disable FIPS",
+		},
 	}
-	if !fipsmode.Enforced() || !fipsmode.IsValidatedModuleVersion(fipsmode.ModuleVersion()) {
-		if !strings.Contains(err.Error(), "FIPS 140-3") {
-			t.Fatalf("Server{FIPS: true}.Up() err = %q, want fail-closed FIPS 140-3 error", err)
-		}
-		return
-	}
-	if strings.Contains(err.Error(), "FIPS 140-3") {
-		t.Fatalf("Server{FIPS: true}.Up() failed FIPS validation under enforced runtime: %v", err)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.setEnv {
+				t.Setenv(fipsmode.EnvVar, tc.envValue)
+			} else {
+				t.Setenv(fipsmode.EnvVar, "")
+			}
+			s := &Server{FIPS: tc.serverFIPS}
+			_, err := s.Up(context.Background())
+			if err == nil {
+				t.Fatal("Server.Up() = nil, want error (no control plane configured)")
+			}
+			if tc.wantFIPSErr {
+				if !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("Server.Up() err = %q, want substring %q", err.Error(), tc.wantSubstr)
+				}
+				return
+			}
+			if strings.Contains(err.Error(), "FIPS 140-3") || strings.Contains(err.Error(), "cannot disable FIPS") {
+				t.Fatalf("Server.Up() unexpectedly failed FIPS guard: %v", err)
+			}
+		})
 	}
 }

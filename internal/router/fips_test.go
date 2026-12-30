@@ -32,14 +32,18 @@ import (
 
 func TestRouterOptionsFIPSValidation(t *testing.T) {
 	tests := []struct {
-		name        string
-		listenAddrs []string
-		wantErr     bool
+		name          string
+		listenAddrs   []string
+		externalAddrs []string
+		wantErr       bool
 	}{
 		{name: "TCP and QUIC allowed", listenAddrs: []string{"/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1"}},
-		{name: "WebSocket rejected without HTTP fallback", listenAddrs: []string{"/ip4/127.0.0.1/tcp/0/ws"}, wantErr: true},
-		{name: "WebTransport rejected", listenAddrs: []string{"/ip4/127.0.0.1/udp/0/quic-v1/webtransport"}, wantErr: true},
-		{name: "WebRTC rejected", listenAddrs: []string{"/ip4/127.0.0.1/udp/0/webrtc-direct"}, wantErr: true},
+		{name: "WebSocket listen rejected", listenAddrs: []string{"/ip4/127.0.0.1/tcp/0/ws"}, wantErr: true},
+		{name: "WebTransport listen rejected", listenAddrs: []string{"/ip4/127.0.0.1/udp/0/quic-v1/webtransport"}, wantErr: true},
+		{name: "WebRTC listen rejected", listenAddrs: []string{"/ip4/127.0.0.1/udp/0/webrtc-direct"}, wantErr: true},
+		{name: "WSS external addr rejected", listenAddrs: []string{"/ip4/127.0.0.1/tcp/0"}, externalAddrs: []string{"/dns4/router.example/tcp/443/wss"}, wantErr: true},
+		{name: "WebTransport external addr rejected", listenAddrs: []string{"/ip4/127.0.0.1/tcp/0"}, externalAddrs: []string{"/dns4/router.example/udp/443/quic-v1/webtransport"}, wantErr: true},
+		{name: "TCP external addr allowed", listenAddrs: []string{"/ip4/127.0.0.1/tcp/0"}, externalAddrs: []string{"/dns4/router.example/tcp/5001"}},
 	}
 
 	for _, tc := range tests {
@@ -47,6 +51,7 @@ func TestRouterOptionsFIPSValidation(t *testing.T) {
 			o := Options{
 				ControlPlaneURL: "http://127.0.0.1:8080",
 				ListenAddrs:     tc.listenAddrs,
+				ExternalAddrs:   tc.externalAddrs,
 				FIPS:            true,
 			}
 			o.Default()
@@ -129,12 +134,16 @@ func TestRouterConnGateFIPSKeyCheck(t *testing.T) {
 			err = dialer.Connect(dialCtx, routerInfo)
 			if tc.wantErr {
 				if err == nil {
-					deadline := time.Now().Add(2 * time.Second)
-					for len(r.Host.Network().ConnsToPeer(dialer.ID())) > 0 && time.Now().Before(deadline) {
-						time.Sleep(10 * time.Millisecond)
-					}
-					if len(r.Host.Network().ConnsToPeer(dialer.ID())) > 0 {
-						t.Fatalf("FIPS router retained connection from %s", tc.name)
+					ticker := time.NewTicker(10 * time.Millisecond)
+					defer ticker.Stop()
+					deadline := time.NewTimer(2 * time.Second)
+					defer deadline.Stop()
+					for len(r.Host.Network().ConnsToPeer(dialer.ID())) > 0 {
+						select {
+						case <-ticker.C:
+						case <-deadline.C:
+							t.Fatalf("FIPS router retained connection from %s", tc.name)
+						}
 					}
 				}
 				return

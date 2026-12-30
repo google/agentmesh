@@ -7,8 +7,6 @@ RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
 COPY . .
 ARG VERSION=devel
-ARG REVISION=unknown
-ARG CREATED=unknown
 ARG TARGETOS=linux
 ARG TARGETARCH
 ARG FIPS=0
@@ -16,21 +14,28 @@ ARG GOFIPS140_VERSION=v1.26.0
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     set -eu; \
-    if [ "${FIPS}" = "1" ]; then \
-      CGO_ENABLED=0 GOFIPS140="${GOFIPS140_VERSION}" GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
-        go build -trimpath -tags fips -buildvcs=false \
-        -ldflags="-s -w -X github.com/google/agentmesh/internal/version.Version=${VERSION}" \
-        -o /bin/agentmesh-console ./cmd/agentmesh-console; \
-      meta="$(go version -m /bin/agentmesh-console)"; \
-      echo "${meta}" | grep -q "CGO_ENABLED=0"; \
-      echo "${meta}" | grep -q "GOFIPS140=${GOFIPS140_VERSION}"; \
-      echo "${meta}" | grep -q "fips140=only"; \
-    else \
-      CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
-        go build -trimpath -buildvcs=false \
-        -ldflags="-s -w -X github.com/google/agentmesh/internal/version.Version=${VERSION}" \
-        -o /bin/agentmesh-console ./cmd/agentmesh-console; \
-    fi
+    case "${FIPS}" in \
+      1) \
+        CGO_ENABLED=0 GOFIPS140="${GOFIPS140_VERSION}" GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+          go build -trimpath -tags fips -buildvcs=false \
+          -ldflags="-s -w -X github.com/google/agentmesh/internal/version.Version=${VERSION}" \
+          -o /bin/agentmesh-console ./cmd/agentmesh-console; \
+        meta="$(go version -m /bin/agentmesh-console)"; \
+        echo "${meta}" | grep -q "CGO_ENABLED=0"; \
+        echo "${meta}" | grep -q "GOFIPS140=${GOFIPS140_VERSION}"; \
+        echo "${meta}" | grep -q "fips140=only"; \
+        ;; \
+      0) \
+        CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+          go build -trimpath -buildvcs=false \
+          -ldflags="-s -w -X github.com/google/agentmesh/internal/version.Version=${VERSION}" \
+          -o /bin/agentmesh-console ./cmd/agentmesh-console; \
+        ;; \
+      *) \
+        echo "ERROR: invalid FIPS build-arg '${FIPS}' (must be 0 or 1)" >&2; \
+        exit 1; \
+        ;; \
+    esac
 
 # Stage 2: Final
 FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5

@@ -1836,6 +1836,22 @@ func (s *Server) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request)
 			http.Error(w, "Invalid or un-admitted actor_peer_id", http.StatusForbidden)
 			return
 		}
+		if s.fipsActive() {
+			pubKey, keyErr := crypto.UnmarshalPublicKey(nodeRec.PublicKey)
+			if keyErr != nil || fipsp2p.ValidatePublicKey(pubKey, true) != nil {
+				logger.Warnw("Border Crossing",
+					"direction", "inbound",
+					"endpoint", "/oauth/authorize",
+					"decision", "deny",
+					"client_id", clientID,
+					"subject", subjectKey,
+					"actor_node", pID.String(),
+					"reason", "non-FIPS actor_peer_id public key",
+				)
+				http.Error(w, "Forbidden: actor_peer_id public key is not FIPS 140-3 compliant", http.StatusForbidden)
+				return
+			}
+		}
 		actorPeerID = pID
 	}
 

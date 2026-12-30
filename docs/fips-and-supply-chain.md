@@ -101,7 +101,9 @@ gh attestation verify agentmesh_Linux_x86_64-fips.tar.gz --owner google
 gh attestation verify checksums.txt --owner google
 ```
 
-### 3. Keyless Cosign Signature
+### 3. Keyless Cosign Signature (Cosign v3+)
+
+Images are signed with Cosign v3+ (OCI 1.1 bundle format):
 
 ```bash
 cosign verify \
@@ -109,6 +111,8 @@ cosign verify \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
   ghcr.io/google/agentmesh-node@sha256:<digest>
 ```
+
+> **Note on excluded desktop/helper binaries:** `agentmesh-tray` (desktop menu-bar UI requiring CGO on macOS/Linux) and `agentmesh-webapp` (static PWA host) are not included in `-fips` release archives or `-fips` container builds. Deploy the core mesh components (`agentmesh-control-plane`, `agentmesh-router`, `agentmesh-node`, `agentmesh-one`, `agentmesh-console`, `mcp-client`) for FIPS 140-3 environments.
 
 ### 4. SPDX SBOM Inspection
 

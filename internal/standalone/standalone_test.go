@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -526,14 +527,29 @@ func TestStandaloneNativeTLSAndReload(t *testing.T) {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	var foundTLSWS bool
-	for _, a := range info.GetRouterAddresses() {
-		if strings.Contains(a, "/tls/ws") {
-			foundTLSWS = true
+	if fipsmode.Active() {
+		var foundTCP bool
+		for _, a := range info.GetRouterAddresses() {
+			if strings.Contains(a, "/ws") || strings.Contains(a, "/wss") {
+				t.Fatalf("FIPS mode router_addresses = %v unexpectedly contains WebSocket addr %q", info.GetRouterAddresses(), a)
+			}
+			if strings.Contains(a, "/tcp/") {
+				foundTCP = true
+			}
 		}
-	}
-	if !foundTLSWS {
-		t.Fatalf("router_addresses = %v, want at least one /tls/ws address", info.GetRouterAddresses())
+		if !foundTCP {
+			t.Fatalf("FIPS mode router_addresses = %v, want at least one /tcp/ address", info.GetRouterAddresses())
+		}
+	} else {
+		var foundTLSWS bool
+		for _, a := range info.GetRouterAddresses() {
+			if strings.Contains(a, "/tls/ws") {
+				foundTLSWS = true
+			}
+		}
+		if !foundTLSWS {
+			t.Fatalf("router_addresses = %v, want at least one /tls/ws address", info.GetRouterAddresses())
+		}
 	}
 	if got := info.GetRouters()[0].GetIngressUrl(); got != wantIngressURL {
 		t.Fatalf("/info router ingress_url = %q, want %q", got, wantIngressURL)

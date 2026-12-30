@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/node"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -75,7 +76,8 @@ func NewClient(operatorSocket, agentSocket, apiTokenPath, tcpBaseURL string) *Cl
 		opHTTP:         unixHTTPClient(operatorSocket, 0, defaultRequestTimeout),
 		agentHTTP:      unixHTTPClient(agentSocket, defaultRequestTimeout, defaultRequestTimeout),
 		tcpHTTP: &http.Client{
-			Timeout: defaultRequestTimeout,
+			Timeout:   defaultRequestTimeout,
+			Transport: fipsmode.HTTPTransport(nil),
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
