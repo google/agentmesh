@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/logging"
 	"github.com/google/agentmesh/internal/node"
 	"github.com/google/agentmesh/internal/pprofserver"
@@ -115,6 +116,7 @@ var (
 	secretsDirFlag               string
 	controlPlaneSyncIntervalFlag time.Duration
 	cloudProviderFlag            string
+	fipsFlag                     bool
 )
 
 var logger = golog.Logger("agentmesh-node-cli")
@@ -312,8 +314,15 @@ func main() {
 	rootCmd := &cobra.Command{
 		Use:     "agentmesh-node",
 		Short:   "Agent Mesh Node",
-		Version: version.String(),
+		Version: version.FullString(),
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			fipsRequired, err := fipsmode.ResolveFlag(fipsFlag)
+			if err != nil {
+				return err
+			}
+			if err := fipsmode.Validate(fipsRequired); err != nil {
+				return err
+			}
 			node.SetAllowInsecureControlPlane(insecureControlPlaneFlag)
 			if err := node.SetCACertPath(caCertFlag); err != nil {
 				return err
@@ -346,6 +355,7 @@ func main() {
 			}
 			// Duplicate logs to the ring buffer served by /debug/logs.
 			logging.Setup(logging.Options{Level: logLevelFlag, Format: logFormatFlag, RingBuffer: true})
+			logger.Infof("Agent Mesh Node starting (version=%s, fips: %s)", version.String(), fipsmode.Summary())
 
 			apiTokenFlag = resolveDaemonSecret("api-token", apiTokenPathFlag, "AGENTMESH_API_TOKEN")
 			bootstrapTokenFlag = resolveSecretFlag("bootstrap-token", bootstrapTokenFlag, bootstrapTokenPathFlag)
@@ -1247,6 +1257,7 @@ func main() {
 	rootCmd.PersistentFlags().StringVar(&operatorSocketPathFlag, "operator-socket-path", "", "Operator-only Unix socket for gateway control commands (defaults to <data-dir>/"+node.DefaultOperatorSocketName+"; pass an empty value to disable)")
 	rootCmd.PersistentFlags().BoolVar(&headlessFlag, "headless", false, "Force headless out-of-band (OOB) authentication flow")
 	rootCmd.PersistentFlags().StringVar(&authModeFlag, "auth-mode", "auto", "Interactive enrollment auth mode: auto, device, oob, or browser")
+	rootCmd.PersistentFlags().BoolVar(&fipsFlag, "fips", fipsmode.BuildStrict(), "Require strict FIPS 140-3 runtime enforcement (or env AGENTMESH_FIPS=true); requires a validated Go cryptographic module (GOFIPS140=v1.26.0) and GODEBUG=fips140=only")
 
 	rootCmd.AddCommand(runCmd)
 	rootCmd.AddCommand(joinCmd)
