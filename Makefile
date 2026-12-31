@@ -62,8 +62,10 @@ verify-fips-binaries:
 	done
 
 test-fips:
-	CGO_ENABLED=1 GOFIPS140=$(GOFIPS140_VERSION) GODEBUG=fips140=only go test -tags fips -race -count 1 \
-		./internal/fipsmode/... ./internal/tlsconfig/... ./internal/identity/... ./internal/node/... ./internal/router/... ./internal/controlplane/... ./internal/console/... ./internal/envoy/... ./internal/standalone/... ./internal/llmgateway/... ./internal/httpsig/... ./internal/usage/... ./internal/mcpbridge/... ./internal/tunnel/... ./internal/version/... ./sdk/meshnet/...
+	@pkgs=$$(CGO_ENABLED=1 GOFIPS140=$(GOFIPS140_VERSION) go list -tags fips ./api/... ./internal/... ./cmd/... ./sdk/meshnet/...) || exit 1; \
+	pkgs=$$(printf '%s\n' "$$pkgs" | grep -v '/agentmesh-tray$$') || true; \
+	test -n "$$pkgs" || { echo "ERROR: no FIPS test packages discovered" >&2; exit 1; }; \
+	CGO_ENABLED=1 GOFIPS140=$(GOFIPS140_VERSION) GODEBUG=fips140=only go test -tags fips -race -count 1 $$pkgs
 	CGO_ENABLED=1 GOFIPS140=$(GOFIPS140_VERSION) GODEBUG=fips140=only go test -tags fips -race -count 1 -run TestFIPS ./tests/integration/...
 
 
