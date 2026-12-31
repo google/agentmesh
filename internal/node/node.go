@@ -392,9 +392,10 @@ type AgentMeshNode struct {
 	BoundOperatorSocketPath string
 	AllowLoopback           bool
 
-	authSuccess             chan struct{}
-	authOnce                sync.Once
+	// currentRelays is what AutoRelay is offered; relaysChanged is closed
+	// and replaced each time it changes (see setRelaysLocked).
 	currentRelays           []peer.AddrInfo
+	relaysChanged           chan struct{}
 	reprovideTrigger        chan struct{}
 	controlPlaneSyncTrigger chan struct{}
 	// refreshMu serializes credential issuance: the control plane redeems
@@ -499,7 +500,7 @@ func (n *AgentMeshNode) UpdateRelays(addrs []multiaddr.Multiaddr) {
 	for _, relay := range newRelays {
 		n.Host.Peerstore().AddAddrs(relay.ID, relay.Addrs, peerstore.PermanentAddrTTL)
 	}
-	n.currentRelays = newRelays
+	n.setRelaysLocked(newRelays)
 	logger.Infof("[Relay] Updated current relays for AutoRelay: %v", newRelays)
 }
 
@@ -778,7 +779,6 @@ func NewAgentMeshNode(cfg Options) (*AgentMeshNode, error) {
 		nodeConfig:              cfg.NodeConfig,
 		managedPolicy:           cfg.ManagedPolicy.Clone(),
 		AllowLoopback:           cfg.AllowLoopback,
-		authSuccess:             make(chan struct{}),
 		reprovideTrigger:        make(chan struct{}, 1),
 		controlPlaneSyncTrigger: make(chan struct{}, 1),
 		tokenSource:             cfg.TokenSource,
@@ -969,38 +969,7 @@ func (n *AgentMeshNode) Start(ctx context.Context) (startErr error) {
 	// If we have routers, configure them as our static fallback relays for NAT hole-punching
 	if len(staticRelays) > 0 {
 		opts = append(opts, libp2p.EnableAutoRelayWithPeerSource(
-			func(ctx context.Context, numPeers int) <-chan peer.AddrInfo {
-				logger.Infof("[Relay] AutoRelay called PeerSource for %d peers", numPeers)
-				n.mu.Lock()
-				currentRelays := n.currentRelays
-				n.mu.Unlock()
-
-				c := make(chan peer.AddrInfo, len(currentRelays))
-				go func() {
-					defer close(c)
-					select {
-					case <-ctx.Done():
-						logger.Infof("[Relay] PeerSource context done")
-					case <-n.authSuccess:
-						// The routers the node is attached to, which are the
-						// ones that will grant it a reservation; shuffled so
-						// a fleet spreads its reservations across them.
-						n.mu.Lock()
-						attachedRelays := n.currentRelays
-						n.mu.Unlock()
-						logger.Infof("[Relay] Yielding %d attached routers to AutoRelay", len(attachedRelays))
-						shuffled := make([]peer.AddrInfo, len(attachedRelays))
-						copy(shuffled, attachedRelays)
-						rand.Shuffle(len(shuffled), func(i, j int) {
-							shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
-						})
-						for _, r := range shuffled {
-							c <- r
-						}
-					}
-				}()
-				return c
-			},
+			n.relayPeerSource,
 			autorelay.WithNumRelays(n.config.Routers),
 			autorelay.WithBootDelay(n.config.AutoRelayBootDelay),
 			autorelay.WithBackoff(n.config.AutoRelayBackoff),
@@ -1976,9 +1945,6 @@ func (n *AgentMeshNode) authRouter(ctx context.Context, router peer.AddrInfo, bi
 	if err := n.authenticateRouterSession(routerCtx, router.ID, biscuitBytes); err != nil {
 		return fmt.Errorf("router %s: %w", router.ID, err)
 	}
-	n.authOnce.Do(func() {
-		close(n.authSuccess)
-	})
 	return nil
 }
 

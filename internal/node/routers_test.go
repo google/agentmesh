@@ -18,6 +18,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/agentmesh/api"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -271,5 +272,82 @@ func TestConcurrentTopUpRoutersNeverOvershoots(t *testing.T) {
 	}
 	if repl[0].ID == first {
 		t.Fatalf("replacement picked already-attached router %s", first)
+	}
+}
+
+// AutoRelay asks for relays as soon as the host starts, which can be before
+// the first router is attached. The source must wait for one rather than
+// answer with none: AutoRelay would not ask again for
+// Options.AutoRelayMinInterval, and the node would hold no reservation.
+func TestRelayPeerSourceWaitsForAnAttachedRouter(t *testing.T) {
+	r := candidate(t, "a", nil, 0, 0)
+	n := &AgentMeshNode{routerCatalog: []routerCandidate{r}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	src := n.relayPeerSource(ctx, 20)
+	n.finishDialAndAttach(r.ID)
+
+	got, ok := <-src
+	if !ok {
+		t.Fatal("peer source closed without offering the router attached after AutoRelay asked")
+	}
+	if got.ID != r.ID {
+		t.Fatalf("peer source offered %s, want %s", got.ID, r.ID)
+	}
+	if extra, ok := <-src; ok {
+		t.Fatalf("peer source offered %s as well; only one router is attached", extra.ID)
+	}
+}
+
+// TestRelayPeerSourceOffersAtMostNumPeers holds the source to the
+// autorelay.PeerSource contract: at most numPeers routers, then a closed
+// channel, also when more routers are attached than AutoRelay asked for.
+func TestRelayPeerSourceOffersAtMostNumPeers(t *testing.T) {
+	catalog := []routerCandidate{
+		candidate(t, "a", nil, 0, 0),
+		candidate(t, "b", nil, 0, 0),
+		candidate(t, "c", nil, 0, 0),
+	}
+	for _, tc := range []struct {
+		name     string
+		numPeers int
+		attached int
+		want     int
+	}{
+		{"fewer than attached", 1, 3, 1},
+		{"as many as attached", 3, 3, 3},
+		{"more than attached", 20, 3, 3},
+		{"zero", 0, 3, 0},
+		{"negative", -1, 3, 0},
+		{"zero with no router attached", 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &AgentMeshNode{routerCatalog: catalog}
+			attached := make(map[peer.ID]bool)
+			for _, r := range catalog[:tc.attached] {
+				n.finishDialAndAttach(r.ID)
+				attached[r.ID] = true
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			offered := make(map[peer.ID]bool)
+			for r := range n.relayPeerSource(ctx, tc.numPeers) {
+				if !attached[r.ID] {
+					t.Errorf("peer source offered %s, which is not attached", r.ID)
+				}
+				if offered[r.ID] {
+					t.Errorf("peer source offered %s twice", r.ID)
+				}
+				offered[r.ID] = true
+			}
+			if err := ctx.Err(); err != nil {
+				t.Fatalf("peer source closed only once its context ended: %v", err)
+			}
+			if len(offered) != tc.want {
+				t.Fatalf("peer source offered %d routers for numPeers %d, want %d", len(offered), tc.numPeers, tc.want)
+			}
+		})
 	}
 }
