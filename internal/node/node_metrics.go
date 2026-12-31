@@ -118,6 +118,7 @@ type nodeStateCollector struct {
 	servicesDesc      *prometheus.Desc
 	routersDesc       *prometheus.Desc
 	routerCandsDesc   *prometheus.Desc
+	meshEventsDesc    *prometheus.Desc
 }
 
 func newNodeStateCollector(n *AgentMeshNode) *nodeStateCollector {
@@ -155,13 +156,17 @@ func newNodeStateCollector(n *AgentMeshNode) *nodeStateCollector {
 			"agentmesh_node_router_candidates",
 			"Routers the control plane lists that this node may attach to: all of them, and those attesting --router-selector",
 			[]string{"match"}, nil),
+		meshEventsDesc: prometheus.NewDesc(
+			"agentmesh_node_mesh_events_subscribed",
+			"1 while the node holds its subscription to the control plane's mesh events (bans, key rotations, policy updates), 0 while it is opening one again",
+			nil, nil),
 	}
 }
 
 func (c *nodeStateCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{
 		c.readyDesc, c.meshConnectedDesc, c.connectedDesc, c.authenticatedDesc,
-		c.biscuitExpiryDesc, c.servicesDesc, c.routersDesc, c.routerCandsDesc, connsPerSourceIPDesc,
+		c.biscuitExpiryDesc, c.servicesDesc, c.routersDesc, c.routerCandsDesc, c.meshEventsDesc, connsPerSourceIPDesc,
 	} {
 		ch <- d
 	}
@@ -181,6 +186,11 @@ func (c *nodeStateCollector) Collect(ch chan<- prometheus.Metric) {
 		connected = 1
 	}
 	ch <- prometheus.MustNewConstMetric(c.meshConnectedDesc, prometheus.GaugeValue, connected)
+	subscribed := 0.0
+	if n.meshEventsSubscribed.Load() {
+		subscribed = 1
+	}
+	ch <- prometheus.MustNewConstMetric(c.meshEventsDesc, prometheus.GaugeValue, subscribed)
 	ch <- prometheus.MustNewConstMetric(c.connectedDesc, prometheus.GaugeValue, float64(len(n.Host.Network().Peers())))
 
 	ch <- prometheus.MustNewConstMetric(c.routersDesc, prometheus.GaugeValue, float64(n.AttachedRouters()), "attached")
