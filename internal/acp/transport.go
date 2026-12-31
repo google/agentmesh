@@ -29,6 +29,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/version"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -131,18 +132,18 @@ func (s *Supervisor) authorizeHTTP(w http.ResponseWriter, r *http.Request, reqID
 func (s *Supervisor) handlePostJSONRPC(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxHTTPBodyBytes))
 	if err != nil {
-		writeJSONRPCError(w, http.StatusBadRequest, nil, -32700, "invalid or oversized request body")
+		writeJSONRPCError(w, http.StatusBadRequest, nil, jsonrpc.CodeParseError, "invalid or oversized request body")
 		return
 	}
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
-		writeJSONRPCError(w, http.StatusBadRequest, nil, -32700, "empty JSON-RPC payload")
+		writeJSONRPCError(w, http.StatusBadRequest, nil, jsonrpc.CodeParseError, "empty JSON-RPC payload")
 		return
 	}
 
 	var env rpcEnvelope
 	if err := json.Unmarshal(trimmed, &env); err != nil {
-		writeJSONRPCError(w, http.StatusBadRequest, nil, -32700, "invalid JSON-RPC envelope")
+		writeJSONRPCError(w, http.StatusBadRequest, nil, jsonrpc.CodeParseError, "invalid JSON-RPC envelope")
 		return
 	}
 
@@ -152,7 +153,7 @@ func (s *Supervisor) handlePostJSONRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if env.Method == "" {
-		writeJSONRPCError(w, http.StatusBadRequest, env.ID, -32600, "JSON-RPC method is required")
+		writeJSONRPCError(w, http.StatusBadRequest, env.ID, jsonrpc.CodeInvalidRequest, "JSON-RPC method is required")
 		return
 	}
 
@@ -183,7 +184,7 @@ func (s *Supervisor) handlePostJSONRPC(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.authorizeHTTP(w, r, env.ID, "", false, true); !ok {
 			return
 		}
-		writeJSONRPCError(w, http.StatusOK, env.ID, -32601, fmt.Sprintf("method %q not supported", env.Method))
+		writeJSONRPCError(w, http.StatusOK, env.ID, jsonrpc.CodeMethodNotFound, fmt.Sprintf("method %q not supported", env.Method))
 	}
 }
 
@@ -193,7 +194,7 @@ func (s *Supervisor) handlePermissionResponse(w http.ResponseWriter, r *http.Req
 		if _, ok := s.authorizeHTTP(w, r, env.ID, "", false, true); !ok {
 			return
 		}
-		writeJSONRPCError(w, http.StatusBadRequest, env.ID, -32600, "unrecognized JSON-RPC response id")
+		writeJSONRPCError(w, http.StatusBadRequest, env.ID, jsonrpc.CodeInvalidRequest, "unrecognized JSON-RPC response id")
 		return
 	}
 	permID := strings.TrimPrefix(idStr, PermissionRPCIDPrefix)
@@ -1072,10 +1073,59 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func parseJSONRPCID(raw json.RawMessage) (jsonrpc.ID, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return jsonrpc.ID{}, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return jsonrpc.ID{}, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return jsonrpc.ID{}, false
+	}
+	switch tv := v.(type) {
+	case string:
+		id, err := jsonrpc.MakeID(tv)
+		return id, err == nil
+	case json.Number:
+		// jsonrpc.MakeID narrows non-int64 numbers through float64->int64;
+		// require exact int64 so fractional and >MaxInt64 IDs fall back to
+		// verbatim json.RawMessage serialization.
+		if _, err := tv.Int64(); err != nil {
+			return jsonrpc.ID{}, false
+		}
+		id, err := jsonrpc.MakeID(tv)
+		return id, err == nil
+	default:
+		return jsonrpc.ID{}, false
+	}
+}
+
 func writeJSONRPCResult(w http.ResponseWriter, status int, id json.RawMessage, result any) {
+	rawRes, err := json.Marshal(result)
+	if err != nil {
+		http.Error(w, "internal serialization error", http.StatusInternalServerError)
+		return
+	}
+	if parsedID, ok := parseJSONRPCID(id); ok {
+		b, err := jsonrpc.EncodeMessage(&jsonrpc.Response{
+			ID:     parsedID,
+			Result: rawRes,
+		})
+		if err != nil {
+			http.Error(w, "internal serialization error", http.StatusInternalServerError)
+			return
+		}
+		writeRawJSON(w, status, b)
+		return
+	}
 	resp := map[string]any{
 		"jsonrpc": "2.0",
-		"result":  result,
+		"result":  json.RawMessage(rawRes),
 	}
 	if len(id) > 0 && string(bytes.TrimSpace(id)) != "null" {
 		resp["id"] = id
@@ -1089,8 +1139,24 @@ func writeJSONRPCResult(w http.ResponseWriter, status int, id json.RawMessage, r
 }
 
 func writeJSONRPCError(w http.ResponseWriter, status int, id json.RawMessage, code int, msg string) {
+	if parsedID, ok := parseJSONRPCID(id); ok {
+		b, err := jsonrpc.EncodeMessage(&jsonrpc.Response{
+			ID: parsedID,
+			Error: &jsonrpc.Error{
+				Code:    int64(code),
+				Message: msg,
+			},
+		})
+		if err != nil {
+			http.Error(w, msg, status)
+			return
+		}
+		writeRawJSON(w, status, b)
+		return
+	}
 	resp := map[string]any{
 		"jsonrpc": "2.0",
+		"id":      nil,
 		"error": map[string]any{
 			"code":    code,
 			"message": msg,
@@ -1098,8 +1164,6 @@ func writeJSONRPCError(w http.ResponseWriter, status int, id json.RawMessage, co
 	}
 	if len(id) > 0 && string(bytes.TrimSpace(id)) != "null" {
 		resp["id"] = id
-	} else {
-		resp["id"] = nil
 	}
 	b, err := json.Marshal(resp)
 	if err != nil {
@@ -1125,7 +1189,7 @@ func rpcCodeFor(err error) int {
 	case errors.Is(err, ErrSessionNotFound), errors.Is(err, ErrAgentNotFound):
 		return -32004
 	case errors.Is(err, ErrMethodNotAllowed):
-		return -32601
+		return jsonrpc.CodeMethodNotFound
 	default:
 		return -32000
 	}

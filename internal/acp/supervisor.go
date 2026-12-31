@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -161,7 +162,7 @@ type Supervisor struct {
 	sessions         map[string]*SupervisedSession
 	startingSessions int
 	pairCodes        map[string]*pairCodeEntry
-	authFails        map[string]*authFailureState
+	authFails        *ratelimit.TTLCache[string, *authFailureState]
 	closed           bool
 	createWG         sync.WaitGroup
 }
@@ -245,7 +246,7 @@ func NewSupervisor(opts SupervisorOptions) (*Supervisor, error) {
 		agentMap:           agentMap,
 		sessions:           make(map[string]*SupervisedSession),
 		pairCodes:          make(map[string]*pairCodeEntry),
-		authFails:          make(map[string]*authFailureState),
+		authFails:          mustNewAuthFailCache(),
 	}
 	sup.refreshMetrics()
 	return sup, nil
@@ -431,14 +432,27 @@ func authFailureKey(caller CallerIdentity) string {
 	return caller.PeerID
 }
 
+func mustNewAuthFailCache() *ratelimit.TTLCache[string, *authFailureState] {
+	c, err := ratelimit.NewTTLCache[string, *authFailureState](maxTrackedAuthPeers, authFailWindow, nil)
+	if err != nil {
+		panic(fmt.Sprintf("acp: invalid auth failure cache config: %v", err))
+	}
+	return c
+}
+
 func (s *Supervisor) isAuthRateLimited(key string) bool {
 	if key == "" {
 		return false
 	}
 	now := time.Now().UTC()
 	s.mu.RLock()
-	st, ok := s.authFails[key]
-	limited := ok && now.Sub(st.windowStart) < authFailWindow && st.count >= maxAuthFailsPerMin
+	cache := s.authFails
+	if cache == nil {
+		s.mu.RUnlock()
+		return false
+	}
+	st, ok := cache.GetAt(key, now)
+	limited := ok && st != nil && now.Sub(st.windowStart) < authFailWindow && st.count >= maxAuthFailsPerMin
 	s.mu.RUnlock()
 	return limited
 }
@@ -450,27 +464,14 @@ func (s *Supervisor) recordAuthFailure(key string) {
 	now := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.authFails) >= maxTrackedAuthPeers {
-		for k, st := range s.authFails {
-			if now.Sub(st.windowStart) >= authFailWindow {
-				delete(s.authFails, k)
-			}
-		}
+	if s.authFails == nil {
+		s.authFails = mustNewAuthFailCache()
 	}
-	st, ok := s.authFails[key]
-	if !ok {
-		if len(s.authFails) >= maxTrackedAuthPeers {
-			logger.Warnw("ACP auth failure tracker at capacity; skipping new entry", "service", s.serviceName)
-			return
-		}
-		s.authFails[key] = &authFailureState{windowStart: now, count: 1}
+	if st, ok := s.authFails.GetAt(key, now); ok && st != nil && now.Sub(st.windowStart) < authFailWindow {
+		st.count++
 		return
 	}
-	if now.Sub(st.windowStart) >= authFailWindow {
-		s.authFails[key] = &authFailureState{windowStart: now, count: 1}
-		return
-	}
-	st.count++
+	s.authFails.AddAt(key, &authFailureState{windowStart: now, count: 1}, now)
 }
 
 // MintPairCode generates a short-lived one-time pairing code for QR/deep-link pairing.
