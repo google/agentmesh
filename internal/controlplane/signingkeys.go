@@ -15,7 +15,6 @@
 package controlplane
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -23,7 +22,6 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
@@ -33,6 +31,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/storage"
+	"github.com/google/agentmesh/internal/tlsconfig"
 )
 
 // operatorSigningKeys are the control plane's private signing keys when the
@@ -80,11 +79,15 @@ func loadOperatorSigningKeys(path string) (*operatorSigningKeys, error) {
 
 // parseOperatorSigningKeys validates the PEM content of the file at path.
 func parseOperatorSigningKeys(path string, data []byte) (*operatorSigningKeys, error) {
-	var err error
+	blocks, err := tlsconfig.DecodeStrictPEMBlocks(data)
+	if err != nil {
+		if errors.Is(err, tlsconfig.ErrNoPEMBlocks) {
+			return nil, fmt.Errorf("signing keys %s: no Ed25519 key (the Biscuit signing key); the file must carry at least one key of each kind", path)
+		}
+		return nil, fmt.Errorf("signing keys %s: %w", path, err)
+	}
 	keys := &operatorSigningKeys{}
-	decoded := 0
-	for block, rest := pem.Decode(data); block != nil; block, rest = pem.Decode(rest) {
-		decoded++
+	for _, block := range blocks {
 		var parsed any
 		switch block.Type {
 		case "PRIVATE KEY":
@@ -108,14 +111,6 @@ func parseOperatorSigningKeys(path string, data []byte) (*operatorSigningKeys, e
 		default:
 			return nil, fmt.Errorf("signing keys %s: unsupported key type %T (want Ed25519 or P-256)", path, parsed)
 		}
-	}
-	// pem.Decode skips a block whose body does not decode, or whose BEGIN
-	// or END line is damaged, and returns the next one: a damaged first key
-	// would leave the next key signing. Every block the file marks must
-	// decode.
-	begun, ended := bytes.Count(data, []byte("-----BEGIN ")), bytes.Count(data, []byte("-----END "))
-	if marked := max(begun, ended); marked != decoded {
-		return nil, fmt.Errorf("signing keys %s: %d of %d PEM blocks do not decode (damaged or truncated)", path, marked-decoded, marked)
 	}
 	// Owning the keys means owning both: a file with one kind would leave
 	// the other generated per store and no longer rotated by anyone.

@@ -16,7 +16,6 @@ package node
 
 import (
 	"bytes"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/uuid"
 )
 
 // errEgressTransformBadRequest marks caller payload defects (malformed JSON,
@@ -45,13 +45,11 @@ type egressTemplateVars struct {
 }
 
 func newUUIDv4() (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	u, err := uuid.NewRandom()
+	if err != nil {
 		return "", fmt.Errorf("generate UUIDv4: %w", err)
 	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+	return u.String(), nil
 }
 
 func expandEgressTransformTemplate(tmpl string, vars egressTemplateVars) (string, error) {

@@ -1528,7 +1528,12 @@ func (s *Server) HandleSTSToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jti := cryptoRandUUID()
+	jti, err := newUUIDv4()
+	if err != nil {
+		logger.Errorw("Failed to generate STS token JTI", "peer_id", nodeRecord.PeerID, "error", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
 	subject := claims.Principal()
 	taskName := claims.InnermostTaskName()
 	jwtClaims := jwt.MapClaims{

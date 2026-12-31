@@ -39,6 +39,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/agentmesh/internal/tlsconfig"
 )
 
 const (
@@ -163,29 +165,17 @@ func LoadPEMBundle(path string) ([]*Key, error) {
 // ParsePEMBundle parses one or more PEM-encoded private keys from raw bytes,
 // failing closed if any PEM block is damaged or followed by trailing non-whitespace data.
 func ParsePEMBundle(raw []byte) ([]*Key, error) {
-	var keys []*Key
-	rest := raw
-	for {
-		block, next := pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		consumed := rest[:len(rest)-len(next)]
-		if bytes.Count(consumed, []byte("-----BEGIN ")) > 1 {
-			return nil, fmt.Errorf("malformed PEM block before private key %d", len(keys))
-		}
+	blocks, err := tlsconfig.DecodeStrictPEMBlocks(raw)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]*Key, 0, len(blocks))
+	for i, block := range blocks {
 		k, err := parsePEMBlock(block)
 		if err != nil {
-			return nil, fmt.Errorf("private key block %d: %w", len(keys), err)
+			return nil, fmt.Errorf("private key block %d: %w", i, err)
 		}
 		keys = append(keys, k)
-		rest = next
-	}
-	if len(keys) == 0 {
-		return nil, errors.New("no PEM private key block found")
-	}
-	if len(bytes.TrimSpace(rest)) > 0 {
-		return nil, fmt.Errorf("trailing or malformed PEM data after %d private key(s)", len(keys))
 	}
 	return keys, nil
 }

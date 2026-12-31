@@ -22,14 +22,15 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"fmt"
-	"math/big"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"filippo.io/edwards25519"
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 )
 
@@ -249,91 +250,36 @@ const (
 	maxRSABits            = 8192
 )
 
-var (
-	// ed25519SmallOrderY holds the 7 encodings of the y-coordinates of the 8
-	// edwards25519 small-order points (orders 1, 2, 4, 8) including the
-	// non-reduced encodings p and p+1.
-	ed25519SmallOrderY = [...][32]byte{
-		{},     // 0, order 4
-		{0x01}, // 1, order 1
-		{ // order 8
-			0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0,
-			0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05,
-		},
-		{ // order 8
-			0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f,
-			0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a,
-		},
-		{ // p-1, order 2
-			0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-			0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-		},
-		{ // p
-			0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-			0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-		},
-		{ // p+1
-			0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-			0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
-		},
-	}
-
-	ed25519P = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(19))
-	ed25519D = func() *big.Int {
-		num := new(big.Int).Mod(big.NewInt(-121665), ed25519P)
-		denInv := new(big.Int).ModInverse(big.NewInt(121666), ed25519P)
-		return new(big.Int).Mod(new(big.Int).Mul(num, denInv), ed25519P)
-	}()
-)
+var ed25519Identity = edwards25519.NewIdentityPoint()
 
 func isEd25519SmallOrder(point []byte) bool {
 	if len(point) != ed25519.PublicKeySize {
 		return false
 	}
-	var y [32]byte
-	copy(y[:], point)
-	y[31] &= 0x7f
-	for i := range ed25519SmallOrderY {
-		if y == ed25519SmallOrderY[i] {
-			return true
-		}
+	p, err := edwards25519.NewIdentityPoint().SetBytes(point)
+	if err != nil {
+		return false
 	}
-	return false
+	return edwards25519.NewIdentityPoint().MultByCofactor(p).Equal(ed25519Identity) == 1
 }
 
-// validateEd25519PublicKey enforces RFC 8032 canonical encoding (y < 2^255-19),
-// rejects small-order points, and verifies the point lies on edwards25519 so
-// two distinct byte representations of the same key can never yield different
-// hw_key_hash revocation digests.
+// validateEd25519PublicKey enforces RFC 8032 canonical encoding (y < 2^255-19,
+// no negative zero x), rejects small-order points, and verifies the point lies
+// on edwards25519 so two distinct byte representations of the same key can
+// never yield different hw_key_hash revocation digests.
 func validateEd25519PublicKey(pub []byte) error {
 	if len(pub) != ed25519.PublicKeySize {
 		return fmt.Errorf("ed25519 public key must be 32 bytes (got %d bytes)", len(pub))
 	}
-	if isEd25519SmallOrder(pub) {
+	p, err := edwards25519.NewIdentityPoint().SetBytes(pub)
+	if err != nil {
+		return fmt.Errorf("ed25519 public key is not on curve: %w", err)
+	}
+	if subtle.ConstantTimeCompare(p.Bytes(), pub) != 1 {
+		return fmt.Errorf("ed25519 public key has non-canonical encoding")
+	}
+	if edwards25519.NewIdentityPoint().MultByCofactor(p).Equal(ed25519Identity) == 1 {
 		return fmt.Errorf("ed25519 public key is a small-order point")
-	}
-	var yBE [32]byte
-	for i := range 32 {
-		yBE[i] = pub[31-i]
-	}
-	signBit := yBE[0] >> 7
-	yBE[0] &= 0x7f
-	y := new(big.Int).SetBytes(yBE[:])
-	if y.Cmp(ed25519P) >= 0 {
-		return fmt.Errorf("ed25519 public key has non-canonical y >= 2^255-19")
-	}
-	one := big.NewInt(1)
-	yy := new(big.Int).Mod(new(big.Int).Mul(y, y), ed25519P)
-	u := new(big.Int).Mod(new(big.Int).Sub(yy, one), ed25519P)
-	v := new(big.Int).Mod(new(big.Int).Add(new(big.Int).Mul(ed25519D, yy), one), ed25519P)
-	vInv := new(big.Int).ModInverse(v, ed25519P)
-	if vInv == nil {
-		return fmt.Errorf("ed25519 public key is not on curve")
-	}
-	x2 := new(big.Int).Mod(new(big.Int).Mul(u, vInv), ed25519P)
-	x := new(big.Int).ModSqrt(x2, ed25519P)
-	if x == nil || (x.Sign() == 0 && signBit == 1) {
-		return fmt.Errorf("ed25519 public key is not a canonical point on curve")
 	}
 	return nil
 }
