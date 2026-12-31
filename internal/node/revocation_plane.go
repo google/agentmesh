@@ -16,6 +16,7 @@ package node
 
 import (
 	"context"
+	stdcrypto "crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -30,27 +31,11 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/credprovider"
 	"github.com/google/agentmesh/internal/identity"
-	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/google/agentmesh/internal/revocation"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
-	"github.com/libp2p/go-msgio"
 	"google.golang.org/protobuf/proto"
-)
-
-const (
-	// revocationPushMaxBytes caps a single direct /mesh/revocation-push/1.0.0
-	// MeshEvent frame.
-	revocationPushMaxBytes = 64 * 1024
-	// revocationPushReadTimeout bounds how long a peer may hold a direct
-	// revocation-push stream open before delivering its signed event.
-	revocationPushReadTimeout = 5 * time.Second
-	// revocationPushMaxConcurrentPerPeer bounds concurrent direct push streams
-	// per peer to defeat slowloris/stream exhaustion before general rate limits.
-	revocationPushMaxConcurrentPerPeer = 4
-	// unknownKeySyncCooldown prevents untrusted-key floods from amplifying CP /keys polls.
-	unknownKeySyncCooldown = 5 * time.Second
 )
 
 // registerHTTPStream registers a live HTTP/SSE stream in activeStreams with a
@@ -586,36 +571,10 @@ func (n *AgentMeshNode) isBrokerTagsRevoked(tags credprovider.CallerRevocationTa
 // intermediate issuer key ID, targeted subject digests, and hardware key hashes
 // against the non-evictable revocation store.
 func (n *AgentMeshNode) checkClaimsNotRevoked(claims *identity.VerifiedBiscuitClaims, now time.Time) error {
-	if n == nil || claims == nil {
+	if n == nil {
 		return nil
 	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	if claims.Biscuit != nil {
-		if rkid := claims.Biscuit.RootKeyID(); rkid != nil && n.revocations.IsIntermediateKeyRevoked(*rkid, now) {
-			return errors.New("intermediate issuer key is revoked")
-		}
-	}
-	if n.revocations.IsAnyBiscuitIDRevoked(claims.RevocationIDs, now) {
-		return errors.New("biscuit is revoked")
-	}
-	for _, pid := range claims.PeerIDs() {
-		if n.revocations.IsPeerBanned(pid) {
-			return fmt.Errorf("peer %s is banned", pid)
-		}
-	}
-	for _, d := range claims.SubjectDigests() {
-		if n.revocations.IsSubjectDigestRevoked(d, now) {
-			return errors.New("subject is revoked")
-		}
-	}
-	for _, h := range claims.HWKeyHashes() {
-		if n.revocations.IsHWKeyRevoked(h, now) {
-			return errors.New("hardware key is revoked")
-		}
-	}
-	return nil
+	return n.revocations.CheckClaimsNotRevoked(claims, now)
 }
 
 func tagsFromVerifiedClaims(claims *identity.VerifiedBiscuitClaims) tokenCacheTags {
@@ -773,56 +732,17 @@ func (n *AgentMeshNode) checkAuthorizerRevocations(parsed *identity.ParsedInboun
 }
 
 func (n *AgentMeshNode) allowRevocationReplay(p peer.ID) bool {
-	if n == nil || p == "" {
+	if n == nil {
 		return true
 	}
-	n.revReplayOnce.Do(func() {
-		rl, err := ratelimit.NewPeerRateLimiterWithRate(1024, 10, 20)
-		if err == nil {
-			n.revReplayLimiter = rl
-		}
-	})
-	if n.revReplayLimiter == nil {
-		return true
-	}
-	return n.revReplayLimiter.Allow(p.String())
-}
-
-func (n *AgentMeshNode) acquireRevocationPushSlot(p peer.ID) (func(), bool) {
-	key := p.String()
-	n.revPushMu.Lock()
-	if n.revPushInFlight == nil {
-		n.revPushInFlight = make(map[string]int)
-	}
-	if n.revPushInFlight[key] >= revocationPushMaxConcurrentPerPeer {
-		n.revPushMu.Unlock()
-		return nil, false
-	}
-	n.revPushInFlight[key]++
-	n.revPushMu.Unlock()
-	return func() {
-		n.revPushMu.Lock()
-		if n.revPushInFlight[key] <= 1 {
-			delete(n.revPushInFlight, key)
-		} else {
-			n.revPushInFlight[key]--
-		}
-		n.revPushMu.Unlock()
-	}, true
+	return n.revPushGuard.AllowReplay(p)
 }
 
 func (n *AgentMeshNode) triggerUnknownKeySync(now time.Time) {
 	if n == nil || n.controlPlaneSyncTrigger == nil {
 		return
 	}
-	n.revUnknownKeySyncMu.Lock()
-	if !n.lastUnknownKeySync.IsZero() && now.Sub(n.lastUnknownKeySync) < unknownKeySyncCooldown {
-		n.revUnknownKeySyncMu.Unlock()
-		return
-	}
-	n.lastUnknownKeySync = now
-	n.revUnknownKeySyncMu.Unlock()
-	n.triggerControlPlaneSync()
+	n.revPushGuard.TriggerUnknownKeySync(now, n.triggerControlPlaneSync)
 }
 
 // validateMeshEvent is the GossipSub/FloodSub topic validator for
@@ -926,85 +846,27 @@ func (n *AgentMeshNode) recordRevocationStrike(target peer.ID, now time.Time, st
 // floods; concurrent streams per peer are bounded, duplicate seen hashes are
 // short-circuited before verification, and 2 invalid strikes disconnect the peer.
 func (n *AgentMeshNode) HandleRevocationPush(s network.Stream) {
-	remotePeer := s.Conn().RemotePeer()
-	now := time.Now()
-	if n.revocationStrikes.IsBlocked(remotePeer.String(), now) {
-		_ = s.Reset()
-		return
-	}
-	releaseSlot, ok := n.acquireRevocationPushSlot(remotePeer)
-	if !ok {
-		n.recordRevocationStrike(remotePeer, now, true)
-		_ = s.Reset()
-		return
-	}
-	defer releaseSlot()
-
-	_ = s.SetReadDeadline(now.Add(revocationPushReadTimeout))
-	reader := msgio.NewVarintReaderSize(s, revocationPushMaxBytes)
-	raw, err := reader.ReadMsg()
-	if err != nil {
-		n.recordRevocationStrike(remotePeer, time.Now(), true)
-		_ = s.Reset()
-		return
-	}
-	defer reader.ReleaseMsg(raw)
-
-	var event api.MeshEvent
-	if err := proto.Unmarshal(raw, &event); err != nil {
-		n.recordRevocationStrike(remotePeer, time.Now(), true)
-		_ = s.Reset()
-		return
-	}
-	if !api.IsPriorityRevocationEvent(event.Type) {
-		n.recordRevocationStrike(remotePeer, time.Now(), true)
-		_ = s.Reset()
-		return
-	}
-	verifyNow := time.Now()
-	// Short-circuit duplicate verified events BEFORE expensive signature
-	// verification, while lightly rate-limiting replays to defeat CPU DoS.
-	if evHash, hErr := api.MeshEventHash(&event); hErr == nil && n.revocations.HasSeenEventHash(evHash, verifyNow) {
-		if !n.allowRevocationReplay(remotePeer) {
-			n.recordRevocationStrike(remotePeer, verifyNow, true)
-			_ = s.Reset()
-			return
-		}
-		_ = s.Close()
-		return
-	}
-	tier0 := n.getTrustedTier0Keys()
-	var legacy []ed25519.PublicKey
-	if len(tier0) == 0 {
-		legacy = n.getTrustedPublicKeys()
-	}
-	if err := api.VerifyMeshEvent(&event, legacy, tier0, verifyNow, FreshnessThreshold); err != nil {
-		if errors.Is(err, api.ErrStaleMeshEvent) {
-			if !n.allowRevocationReplay(remotePeer) {
-				n.recordRevocationStrike(remotePeer, verifyNow, true)
+	revocation.HandlePushStream(s, revocation.PushStreamConfig{
+		Store:               &n.revocations,
+		Strikes:             &n.revocationStrikes,
+		Guard:               &n.revPushGuard,
+		Freshness:           FreshnessThreshold,
+		AllowUnknownKeySync: n.isAuthenticatedRouter,
+		TrustedKeys: func() ([]ed25519.PublicKey, map[uint32]stdcrypto.PublicKey) {
+			tier0 := n.getTrustedTier0Keys()
+			if len(tier0) > 0 {
+				return nil, tier0
 			}
-			_ = s.Reset()
-			return
-		}
-		if errors.Is(err, api.ErrUnknownMeshEventKey) && n.isAuthenticatedRouter(remotePeer) {
-			// Honest router during CP key rotation: trigger async key sync without
-			// blackholing the router; still disconnect if an unknown-key flood
-			// exceeds the replay budget.
-			n.triggerUnknownKeySync(verifyNow)
-			if !n.allowRevocationReplay(remotePeer) {
-				n.recordRevocationStrike(remotePeer, verifyNow, true)
+			return n.getTrustedPublicKeys(), nil
+		},
+		OnUnknownKeySync: n.triggerUnknownKeySync,
+		OnStrike:         n.recordRevocationStrike,
+		OnVerifiedEvent: func(remotePeer peer.ID, event *api.MeshEvent) {
+			if err := n.applyVerifiedRevocationEvent(event); err != nil {
+				logger.Warnf("[Revocation Push] dropped invalid event from %s: %v", remotePeer, err)
 			}
-			_ = s.Reset()
-			return
-		}
-		n.recordRevocationStrike(remotePeer, verifyNow, true)
-		_ = s.Reset()
-		return
-	}
-	if err := n.applyVerifiedRevocationEvent(&event); err != nil {
-		logger.Warnf("[Revocation Push] dropped invalid event from %s: %v", remotePeer, err)
-	}
-	_ = s.Close()
+		},
+	})
 }
 
 // listenForRevocationEvents subscribes to the dedicated flood-exempt
@@ -1045,10 +907,7 @@ func (n *AgentMeshNode) listenForRevocationEvents(ctx context.Context) {
 }
 
 func eventRevocationExpiry(event *api.MeshEvent, now time.Time) time.Time {
-	if ts := event.GetRevocationExpireTime(); ts != nil && ts.IsValid() && ts.AsTime().After(now) {
-		return ts.AsTime()
-	}
-	return now.Add(api.BiscuitTokenTTL)
+	return revocation.EventExpiry(event, now)
 }
 
 // applyVerifiedRevocationEvent enforces CRDT deduplication, equivocation
