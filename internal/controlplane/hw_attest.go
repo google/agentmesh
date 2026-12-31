@@ -30,7 +30,7 @@ import (
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"math/big"
@@ -38,9 +38,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fxamacker/cbor/v2"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/storage"
+	sevsnpabi "github.com/google/go-sev-guest/abi"
+	sevsnppb "github.com/google/go-sev-guest/proto/sevsnp"
+	sevsnpverify "github.com/google/go-sev-guest/verify"
+	tdxabi "github.com/google/go-tdx-guest/abi"
+	tdxpb "github.com/google/go-tdx-guest/proto/tdx"
+	tdxverify "github.com/google/go-tdx-guest/verify"
+	"github.com/google/go-tpm/tpm2"
+	"github.com/veraison/go-cose"
 )
 
 // HardwareAttestationConfig holds the trust roots for verifying cryptographic
@@ -60,6 +69,20 @@ type HardwareAttestationConfig struct {
 	ExpectedFIDO2RPID   string
 	ExpectedFIDO2Origin string
 
+	// Optional 32-byte Intel TDX Quoting Enclave (TD_QE) MRSIGNER override for
+	// offline verification. When empty, defaults to Intel's production TD_QE
+	// MRSIGNER from Intel PCS Enclave Identity v2.
+	ExpectedTDXQEMRSigner []byte
+
+	// Optional go-sev-guest / go-tdx-guest verification overrides for full
+	// AMD KDS (VCEK/VLEK OIDs + CRL) and Intel PCS (collateral + TCB + CRL)
+	// verification. When nil, offline X.509 verification against
+	// TrustedSEVSNPRoots / TrustedTDXRoots is enforced with zero network calls.
+	// Callers providing SEVSNPVerifyOptions must explicitly populate TrustedRoots
+	// (empty TrustedRoots fails closed rather than falling back to embedded roots).
+	SEVSNPVerifyOptions *sevsnpverify.Options
+	TDXVerifyOptions    *tdxverify.Options
+
 	// Optional operator allowlists of 32-byte measured tuple digests authorized
 	// for hardware-tier promotion:
 	//   - TrustedTPM2MeasuredTuples: TPM2MeasuredTupleDigest(selectedPCRs, pcrDigest)
@@ -75,6 +98,94 @@ type HardwareAttestationConfig struct {
 	// silicon verification services while preserving fail-closed semantics.
 	CustomVerifier func(ctx context.Context, ev *api.HardwareEvidence, expectedNonce []byte, now time.Time) (*identity.HardwarePosture, error)
 }
+
+var (
+	hwCBOREncMode      cbor.EncMode
+	hwCBORDecMode      cbor.DecMode
+	hwCBOROuterDecMode cbor.DecMode
+
+	// Official Intel production TDX Quoting Enclave (TD_QE) identity constants
+	// from Intel PCS Enclave Identity v2 (id="TD_QE", isvprodid=2):
+	//   MRSIGNER:       DC9E2A7C6F948F17474E34A7FC43ED030F7C1563F1BABDDF6340C82E0E54A8C5
+	//   ATTRIBUTES:     11000000000000000000000000000000 (INITTED | PROVISIONKEY, DEBUG=0)
+	//   ATTRIBUTESMASK: FBFFFFFFFFFFFFFF0000000000000000 (allows MODE64BIT=0/1; enforces DEBUG=0)
+	intelTDQEMRSigner = [32]byte{
+		0xdc, 0x9e, 0x2a, 0x7c, 0x6f, 0x94, 0x8f, 0x17,
+		0x47, 0x4e, 0x34, 0xa7, 0xfc, 0x43, 0xed, 0x03,
+		0x0f, 0x7c, 0x15, 0x63, 0xf1, 0xba, 0xbd, 0xdf,
+		0x63, 0x40, 0xc8, 0x2e, 0x0e, 0x54, 0xa8, 0xc5,
+	}
+	intelTDQEAttributes     = [16]byte{0x11}
+	intelTDQEAttributesMask = [16]byte{0xfb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+)
+
+func init() {
+	var err error
+	hwCBOREncMode, err = cbor.CoreDetEncOptions().EncMode()
+	if err != nil {
+		panic(fmt.Sprintf("controlplane: init CBOR enc mode: %v", err))
+	}
+	hwCBORDecMode, err = cbor.DecOptions{
+		DupMapKey:         cbor.DupMapKeyEnforcedAPF,
+		IndefLength:       cbor.IndefLengthForbidden,
+		TagsMd:            cbor.TagsForbidden,
+		FieldNameMatching: cbor.FieldNameMatchingCaseSensitive,
+		MaxNestedLevels:   16,
+		MaxArrayElements:  1024,
+		MaxMapPairs:       1024,
+	}.DecMode()
+	if err != nil {
+		panic(fmt.Sprintf("controlplane: init CBOR dec mode: %v", err))
+	}
+	// Outer COSE_Sign1 pre-validation mode: enforces tight element/map/depth
+	// caps before handing untrusted CBOR to veraison/go-cose (which uses
+	// fxamacker/cbor defaults of 131,072 elements).
+	hwCBOROuterDecMode, err = cbor.DecOptions{
+		DupMapKey:        cbor.DupMapKeyEnforcedAPF,
+		IndefLength:      cbor.IndefLengthForbidden,
+		MaxNestedLevels:  16,
+		MaxArrayElements: 64,
+		MaxMapPairs:      64,
+	}.DecMode()
+	if err != nil {
+		panic(fmt.Sprintf("controlplane: init CBOR outer dec mode: %v", err))
+	}
+}
+
+const (
+	maxHardwareCertChainLen = 8
+	maxHardwareCOSEBytes    = 64 * 1024
+	maxHardwareTDXQuoteSize = 64 * 1024
+
+	fido2FlagUP byte = 1 << 0
+	fido2FlagUV byte = 1 << 2
+	fido2FlagAT byte = 1 << 6
+	fido2FlagED byte = 1 << 7
+
+	// Intel TDX TD_ATTRIBUTES bits (Intel TDX Module v1.5 ABI Table 3.9):
+	//   bit 0:  DEBUG (MUST be 0)
+	//   bit 28: SEPT_VE_DISABLE (safe production TD setting)
+	//   bit 29: MIGRATABLE (MUST be 0; prevents state export via Migration TD)
+	//   bit 63: PERFMON (MUST be 0; prevents host performance-counter side channels)
+	tdxAttributesDebug       uint64 = 1 << 0
+	tdxAttributesSEPTVEDis   uint64 = 1 << 28
+	tdxAttributesMigratable  uint64 = 1 << 29
+	tdxAttributesPerfmon     uint64 = 1 << 63
+	tdxAttributesAllowedMask        = tdxAttributesSEPTVEDis
+	tdxRTMRLen                      = 4 * tdxabi.RtmrSize
+	intelTDQEISVProdID       uint32 = 2
+
+	nitroPCRDigestLen = 48
+	nitroMaxClockSkew = 15 * time.Minute
+
+	// Open Profile for DICE Mode values (1-byte bstr in claim -4670551).
+	openDICEModeNormal byte = 1
+
+	// COSE_Key key types & algorithms (RFC 9052 / RFC 8230).
+	coseKeyTypeOKP int64 = 1
+	coseKeyTypeEC2 int64 = 2
+	coseKeyTypeRSA int64 = 3
+)
 
 func digestInAllowlist(allowlist [][]byte, digest []byte) bool {
 	if len(digest) != sha256.Size {
@@ -190,96 +301,6 @@ func PostureFromEnrollmentRequest(req *storage.EnrollmentRequest) *identity.Hard
 	}
 }
 
-// fido2AttestationASN1 is the deterministic DER attestation container carrying
-// the WebAuthn authenticatorData, factory batch X.509 certificate chain, and
-// attestation signature.
-type fido2AttestationASN1 struct {
-	AuthData  []byte
-	CertChain [][]byte
-	Sig       []byte
-}
-
-// fido2ClientData is the WebAuthn clientDataJSON subset verified on enrollment.
-type fido2ClientData struct {
-	Type      string `json:"type"`
-	Challenge string `json:"challenge"`
-	Origin    string `json:"origin,omitempty"`
-}
-
-const (
-	fido2FlagUP byte = 1 << 0
-	fido2FlagUV byte = 1 << 2
-	fido2FlagAT byte = 1 << 6
-
-	// AMD SEV-SNP ABI Specification (ATTESTATION_REPORT, Table 21 & Table 23):
-	//   0x00..0x03: VERSION (uint32, >= 2)
-	//   0x08..0x0F: POLICY (uint64, bit 18 = MIGRATE_MA, bit 19 = DEBUG)
-	//   0x30..0x33: VMPL (uint32, 0..3)
-	//   0x34..0x37: SIGNATURE_ALGO (uint32, 1 = ECDSA P-384 with SHA-384)
-	//   0x50..0x8F: REPORT_DATA (64 bytes)
-	//   0x90..0xBF: MEASUREMENT (48 bytes SHA-384 launch digest)
-	//   0x2A0..0x49F: SIGNATURE (512 bytes: R[72 LE] || S[72 LE] || reserved[368])
-	sevSNPVersionOffset      = 0x00
-	sevSNPPolicyOffset       = 0x08
-	sevSNPVMPLOffset         = 0x30
-	sevSNPSigAlgoOffset      = 0x34
-	sevSNPReportDataStart    = 0x50
-	sevSNPReportDataEnd      = 0x90
-	sevSNPMeasurementStart   = 0x90
-	sevSNPMeasurementEnd     = 0xC0
-	sevSNPMeasurementLen     = 48
-	sevSNPReportBodyLen      = 0x2A0 // 672 bytes signed body
-	sevSNPRawSigLen          = 0x200 // 512 bytes ABI signature struct
-	sevSNPSigAlgoECDSAP384   = uint32(1)
-	sevSNPPolicyMigrateMABit = uint64(1) << 18
-	sevSNPPolicyDebugBit     = uint64(1) << 19
-
-	// Intel TDX 1.0/1.5 TD Report Body signed offsets (584 bytes = 0x248):
-	//   0x00..0x0F: TEE_TCB_SVN (16B)
-	//   0x10..0x3F: MR_SEAM (48B)
-	//   0x40..0x6F: MR_SIGNER_SEAM (48B)
-	//   0x70..0x77: SEAM_ATTRIBUTES (uint64, MUST be 0 in production TDX modules)
-	//   0x78..0x7F: TD_ATTRIBUTES (uint64, bit 0 = DEBUG)
-	//   0x88..0xB7: MRTD (48B SHA-384 initial TD launch measurement)
-	//   0x148..0x207: RTMR[0..3] (4 * 48B runtime measurement registers)
-	//   0x208..0x247: REPORT_DATA (64B)
-	tdxSeamAttributesOffset = 0x70
-	tdxAttributesOffset     = 0x78
-	tdxMRTDStart            = 0x88
-	tdxMRTDEnd              = 0xB8
-	tdxMRTDLen              = 48
-	tdxRTMRStart            = 0x148
-	tdxRTMREnd              = 0x208
-	tdxRTMRLen              = 4 * 48
-	tdxReportDataStart      = 0x208
-	tdxReportDataEnd        = 0x248
-	tdxReportBodyMinLen     = 0x248
-	tdxAttributesDebug      = uint64(1) << 0
-
-	// TPM 2.0 TPMS_ATTEST magic, attest types, algorithms, and key attributes (TCG TPM 2.0 Part 2).
-	tpm2GeneratedMagic                uint32 = 0xff544347
-	tpm2STAttestCertify               uint16 = 0x8017
-	tpm2STAttestQuote                 uint16 = 0x8018
-	tpm2AlgRSA                        uint16 = 0x0001
-	tpm2AlgAES                        uint16 = 0x0006
-	tpm2AlgSHA256                     uint16 = 0x000b
-	tpm2AlgNull                       uint16 = 0x0010
-	tpm2AlgRSASSA                     uint16 = 0x0014
-	tpm2AlgRSAPSS                     uint16 = 0x0016
-	tpm2AlgECDSA                      uint16 = 0x0018
-	tpm2AlgKDF1SP80056A               uint16 = 0x0020
-	tpm2AlgKDF2                       uint16 = 0x0021
-	tpm2AlgKDF1SP800108               uint16 = 0x0022
-	tpm2AlgECC                        uint16 = 0x0023
-	tpm2ECCCurveNISTP256              uint16 = 0x0003
-	tpm2ECCCurveNISTP384              uint16 = 0x0004
-	tpm2ECCCurveNISTP521              uint16 = 0x0005
-	tpm2ObjectAttrFixedTPM            uint32 = 1 << 1
-	tpm2ObjectAttrFixedParent         uint32 = 1 << 4
-	tpm2ObjectAttrSensitiveDataOrigin uint32 = 1 << 5
-	tpm2RequiredNonExportableAttrs           = tpm2ObjectAttrFixedTPM | tpm2ObjectAttrFixedParent | tpm2ObjectAttrSensitiveDataOrigin
-)
-
 // SEVSNPMeasuredTupleDigest derives the canonical 32-byte execution tuple
 // digest directly from the PSP-measured 48-byte SEV-SNP launch MEASUREMENT.
 func SEVSNPMeasuredTupleDigest(measurement48 []byte) [sha256.Size]byte {
@@ -298,6 +319,30 @@ func TDXMeasuredTupleDigest(mrtd48, rtmrs192 []byte) [sha256.Size]byte {
 	h.Write([]byte("agentmesh:tdx-measurement:v1\x00"))
 	h.Write(mrtd48)
 	h.Write(rtmrs192)
+	var out [sha256.Size]byte
+	h.Sum(out[:0])
+	return out
+}
+
+// NitroMeasuredTupleDigest derives the canonical 32-byte execution tuple digest
+// from AWS Nitro Enclave PCR0 (enclave image), PCR1 (kernel), and PCR2 (app).
+func NitroMeasuredTupleDigest(pcr0, pcr1, pcr2 []byte) [sha256.Size]byte {
+	h := sha256.New()
+	h.Write([]byte("agentmesh:nitro-measurement:v1\x00"))
+	h.Write(pcr0)
+	h.Write(pcr1)
+	h.Write(pcr2)
+	var out [sha256.Size]byte
+	h.Sum(out[:0])
+	return out
+}
+
+// OpenDICEMeasuredTupleDigest derives the canonical 32-byte execution tuple
+// digest from an Open Profile for DICE measured Code Hash claim (-4670545).
+func OpenDICEMeasuredTupleDigest(codeHash []byte) [sha256.Size]byte {
+	h := sha256.New()
+	h.Write([]byte("agentmesh:open-dice-measurement:v1\x00"))
+	h.Write(codeHash)
 	var out [sha256.Size]byte
 	h.Sum(out[:0])
 	return out
@@ -324,20 +369,8 @@ func TPM2CertifyExtraData(bindingNonce, hwKeyHash []byte) []byte {
 	return h.Sum(nil)
 }
 
-type tpm2PCREntryASN1 struct {
-	Index  int
-	Digest []byte
-}
-
-type tpm2KeyCertifyASN1 struct {
-	CertifyAttest []byte
-	CertifySig    []byte
-	KeyPoPSig     []byte
-	PublicArea    []byte
-}
-
-// ExecTupleReportData computes the 64-byte SEV-SNP / TDX REPORT_DATA digest
-// binding the attestation quote to bindingNonce, tupleDigest, and hwKeyHash.
+// ExecTupleReportData computes the 64-byte SEV-SNP / TDX / Nitro / OpenDICE
+// REPORT_DATA digest binding the quote to bindingNonce, tupleDigest, and hwKeyHash.
 func ExecTupleReportData(bindingNonce, tupleDigest, hwKeyHash []byte) [sha512.Size]byte {
 	h := sha512.New()
 	h.Write([]byte("agentmesh:exec-tuple:v1:"))
@@ -382,6 +415,27 @@ func TPMQuoteBindingDigest(bindingNonce, hwKeyHash, tupleDigest []byte) []byte {
 	return h.Sum(nil)
 }
 
+// TPM2MeasuredTupleDigest computes the domain-separated 32-byte measured tuple
+// digest binding both the sorted quoted PCR indices and TPMS_QUOTE_INFO.pcrDigest.
+// Binding selectedPCRs prevents replaying public firmware PCR 0..7 event logs
+// into OS-writable PCRs 8..15 to match an allowlisted pcrDigest.
+func TPM2MeasuredTupleDigest(selectedPCRs []int, pcrDigest []byte) [sha256.Size]byte {
+	sorted := slices.Clone(selectedPCRs)
+	slices.Sort(sorted)
+	h := sha256.New()
+	h.Write([]byte("agentmesh:tpm2-measured-tuple:v1:"))
+	var countBuf [2]byte
+	binary.BigEndian.PutUint16(countBuf[:], uint16(len(sorted)))
+	h.Write(countBuf[:])
+	for _, idx := range sorted {
+		h.Write([]byte{byte(idx)})
+	}
+	h.Write(pcrDigest)
+	var out [sha256.Size]byte
+	h.Sum(out[:0])
+	return out
+}
+
 // VerifyHardwareEvidence cryptographically verifies HardwareEvidence against
 // configured trust roots and expectedNonce. A nil evidence fails closed to
 // HARDWARE_TIER_4_SOFTWARE_ONLY; any non-nil invalid or unrooted evidence
@@ -397,11 +451,20 @@ func (s *Server) VerifyHardwareEvidence(ctx context.Context, ev *api.HardwareEvi
 	if cfg.CustomVerifier != nil {
 		return cfg.CustomVerifier(ctx, ev, expectedNonce, now)
 	}
-	return VerifyHardwareEvidenceWithConfig(cfg, ev, expectedNonce, now)
+	return VerifyHardwareEvidenceWithConfigContext(ctx, cfg, ev, expectedNonce, now)
 }
 
 // VerifyHardwareEvidenceWithConfig verifies ev strictly against cfg's trust roots.
 func VerifyHardwareEvidenceWithConfig(cfg HardwareAttestationConfig, ev *api.HardwareEvidence, expectedNonce []byte, now time.Time) (*identity.HardwarePosture, error) {
+	return VerifyHardwareEvidenceWithConfigContext(context.Background(), cfg, ev, expectedNonce, now)
+}
+
+// VerifyHardwareEvidenceWithConfigContext verifies ev strictly against cfg's
+// trust roots while propagating ctx to any configured collateral fetchers.
+func VerifyHardwareEvidenceWithConfigContext(ctx context.Context, cfg HardwareAttestationConfig, ev *api.HardwareEvidence, expectedNonce []byte, now time.Time) (*identity.HardwarePosture, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -425,7 +488,7 @@ func VerifyHardwareEvidenceWithConfig(cfg HardwareAttestationConfig, ev *api.Har
 
 	switch kind := ev.GetEvidence().(type) {
 	case *api.HardwareEvidence_Fido2:
-		return verifyFIDO2Evidence(cfg, kind.Fido2, expectedNonce, hwKeyHash, now)
+		return verifyFIDO2Evidence(cfg, kind.Fido2, ev.GetHwKeyAlgorithm(), expectedNonce, hwKeyHash, now)
 	case *api.HardwareEvidence_Piv:
 		return verifyPIVEB(cfg.TrustedPIVRoots, kind.Piv, ev.GetHwKeyAlgorithm(), expectedNonce, hwKeyHash, now)
 	case *api.HardwareEvidence_MobileKey:
@@ -433,15 +496,15 @@ func VerifyHardwareEvidenceWithConfig(cfg HardwareAttestationConfig, ev *api.Har
 	case *api.HardwareEvidence_Tpm2:
 		return verifyTPM2Evidence(cfg, kind.Tpm2, ev.GetHwKeyAlgorithm(), expectedNonce, hwKeyHash, tupleDigest, now)
 	case *api.HardwareEvidence_SevSnp:
-		return verifySEVSNPEvidence(cfg.TrustedSEVSNPRoots, cfg.TrustedSEVSNPSplitEnclaveTuples, kind.SevSnp, expectedNonce, hwKeyHash, tupleDigest, now)
+		return verifySEVSNPEvidence(ctx, cfg, kind.SevSnp, expectedNonce, hwKeyHash, tupleDigest, now)
 	case *api.HardwareEvidence_Tdx:
 		// Unsigned TDXEvidence.split_l1_mode is intentionally ignored; tier is
 		// derived strictly from verified signed quote fields.
-		return verifyTDXEvidence(cfg.TrustedTDXRoots, kind.Tdx, expectedNonce, hwKeyHash, tupleDigest, now)
+		return verifyTDXEvidence(ctx, cfg, kind.Tdx, expectedNonce, hwKeyHash, tupleDigest, now)
 	case *api.HardwareEvidence_Nitro:
-		return verifyStructuredEnclaveEvidence(cfg.TrustedNitroRoots, "nitro", kind.Nitro.GetCoseSign1Doc(), expectedNonce, hwKeyHash, tupleDigest, now)
+		return verifyNitroEvidence(cfg.TrustedNitroRoots, kind.Nitro, expectedNonce, hwKeyHash, tupleDigest, now)
 	case *api.HardwareEvidence_OpenDice:
-		return verifyStructuredEnclaveEvidence(cfg.TrustedOpenDICERoots, "open_dice", kind.OpenDice.GetBccCbor(), expectedNonce, hwKeyHash, tupleDigest, now)
+		return verifyOpenDICEEvidence(cfg.TrustedOpenDICERoots, kind.OpenDice, expectedNonce, hwKeyHash, tupleDigest, now)
 	default:
 		return nil, errors.New("hardware evidence missing concrete attestation payload")
 	}
@@ -453,6 +516,9 @@ func verifyCertChain(roots *x509.CertPool, chainDER [][]byte, now time.Time) (*x
 	}
 	if len(chainDER) == 0 {
 		return nil, errors.New("empty certificate chain")
+	}
+	if len(chainDER) > maxHardwareCertChainLen {
+		return nil, fmt.Errorf("certificate chain length %d exceeds maximum %d", len(chainDER), maxHardwareCertChainLen)
 	}
 	leaf, err := x509.ParseCertificate(chainDER[0])
 	if err != nil {
@@ -498,6 +564,20 @@ func ecdsaHashForCurve(c elliptic.Curve) (stdcrypto.Hash, func([]byte) []byte, e
 
 type ecdsaDERSig struct {
 	R, S *big.Int
+}
+
+func validateHardwareRSAKey(k *rsa.PublicKey) error {
+	if k == nil || k.N == nil {
+		return errors.New("rsa public key is nil")
+	}
+	bits := k.N.BitLen()
+	if bits < 2048 || bits > 4096 {
+		return fmt.Errorf("rsa key size %d out of range [2048, 4096]", bits)
+	}
+	if k.E < 65537 || k.E%2 == 0 {
+		return fmt.Errorf("rsa public exponent %d invalid", k.E)
+	}
+	return nil
 }
 
 func normalizeECDSADERSigLowS(curve elliptic.Curve, derSig []byte) ([]byte, error) {
@@ -560,8 +640,12 @@ func verifyHardwareSignature(pub stdcrypto.PublicKey, msg, sig []byte) error {
 	case ed25519.PublicKey:
 		return api.VerifyEd25519Strict(k, msg, sig)
 	case *rsa.PublicKey:
+		if err := validateHardwareRSAKey(k); err != nil {
+			return fmt.Errorf("rsa hardware attestation key: %w", err)
+		}
 		digest := sha256.Sum256(msg)
-		if err := rsa.VerifyPSS(k, stdcrypto.SHA256, digest[:], sig, nil); err != nil {
+		opts := &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: stdcrypto.SHA256}
+		if err := rsa.VerifyPSS(k, stdcrypto.SHA256, digest[:], sig, opts); err != nil {
 			return fmt.Errorf("rsa-pss hardware signature verification failed: %w", err)
 		}
 		return nil
@@ -585,29 +669,357 @@ func signHardwarePayload(signer stdcrypto.Signer, msg []byte) ([]byte, error) {
 	case ed25519.PublicKey:
 		return signer.Sign(rand.Reader, msg, stdcrypto.Hash(0))
 	case *rsa.PublicKey:
+		if err := validateHardwareRSAKey(k); err != nil {
+			return nil, err
+		}
 		digest := sha256.Sum256(msg)
-		return signer.Sign(rand.Reader, digest[:], &rsa.PSSOptions{Hash: stdcrypto.SHA256})
+		return signer.Sign(rand.Reader, digest[:], &rsa.PSSOptions{
+			SaltLength: rsa.PSSSaltLengthEqualsHash,
+			Hash:       stdcrypto.SHA256,
+		})
 	default:
 		return nil, fmt.Errorf("unsupported hardware signer key type %T", k)
 	}
 }
 
-func verifyFIDO2Evidence(cfg HardwareAttestationConfig, f *api.FIDO2Evidence, expectedNonce []byte, hwKeyHash [sha256.Size]byte, now time.Time) (*identity.HardwarePosture, error) {
+// --- COSE / CBOR helpers (veraison/go-cose + fxamacker/cbor/v2) ---
+
+type coseEC2Key struct {
+	Kty int64  `cbor:"1,keyasint"`
+	Alg int64  `cbor:"3,keyasint,omitempty"`
+	Crv int64  `cbor:"-1,keyasint"`
+	X   []byte `cbor:"-2,keyasint"`
+	Y   []byte `cbor:"-3,keyasint"`
+}
+
+type coseOKPKey struct {
+	Kty int64  `cbor:"1,keyasint"`
+	Alg int64  `cbor:"3,keyasint,omitempty"`
+	Crv int64  `cbor:"-1,keyasint"`
+	X   []byte `cbor:"-2,keyasint"`
+}
+
+type coseRSAKey struct {
+	Kty int64  `cbor:"1,keyasint"`
+	Alg int64  `cbor:"3,keyasint,omitempty"`
+	N   []byte `cbor:"-1,keyasint"`
+	E   []byte `cbor:"-2,keyasint"`
+}
+
+func coseAlgorithmForPublicKey(pub stdcrypto.PublicKey) (cose.Algorithm, error) {
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		switch k.Curve {
+		case elliptic.P256():
+			return cose.AlgorithmES256, nil
+		case elliptic.P384():
+			return cose.AlgorithmES384, nil
+		case elliptic.P521():
+			return cose.AlgorithmES512, nil
+		default:
+			return 0, fmt.Errorf("unsupported COSE ECDSA curve %v", k.Curve)
+		}
+	case ed25519.PublicKey:
+		return cose.AlgorithmEdDSA, nil
+	case *rsa.PublicKey:
+		if err := validateHardwareRSAKey(k); err != nil {
+			return 0, fmt.Errorf("COSE RSA key: %w", err)
+		}
+		return cose.AlgorithmPS256, nil
+	default:
+		return 0, fmt.Errorf("unsupported COSE public key type %T", pub)
+	}
+}
+
+func encodeCOSEPublicKey(pub stdcrypto.PublicKey) ([]byte, error) {
+	if k, ok := pub.(*rsa.PublicKey); ok {
+		if err := validateHardwareRSAKey(k); err != nil {
+			return nil, fmt.Errorf("encode COSE_Key RSA: %w", err)
+		}
+		nBytes := make([]byte, (k.N.BitLen()+7)/8)
+		k.N.FillBytes(nBytes)
+		return hwCBOREncMode.Marshal(coseRSAKey{
+			Kty: coseKeyTypeRSA,
+			Alg: int64(cose.AlgorithmPS256),
+			N:   nBytes,
+			E:   big.NewInt(int64(k.E)).Bytes(),
+		})
+	}
+	ck, err := cose.NewKeyFromPublic(pub)
+	if err != nil {
+		return nil, fmt.Errorf("encode COSE_Key: %w", err)
+	}
+	return ck.MarshalCBOR()
+}
+
+// decodeCOSEPublicKey decodes a COSE_Key CBOR map directly into strict typed
+// structs via hwCBORDecMode (avoiding unchecked type assertions on untrusted
+// inputs) and validates curve parameters, coordinate widths, on-curve point
+// membership, and algorithm-to-key consistency.
+func decodeCOSEPublicKey(raw []byte) (stdcrypto.PublicKey, error) {
+	var hdr struct {
+		Kty int64 `cbor:"1,keyasint"`
+	}
+	if err := hwCBORDecMode.Unmarshal(raw, &hdr); err != nil {
+		return nil, fmt.Errorf("decode COSE_Key CBOR: %w", err)
+	}
+	switch hdr.Kty {
+	case coseKeyTypeEC2:
+		var ek coseEC2Key
+		if err := hwCBORDecMode.Unmarshal(raw, &ek); err != nil {
+			return nil, fmt.Errorf("decode COSE_Key EC2: %w", err)
+		}
+		var curve elliptic.Curve
+		var coordLen int
+		var wantAlg cose.Algorithm
+		switch cose.Curve(ek.Crv) {
+		case cose.CurveP256:
+			curve, coordLen, wantAlg = elliptic.P256(), 32, cose.AlgorithmES256
+		case cose.CurveP384:
+			curve, coordLen, wantAlg = elliptic.P384(), 48, cose.AlgorithmES384
+		case cose.CurveP521:
+			curve, coordLen, wantAlg = elliptic.P521(), 66, cose.AlgorithmES512
+		default:
+			return nil, fmt.Errorf("COSE_Key EC2 unsupported curve %d", ek.Crv)
+		}
+		if ek.Alg != 0 && cose.Algorithm(ek.Alg) != wantAlg {
+			return nil, fmt.Errorf("COSE_Key EC2 alg %d does not match curve %d", ek.Alg, ek.Crv)
+		}
+		if len(ek.X) != coordLen || len(ek.Y) != coordLen {
+			return nil, fmt.Errorf("COSE_Key EC2 coordinate lengths (%d, %d) != %d", len(ek.X), len(ek.Y), coordLen)
+		}
+		uncomp := make([]byte, 1+2*coordLen)
+		uncomp[0] = 0x04
+		copy(uncomp[1:1+coordLen], ek.X)
+		copy(uncomp[1+coordLen:], ek.Y)
+		pub, err := ecdsa.ParseUncompressedPublicKey(curve, uncomp)
+		if err != nil {
+			return nil, fmt.Errorf("COSE_Key EC2 invalid point: %w", err)
+		}
+		if _, err := pub.ECDH(); err != nil {
+			return nil, fmt.Errorf("COSE_Key EC2 point validation failed: %w", err)
+		}
+		return pub, nil
+
+	case coseKeyTypeOKP:
+		var okp coseOKPKey
+		if err := hwCBORDecMode.Unmarshal(raw, &okp); err != nil {
+			return nil, fmt.Errorf("decode COSE_Key OKP: %w", err)
+		}
+		if cose.Curve(okp.Crv) != cose.CurveEd25519 {
+			return nil, fmt.Errorf("COSE_Key OKP unsupported curve %d", okp.Crv)
+		}
+		if okp.Alg != 0 && cose.Algorithm(okp.Alg) != cose.AlgorithmEdDSA {
+			return nil, fmt.Errorf("COSE_Key OKP alg %d != EdDSA", okp.Alg)
+		}
+		if len(okp.X) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("COSE_Key OKP key length %d != %d", len(okp.X), ed25519.PublicKeySize)
+		}
+		return ed25519.PublicKey(slices.Clone(okp.X)), nil
+
+	case coseKeyTypeRSA:
+		var rk coseRSAKey
+		if err := hwCBORDecMode.Unmarshal(raw, &rk); err != nil {
+			return nil, fmt.Errorf("decode COSE_Key RSA: %w", err)
+		}
+		if rk.Alg != 0 && cose.Algorithm(rk.Alg) != cose.AlgorithmPS256 && cose.Algorithm(rk.Alg) != cose.AlgorithmRS256 {
+			return nil, fmt.Errorf("COSE_Key RSA unsupported alg %d", rk.Alg)
+		}
+		if len(rk.N) == 0 || rk.N[0] == 0 || len(rk.E) == 0 || len(rk.E) > 4 || rk.E[0] == 0 {
+			return nil, errors.New("COSE_Key RSA non-canonical modulus or exponent")
+		}
+		pub := &rsa.PublicKey{
+			N: new(big.Int).SetBytes(rk.N),
+			E: int(new(big.Int).SetBytes(rk.E).Int64()),
+		}
+		if err := validateHardwareRSAKey(pub); err != nil {
+			return nil, fmt.Errorf("COSE_Key RSA: %w", err)
+		}
+		return pub, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported COSE_Key kty %d", hdr.Kty)
+	}
+}
+
+// unmarshalCOSESign1 decodes either an RFC 9052 tagged COSE_Sign1 (#6.18) or
+// an untagged 4-element COSE_Sign1 array (emitted by AWS Nitro NSM) after
+// enforcing tight size and CBOR structure bounds.
+func unmarshalCOSESign1(raw []byte) (*cose.Sign1Message, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("empty COSE_Sign1 document")
+	}
+	if len(raw) > maxHardwareCOSEBytes {
+		return nil, fmt.Errorf("COSE_Sign1 document size %d exceeds maximum %d", len(raw), maxHardwareCOSEBytes)
+	}
+	if err := hwCBOROuterDecMode.Wellformed(raw); err != nil {
+		return nil, fmt.Errorf("malformed COSE_Sign1 CBOR: %w", err)
+	}
+	// Pre-decode outer structure under tight element/map/depth limits before
+	// invoking veraison/go-cose so an untrusted message cannot trigger large
+	// allocations in protected/unprotected headers.
+	var outer any
+	if err := hwCBOROuterDecMode.Unmarshal(raw, &outer); err != nil {
+		return nil, fmt.Errorf("COSE_Sign1 CBOR bounds check failed: %w", err)
+	}
+	if raw[0] == 0xd2 {
+		var msg cose.Sign1Message
+		if err := msg.UnmarshalCBOR(raw); err != nil {
+			return nil, fmt.Errorf("decode tagged COSE_Sign1: %w", err)
+		}
+		return &msg, nil
+	}
+	if raw[0] == 0x84 {
+		var u cose.UntaggedSign1Message
+		if err := u.UnmarshalCBOR(raw); err != nil {
+			return nil, fmt.Errorf("decode untagged COSE_Sign1: %w", err)
+		}
+		msg := cose.Sign1Message(u)
+		return &msg, nil
+	}
+	return nil, errors.New("invalid COSE_Sign1 CBOR prefix")
+}
+
+// verifyCOSESign1 enforces strict protected-header algorithm pinning against
+// leaf.PublicKey, rejects critical headers outside allowedCrit, and verifies
+// the COSE_Sign1 signature via veraison/go-cose.
+func verifyCOSESign1(msg *cose.Sign1Message, leaf *x509.Certificate, allowedCrit ...int64) error {
+	if _, hasUnprotAlg := msg.Headers.Unprotected[cose.HeaderLabelAlgorithm]; hasUnprotAlg {
+		return errors.New("COSE_Sign1 algorithm header must be protected")
+	}
+	alg, err := msg.Headers.Protected.Algorithm()
+	if err != nil {
+		return fmt.Errorf("COSE_Sign1 protected algorithm header: %w", err)
+	}
+	crit, err := msg.Headers.Protected.Critical()
+	if err != nil {
+		return fmt.Errorf("COSE_Sign1 critical headers: %w", err)
+	}
+	for _, label := range crit {
+		lblInt, ok := label.(int64)
+		if !ok || !slices.Contains(allowedCrit, lblInt) {
+			return fmt.Errorf("COSE_Sign1 contains unsupported critical header %v", label)
+		}
+	}
+	wantAlg, err := coseAlgorithmForPublicKey(leaf.PublicKey)
+	if err != nil {
+		return err
+	}
+	if alg != wantAlg {
+		return fmt.Errorf("COSE_Sign1 protected alg %v does not match leaf certificate key algorithm %v", alg, wantAlg)
+	}
+	verifier, err := cose.NewVerifier(alg, leaf.PublicKey)
+	if err != nil {
+		return fmt.Errorf("create COSE verifier: %w", err)
+	}
+	if err := msg.Verify(nil, verifier); err != nil {
+		return fmt.Errorf("COSE_Sign1 signature verification failed: %w", err)
+	}
+	return nil
+}
+
+// extractCOSEX5Chain extracts DER X.509 certificates from COSE header parameter
+// 33 (x5chain, RFC 9360), rejecting ambiguous placement in both header buckets
+// and capping chain length to maxHardwareCertChainLen.
+func extractCOSEX5Chain(headers cose.Headers) ([][]byte, error) {
+	protVal, inProt := headers.Protected[cose.HeaderLabelX5Chain]
+	unprotVal, inUnprot := headers.Unprotected[cose.HeaderLabelX5Chain]
+	if inProt && inUnprot {
+		return nil, errors.New("COSE x5chain present in both protected and unprotected headers")
+	}
+	var raw any
+	switch {
+	case inProt:
+		raw = protVal
+	case inUnprot:
+		raw = unprotVal
+	default:
+		return nil, errors.New("COSE x5chain header missing")
+	}
+	switch v := raw.(type) {
+	case []byte:
+		if len(v) == 0 {
+			return nil, errors.New("COSE x5chain contains empty certificate")
+		}
+		return [][]byte{v}, nil
+	case []any:
+		if len(v) == 0 {
+			return nil, errors.New("COSE x5chain array is empty")
+		}
+		if len(v) > maxHardwareCertChainLen {
+			return nil, fmt.Errorf("COSE x5chain length %d exceeds maximum %d", len(v), maxHardwareCertChainLen)
+		}
+		chain := make([][]byte, 0, len(v))
+		for i, elem := range v {
+			der, ok := elem.([]byte)
+			if !ok || len(der) == 0 {
+				return nil, fmt.Errorf("COSE x5chain[%d] is not a non-empty DER byte string", i)
+			}
+			chain = append(chain, der)
+		}
+		return chain, nil
+	default:
+		return nil, fmt.Errorf("COSE x5chain has unexpected type %T", raw)
+	}
+}
+
+// --- FIDO2 / WebAuthn packed CBOR attestation ---
+
+type webAuthnAttestationObject struct {
+	Fmt      string                `cbor:"fmt"`
+	AuthData []byte                `cbor:"authData"`
+	AttStmt  webAuthnPackedAttStmt `cbor:"attStmt"`
+}
+
+type webAuthnPackedAttStmt struct {
+	Alg int64    `cbor:"alg"`
+	Sig []byte   `cbor:"sig"`
+	X5C [][]byte `cbor:"x5c"`
+}
+
+type fido2ClientData struct {
+	Type      string `json:"type"`
+	Challenge string `json:"challenge"`
+	Origin    string `json:"origin,omitempty"`
+}
+
+func verifyFIDO2Evidence(cfg HardwareAttestationConfig, f *api.FIDO2Evidence, hwKeyAlg string, expectedNonce []byte, hwKeyHash [sha256.Size]byte, now time.Time) (*identity.HardwarePosture, error) {
 	if f == nil {
 		return nil, errors.New("missing fido2 evidence")
+	}
+	if cfg.TrustedFIDO2Roots == nil {
+		return nil, errors.New("no trusted hardware attestation roots configured")
 	}
 	if len(f.GetCredentialId()) == 0 {
 		return nil, errors.New("fido2 credential_id is required")
 	}
-	var att fido2AttestationASN1
-	rest, err := asn1.Unmarshal(f.GetAttestationObject(), &att)
-	if err != nil || len(rest) != 0 {
-		return nil, fmt.Errorf("malformed fido2 attestation_object: %w", err)
+	var att webAuthnAttestationObject
+	if err := hwCBORDecMode.Unmarshal(f.GetAttestationObject(), &att); err != nil {
+		return nil, fmt.Errorf("malformed fido2 CBOR attestation_object: %w", err)
 	}
-	batchLeaf, err := verifyCertChain(cfg.TrustedFIDO2Roots, att.CertChain, now)
+	if att.Fmt != "packed" {
+		return nil, fmt.Errorf("unsupported fido2 attestation format %q (want packed)", att.Fmt)
+	}
+	batchLeaf, err := verifyCertChain(cfg.TrustedFIDO2Roots, att.AttStmt.X5C, now)
 	if err != nil {
 		return nil, fmt.Errorf("fido2 batch certificate chain: %w", err)
 	}
+	wantAlg, err := coseAlgorithmForPublicKey(batchLeaf.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("fido2 batch key algorithm: %w", err)
+	}
+	if cose.Algorithm(att.AttStmt.Alg) != wantAlg {
+		return nil, fmt.Errorf("fido2 attStmt.alg %d does not match batch certificate key algorithm %d", att.AttStmt.Alg, wantAlg)
+	}
+
+	// Verify the hardware attestation signature BEFORE parsing clientDataJSON
+	// and authData/COSE_Key so unauthenticated inputs cannot reach inner parsers.
+	clientDataHash := sha256.Sum256(f.GetClientDataJson())
+	signedData := append(slices.Clone(att.AuthData), clientDataHash[:]...)
+	if err := verifyHardwareSignature(batchLeaf.PublicKey, signedData, att.AttStmt.Sig); err != nil {
+		return nil, fmt.Errorf("fido2 attestation signature: %w", err)
+	}
+
 	cdType, cdChallenge, cdOrigin, err := parseStrictWebAuthnClientData(f.GetClientDataJson())
 	if err != nil {
 		return nil, fmt.Errorf("malformed fido2 client_data_json: %w", err)
@@ -623,13 +1035,14 @@ func verifyFIDO2Evidence(cfg HardwareAttestationConfig, f *api.FIDO2Evidence, ex
 		return nil, errors.New("fido2 clientData.challenge mismatch")
 	}
 
-	// AuthData layout: rpIdHash[32] || flags[1] || signCount[4] || credIdLen[2] || credId || hwKeyHash[32]
-	if len(att.AuthData) < 32+1+4+2+sha256.Size {
+	// W3C WebAuthn authData layout:
+	//   rpIdHash[32] || flags[1] || signCount[4] || aaguid[16] || credIdLen[2] || credId || credentialPublicKey(COSE_Key)
+	const fixedAuthDataHeader = 32 + 1 + 4 + 16 + 2
+	if len(att.AuthData) <= fixedAuthDataHeader {
 		return nil, errors.New("fido2 authData truncated")
 	}
 	rpIDHash := att.AuthData[:32]
-	var zeroHash [32]byte
-	if subtle.ConstantTimeCompare(rpIDHash, zeroHash[:]) == 1 {
+	if api.IsAllZeroBytes(rpIDHash) {
 		return nil, errors.New("fido2 authData rpIdHash is zero")
 	}
 	if cfg.ExpectedFIDO2RPID != "" {
@@ -645,26 +1058,29 @@ func verifyFIDO2Evidence(cfg HardwareAttestationConfig, f *api.FIDO2Evidence, ex
 	if flags&fido2FlagAT == 0 {
 		return nil, errors.New("fido2 attested-credential-data (AT) flag not set")
 	}
+	if flags&fido2FlagED != 0 {
+		return nil, errors.New("fido2 unsupported authenticator extension data (ED) flag set")
+	}
 	if f.GetUserVerified() && flags&fido2FlagUV == 0 {
 		return nil, errors.New("fido2 user_verified claimed without UV flag in authData")
 	}
-	credLen := int(binary.BigEndian.Uint16(att.AuthData[37:39]))
-	if len(att.AuthData) != 39+credLen+sha256.Size {
-		return nil, errors.New("fido2 authData length mismatch")
+	credLen := int(binary.BigEndian.Uint16(att.AuthData[53:55]))
+	if credLen == 0 || fixedAuthDataHeader+credLen >= len(att.AuthData) {
+		return nil, errors.New("fido2 authData credential_id length invalid")
 	}
-	credID := att.AuthData[39 : 39+credLen]
-	attestedKeyHash := att.AuthData[39+credLen:]
-	if !bytes.Equal(credID, f.GetCredentialId()) {
+	if !bytes.Equal(att.AuthData[55:55+credLen], f.GetCredentialId()) {
 		return nil, errors.New("fido2 authData credential_id mismatch")
 	}
-	if subtle.ConstantTimeCompare(attestedKeyHash, hwKeyHash[:]) != 1 {
-		return nil, errors.New("fido2 authData does not bind unique hw_public_key")
+	credPub, err := decodeCOSEPublicKey(att.AuthData[55+credLen:])
+	if err != nil {
+		return nil, fmt.Errorf("fido2 authData credentialPublicKey: %w", err)
 	}
-
-	clientDataHash := sha256.Sum256(f.GetClientDataJson())
-	signedData := append(slices.Clone(att.AuthData), clientDataHash[:]...)
-	if err := verifyHardwareSignature(batchLeaf.PublicKey, signedData, att.Sig); err != nil {
-		return nil, fmt.Errorf("fido2 attestation signature: %w", err)
+	attestedKeyHash, attestedAlg, _, err := api.ComputeHardwareKeyHashFromPublicKey(credPub)
+	if err != nil {
+		return nil, fmt.Errorf("fido2 credentialPublicKey hash: %w", err)
+	}
+	if attestedAlg != hwKeyAlg || subtle.ConstantTimeCompare(attestedKeyHash[:], hwKeyHash[:]) != 1 {
+		return nil, errors.New("fido2 authData does not bind unique hw_public_key")
 	}
 
 	caps := api.HWCapHWKeyNonExportable
@@ -682,6 +1098,8 @@ func verifyFIDO2Evidence(cfg HardwareAttestationConfig, f *api.FIDO2Evidence, ex
 		AttestedAt: now.UTC(),
 	}, nil
 }
+
+// --- PIV & Mobile Hardware Key Attestation ---
 
 func verifyPIVEB(roots *x509.CertPool, p *api.PIVEvidence, alg string, expectedNonce []byte, hwKeyHash [sha256.Size]byte, now time.Time) (*identity.HardwarePosture, error) {
 	if p == nil {
@@ -741,478 +1159,193 @@ func verifyMobileEvidence(roots *x509.CertPool, m *api.MobileKeyAttestation, alg
 	}, nil
 }
 
+// --- TPM 2.0 (google/go-tpm/tpm2 + fxamacker/cbor/v2) ---
+
+type tpm2KeyCertifyBundle struct {
+	CertifyAttest []byte `cbor:"certify_attest"`
+	CertifySig    []byte `cbor:"certify_sig"`
+	KeyPoPSig     []byte `cbor:"key_pop_sig"`
+	PublicArea    []byte `cbor:"public_area"`
+}
+
+// tpm2MarshalSafe calls tpm2.Marshal with panic recovery so untrusted
+// partially-unmarshaled TPM structs can never crash the control plane.
+func tpm2MarshalSafe(v tpm2.Marshallable) (out []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = nil
+			err = fmt.Errorf("tpm2 marshal panic: %v", r)
+		}
+	}()
+	return tpm2.Marshal(v), nil
+}
+
 // parseTPM2QuoteAttest parses a TCG TPM 2.0 TPMS_ATTEST structure for
-// TPMI_ST_ATTEST_QUOTE (0x8018), requiring at least one non-resettable SHA-256
-// PCR (0..15) and rejecting empty selections or resettable debug PCRs (>= 16).
+// TPM_ST_ATTEST_QUOTE via google/go-tpm/tpm2, requiring a single canonical
+// SHA-256 TPMS_PCR_SELECTION over non-resettable PCRs (0..15) so the TPM
+// hashes PCRs in strictly ascending numeric order (preventing multi-selection
+// permutation attacks), and rejecting trailing bytes or resettable PCRs (>= 16).
 func parseTPM2QuoteAttest(raw []byte) (extraData []byte, pcrDigest []byte, selectedPCRs []int, err error) {
-	if len(raw) < 4+2+2 {
-		return nil, nil, nil, errors.New("tpm2 TPMS_ATTEST truncated")
+	att, err := tpm2.Unmarshal[tpm2.TPMSAttest](raw)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("tpm2 unmarshal quote TPMS_ATTEST: %w", err)
 	}
-	magic := binary.BigEndian.Uint32(raw[0:4])
-	if magic != tpm2GeneratedMagic {
-		return nil, nil, nil, fmt.Errorf("tpm2 TPMS_ATTEST invalid magic 0x%08x", magic)
+	if att.Magic != tpm2.TPMGeneratedValue {
+		return nil, nil, nil, fmt.Errorf("tpm2 TPMS_ATTEST invalid magic 0x%08x", att.Magic)
 	}
-	attestType := binary.BigEndian.Uint16(raw[4:6])
-	if attestType != tpm2STAttestQuote {
-		return nil, nil, nil, fmt.Errorf("tpm2 TPMS_ATTEST type 0x%04x is not TPM_ST_ATTEST_QUOTE", attestType)
+	if att.Type != tpm2.TPMSTAttestQuote {
+		return nil, nil, nil, fmt.Errorf("tpm2 TPMS_ATTEST type 0x%04x is not TPM_ST_ATTEST_QUOTE", att.Type)
 	}
-	off := 6
-	// qualifiedSigner (TPM2B_NAME)
-	if off+2 > len(raw) {
-		return nil, nil, nil, errors.New("tpm2 TPMS_ATTEST truncated at qualifiedSigner length")
+	quote, err := att.Attested.Quote()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("tpm2 extract TPMS_QUOTE_INFO: %w", err)
 	}
-	qsLen := int(binary.BigEndian.Uint16(raw[off : off+2]))
-	off += 2 + qsLen
-	// extraData (TPM2B_DATA)
-	if off+2 > len(raw) {
-		return nil, nil, nil, errors.New("tpm2 TPMS_ATTEST truncated at extraData length")
+	canonical, err := tpm2MarshalSafe(att)
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return nil, nil, nil, errors.New("tpm2 quote TPMS_ATTEST has non-canonical encoding or trailing bytes")
 	}
-	edLen := int(binary.BigEndian.Uint16(raw[off : off+2]))
-	off += 2
-	if off+edLen > len(raw) {
-		return nil, nil, nil, errors.New("tpm2 TPMS_ATTEST truncated in extraData")
+	sels := quote.PCRSelect.PCRSelections
+	// Per TCG TPM 2.0 Part 3 §18.4, TPM2_Quote hashes PCRs in TPML_PCR_SELECTION
+	// list order. Requiring exactly one SHA-256 selection guarantees strictly
+	// ascending bit order (0..15) and prevents index-permutation collisions.
+	if len(sels) != 1 {
+		return nil, nil, nil, fmt.Errorf("tpm2 TPML_PCR_SELECTION count %d must be exactly 1", len(sels))
 	}
-	extraData = raw[off : off+edLen]
-	off += edLen
-	// clockInfo (17 bytes) + firmwareVersion (8 bytes)
-	if off+17+8+4 > len(raw) {
-		return nil, nil, nil, errors.New("tpm2 TPMS_ATTEST truncated in clockInfo/firmwareVersion/pcrSelect")
+	sel := sels[0]
+	if sel.Hash != tpm2.TPMAlgSHA256 {
+		return nil, nil, nil, fmt.Errorf("tpm2 TPMS_PCR_SELECTION hash algorithm 0x%04x != SHA-256", sel.Hash)
 	}
-	off += 17 + 8
-	// TPML_PCR_SELECTION
-	pcrCount := binary.BigEndian.Uint32(raw[off : off+4])
-	off += 4
-	if pcrCount == 0 || pcrCount > 16 {
-		return nil, nil, nil, fmt.Errorf("tpm2 TPML_PCR_SELECTION count %d must be in [1, 16]", pcrCount)
+	if len(sel.PCRSelect) < 3 || len(sel.PCRSelect) > 4 {
+		return nil, nil, nil, fmt.Errorf("tpm2 TPMS_PCR_SELECTION sizeOfSelect %d must be 3 or 4", len(sel.PCRSelect))
 	}
-	seenPCR := make(map[int]bool)
-	for i := uint32(0); i < pcrCount; i++ {
-		if off+3 > len(raw) {
-			return nil, nil, nil, errors.New("tpm2 TPMS_PCR_SELECTION truncated")
+	for bIdx := 2; bIdx < len(sel.PCRSelect); bIdx++ {
+		if sel.PCRSelect[bIdx] != 0 {
+			return nil, nil, nil, errors.New("tpm2 quote selects resettable debug/locality PCRs (>= 16)")
 		}
-		hashAlg := binary.BigEndian.Uint16(raw[off : off+2])
-		if hashAlg != tpm2AlgSHA256 {
-			return nil, nil, nil, fmt.Errorf("tpm2 TPMS_PCR_SELECTION hash algorithm 0x%04x != SHA-256 (0x%04x)", hashAlg, tpm2AlgSHA256)
-		}
-		selSize := int(raw[off+2])
-		if selSize < 3 || selSize > 4 {
-			return nil, nil, nil, fmt.Errorf("tpm2 TPMS_PCR_SELECTION sizeOfSelect %d must be 3 or 4", selSize)
-		}
-		off += 3
-		if off+selSize > len(raw) {
-			return nil, nil, nil, errors.New("tpm2 TPMS_PCR_SELECTION bitmap truncated")
-		}
-		bitmap := raw[off : off+selSize]
-		off += selSize
-		// Reject resettable debug / DRTM / locality PCRs (16..31).
-		for bIdx := 2; bIdx < len(bitmap); bIdx++ {
-			if bitmap[bIdx] != 0 {
-				return nil, nil, nil, errors.New("tpm2 quote selects resettable debug/locality PCRs (>= 16)")
-			}
-		}
-		for bIdx := 0; bIdx < 2; bIdx++ {
-			for bit := 0; bit < 8; bit++ {
-				if bitmap[bIdx]&(1<<bit) != 0 {
-					pcrIdx := bIdx*8 + bit
-					if seenPCR[pcrIdx] {
-						return nil, nil, nil, fmt.Errorf("tpm2 quote duplicates PCR %d across selections", pcrIdx)
-					}
-					seenPCR[pcrIdx] = true
-					selectedPCRs = append(selectedPCRs, pcrIdx)
-				}
+	}
+	for bIdx := 0; bIdx < 2; bIdx++ {
+		for bit := 0; bit < 8; bit++ {
+			if sel.PCRSelect[bIdx]&(1<<bit) != 0 {
+				selectedPCRs = append(selectedPCRs, bIdx*8+bit)
 			}
 		}
 	}
 	if len(selectedPCRs) == 0 {
 		return nil, nil, nil, errors.New("tpm2 quote selects zero non-resettable SHA-256 PCRs (0..15)")
 	}
-	slices.Sort(selectedPCRs)
-	// pcrDigest (TPM2B_DIGEST)
-	if off+2 > len(raw) {
-		return nil, nil, nil, errors.New("tpm2 TPMS_QUOTE_INFO truncated at pcrDigest length")
+	if len(quote.PCRDigest.Buffer) != sha256.Size {
+		return nil, nil, nil, fmt.Errorf("tpm2 TPMS_QUOTE_INFO pcrDigest length %d != %d", len(quote.PCRDigest.Buffer), sha256.Size)
 	}
-	pdLen := int(binary.BigEndian.Uint16(raw[off : off+2]))
-	off += 2
-	if pdLen != sha256.Size {
-		return nil, nil, nil, fmt.Errorf("tpm2 TPMS_QUOTE_INFO pcrDigest length %d != %d", pdLen, sha256.Size)
-	}
-	if off+pdLen != len(raw) {
-		return nil, nil, nil, fmt.Errorf("tpm2 TPMS_ATTEST trailing or truncated pcrDigest bytes (got %d, want %d)", len(raw)-off, pdLen)
-	}
-	pcrDigest = raw[off : off+pdLen]
-	return extraData, pcrDigest, selectedPCRs, nil
+	return att.ExtraData.Buffer, quote.PCRDigest.Buffer, selectedPCRs, nil
 }
 
 // parseTPM2CertifyAttest parses a TCG TPM 2.0 TPMS_ATTEST structure for
-// TPMI_ST_ATTEST_CERTIFY (0x8017), returning (extraData, certifiedNameHash, err).
-// Per TCG TPM 2.0 Part 2 §10.12.8 and Part 3 §18.2, TPMS_CERTIFY_INFO.name
-// carries nameAlg (SHA-256 = 0x000b) || SHA-256(TPMT_PUBLIC), while extraData
-// carries the caller qualifyingData bound to expectedNonce and hwKeyHash.
-func parseTPM2CertifyAttest(raw []byte) (extraData []byte, certifiedNameHash []byte, err error) {
-	if len(raw) < 4+2+2 {
-		return nil, nil, errors.New("tpm2 certify TPMS_ATTEST truncated")
+// TPM_ST_ATTEST_CERTIFY via google/go-tpm/tpm2, returning (extraData, name, err).
+func parseTPM2CertifyAttest(raw []byte) (extraData []byte, certifiedName []byte, err error) {
+	att, err := tpm2.Unmarshal[tpm2.TPMSAttest](raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("tpm2 unmarshal certify TPMS_ATTEST: %w", err)
 	}
-	if binary.BigEndian.Uint32(raw[0:4]) != tpm2GeneratedMagic {
+	if att.Magic != tpm2.TPMGeneratedValue {
 		return nil, nil, errors.New("tpm2 certify TPMS_ATTEST invalid magic")
 	}
-	if binary.BigEndian.Uint16(raw[4:6]) != tpm2STAttestCertify {
+	if att.Type != tpm2.TPMSTAttestCertify {
 		return nil, nil, errors.New("tpm2 certify TPMS_ATTEST is not TPM_ST_ATTEST_CERTIFY")
 	}
-	off := 6
-	// qualifiedSigner (TPM2B_NAME)
-	if off+2 > len(raw) {
-		return nil, nil, errors.New("tpm2 certify truncated at qualifiedSigner")
+	certInfo, err := att.Attested.Certify()
+	if err != nil {
+		return nil, nil, fmt.Errorf("tpm2 extract TPMS_CERTIFY_INFO: %w", err)
 	}
-	qsLen := int(binary.BigEndian.Uint16(raw[off : off+2]))
-	off += 2 + qsLen
-	// extraData (TPM2B_DATA) carrying 32-byte TPM2CertifyExtraData digest
-	if off+2 > len(raw) {
-		return nil, nil, errors.New("tpm2 certify truncated at extraData")
+	canonical, err := tpm2MarshalSafe(att)
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return nil, nil, errors.New("tpm2 certify TPMS_ATTEST has non-canonical encoding or trailing bytes")
 	}
-	edLen := int(binary.BigEndian.Uint16(raw[off : off+2]))
-	off += 2
-	if edLen != sha256.Size || off+edLen > len(raw) {
+	if len(att.ExtraData.Buffer) != sha256.Size {
 		return nil, nil, errors.New("tpm2 certify extraData must be 32 bytes")
 	}
-	extraData = raw[off : off+edLen]
-	off += edLen
-	// clockInfo (17B) + firmwareVersion (8B)
-	if off+17+8+2 > len(raw) {
-		return nil, nil, errors.New("tpm2 certify truncated in clockInfo/firmwareVersion")
+	if len(certInfo.Name.Buffer) != 2+sha256.Size ||
+		tpm2.TPMAlgID(binary.BigEndian.Uint16(certInfo.Name.Buffer[:2])) != tpm2.TPMAlgSHA256 {
+		return nil, nil, errors.New("tpm2 certify name must be SHA-256 TPM2B_NAME")
 	}
-	off += 17 + 8
-	// certified name (TPM2B_NAME): 2-byte SHA-256 alg ID (0x000b) || 32-byte SHA-256(TPMT_PUBLIC)
-	nameLen := int(binary.BigEndian.Uint16(raw[off : off+2]))
-	off += 2
-	if nameLen != 2+sha256.Size || off+nameLen > len(raw) {
-		return nil, nil, errors.New("tpm2 certify invalid certified name length")
-	}
-	if binary.BigEndian.Uint16(raw[off:off+2]) != tpm2AlgSHA256 {
-		return nil, nil, errors.New("tpm2 certify name hash algorithm must be SHA-256")
-	}
-	certifiedNameHash = raw[off+2 : off+2+sha256.Size]
-	off += nameLen
-	// qualifiedName (TPM2B_NAME)
-	if off+2 > len(raw) {
-		return nil, nil, errors.New("tpm2 certify truncated at qualifiedName")
-	}
-	qnLen := int(binary.BigEndian.Uint16(raw[off : off+2]))
-	off += 2
-	if off+qnLen != len(raw) {
-		return nil, nil, errors.New("tpm2 certify trailing bytes")
-	}
-	return extraData, certifiedNameHash, nil
+	return att.ExtraData.Buffer, certInfo.Name.Buffer, nil
 }
 
-// marshalTPM2PublicArea encodes pub and objectAttributes into a TCG TPM 2.0
-// TPMT_PUBLIC byte stream (Part 2 §12.2.4) with nameAlg = TPM_ALG_SHA256.
-func marshalTPM2PublicArea(pub stdcrypto.PublicKey, objectAttributes uint32) ([]byte, error) {
-	var buf bytes.Buffer
-	var u16 [2]byte
-	var u32 [4]byte
-	writeU16 := func(v uint16) {
-		binary.BigEndian.PutUint16(u16[:], v)
-		buf.Write(u16[:])
+// parseTPM2PublicArea parses a TCG TPM 2.0 TPMT_PUBLIC area via
+// google/go-tpm/tpm2, enforces zero trailing bytes, validates cryptographic
+// parameters (ECC point on curve, RSA key size/exponent), and returns the
+// parsed public key, TPMA_OBJECT attributes, and computed SHA-256 TPM2B_NAME.
+func parseTPM2PublicArea(raw []byte) (stdcrypto.PublicKey, tpm2.TPMAObject, []byte, error) {
+	pubArea, err := tpm2.Unmarshal[tpm2.TPMTPublic](raw)
+	if err != nil {
+		return nil, tpm2.TPMAObject{}, nil, fmt.Errorf("tpm2 unmarshal TPMT_PUBLIC: %w", err)
 	}
-	writeU32 := func(v uint32) {
-		binary.BigEndian.PutUint32(u32[:], v)
-		buf.Write(u32[:])
+	if pubArea.NameAlg != tpm2.TPMAlgSHA256 {
+		return nil, tpm2.TPMAObject{}, nil, fmt.Errorf("tpm2 TPMT_PUBLIC nameAlg 0x%04x must be SHA-256", pubArea.NameAlg)
+	}
+	pub, err := tpm2.Pub(*pubArea)
+	if err != nil {
+		return nil, tpm2.TPMAObject{}, nil, fmt.Errorf("tpm2 TPMT_PUBLIC key: %w", err)
+	}
+	canonical, err := tpm2MarshalSafe(pubArea)
+	if err != nil || !bytes.Equal(canonical, raw) {
+		return nil, tpm2.TPMAObject{}, nil, errors.New("tpm2 TPMT_PUBLIC has non-canonical encoding or trailing bytes")
 	}
 	switch k := pub.(type) {
 	case *ecdsa.PublicKey:
-		var curveID uint16
-		var coordLen int
-		switch k.Curve {
-		case elliptic.P256():
-			curveID = tpm2ECCCurveNISTP256
-			coordLen = 32
-		case elliptic.P384():
-			curveID = tpm2ECCCurveNISTP384
-			coordLen = 48
-		case elliptic.P521():
-			curveID = tpm2ECCCurveNISTP521
-			coordLen = 66
-		default:
-			return nil, fmt.Errorf("tpm2 TPMT_PUBLIC unsupported ECDSA curve")
-		}
-		ecdhKey, err := k.ECDH()
+		pt, err := pubArea.Unique.ECC()
 		if err != nil {
-			return nil, fmt.Errorf("tpm2 TPMT_PUBLIC invalid ECDSA public key: %w", err)
+			return nil, tpm2.TPMAObject{}, nil, fmt.Errorf("tpm2 TPMT_PUBLIC ECC point: %w", err)
 		}
-		uncomp := ecdhKey.Bytes()
-		if len(uncomp) != 1+2*coordLen || uncomp[0] != 0x04 {
-			return nil, errors.New("tpm2 TPMT_PUBLIC unexpected uncompressed ECDSA encoding")
+		coordLen := (k.Curve.Params().BitSize + 7) / 8
+		if len(pt.X.Buffer) == 0 || len(pt.X.Buffer) > coordLen || len(pt.Y.Buffer) == 0 || len(pt.Y.Buffer) > coordLen {
+			return nil, tpm2.TPMAObject{}, nil, errors.New("tpm2 TPMT_PUBLIC ECC coordinate length invalid")
 		}
-		writeU16(tpm2AlgECC)
-		writeU16(tpm2AlgSHA256)
-		writeU32(objectAttributes)
-		writeU16(0)             // authPolicy (empty)
-		writeU16(tpm2AlgNull)   // symmetric = TPM_ALG_NULL
-		writeU16(tpm2AlgECDSA)  // scheme = TPM_ALG_ECDSA
-		writeU16(tpm2AlgSHA256) // scheme.hashAlg = SHA256
-		writeU16(curveID)       // curveID
-		writeU16(tpm2AlgNull)   // kdf = TPM_ALG_NULL
-		writeU16(uint16(coordLen))
-		buf.Write(uncomp[1 : 1+coordLen])
-		writeU16(uint16(coordLen))
-		buf.Write(uncomp[1+coordLen : 1+2*coordLen])
-		return buf.Bytes(), nil
+		if _, err := k.ECDH(); err != nil {
+			return nil, tpm2.TPMAObject{}, nil, fmt.Errorf("tpm2 TPMT_PUBLIC ECC point not on curve: %w", err)
+		}
 	case *rsa.PublicKey:
-		keyBits := k.N.BitLen()
-		if keyBits < 2048 || keyBits > 4096 || keyBits%8 != 0 {
-			return nil, fmt.Errorf("tpm2 TPMT_PUBLIC unsupported RSA key size %d", keyBits)
+		parms, err := pubArea.Parameters.RSADetail()
+		if err != nil {
+			return nil, tpm2.TPMAObject{}, nil, fmt.Errorf("tpm2 TPMT_PUBLIC RSA parms: %w", err)
 		}
-		nBytes := make([]byte, keyBits/8)
-		k.N.FillBytes(nBytes)
-		exp := uint32(k.E)
-		if exp == 65537 {
-			exp = 0 // TCG TPM 2.0 encodes default exponent 65537 as 0.
+		if err := validateHardwareRSAKey(k); err != nil || k.N.BitLen() != int(parms.KeyBits) {
+			return nil, tpm2.TPMAObject{}, nil, fmt.Errorf("tpm2 TPMT_PUBLIC RSA key invalid (bits=%d, keyBits=%d)", k.N.BitLen(), parms.KeyBits)
 		}
-		writeU16(tpm2AlgRSA)
-		writeU16(tpm2AlgSHA256)
-		writeU32(objectAttributes)
-		writeU16(0)             // authPolicy (empty)
-		writeU16(tpm2AlgNull)   // symmetric = TPM_ALG_NULL
-		writeU16(tpm2AlgRSAPSS) // scheme = TPM_ALG_RSAPSS
-		writeU16(tpm2AlgSHA256) // scheme.hashAlg = SHA256
-		writeU16(uint16(keyBits))
-		writeU32(exp)
-		writeU16(uint16(len(nBytes)))
-		buf.Write(nBytes)
-		return buf.Bytes(), nil
 	default:
-		return nil, fmt.Errorf("tpm2 TPMT_PUBLIC unsupported key type %T (only NIST ECDSA and RSA are supported)", pub)
+		return nil, tpm2.TPMAObject{}, nil, fmt.Errorf("tpm2 TPMT_PUBLIC unsupported key type %T", pub)
 	}
-}
-
-// parseTPM2PublicArea parses a TCG TPM 2.0 TPMT_PUBLIC byte stream (Part 2
-// §12.2.4), extracting the TPM-enforced TPMA_OBJECT attributes and reconstructing
-// the certified public key from unique.
-func parseTPM2PublicArea(raw []byte) (stdcrypto.PublicKey, uint32, error) {
-	if len(raw) < 2+2+4+2 {
-		return nil, 0, errors.New("tpm2 TPMT_PUBLIC truncated")
-	}
-	off := 0
-	readU16 := func() (uint16, error) {
-		if off+2 > len(raw) {
-			return 0, errors.New("tpm2 TPMT_PUBLIC truncated")
-		}
-		v := binary.BigEndian.Uint16(raw[off : off+2])
-		off += 2
-		return v, nil
-	}
-	readU32 := func() (uint32, error) {
-		if off+4 > len(raw) {
-			return 0, errors.New("tpm2 TPMT_PUBLIC truncated")
-		}
-		v := binary.BigEndian.Uint32(raw[off : off+4])
-		off += 4
-		return v, nil
-	}
-	readTPM2B := func() ([]byte, error) {
-		n, err := readU16()
-		if err != nil {
-			return nil, err
-		}
-		if off+int(n) > len(raw) {
-			return nil, errors.New("tpm2 TPMT_PUBLIC buffer truncated")
-		}
-		b := raw[off : off+int(n)]
-		off += int(n)
-		return b, nil
-	}
-	skipSymDef := func() error {
-		alg, err := readU16()
-		if err != nil {
-			return err
-		}
-		switch alg {
-		case tpm2AlgNull:
-			return nil
-		case tpm2AlgAES:
-			if _, err := readU16(); err != nil { // keyBits
-				return err
-			}
-			if _, err := readU16(); err != nil { // mode
-				return err
-			}
-			return nil
-		default:
-			return fmt.Errorf("tpm2 TPMT_PUBLIC unsupported symmetric algorithm 0x%04x", alg)
-		}
-	}
-
-	keyType, err := readU16()
+	objName, err := tpm2.ObjectName(pubArea)
 	if err != nil {
-		return nil, 0, err
+		return nil, tpm2.TPMAObject{}, nil, fmt.Errorf("tpm2 compute ObjectName: %w", err)
 	}
-	nameAlg, err := readU16()
-	if err != nil {
-		return nil, 0, err
-	}
-	if nameAlg != tpm2AlgSHA256 {
-		return nil, 0, fmt.Errorf("tpm2 TPMT_PUBLIC nameAlg 0x%04x must be SHA-256 (0x000b)", nameAlg)
-	}
-	attrs, err := readU32()
-	if err != nil {
-		return nil, 0, err
-	}
-	if _, err := readTPM2B(); err != nil { // authPolicy
-		return nil, 0, err
-	}
-
-	switch keyType {
-	case tpm2AlgECC:
-		if err := skipSymDef(); err != nil {
-			return nil, 0, err
-		}
-		scheme, err := readU16()
-		if err != nil {
-			return nil, 0, err
-		}
-		switch scheme {
-		case tpm2AlgNull:
-		case tpm2AlgECDSA:
-			if _, err := readU16(); err != nil { // hashAlg
-				return nil, 0, err
-			}
-		default:
-			return nil, 0, fmt.Errorf("tpm2 TPMT_PUBLIC unsupported ECC scheme 0x%04x", scheme)
-		}
-		curveID, err := readU16()
-		if err != nil {
-			return nil, 0, err
-		}
-		var curve elliptic.Curve
-		var coordLen int
-		switch curveID {
-		case tpm2ECCCurveNISTP256:
-			curve = elliptic.P256()
-			coordLen = 32
-		case tpm2ECCCurveNISTP384:
-			curve = elliptic.P384()
-			coordLen = 48
-		case tpm2ECCCurveNISTP521:
-			curve = elliptic.P521()
-			coordLen = 66
-		default:
-			return nil, 0, fmt.Errorf("tpm2 TPMT_PUBLIC unsupported ECC curve 0x%04x", curveID)
-		}
-		kdf, err := readU16()
-		if err != nil {
-			return nil, 0, err
-		}
-		switch kdf {
-		case tpm2AlgNull:
-		case tpm2AlgKDF1SP80056A, tpm2AlgKDF2, tpm2AlgKDF1SP800108:
-			if _, err := readU16(); err != nil { // hashAlg
-				return nil, 0, err
-			}
-		default:
-			return nil, 0, fmt.Errorf("tpm2 TPMT_PUBLIC unsupported ECC KDF 0x%04x", kdf)
-		}
-		xRaw, err := readTPM2B()
-		if err != nil {
-			return nil, 0, err
-		}
-		yRaw, err := readTPM2B()
-		if err != nil {
-			return nil, 0, err
-		}
-		if off != len(raw) {
-			return nil, 0, errors.New("tpm2 TPMT_PUBLIC has trailing bytes")
-		}
-		if len(xRaw) == 0 || len(xRaw) > coordLen || len(yRaw) == 0 || len(yRaw) > coordLen {
-			return nil, 0, errors.New("tpm2 TPMT_PUBLIC ECC point coordinate length invalid")
-		}
-		uncomp := make([]byte, 1+2*coordLen)
-		uncomp[0] = 0x04
-		copy(uncomp[1+coordLen-len(xRaw):1+coordLen], xRaw)
-		copy(uncomp[1+2*coordLen-len(yRaw):1+2*coordLen], yRaw)
-		pub, err := ecdsa.ParseUncompressedPublicKey(curve, uncomp)
-		if err != nil {
-			return nil, 0, fmt.Errorf("tpm2 TPMT_PUBLIC invalid ECC point: %w", err)
-		}
-		return pub, attrs, nil
-
-	case tpm2AlgRSA:
-		if err := skipSymDef(); err != nil {
-			return nil, 0, err
-		}
-		scheme, err := readU16()
-		if err != nil {
-			return nil, 0, err
-		}
-		switch scheme {
-		case tpm2AlgNull:
-		case tpm2AlgRSASSA, tpm2AlgRSAPSS:
-			if _, err := readU16(); err != nil { // hashAlg
-				return nil, 0, err
-			}
-		default:
-			return nil, 0, fmt.Errorf("tpm2 TPMT_PUBLIC unsupported RSA scheme 0x%04x", scheme)
-		}
-		keyBits, err := readU16()
-		if err != nil {
-			return nil, 0, err
-		}
-		if keyBits < 2048 || keyBits > 4096 {
-			return nil, 0, fmt.Errorf("tpm2 TPMT_PUBLIC RSA keyBits %d out of range [2048,4096]", keyBits)
-		}
-		exp32, err := readU32()
-		if err != nil {
-			return nil, 0, err
-		}
-		exp := int(exp32)
-		if exp == 0 {
-			exp = 65537
-		}
-		if exp < 65537 || exp%2 == 0 {
-			return nil, 0, fmt.Errorf("tpm2 TPMT_PUBLIC invalid RSA exponent %d", exp)
-		}
-		nRaw, err := readTPM2B()
-		if err != nil {
-			return nil, 0, err
-		}
-		if off != len(raw) {
-			return nil, 0, errors.New("tpm2 TPMT_PUBLIC has trailing bytes")
-		}
-		n := new(big.Int).SetBytes(nRaw)
-		if n.BitLen() != int(keyBits) {
-			return nil, 0, fmt.Errorf("tpm2 TPMT_PUBLIC RSA modulus bit length %d != keyBits %d", n.BitLen(), keyBits)
-		}
-		return &rsa.PublicKey{N: n, E: exp}, attrs, nil
-
-	default:
-		return nil, 0, fmt.Errorf("tpm2 TPMT_PUBLIC unsupported key type 0x%04x", keyType)
-	}
+	return pub, pubArea.ObjectAttributes, objName.Buffer, nil
 }
 
 func verifyTPM2PCRValues(pcrsRaw []byte, selectedPCRs []int, wantPCRDigest []byte) error {
 	if len(pcrsRaw) == 0 {
 		return errors.New("tpm2 pcrs_cbor is required to verify quoted PCR values")
 	}
-	var entries []tpm2PCREntryASN1
-	rest, err := asn1.Unmarshal(pcrsRaw, &entries)
-	if err != nil || len(rest) != 0 {
+	var pcrMap map[uint8][]byte
+	if err := hwCBORDecMode.Unmarshal(pcrsRaw, &pcrMap); err != nil {
 		return fmt.Errorf("malformed tpm2 pcrs_cbor: %w", err)
 	}
-	if len(entries) != len(selectedPCRs) {
-		return fmt.Errorf("tpm2 pcrs_cbor entry count %d != quoted PCR count %d", len(entries), len(selectedPCRs))
+	if len(pcrMap) != len(selectedPCRs) {
+		return fmt.Errorf("tpm2 pcrs_cbor entry count %d != quoted PCR count %d", len(pcrMap), len(selectedPCRs))
 	}
 	h := sha256.New()
 	nonZero := false
-	for i, e := range entries {
-		if e.Index != selectedPCRs[i] {
-			return fmt.Errorf("tpm2 pcrs_cbor[%d] index %d != quoted PCR %d", i, e.Index, selectedPCRs[i])
+	for _, idx := range selectedPCRs {
+		digest, ok := pcrMap[uint8(idx)]
+		if !ok {
+			return fmt.Errorf("tpm2 pcrs_cbor missing quoted PCR %d", idx)
 		}
-		if len(e.Digest) != sha256.Size {
-			return fmt.Errorf("tpm2 pcrs_cbor PCR %d digest length %d != %d", e.Index, len(e.Digest), sha256.Size)
+		if len(digest) != sha256.Size {
+			return fmt.Errorf("tpm2 pcrs_cbor PCR %d digest length %d != %d", idx, len(digest), sha256.Size)
 		}
-		if !api.IsAllZeroBytes(e.Digest) {
+		if !api.IsAllZeroBytes(digest) {
 			nonZero = true
 		}
-		h.Write(e.Digest)
+		h.Write(digest)
 	}
 	if !nonZero {
 		return errors.New("tpm2 quoted PCR values are all zero")
@@ -1224,27 +1357,6 @@ func verifyTPM2PCRValues(pcrsRaw []byte, selectedPCRs []int, wantPCRDigest []byt
 	return nil
 }
 
-// TPM2MeasuredTupleDigest computes the domain-separated 32-byte measured tuple
-// digest binding both the sorted quoted PCR indices and TPMS_QUOTE_INFO.pcrDigest.
-// Binding selectedPCRs prevents replaying public firmware PCR 0..7 event logs
-// into OS-writable PCRs 8..15 to match an allowlisted pcrDigest.
-func TPM2MeasuredTupleDigest(selectedPCRs []int, pcrDigest []byte) [sha256.Size]byte {
-	sorted := slices.Clone(selectedPCRs)
-	slices.Sort(sorted)
-	h := sha256.New()
-	h.Write([]byte("agentmesh:tpm2-measured-tuple:v1:"))
-	var countBuf [2]byte
-	binary.BigEndian.PutUint16(countBuf[:], uint16(len(sorted)))
-	h.Write(countBuf[:])
-	for _, idx := range sorted {
-		h.Write([]byte{byte(idx)})
-	}
-	h.Write(pcrDigest)
-	var out [sha256.Size]byte
-	h.Sum(out[:0])
-	return out
-}
-
 func verifyTPM2Evidence(cfg HardwareAttestationConfig, t *api.TPM2Evidence, hwKeyAlg string, expectedNonce []byte, hwKeyHash [sha256.Size]byte, tupleDigest []byte, now time.Time) (*identity.HardwarePosture, error) {
 	if t == nil {
 		return nil, errors.New("missing tpm2 evidence")
@@ -1252,6 +1364,9 @@ func verifyTPM2Evidence(cfg HardwareAttestationConfig, t *api.TPM2Evidence, hwKe
 	leaf, err := verifyCertChain(cfg.TrustedTPMRoots, t.GetEkCertChain(), now)
 	if err != nil {
 		return nil, fmt.Errorf("tpm2 certificate chain: %w", err)
+	}
+	if err := verifyHardwareSignature(leaf.PublicKey, t.GetQuoteAttest(), t.GetQuoteSignature()); err != nil {
+		return nil, fmt.Errorf("tpm2 quote_signature: %w", err)
 	}
 	extraData, pcrDigest, selectedPCRs, err := parseTPM2QuoteAttest(t.GetQuoteAttest())
 	if err != nil {
@@ -1261,31 +1376,22 @@ func verifyTPM2Evidence(cfg HardwareAttestationConfig, t *api.TPM2Evidence, hwKe
 	if subtle.ConstantTimeCompare(extraData, wantBinding) != 1 {
 		return nil, errors.New("tpm2 TPMS_ATTEST.extraData does not match expected nonce and hw_key_hash")
 	}
-	if err := verifyHardwareSignature(leaf.PublicKey, t.GetQuoteAttest(), t.GetQuoteSignature()); err != nil {
-		return nil, fmt.Errorf("tpm2 quote_signature: %w", err)
-	}
 	if err := verifyTPM2PCRValues(t.GetPcrsCbor(), selectedPCRs, pcrDigest); err != nil {
 		return nil, err
 	}
 
-	// Verify that hw_public_key is non-exportable and owned by this TPM:
-	// either the certified TPM leaf key IS hw_public_key itself (with
-	// quote_signature proving possession), OR ak_pub carries a TPM2_Certify
-	// attestation signed by leaf.PublicKey whose TPMS_CERTIFY_INFO.name binds
-	// SHA-256(TPMT_PUBLIC), where TPMT_PUBLIC asserts FIXEDTPM|FIXEDPARENT|
-	// SENSITIVEDATAORIGIN and reconstructs hw_public_key, plus a PoP signature
-	// from hw_public_key. Treat an unsupported leaf key algorithm (e.g. P-384
-	// EK/AK certifying a P-256 hw_public_key) as non-matching so verification
-	// proceeds through the TPM2_Certify path.
+	// Verify hw_public_key is non-exportable and owned by this TPM: either the
+	// certified TPM leaf key IS hw_public_key, or ak_pub carries a CBOR-encoded
+	// TPM2_Certify bundle signed by leaf.PublicKey whose TPMS_CERTIFY_INFO.name
+	// matches tpm2.ObjectName(TPMT_PUBLIC) with FixedTPM|FixedParent|SensitiveDataOrigin.
 	leafHash, leafAlg, _, leafErr := api.ComputeHardwareKeyHashFromPublicKey(leaf.PublicKey)
 	if leafErr != nil || leafHash != hwKeyHash || leafAlg != hwKeyAlg {
 		if len(t.GetAkPub()) == 0 {
 			return nil, errors.New("tpm2 hw_public_key differs from certified TPM leaf key and lacks TPM2_Certify attestation")
 		}
-		var certBundle tpm2KeyCertifyASN1
-		rest, cErr := asn1.Unmarshal(t.GetAkPub(), &certBundle)
-		if cErr != nil || len(rest) != 0 {
-			return nil, fmt.Errorf("malformed tpm2 key certification bundle: %w", cErr)
+		var certBundle tpm2KeyCertifyBundle
+		if err := hwCBORDecMode.Unmarshal(t.GetAkPub(), &certBundle); err != nil {
+			return nil, fmt.Errorf("malformed tpm2 CBOR key certification bundle: %w", err)
 		}
 		if len(certBundle.PublicArea) == 0 {
 			return nil, errors.New("tpm2 key certification bundle missing TPMT_PUBLIC public_area")
@@ -1293,28 +1399,26 @@ func verifyTPM2Evidence(cfg HardwareAttestationConfig, t *api.TPM2Evidence, hwKe
 		if err := verifyHardwareSignature(leaf.PublicKey, certBundle.CertifyAttest, certBundle.CertifySig); err != nil {
 			return nil, fmt.Errorf("tpm2 key certification signature: %w", err)
 		}
-		certExtraData, certifiedNameHash, cErr := parseTPM2CertifyAttest(certBundle.CertifyAttest)
-		if cErr != nil {
-			return nil, cErr
+		certExtraData, certifiedName, err := parseTPM2CertifyAttest(certBundle.CertifyAttest)
+		if err != nil {
+			return nil, err
 		}
-		wantCertExtra := TPM2CertifyExtraData(expectedNonce, hwKeyHash[:])
-		if subtle.ConstantTimeCompare(certExtraData, wantCertExtra) != 1 {
+		if subtle.ConstantTimeCompare(certExtraData, TPM2CertifyExtraData(expectedNonce, hwKeyHash[:])) != 1 {
 			return nil, errors.New("tpm2 TPM2_Certify extraData does not bind expected nonce and hw_key_hash")
 		}
-		pubAreaHash := sha256.Sum256(certBundle.PublicArea)
-		if subtle.ConstantTimeCompare(pubAreaHash[:], certifiedNameHash) != 1 {
-			return nil, errors.New("tpm2 TPM2_Certify name does not match SHA-256(TPMT_PUBLIC)")
+		hwPub, attrs, computedName, err := parseTPM2PublicArea(certBundle.PublicArea)
+		if err != nil {
+			return nil, err
 		}
-		hwPub, attrs, pErr := parseTPM2PublicArea(certBundle.PublicArea)
-		if pErr != nil {
-			return nil, pErr
+		if subtle.ConstantTimeCompare(computedName, certifiedName) != 1 {
+			return nil, errors.New("tpm2 TPM2_Certify name does not match ObjectName(TPMT_PUBLIC)")
 		}
-		if attrs&tpm2RequiredNonExportableAttrs != tpm2RequiredNonExportableAttrs {
-			return nil, fmt.Errorf("tpm2 certified TPMT_PUBLIC lacks FIXEDTPM|FIXEDPARENT|SENSITIVEDATAORIGIN attributes (0x%08x)", attrs)
+		if !attrs.FixedTPM || !attrs.FixedParent || !attrs.SensitiveDataOrigin {
+			return nil, errors.New("tpm2 certified TPMT_PUBLIC lacks FixedTPM|FixedParent|SensitiveDataOrigin attributes")
 		}
-		pubHash, pubAlg, _, hErr := api.ComputeHardwareKeyHashFromPublicKey(hwPub)
-		if hErr != nil {
-			return nil, fmt.Errorf("tpm2 certified TPMT_PUBLIC public key: %w", hErr)
+		pubHash, pubAlg, _, err := api.ComputeHardwareKeyHashFromPublicKey(hwPub)
+		if err != nil {
+			return nil, fmt.Errorf("tpm2 certified TPMT_PUBLIC public key: %w", err)
 		}
 		if pubHash != hwKeyHash || pubAlg != hwKeyAlg {
 			return nil, errors.New("tpm2 certified TPMT_PUBLIC public key does not match declared hw_public_key")
@@ -1331,8 +1435,6 @@ func verifyTPM2Evidence(cfg HardwareAttestationConfig, t *api.TPM2Evidence, hwKe
 		if subtle.ConstantTimeCompare(measuredTuple[:], tupleDigest) != 1 {
 			return nil, errors.New("tpm2 measured PCR tuple digest does not match declared tuple_digest")
 		}
-		// Only promote a TPM 2.0 host to TIER_2_SINGLE_ENCLAVE when the
-		// index-bound measured PCR tuple digest matches an explicit operator allowlist.
 		if digestInAllowlist(cfg.TrustedTPM2MeasuredTuples, measuredTuple[:]) {
 			tier = api.HardwareTier_HARDWARE_TIER_2_SINGLE_ENCLAVE
 			caps |= api.HWCapMeasuredVsockVerity
@@ -1348,87 +1450,108 @@ func verifyTPM2Evidence(cfg HardwareAttestationConfig, t *api.TPM2Evidence, hwKe
 	}, nil
 }
 
-// verifySEVSNPRawSignature verifies the AMD SEV-SNP ABI Table 23 512-byte
-// signature structure: R (72 bytes little-endian) || S (72 bytes little-endian)
-// || reserved (368 bytes), using ECDSA P-384 with SHA-384.
-func verifySEVSNPRawSignature(pub stdcrypto.PublicKey, body, rawSig []byte) error {
-	ecPub, ok := pub.(*ecdsa.PublicKey)
-	if !ok || ecPub.Curve != elliptic.P384() {
-		return errors.New("sev_snp raw 512-byte ABI signature requires ECDSA P-384 VCEK public key")
-	}
-	if len(rawSig) != sevSNPRawSigLen {
-		return fmt.Errorf("sev_snp raw signature length %d != %d", len(rawSig), sevSNPRawSigLen)
-	}
-	rBE := reverseBytes(rawSig[0:72])
-	sBE := reverseBytes(rawSig[72:144])
-	rInt := new(big.Int).SetBytes(rBE)
-	sInt := new(big.Int).SetBytes(sBE)
-	if rInt.Sign() <= 0 || sInt.Sign() <= 0 {
-		return errors.New("sev_snp raw signature has non-positive r or s")
-	}
-	digest := sha512.Sum384(body)
-	if !ecdsa.Verify(ecPub, digest[:], rInt, sInt) {
-		return errors.New("sev_snp ECDSA P-384 SHA-384 raw signature verification failed")
-	}
-	return nil
-}
+// --- AMD SEV-SNP (google/go-sev-guest) ---
 
-func reverseBytes(in []byte) []byte {
-	out := make([]byte, len(in))
-	for i := range in {
-		out[len(in)-1-i] = in[i]
-	}
-	return out
-}
-
-func verifySEVSNPEvidence(roots *x509.CertPool, splitAllowlist [][]byte, sev *api.SEVSNPEvidence, expectedNonce []byte, hwKeyHash [sha256.Size]byte, tupleDigest []byte, now time.Time) (*identity.HardwarePosture, error) {
+func verifySEVSNPEvidence(ctx context.Context, cfg HardwareAttestationConfig, sev *api.SEVSNPEvidence, expectedNonce []byte, hwKeyHash [sha256.Size]byte, tupleDigest []byte, now time.Time) (*identity.HardwarePosture, error) {
 	if sev == nil {
 		return nil, errors.New("missing sev_snp evidence")
 	}
-	vcek, err := verifyCertChain(roots, sev.GetVcekCertChain(), now)
-	if err != nil {
-		return nil, fmt.Errorf("sev_snp VCEK chain: %w", err)
+	if cfg.TrustedSEVSNPRoots == nil && cfg.SEVSNPVerifyOptions == nil {
+		return nil, errors.New("no trusted hardware attestation roots configured")
 	}
 	report := sev.GetAttestationReport()
-	if len(report) <= sevSNPReportBodyLen {
-		return nil, fmt.Errorf("sev_snp attestation_report too short (%d bytes)", len(report))
+	if len(report) != sevsnpabi.ReportSize {
+		return nil, fmt.Errorf("sev_snp attestation_report length %d != %d", len(report), sevsnpabi.ReportSize)
 	}
-	reportBody := report[:sevSNPReportBodyLen]
-	reportSig := report[sevSNPReportBodyLen:]
+	parsed, err := sevsnpabi.ReportToProto(report)
+	if err != nil {
+		return nil, fmt.Errorf("malformed sev_snp attestation_report: %w", err)
+	}
+	if parsed.GetVersion() < sevsnpabi.MinSupportedReportVersion {
+		return nil, fmt.Errorf("sev_snp report version %d < %d", parsed.GetVersion(), sevsnpabi.MinSupportedReportVersion)
+	}
+	if parsed.GetSignatureAlgo() != sevsnpabi.SignEcdsaP384Sha384 {
+		return nil, fmt.Errorf("sev_snp report signature_algo %d != %d (ECDSA P-384)", parsed.GetSignatureAlgo(), sevsnpabi.SignEcdsaP384Sha384)
+	}
+	signerInfo, err := sevsnpabi.ParseSignerInfo(parsed.GetSignerInfo())
+	if err != nil {
+		return nil, fmt.Errorf("sev_snp signer_info: %w", err)
+	}
+	if signerInfo.SigningKey == sevsnpabi.NoneReportSigner {
+		return nil, errors.New("sev_snp report is unsigned (signing_key=None)")
+	}
 
-	version := binary.LittleEndian.Uint32(reportBody[sevSNPVersionOffset : sevSNPVersionOffset+4])
-	if version < 2 {
-		return nil, fmt.Errorf("sev_snp report version %d < 2", version)
-	}
-	sigAlgo := binary.LittleEndian.Uint32(reportBody[sevSNPSigAlgoOffset : sevSNPSigAlgoOffset+4])
-	if len(reportSig) == sevSNPRawSigLen {
-		if sigAlgo != sevSNPSigAlgoECDSAP384 {
-			return nil, fmt.Errorf("sev_snp report signature_algo %d != %d (ECDSA P-384)", sigAlgo, sevSNPSigAlgoECDSAP384)
+	if cfg.SEVSNPVerifyOptions != nil {
+		certs := sev.GetVcekCertChain()
+		if len(certs) == 0 {
+			return nil, errors.New("sev_snp certificate chain is empty")
 		}
-		if err := verifySEVSNPRawSignature(vcek.PublicKey, reportBody, reportSig); err != nil {
-			return nil, fmt.Errorf("sev_snp report signature: %w", err)
+		if len(certs) > maxHardwareCertChainLen {
+			return nil, fmt.Errorf("sev_snp certificate chain length %d exceeds maximum %d", len(certs), maxHardwareCertChainLen)
+		}
+		copied := *cfg.SEVSNPVerifyOptions
+		if len(copied.TrustedRoots) == 0 {
+			return nil, errors.New("sev_snp verify options must specify non-empty TrustedRoots")
+		}
+		if !copied.DisableCertFetching && copied.Getter == nil {
+			return nil, errors.New("sev_snp verify options with cert fetching enabled must supply a bounded HTTPS Getter")
+		}
+		if copied.Now.IsZero() {
+			copied.Now = now
+		}
+		chain := &sevsnppb.CertificateChain{}
+		switch signerInfo.SigningKey {
+		case sevsnpabi.VcekReportSigner:
+			chain.VcekCert = certs[0]
+		case sevsnpabi.VlekReportSigner:
+			chain.VlekCert = certs[0]
+		default:
+			return nil, fmt.Errorf("sev_snp unsupported signing key %v", signerInfo.SigningKey)
+		}
+		if len(certs) > 1 {
+			chain.AskCert = certs[1]
+		}
+		if len(certs) > 2 {
+			chain.ArkCert = certs[2]
+		}
+		if err := sevsnpverify.SnpAttestationContext(ctx, &sevsnppb.Attestation{
+			Report:           parsed,
+			CertificateChain: chain,
+		}, &copied); err != nil {
+			return nil, fmt.Errorf("sev_snp attestation verification: %w", err)
 		}
 	} else {
-		if err := verifyHardwareSignature(vcek.PublicKey, reportBody, reportSig); err != nil {
+		vcek, err := verifyCertChain(cfg.TrustedSEVSNPRoots, sev.GetVcekCertChain(), now)
+		if err != nil {
+			return nil, fmt.Errorf("sev_snp VCEK chain: %w", err)
+		}
+		ecPub, ok := vcek.PublicKey.(*ecdsa.PublicKey)
+		if !ok || ecPub.Curve != elliptic.P384() {
+			return nil, errors.New("sev_snp VCEK certificate public key must be ECDSA P-384")
+		}
+		if err := sevsnpverify.SnpReportSignature(report, vcek); err != nil {
 			return nil, fmt.Errorf("sev_snp report signature: %w", err)
 		}
 	}
 
-	policy := binary.LittleEndian.Uint64(reportBody[sevSNPPolicyOffset : sevSNPPolicyOffset+8])
-	if policy&sevSNPPolicyDebugBit != 0 {
+	policy, err := sevsnpabi.ParseSnpPolicy(parsed.GetPolicy())
+	if err != nil {
+		return nil, fmt.Errorf("sev_snp guest policy: %w", err)
+	}
+	if policy.Debug {
 		return nil, errors.New("sev_snp report has DEBUG=1 bit set")
 	}
-	if policy&sevSNPPolicyMigrateMABit != 0 {
+	if policy.MigrateMA {
 		return nil, errors.New("sev_snp report has MIGRATE_MA=1 bit set")
 	}
-	reportVMPL := binary.LittleEndian.Uint32(reportBody[sevSNPVMPLOffset : sevSNPVMPLOffset+4])
+	reportVMPL := parsed.GetVmpl()
 	if reportVMPL > 3 {
 		return nil, fmt.Errorf("sev_snp report vmpl %d out of range 0..3", reportVMPL)
 	}
 	if sev.Vmpl != nil && *sev.Vmpl != reportVMPL {
 		return nil, fmt.Errorf("sev_snp declared vmpl %d disagrees with signed report vmpl %d", *sev.Vmpl, reportVMPL)
 	}
-	measurement := reportBody[sevSNPMeasurementStart:sevSNPMeasurementEnd]
+	measurement := parsed.GetMeasurement()
 	if api.IsAllZeroBytes(measurement) {
 		return nil, errors.New("sev_snp report has zero MEASUREMENT")
 	}
@@ -1437,7 +1560,7 @@ func verifySEVSNPEvidence(roots *x509.CertPool, splitAllowlist [][]byte, sev *ap
 		return nil, errors.New("sev_snp tuple_digest does not match hardware-measured MEASUREMENT")
 	}
 	wantReportData := ExecTupleReportData(expectedNonce, tupleDigest, hwKeyHash[:])
-	if subtle.ConstantTimeCompare(reportBody[sevSNPReportDataStart:sevSNPReportDataEnd], wantReportData[:]) != 1 {
+	if subtle.ConstantTimeCompare(parsed.GetReportData(), wantReportData[:]) != 1 {
 		return nil, errors.New("sev_snp REPORT_DATA does not bind nonce, tuple_digest, and hw_key_hash")
 	}
 
@@ -1446,7 +1569,7 @@ func verifySEVSNPEvidence(roots *x509.CertPool, splitAllowlist [][]byte, sev *ap
 	// Standard single-VM SEV-SNP guests boot at VMPL 0 by default, so cap
 	// SEV-SNP at TIER_2_SINGLE_ENCLAVE unless the PSP-measured launch digest
 	// matches an explicit operator allowlist of split-enclave VMPL 0 images.
-	if reportVMPL == 0 && len(tupleDigest) == sha256.Size && digestInAllowlist(splitAllowlist, measuredTuple[:]) {
+	if reportVMPL == 0 && len(tupleDigest) == sha256.Size && digestInAllowlist(cfg.TrustedSEVSNPSplitEnclaveTuples, measuredTuple[:]) {
 		tier = api.HardwareTier_HARDWARE_TIER_1_SPLIT_ENCLAVE
 		caps |= api.HWCapSplitRingEnclave
 	}
@@ -1460,63 +1583,169 @@ func verifySEVSNPEvidence(roots *x509.CertPool, splitAllowlist [][]byte, sev *ap
 	}, nil
 }
 
-type enclaveQuoteEnvelopeASN1 struct {
-	Body      []byte
-	CertChain [][]byte
-	Sig       []byte
+// --- Intel TDX Quote v4 (google/go-tdx-guest) ---
+
+func tdxQuoteToProtoSafe(raw []byte) (parsed any, err error) {
+	if len(raw) == 0 || len(raw) > maxHardwareTDXQuoteSize {
+		return nil, fmt.Errorf("tdx quote size %d out of range [1, %d]", len(raw), maxHardwareTDXQuoteSize)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			parsed = nil
+			err = fmt.Errorf("tdx quote parse panic: %v", r)
+		}
+	}()
+	return tdxabi.QuoteToProto(raw)
 }
 
-type enclaveQuoteBodyASN1 struct {
-	Family        string
-	DebugDisabled bool
-	ReportData    []byte
-	TupleDigest   []byte
+// verifyTDXOfflineQEAndSEAM enforces Intel TD_QE enclave identity and Intel
+// production TDX SEAM signer checks when offline verification runs without
+// Intel PCS collateral. On Intel Flexible Launch Control (FLC) hosts, skipping
+// QE_REPORT identity allows a malicious host OS to launch a rogue SGX enclave
+// with PROVISION_KEY and forge arbitrary TDQuoteBody claims.
+func verifyTDXOfflineQEAndSEAM(cfg HardwareAttestationConfig, quoteV4 *tdxpb.QuoteV4) error {
+	body := quoteV4.GetTdQuoteBody()
+	if !api.IsAllZeroBytes(body.GetMrSignerSeam()) {
+		return errors.New("tdx quote has non-zero MRSIGNERSEAM (expected Intel production TDX SEAM module)")
+	}
+	qeReport := quoteV4.GetSignedData().GetCertificationData().GetQeReportCertificationData().GetQeReport()
+	if qeReport == nil {
+		return errors.New("tdx quote missing QE_REPORT")
+	}
+	if qeReport.GetMiscSelect() != 0 {
+		return fmt.Errorf("tdx QE_REPORT has non-zero MISCSELECT 0x%x", qeReport.GetMiscSelect())
+	}
+	if qeReport.GetIsvProdId() != intelTDQEISVProdID {
+		return fmt.Errorf("tdx QE_REPORT ISVPRODID %d != %d (TD_QE)", qeReport.GetIsvProdId(), intelTDQEISVProdID)
+	}
+	attrs := qeReport.GetAttributes()
+	if len(attrs) != len(intelTDQEAttributes) {
+		return fmt.Errorf("tdx QE_REPORT ATTRIBUTES length %d != %d", len(attrs), len(intelTDQEAttributes))
+	}
+	var masked [16]byte
+	for i := range masked {
+		masked[i] = attrs[i] & intelTDQEAttributesMask[i]
+	}
+	if subtle.ConstantTimeCompare(masked[:], intelTDQEAttributes[:]) != 1 {
+		return fmt.Errorf("tdx QE_REPORT ATTRIBUTES %x failed TD_QE mask check (DEBUG must be 0, INITTED|PROVISIONKEY required)", attrs)
+	}
+	wantMRSigner := intelTDQEMRSigner[:]
+	if len(cfg.ExpectedTDXQEMRSigner) > 0 {
+		if len(cfg.ExpectedTDXQEMRSigner) != len(intelTDQEMRSigner) {
+			return fmt.Errorf("configured ExpectedTDXQEMRSigner length %d != %d", len(cfg.ExpectedTDXQEMRSigner), len(intelTDQEMRSigner))
+		}
+		wantMRSigner = cfg.ExpectedTDXQEMRSigner
+	}
+	if subtle.ConstantTimeCompare(qeReport.GetMrSigner(), wantMRSigner) != 1 {
+		return errors.New("tdx QE_REPORT MRSIGNER does not match expected Intel TD_QE signer")
+	}
+	return nil
 }
 
-// verifyTDXEvidence parses and verifies a signed Intel TDX quote envelope
-// against the fixed TD Report Body layout (SEAM_ATTRIBUTES at 0x70,
-// TD_ATTRIBUTES at 0x78, REPORT_DATA at 0x208..0x248). Unsigned client fields
-// (TDXEvidence.split_l1_mode) are ignored and TDX is capped at
-// HARDWARE_TIER_2_SINGLE_ENCLAVE until signed L1/L2 split-enclave attributes
-// are standardized and verified.
-func verifyTDXEvidence(roots *x509.CertPool, tdx *api.TDXEvidence, expectedNonce []byte, hwKeyHash [sha256.Size]byte, tupleDigest []byte, now time.Time) (*identity.HardwarePosture, error) {
+// verifyTDXEvidence parses and verifies a genuine Intel TDX DCAP Quote v4
+// binary blob via google/go-tdx-guest/abi and google/go-tdx-guest/verify.
+// Unsigned client fields (TDXEvidence.split_l1_mode) are ignored and TDX is
+// capped at HARDWARE_TIER_2_SINGLE_ENCLAVE until signed L1/L2 split-enclave
+// attributes are standardized and verified.
+func verifyTDXEvidence(ctx context.Context, cfg HardwareAttestationConfig, tdx *api.TDXEvidence, expectedNonce []byte, hwKeyHash [sha256.Size]byte, tupleDigest []byte, now time.Time) (*identity.HardwarePosture, error) {
 	if tdx == nil {
 		return nil, errors.New("missing tdx evidence")
 	}
-	var env enclaveQuoteEnvelopeASN1
-	rest, err := asn1.Unmarshal(tdx.GetQuote(), &env)
-	if err != nil || len(rest) != 0 {
-		return nil, fmt.Errorf("malformed tdx attestation envelope: %w", err)
+	if cfg.TrustedTDXRoots == nil && cfg.TDXVerifyOptions == nil {
+		return nil, errors.New("no trusted hardware attestation roots configured")
 	}
-	leaf, err := verifyCertChain(roots, env.CertChain, now)
+	parsedAny, err := tdxQuoteToProtoSafe(tdx.GetQuote())
 	if err != nil {
-		return nil, fmt.Errorf("tdx certificate chain: %w", err)
+		return nil, fmt.Errorf("malformed tdx quote: %w", err)
 	}
-	if len(env.Body) < tdxReportBodyMinLen {
-		return nil, fmt.Errorf("tdx report body too short (%d bytes, need >= %d)", len(env.Body), tdxReportBodyMinLen)
+	quoteV4, ok := parsedAny.(*tdxpb.QuoteV4)
+	if !ok {
+		return nil, fmt.Errorf("unsupported tdx quote type %T", parsedAny)
 	}
-	if err := verifyHardwareSignature(leaf.PublicKey, env.Body, env.Sig); err != nil {
-		return nil, fmt.Errorf("tdx quote signature: %w", err)
+	if len(quoteV4.GetExtraBytes()) != 0 {
+		return nil, errors.New("tdx quote has unexpected trailing bytes")
 	}
-	seamAttrs := binary.LittleEndian.Uint64(env.Body[tdxSeamAttributesOffset : tdxSeamAttributesOffset+8])
-	if seamAttrs != 0 {
+	// Reject CA-marked or non-signing certificates submitted as the PCK leaf.
+	pckPEM := quoteV4.GetSignedData().GetCertificationData().GetQeReportCertificationData().GetPckCertificateChainData().GetPckCertChain()
+	if block, _ := pem.Decode(pckPEM); block == nil || block.Type != "CERTIFICATE" {
+		return nil, errors.New("tdx quote PCK leaf PEM block missing")
+	} else if leafCert, parseErr := x509.ParseCertificate(block.Bytes); parseErr != nil {
+		return nil, fmt.Errorf("parse tdx PCK leaf certificate: %w", parseErr)
+	} else if leafCert.IsCA {
+		return nil, errors.New("tdx PCK leaf certificate must not be a CA")
+	} else if leafCert.KeyUsage != 0 && leafCert.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		return nil, errors.New("tdx PCK leaf certificate lacks digitalSignature key usage")
+	}
+
+	timeSet := &tdxverify.TimeSet{
+		PckCertChain: now,
+		TcbInfo:      now,
+		QeIdentity:   now,
+		PckCrl:       now,
+		RootCaCrl:    now,
+	}
+	opts := &tdxverify.Options{
+		TrustedRoots: cfg.TrustedTDXRoots,
+		Now:          timeSet,
+	}
+	if cfg.TDXVerifyOptions != nil {
+		copied := *cfg.TDXVerifyOptions
+		if copied.TrustedRoots == nil {
+			copied.TrustedRoots = cfg.TrustedTDXRoots
+		}
+		if copied.Now == nil {
+			copied.Now = timeSet
+		}
+		if copied.GetCollateral && copied.Getter == nil {
+			return nil, errors.New("tdx verify options with GetCollateral enabled must supply a bounded HTTPS Getter")
+		}
+		opts = &copied
+	}
+	if opts.TrustedRoots == nil {
+		return nil, errors.New("no trusted hardware attestation roots configured")
+	}
+	if err := tdxverify.TdxQuoteContext(ctx, quoteV4, opts); err != nil {
+		return nil, fmt.Errorf("tdx quote verification: %w", err)
+	}
+	// When running offline without PCS collateral, explicitly enforce Intel
+	// TD_QE enclave identity and production SEAM signer checks.
+	if !opts.GetCollateral {
+		if err := verifyTDXOfflineQEAndSEAM(cfg, quoteV4); err != nil {
+			return nil, err
+		}
+	}
+
+	body := quoteV4.GetTdQuoteBody()
+	if seamAttrs := binary.LittleEndian.Uint64(body.GetSeamAttributes()); seamAttrs != 0 {
 		return nil, fmt.Errorf("tdx quote has non-zero SEAM_ATTRIBUTES 0x%x", seamAttrs)
 	}
-	tdAttrs := binary.LittleEndian.Uint64(env.Body[tdxAttributesOffset : tdxAttributesOffset+8])
+	tdAttrs := binary.LittleEndian.Uint64(body.GetTdAttributes())
 	if tdAttrs&tdxAttributesDebug != 0 {
 		return nil, errors.New("tdx quote has TDATTRIBUTES.DEBUG=1 bit set")
 	}
-	mrtd := env.Body[tdxMRTDStart:tdxMRTDEnd]
+	if tdAttrs&tdxAttributesMigratable != 0 {
+		return nil, errors.New("tdx quote has TDATTRIBUTES.MIGRATABLE=1 bit set")
+	}
+	if tdAttrs&tdxAttributesPerfmon != 0 {
+		return nil, errors.New("tdx quote has TDATTRIBUTES.PERFMON=1 bit set")
+	}
+	if tdAttrs&^tdxAttributesAllowedMask != 0 {
+		return nil, fmt.Errorf("tdx quote has disallowed TDATTRIBUTES bits 0x%x", tdAttrs&^tdxAttributesAllowedMask)
+	}
+	mrtd := body.GetMrTd()
 	if api.IsAllZeroBytes(mrtd) {
 		return nil, errors.New("tdx quote has zero MRTD measurement")
 	}
-	rtmrs := env.Body[tdxRTMRStart:tdxRTMREnd]
+	rtmrs := make([]byte, 0, tdxRTMRLen)
+	for _, r := range body.GetRtmrs() {
+		rtmrs = append(rtmrs, r...)
+	}
 	measuredTuple := TDXMeasuredTupleDigest(mrtd, rtmrs)
 	if len(tupleDigest) == sha256.Size && subtle.ConstantTimeCompare(tupleDigest, measuredTuple[:]) != 1 {
 		return nil, errors.New("tdx tuple_digest does not match hardware-measured MRTD/RTMR")
 	}
 	wantData := ExecTupleReportData(expectedNonce, tupleDigest, hwKeyHash[:])
-	if subtle.ConstantTimeCompare(env.Body[tdxReportDataStart:tdxReportDataEnd], wantData[:]) != 1 {
+	if subtle.ConstantTimeCompare(body.GetReportData(), wantData[:]) != 1 {
 		return nil, errors.New("tdx REPORT_DATA does not bind nonce, tuple_digest, and hw_key_hash")
 	}
 	return &identity.HardwarePosture{
@@ -1529,424 +1758,154 @@ func verifyTDXEvidence(roots *x509.CertPool, tdx *api.TDXEvidence, expectedNonce
 	}, nil
 }
 
-func verifyStructuredEnclaveEvidence(roots *x509.CertPool, family string, blob []byte, expectedNonce []byte, hwKeyHash [sha256.Size]byte, tupleDigest []byte, now time.Time) (*identity.HardwarePosture, error) {
-	var env enclaveQuoteEnvelopeASN1
-	rest, err := asn1.Unmarshal(blob, &env)
-	if err != nil || len(rest) != 0 {
-		return nil, fmt.Errorf("malformed %s attestation envelope: %w", family, err)
+// --- AWS Nitro Enclaves & OpenDICE (veraison/go-cose + fxamacker/cbor/v2) ---
+
+type nitroAttestationDoc struct {
+	ModuleID    string          `cbor:"module_id"`
+	Timestamp   uint64          `cbor:"timestamp"`
+	Digest      string          `cbor:"digest"`
+	PCRs        map[uint][]byte `cbor:"pcrs"`
+	Certificate []byte          `cbor:"certificate"`
+	CABundle    [][]byte        `cbor:"cabundle"`
+	PublicKey   []byte          `cbor:"public_key,omitempty"`
+	UserData    []byte          `cbor:"user_data,omitempty"`
+	Nonce       []byte          `cbor:"nonce,omitempty"`
+}
+
+func verifyNitroEvidence(roots *x509.CertPool, nitro *api.NitroEvidence, expectedNonce []byte, hwKeyHash [sha256.Size]byte, tupleDigest []byte, now time.Time) (*identity.HardwarePosture, error) {
+	if nitro == nil {
+		return nil, errors.New("missing nitro evidence")
 	}
-	leaf, err := verifyCertChain(roots, env.CertChain, now)
+	if roots == nil {
+		return nil, errors.New("no trusted hardware attestation roots configured")
+	}
+	msg, err := unmarshalCOSESign1(nitro.GetCoseSign1Doc())
 	if err != nil {
-		return nil, fmt.Errorf("%s certificate chain: %w", family, err)
+		return nil, fmt.Errorf("nitro COSE_Sign1: %w", err)
 	}
-	if err := verifyHardwareSignature(leaf.PublicKey, env.Body, env.Sig); err != nil {
-		return nil, fmt.Errorf("%s quote signature: %w", family, err)
+	var doc nitroAttestationDoc
+	if err := hwCBORDecMode.Unmarshal(msg.Payload, &doc); err != nil {
+		return nil, fmt.Errorf("malformed nitro CBOR attestation document: %w", err)
 	}
-	var body enclaveQuoteBodyASN1
-	bodyRest, err := asn1.Unmarshal(env.Body, &body)
-	if err != nil || len(bodyRest) != 0 {
-		return nil, fmt.Errorf("malformed %s structured quote body: %w", family, err)
+	if len(doc.Certificate) == 0 {
+		return nil, errors.New("nitro attestation document missing leaf certificate")
 	}
-	if body.Family != family {
-		return nil, fmt.Errorf("%s quote body family %q mismatch", family, body.Family)
+	chainDER := append([][]byte{doc.Certificate}, doc.CABundle...)
+	leaf, err := verifyCertChain(roots, chainDER, now)
+	if err != nil {
+		return nil, fmt.Errorf("nitro certificate chain: %w", err)
 	}
-	if !body.DebugDisabled {
-		return nil, fmt.Errorf("%s quote does not assert debug disabled", family)
+	if err := verifyCOSESign1(msg, leaf, cose.HeaderLabelAlgorithm); err != nil {
+		return nil, fmt.Errorf("nitro %w", err)
 	}
-	wantData := ExecTupleReportData(expectedNonce, tupleDigest, hwKeyHash[:])
-	if subtle.ConstantTimeCompare(body.ReportData, wantData[:]) != 1 {
-		return nil, fmt.Errorf("%s quote REPORT_DATA does not bind nonce, tuple_digest, and hw_key_hash", family)
+	if strings.TrimSpace(doc.ModuleID) == "" {
+		return nil, errors.New("nitro attestation document missing module_id")
 	}
-	if len(tupleDigest) > 0 && subtle.ConstantTimeCompare(body.TupleDigest, tupleDigest) != 1 {
-		return nil, fmt.Errorf("%s quote tuple_digest mismatch", family)
+	if doc.Digest != "SHA384" {
+		return nil, fmt.Errorf("nitro attestation digest %q != SHA384", doc.Digest)
+	}
+	if doc.Timestamp == 0 {
+		return nil, errors.New("nitro attestation document missing timestamp")
+	}
+	docTime := time.UnixMilli(int64(doc.Timestamp)).UTC()
+	if docTime.Before(leaf.NotBefore) || docTime.After(leaf.NotAfter) {
+		return nil, fmt.Errorf("nitro attestation timestamp %s outside leaf certificate validity", docTime.Format(time.RFC3339))
+	}
+	if delta := docTime.Sub(now); delta > nitroMaxClockSkew || delta < -nitroMaxClockSkew {
+		return nil, fmt.Errorf("nitro attestation timestamp %s exceeds %s skew from %s", docTime.Format(time.RFC3339), nitroMaxClockSkew, now.UTC().Format(time.RFC3339))
+	}
+	// AWS Nitro sets PCR0/PCR1/PCR2 to all zeros when launched in --debug-mode.
+	pcr0, pcr1, pcr2 := doc.PCRs[0], doc.PCRs[1], doc.PCRs[2]
+	if len(pcr0) != nitroPCRDigestLen || len(pcr1) != nitroPCRDigestLen || len(pcr2) != nitroPCRDigestLen {
+		return nil, errors.New("nitro attestation PCR0..PCR2 must each be 48 bytes (SHA-384)")
+	}
+	if api.IsAllZeroBytes(pcr0) || api.IsAllZeroBytes(pcr1) || api.IsAllZeroBytes(pcr2) {
+		return nil, errors.New("nitro enclave debug mode detected (PCR0, PCR1, or PCR2 is all zeros)")
+	}
+	if subtle.ConstantTimeCompare(doc.Nonce, expectedNonce) != 1 {
+		return nil, errors.New("nitro attestation nonce mismatch")
+	}
+	measuredTuple := NitroMeasuredTupleDigest(pcr0, pcr1, pcr2)
+	if len(tupleDigest) == sha256.Size && subtle.ConstantTimeCompare(tupleDigest, measuredTuple[:]) != 1 {
+		return nil, errors.New("nitro tuple_digest does not match hardware-measured PCR0..PCR2")
+	}
+	wantReportData := ExecTupleReportData(expectedNonce, tupleDigest, hwKeyHash[:])
+	if subtle.ConstantTimeCompare(doc.UserData, wantReportData[:]) != 1 {
+		return nil, errors.New("nitro user_data does not bind nonce, tuple_digest, and hw_key_hash")
 	}
 	return &identity.HardwarePosture{
 		Tier:        api.HardwareTier_HARDWARE_TIER_2_SINGLE_ENCLAVE,
-		Family:      family,
+		Family:      "nitro",
 		CapMask:     api.HWCapMeasuredVsockVerity | api.HWCapHWKeyNonExportable,
 		HWKeyHash:   slices.Clone(hwKeyHash[:]),
-		TupleDigest: tupleDigest,
+		TupleDigest: slices.Clone(measuredTuple[:]),
 		AttestedAt:  now.UTC(),
 	}, nil
 }
 
-// BuildFIDO2HardwareEvidence creates a genuine X.509-signed FIDO2/WebAuthn
-// HardwareEvidence message where batchSigner (representing a shared 100k-device
-// factory batch cert) attests the unique per-credential public key hwPub.
-func BuildFIDO2HardwareEvidence(
-	bindingNonce []byte,
-	hwPub stdcrypto.PublicKey,
-	credID []byte,
-	userVerified bool,
-	batchCertChainDER [][]byte,
-	batchSigner stdcrypto.Signer,
-) (*api.HardwareEvidence, [sha256.Size]byte, error) {
-	var zero [sha256.Size]byte
-	hwKeyHash, alg, canonicalPub, err := api.ComputeHardwareKeyHashFromPublicKey(hwPub)
-	if err != nil {
-		return nil, zero, err
-	}
-	clientData, err := json.Marshal(fido2ClientData{
-		Type:      "webauthn.create",
-		Challenge: base64.RawURLEncoding.EncodeToString(bindingNonce),
-		Origin:    "https://agentmesh.local",
-	})
-	if err != nil {
-		return nil, zero, err
-	}
-	rpIDHash := sha256.Sum256([]byte("agentmesh.local"))
-	flags := fido2FlagUP | fido2FlagAT
-	if userVerified {
-		flags |= fido2FlagUV
-	}
-	authData := make([]byte, 0, 39+len(credID)+sha256.Size)
-	authData = append(authData, rpIDHash[:]...)
-	authData = append(authData, flags)
-	authData = append(authData, 0, 0, 0, 1) // signCount=1
-	var credLen [2]byte
-	binary.BigEndian.PutUint16(credLen[:], uint16(len(credID)))
-	authData = append(authData, credLen[:]...)
-	authData = append(authData, credID...)
-	authData = append(authData, hwKeyHash[:]...)
-
-	cdHash := sha256.Sum256(clientData)
-	signed := append(slices.Clone(authData), cdHash[:]...)
-	sig, err := signHardwarePayload(batchSigner, signed)
-	if err != nil {
-		return nil, zero, err
-	}
-	attObj, err := asn1.Marshal(fido2AttestationASN1{
-		AuthData:  authData,
-		CertChain: batchCertChainDER,
-		Sig:       sig,
-	})
-	if err != nil {
-		return nil, zero, err
-	}
-	return &api.HardwareEvidence{
-		BindingNonce:   slices.Clone(bindingNonce),
-		HwPublicKey:    canonicalPub,
-		HwKeyAlgorithm: alg,
-		Evidence: &api.HardwareEvidence_Fido2{
-			Fido2: &api.FIDO2Evidence{
-				AttestationObject: attObj,
-				ClientDataJson:    clientData,
-				CredentialId:      slices.Clone(credID),
-				UserVerified:      userVerified,
-			},
-		},
-	}, hwKeyHash, nil
+// openDICEPayload models AgentMesh's OpenDICE CWT profile:
+//   - -4670545: Code Hash (32, 48, or 64 non-zero digest bytes)
+//   - -4670548: AgentMesh challenge/report-data binding (64-byte ExecTupleReportData
+//     carried in the OpenDICE Configuration Input slot)
+//   - -4670551: Open Profile for DICE Mode (1-byte bstr; MUST be 0x01 Normal)
+type openDICEPayload struct {
+	CodeHash   []byte `cbor:"-4670545,keyasint"`
+	ReportData []byte `cbor:"-4670548,keyasint"`
+	Mode       []byte `cbor:"-4670551,keyasint"`
 }
 
-// BuildPIVHardwareEvidence creates a genuine X.509-signed PIV HardwareEvidence.
-func BuildPIVHardwareEvidence(
-	bindingNonce []byte,
-	pivSigner stdcrypto.Signer,
-	certChainDER [][]byte,
-) (*api.HardwareEvidence, [sha256.Size]byte, error) {
-	var zero [sha256.Size]byte
-	hwKeyHash, alg, canonicalPub, err := api.ComputeHardwareKeyHashFromPublicKey(pivSigner.Public())
-	if err != nil {
-		return nil, zero, err
-	}
-	sig, err := signHardwarePayload(pivSigner, PIVPopPayload(bindingNonce, hwKeyHash[:]))
-	if err != nil {
-		return nil, zero, err
-	}
-	return &api.HardwareEvidence{
-		BindingNonce:   slices.Clone(bindingNonce),
-		HwPublicKey:    canonicalPub,
-		HwKeyAlgorithm: alg,
-		Evidence: &api.HardwareEvidence_Piv{
-			Piv: &api.PIVEvidence{
-				CertChainDer:        certChainDER,
-				PopSignature:        sig,
-				PerDeviceUniqueCert: true,
-			},
-		},
-	}, hwKeyHash, nil
+func validOpenDICECodeHashLen(n int) bool {
+	return n == sha256.Size || n == sha512.Size384 || n == sha512.Size
 }
 
-// BuildTPM2HardwareEvidence creates a genuine TCG TPM 2.0 TPMS_ATTEST quote
-// evidence bound to bindingNonce, hwSigner (certified by akSigner via
-// TPM_ST_ATTEST_CERTIFY whenever distinct from akSigner), and non-resettable
-// SHA-256 PCR values (0..15).
-func BuildTPM2HardwareEvidence(
-	bindingNonce []byte,
-	hwSigner stdcrypto.Signer,
-	pcrs map[uint8][sha256.Size]byte,
-	ekCertChainDER [][]byte,
-	akSigner stdcrypto.Signer,
-) (*api.HardwareEvidence, [sha256.Size]byte, error) {
-	var zero [sha256.Size]byte
-	if hwSigner == nil || akSigner == nil {
-		return nil, zero, errors.New("tpm2 hardware and attestation signers are required")
+func verifyOpenDICEEvidence(roots *x509.CertPool, od *api.OpenDICEEvidence, expectedNonce []byte, hwKeyHash [sha256.Size]byte, tupleDigest []byte, now time.Time) (*identity.HardwarePosture, error) {
+	if od == nil {
+		return nil, errors.New("missing open_dice evidence")
 	}
-	if len(pcrs) == 0 {
-		return nil, zero, errors.New("tpm2 evidence requires at least one non-resettable PCR (0..15)")
+	if roots == nil {
+		return nil, errors.New("no trusted hardware attestation roots configured")
 	}
-	hwKeyHash, alg, canonicalPub, err := api.ComputeHardwareKeyHashFromPublicKey(hwSigner.Public())
+	msg, err := unmarshalCOSESign1(od.GetBccCbor())
 	if err != nil {
-		return nil, zero, err
+		return nil, fmt.Errorf("open_dice COSE_Sign1: %w", err)
 	}
-	indices := make([]int, 0, len(pcrs))
-	for idx := range pcrs {
-		if idx > 15 {
-			return nil, zero, fmt.Errorf("tpm2 PCR index %d must be in non-resettable range 0..15", idx)
-		}
-		indices = append(indices, int(idx))
-	}
-	slices.Sort(indices)
-	var bitmap [3]byte
-	pcrHash := sha256.New()
-	pcrEntries := make([]tpm2PCREntryASN1, 0, len(indices))
-	for _, idx := range indices {
-		bitmap[idx/8] |= 1 << (idx % 8)
-		val := pcrs[uint8(idx)]
-		pcrHash.Write(val[:])
-		pcrEntries = append(pcrEntries, tpm2PCREntryASN1{Index: idx, Digest: slices.Clone(val[:])})
-	}
-	pcrDigest := pcrHash.Sum(nil)
-	measuredTuple := TPM2MeasuredTupleDigest(indices, pcrDigest)
-	pcrsCBOR, err := asn1.Marshal(pcrEntries)
+	chainDER, err := extractCOSEX5Chain(msg.Headers)
 	if err != nil {
-		return nil, zero, err
+		return nil, fmt.Errorf("open_dice %w", err)
 	}
-
-	extraData := TPMQuoteBindingDigest(bindingNonce, hwKeyHash[:], measuredTuple[:])
-	var buf bytes.Buffer
-	var u32 [4]byte
-	var u16 [2]byte
-	binary.BigEndian.PutUint32(u32[:], tpm2GeneratedMagic)
-	buf.Write(u32[:])
-	binary.BigEndian.PutUint16(u16[:], tpm2STAttestQuote)
-	buf.Write(u16[:])
-	// qualifiedSigner (empty)
-	binary.BigEndian.PutUint16(u16[:], 0)
-	buf.Write(u16[:])
-	// extraData
-	binary.BigEndian.PutUint16(u16[:], uint16(len(extraData)))
-	buf.Write(u16[:])
-	buf.Write(extraData)
-	// clockInfo (17B) + firmwareVersion (8B)
-	buf.Write(make([]byte, 17+8))
-	// TPML_PCR_SELECTION: count=1, SHA256 (0x000b), sizeOfSelect=3, bitmap
-	binary.BigEndian.PutUint32(u32[:], 1)
-	buf.Write(u32[:])
-	binary.BigEndian.PutUint16(u16[:], tpm2AlgSHA256)
-	buf.Write(u16[:])
-	buf.WriteByte(3)
-	buf.Write(bitmap[:])
-	// pcrDigest
-	binary.BigEndian.PutUint16(u16[:], uint16(len(pcrDigest)))
-	buf.Write(u16[:])
-	buf.Write(pcrDigest)
-
-	attestBytes := buf.Bytes()
-	sig, err := signHardwarePayload(akSigner, attestBytes)
+	leaf, err := verifyCertChain(roots, chainDER, now)
 	if err != nil {
-		return nil, zero, err
+		return nil, fmt.Errorf("open_dice certificate chain: %w", err)
 	}
-
-	var akPubCertify []byte
-	akHash, akAlg, _, akErr := api.ComputeHardwareKeyHashFromPublicKey(akSigner.Public())
-	if akErr != nil || akHash != hwKeyHash || akAlg != alg {
-		publicArea, err := marshalTPM2PublicArea(hwSigner.Public(), tpm2RequiredNonExportableAttrs)
-		if err != nil {
-			return nil, zero, err
-		}
-		pubAreaHash := sha256.Sum256(publicArea)
-		certExtraData := TPM2CertifyExtraData(bindingNonce, hwKeyHash[:])
-		var cbuf bytes.Buffer
-		binary.BigEndian.PutUint32(u32[:], tpm2GeneratedMagic)
-		cbuf.Write(u32[:])
-		binary.BigEndian.PutUint16(u16[:], tpm2STAttestCertify)
-		cbuf.Write(u16[:])
-		binary.BigEndian.PutUint16(u16[:], 0) // qualifiedSigner
-		cbuf.Write(u16[:])
-		binary.BigEndian.PutUint16(u16[:], uint16(len(certExtraData)))
-		cbuf.Write(u16[:])
-		cbuf.Write(certExtraData)
-		cbuf.Write(make([]byte, 17+8)) // clockInfo + firmwareVersion
-		binary.BigEndian.PutUint16(u16[:], uint16(2+sha256.Size))
-		cbuf.Write(u16[:])
-		binary.BigEndian.PutUint16(u16[:], tpm2AlgSHA256)
-		cbuf.Write(u16[:])
-		cbuf.Write(pubAreaHash[:])
-		binary.BigEndian.PutUint16(u16[:], 0) // qualifiedName
-		cbuf.Write(u16[:])
-		certifyAttest := cbuf.Bytes()
-		certifySig, err := signHardwarePayload(akSigner, certifyAttest)
-		if err != nil {
-			return nil, zero, err
-		}
-		popSig, err := signHardwarePayload(hwSigner, TPMKeyCertifyPoPPayload(bindingNonce, hwKeyHash[:]))
-		if err != nil {
-			return nil, zero, err
-		}
-		akPubCertify, err = asn1.Marshal(tpm2KeyCertifyASN1{
-			CertifyAttest: certifyAttest,
-			CertifySig:    certifySig,
-			KeyPoPSig:     popSig,
-			PublicArea:    publicArea,
-		})
-		if err != nil {
-			return nil, zero, err
-		}
+	if err := verifyCOSESign1(msg, leaf, cose.HeaderLabelAlgorithm, cose.HeaderLabelX5Chain); err != nil {
+		return nil, fmt.Errorf("open_dice %w", err)
 	}
-
-	return &api.HardwareEvidence{
-		BindingNonce:   slices.Clone(bindingNonce),
-		HwPublicKey:    canonicalPub,
-		HwKeyAlgorithm: alg,
-		TupleDigest:    slices.Clone(measuredTuple[:]),
-		Evidence: &api.HardwareEvidence_Tpm2{
-			Tpm2: &api.TPM2Evidence{
-				AkPub:          akPubCertify,
-				QuoteAttest:    attestBytes,
-				QuoteSignature: sig,
-				EkCertChain:    ekCertChainDER,
-				PcrsCbor:       pcrsCBOR,
-			},
-		},
-	}, hwKeyHash, nil
-}
-
-// BuildSEVSNPHardwareEvidence creates a signed AMD SEV-SNP ABI ATTESTATION_REPORT
-// (VERSION=2 at 0x00, POLICY at 0x08, VMPL at 0x30, SIGNATURE_ALGO=1 at 0x34,
-// REPORT_DATA at 0x50..0x90, MEASUREMENT at 0x90..0xC0). When vcekSigner is an
-// ECDSA P-384 key it emits the genuine 512-byte little-endian raw (R,S) ABI
-// signature (1184B total).
-func BuildSEVSNPHardwareEvidence(
-	bindingNonce []byte,
-	hwPub stdcrypto.PublicKey,
-	measurement48 []byte,
-	vmpl uint32,
-	debugBit bool,
-	vcekChainDER [][]byte,
-	vcekSigner stdcrypto.Signer,
-) (*api.HardwareEvidence, [sha256.Size]byte, error) {
-	var zero [sha256.Size]byte
-	if len(measurement48) != sevSNPMeasurementLen || api.IsAllZeroBytes(measurement48) {
-		return nil, zero, fmt.Errorf("sev_snp measurement must be %d non-zero bytes", sevSNPMeasurementLen)
+	var payload openDICEPayload
+	if err := hwCBORDecMode.Unmarshal(msg.Payload, &payload); err != nil {
+		return nil, fmt.Errorf("malformed open_dice CBOR CWT payload: %w", err)
 	}
-	hwKeyHash, alg, canonicalPub, err := api.ComputeHardwareKeyHashFromPublicKey(hwPub)
-	if err != nil {
-		return nil, zero, err
+	if len(payload.Mode) != 1 || payload.Mode[0] != openDICEModeNormal {
+		return nil, fmt.Errorf("open_dice mode %x is not Normal (0x01)", payload.Mode)
 	}
-	tupleDigest := SEVSNPMeasuredTupleDigest(measurement48)
-	body := make([]byte, sevSNPReportBodyLen)
-	binary.LittleEndian.PutUint32(body[sevSNPVersionOffset:sevSNPVersionOffset+4], 2)
-	var policy uint64
-	if debugBit {
-		policy |= sevSNPPolicyDebugBit
+	if !validOpenDICECodeHashLen(len(payload.CodeHash)) || api.IsAllZeroBytes(payload.CodeHash) {
+		return nil, errors.New("open_dice code_hash must be 32, 48, or 64 non-zero bytes")
 	}
-	binary.LittleEndian.PutUint64(body[sevSNPPolicyOffset:sevSNPPolicyOffset+8], policy)
-	binary.LittleEndian.PutUint32(body[sevSNPVMPLOffset:sevSNPVMPLOffset+4], vmpl)
-	binary.LittleEndian.PutUint32(body[sevSNPSigAlgoOffset:sevSNPSigAlgoOffset+4], sevSNPSigAlgoECDSAP384)
-	reportData := ExecTupleReportData(bindingNonce, tupleDigest[:], hwKeyHash[:])
-	copy(body[sevSNPReportDataStart:sevSNPReportDataEnd], reportData[:])
-	copy(body[sevSNPMeasurementStart:sevSNPMeasurementEnd], measurement48)
-
-	var sig []byte
-	if ecKey, ok := vcekSigner.(*ecdsa.PrivateKey); ok && ecKey.Curve == elliptic.P384() {
-		digest := sha512.Sum384(body)
-		rInt, sInt, err := ecdsa.Sign(rand.Reader, ecKey, digest[:])
-		if err != nil {
-			return nil, zero, err
-		}
-		rawSig := make([]byte, sevSNPRawSigLen)
-		var rBE, sBE [72]byte
-		rInt.FillBytes(rBE[:])
-		sInt.FillBytes(sBE[:])
-		copy(rawSig[0:72], reverseBytes(rBE[:]))
-		copy(rawSig[72:144], reverseBytes(sBE[:]))
-		sig = rawSig
-	} else {
-		sig, err = signHardwarePayload(vcekSigner, body)
-		if err != nil {
-			return nil, zero, err
-		}
+	measuredTuple := OpenDICEMeasuredTupleDigest(payload.CodeHash)
+	if len(tupleDigest) == sha256.Size && subtle.ConstantTimeCompare(tupleDigest, measuredTuple[:]) != 1 {
+		return nil, errors.New("open_dice tuple_digest does not match measured code_hash")
 	}
-	report := append(body, sig...)
-	vmplCopy := vmpl
-	return &api.HardwareEvidence{
-		BindingNonce:   slices.Clone(bindingNonce),
-		HwPublicKey:    canonicalPub,
-		HwKeyAlgorithm: alg,
-		TupleDigest:    slices.Clone(tupleDigest[:]),
-		Evidence: &api.HardwareEvidence_SevSnp{
-			SevSnp: &api.SEVSNPEvidence{
-				AttestationReport: report,
-				VcekCertChain:     vcekChainDER,
-				Vmpl:              &vmplCopy,
-			},
-		},
-	}, hwKeyHash, nil
-}
-
-// BuildTDXHardwareEvidence creates a signed Intel TDX HardwareEvidence quote
-// using the fixed TD Report Body layout (SEAM_ATTRIBUTES=0 at 0x70,
-// TD_ATTRIBUTES at 0x78, MRTD at 0x88..0xB8, RTMR[0..3] at 0x148..0x208,
-// REPORT_DATA at 0x208..0x248).
-func BuildTDXHardwareEvidence(
-	bindingNonce []byte,
-	hwPub stdcrypto.PublicKey,
-	mrtd48 []byte,
-	rtmrs192 []byte,
-	debugBit bool,
-	splitL1Claim bool,
-	certChainDER [][]byte,
-	quoteSigner stdcrypto.Signer,
-) (*api.HardwareEvidence, [sha256.Size]byte, error) {
-	var zero [sha256.Size]byte
-	if len(mrtd48) != tdxMRTDLen || api.IsAllZeroBytes(mrtd48) {
-		return nil, zero, fmt.Errorf("tdx MRTD must be %d non-zero bytes", tdxMRTDLen)
+	wantReportData := ExecTupleReportData(expectedNonce, tupleDigest, hwKeyHash[:])
+	if subtle.ConstantTimeCompare(payload.ReportData, wantReportData[:]) != 1 {
+		return nil, errors.New("open_dice report_data does not bind nonce, tuple_digest, and hw_key_hash")
 	}
-	rtmrBuf := make([]byte, tdxRTMRLen)
-	if len(rtmrs192) != 0 {
-		if len(rtmrs192) != tdxRTMRLen {
-			return nil, zero, fmt.Errorf("tdx RTMR[0..3] must be empty or %d bytes", tdxRTMRLen)
-		}
-		copy(rtmrBuf, rtmrs192)
-	}
-	hwKeyHash, alg, canonicalPub, err := api.ComputeHardwareKeyHashFromPublicKey(hwPub)
-	if err != nil {
-		return nil, zero, err
-	}
-	tupleDigest := TDXMeasuredTupleDigest(mrtd48, rtmrBuf)
-	body := make([]byte, tdxReportBodyMinLen)
-	if debugBit {
-		binary.LittleEndian.PutUint64(body[tdxAttributesOffset:tdxAttributesOffset+8], tdxAttributesDebug)
-	}
-	copy(body[tdxMRTDStart:tdxMRTDEnd], mrtd48)
-	copy(body[tdxRTMRStart:tdxRTMREnd], rtmrBuf)
-	reportData := ExecTupleReportData(bindingNonce, tupleDigest[:], hwKeyHash[:])
-	copy(body[tdxReportDataStart:tdxReportDataEnd], reportData[:])
-	sig, err := signHardwarePayload(quoteSigner, body)
-	if err != nil {
-		return nil, zero, err
-	}
-	envBytes, err := asn1.Marshal(enclaveQuoteEnvelopeASN1{
-		Body:      body,
-		CertChain: certChainDER,
-		Sig:       sig,
-	})
-	if err != nil {
-		return nil, zero, err
-	}
-	return &api.HardwareEvidence{
-		BindingNonce:   slices.Clone(bindingNonce),
-		HwPublicKey:    canonicalPub,
-		HwKeyAlgorithm: alg,
-		TupleDigest:    slices.Clone(tupleDigest[:]),
-		Evidence: &api.HardwareEvidence_Tdx{
-			Tdx: &api.TDXEvidence{
-				Quote:       envBytes,
-				SplitL1Mode: splitL1Claim,
-			},
-		},
-	}, hwKeyHash, nil
+	return &identity.HardwarePosture{
+		Tier:        api.HardwareTier_HARDWARE_TIER_2_SINGLE_ENCLAVE,
+		Family:      "open_dice",
+		CapMask:     api.HWCapMeasuredVsockVerity | api.HWCapHWKeyNonExportable,
+		HWKeyHash:   slices.Clone(hwKeyHash[:]),
+		TupleDigest: slices.Clone(measuredTuple[:]),
+		AttestedAt:  now.UTC(),
+	}, nil
 }
 
 func bindingMatchesHardware(b *api.PolicyBinding, delegated bool, subjectHW, actorHW *identity.HardwarePosture) bool {

@@ -49,12 +49,22 @@ import (
 	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/google/agentmesh/internal/revocation"
 	"github.com/google/agentmesh/internal/storage"
+	sevsnpabi "github.com/google/go-sev-guest/abi"
+	tdxabi "github.com/google/go-tdx-guest/abi"
+	"github.com/google/go-tdx-guest/pcs"
+	tdxpb "github.com/google/go-tdx-guest/proto/tdx"
+	"github.com/google/go-tpm/tpm2"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"google.golang.org/protobuf/proto"
 )
 
 func generateTestCertChain(t *testing.T, cnRoot, cnLeaf string, extBytes int) (*x509.CertPool, [][]byte, *ecdsa.PrivateKey) {
+	t.Helper()
+	return generateTestCertChainWithCurve(t, cnRoot, cnLeaf, extBytes, elliptic.P256())
+}
+
+func generateTestCertChainWithCurve(t *testing.T, cnRoot, cnLeaf string, extBytes int, leafCurve elliptic.Curve) (*x509.CertPool, [][]byte, *ecdsa.PrivateKey) {
 	t.Helper()
 	now := time.Now().UTC()
 	rootKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
@@ -87,7 +97,7 @@ func generateTestCertChain(t *testing.T, cnRoot, cnLeaf string, extBytes int) (*
 		t.Fatalf("parse root cert: %v", err)
 	}
 
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafKey, err := ecdsa.GenerateKey(leafCurve, rand.Reader)
 	if err != nil {
 		t.Fatalf("generate leaf key: %v", err)
 	}
@@ -115,6 +125,114 @@ func generateTestCertChain(t *testing.T, cnRoot, cnLeaf string, extBytes int) (*
 	pool := x509.NewCertPool()
 	pool.AddCert(rootCert)
 	return pool, [][]byte{leafDER, rootDER}, leafKey
+}
+
+// generateTestTDXPCKChain creates a synthetic 3-tier ECDSA P-256 Intel SGX PCK
+// certificate chain carrying valid SGX PCK ASN.1 extensions (OID 1.2.840.113741.1.13.1)
+// so tests exercise the full production google/go-tdx-guest/verify.TdxQuote path.
+func generateTestTDXPCKChain(t *testing.T) (*x509.CertPool, [][]byte, *ecdsa.PrivateKey) {
+	t.Helper()
+	now := time.Now().UTC()
+	rootKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate TDX root key: %v", err)
+	}
+	rootTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Intel SGX Root CA", Organization: []string{"Intel Corporation"}},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		SubjectKeyId:          []byte{1, 2, 3, 4},
+	}
+	rootDER, err := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatalf("create TDX root cert: %v", err)
+	}
+	rootCert, err := x509.ParseCertificate(rootDER)
+	if err != nil {
+		t.Fatalf("parse TDX root cert: %v", err)
+	}
+
+	interKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate TDX intermediate key: %v", err)
+	}
+	interTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "Intel SGX PCK Platform CA", Organization: []string{"Intel Corporation"}},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		SubjectKeyId:          []byte{5, 6, 7, 8},
+	}
+	interDER, err := x509.CreateCertificate(rand.Reader, interTmpl, rootCert, &interKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatalf("create TDX intermediate cert: %v", err)
+	}
+	interCert, err := x509.ParseCertificate(interDER)
+	if err != nil {
+		t.Fatalf("parse TDX intermediate cert: %v", err)
+	}
+
+	// Build Intel SGX PCK Extension (OID 1.2.840.113741.1.13.1).
+	tcbItems := make([]pkix.AttributeTypeAndValue, 0, 18)
+	for i := 1; i <= 16; i++ {
+		oid := asn1.ObjectIdentifier{1, 2, 840, 113741, 1, 13, 1, 2, i}
+		tcbItems = append(tcbItems, pkix.AttributeTypeAndValue{Type: oid, Value: 1})
+	}
+	tcbItems = append(tcbItems,
+		pkix.AttributeTypeAndValue{Type: pcs.OidPCESvn, Value: 11},
+		pkix.AttributeTypeAndValue{Type: pcs.OidCPUSvn, Value: bytes.Repeat([]byte{1}, 16)},
+	)
+	sgxItems := []any{
+		pkix.Extension{Id: pcs.OidPPID, Value: bytes.Repeat([]byte{0x11}, 16)},
+		struct {
+			Type  asn1.ObjectIdentifier
+			Value []pkix.AttributeTypeAndValue
+		}{Type: pcs.OidTCB, Value: tcbItems},
+		pkix.Extension{Id: pcs.OidPCEID, Value: []byte{0x00, 0x00}},
+		pkix.Extension{Id: pcs.OidFMSPC, Value: []byte{0x50, 0x80, 0x6f, 0x00, 0x00, 0x00}},
+	}
+	sgxExtBytes, err := asn1.Marshal(sgxItems)
+	if err != nil {
+		t.Fatalf("marshal SGX PCK extension: %v", err)
+	}
+
+	pckKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate TDX PCK key: %v", err)
+	}
+	pckTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(3),
+		Subject:               pkix.Name{CommonName: "Intel SGX PCK Certificate", Organization: []string{"Intel Corporation"}},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		SubjectKeyId:          []byte{9, 10, 11, 12},
+		CRLDistributionPoints: []string{"https://example.invalid/sgx/pckcrl"},
+		ExtraExtensions:       []pkix.Extension{{Id: pcs.OidSgxExtension, Value: sgxExtBytes}},
+	}
+	pckDER, err := x509.CreateCertificate(rand.Reader, pckTmpl, interCert, &pckKey.PublicKey, interKey)
+	if err != nil {
+		t.Fatalf("create TDX PCK cert: %v", err)
+	}
+	pckCert, err := x509.ParseCertificate(pckDER)
+	if err != nil {
+		t.Fatalf("parse TDX PCK cert: %v", err)
+	}
+	if len(pckCert.Extensions) != 6 {
+		t.Fatalf("synthetic TDX PCK cert has %d extensions, want 6 for go-tdx-guest/pcs", len(pckCert.Extensions))
+	}
+
+	pool := x509.NewCertPool()
+	pool.AddCert(rootCert)
+	return pool, [][]byte{pckDER, interDER, rootDER}, pckKey
 }
 
 func registerPeerWithHW(
@@ -604,7 +722,7 @@ func TestHWTiersSEVSNPDebugRejectAndWeakestLinkBorderJWT(t *testing.T) {
 	srv, store, baseURL := setupTestServer(t, issuer)
 	defer func() { _ = srv.Close() }()
 
-	sevRoots, vcekChainDER, vcekSigner := generateTestCertChain(t, "AMD-SEV-ARK-Root", "AMD-SEV-VCEK", 400)
+	sevRoots, vcekChainDER, vcekSigner := generateTestCertChainWithCurve(t, "AMD-SEV-ARK-Root", "AMD-SEV-VCEK", 400, elliptic.P384())
 	fidoRoots, batchChainDER, batchSigner := generateTestCertChain(t, "FIDO2-Root", "FIDO2-Batch", 400)
 	srv.config.HardwareAttestation.TrustedSEVSNPRoots = sevRoots
 	srv.config.HardwareAttestation.TrustedFIDO2Roots = fidoRoots
@@ -856,28 +974,24 @@ func TestHWTiersHardeningRegressions(t *testing.T) {
 	td := SEVSNPMeasuredTupleDigest(sevMeas[:])
 
 	buildRawSEVReport := func(policy08, currentTCB38 uint64, measurement48 []byte, claimedTuple []byte) []byte {
-		body := make([]byte, 0x2A0)
-		binary.LittleEndian.PutUint32(body[0x00:0x04], 2)            // VERSION = 2
-		binary.LittleEndian.PutUint64(body[0x08:0x10], policy08)     // POLICY at 0x08 (ABI!)
-		binary.LittleEndian.PutUint32(body[0x30:0x34], 0)            // VMPL = 0
-		binary.LittleEndian.PutUint32(body[0x34:0x38], 1)            // SIGNATURE_ALGO = 1 (ECDSA P-384)
-		binary.LittleEndian.PutUint64(body[0x38:0x40], currentTCB38) // CURRENT_TCB at 0x38
+		report := make([]byte, sevsnpabi.ReportSize)
+		binary.LittleEndian.PutUint32(report[0x00:0x04], 2)            // VERSION = 2
+		binary.LittleEndian.PutUint64(report[0x08:0x10], policy08)     // POLICY at 0x08 (ABI!)
+		binary.LittleEndian.PutUint32(report[0x30:0x34], 0)            // VMPL = 0
+		binary.LittleEndian.PutUint32(report[0x34:0x38], 1)            // SIGNATURE_ALGO = 1 (ECDSA P-384)
+		binary.LittleEndian.PutUint64(report[0x38:0x40], currentTCB38) // CURRENT_TCB at 0x38
 		rd := ExecTupleReportData(nonce, claimedTuple, hwHash[:])
-		copy(body[0x50:0x90], rd[:])
-		copy(body[0x90:0xC0], measurement48)
-		// Independently sign with genuine SHA-384 + P-384 raw 512-byte little-endian (r[72] || s[72]).
-		sigBuf := make([]byte, 0x200)
-		h384 := sha512Sum384(body)
+		copy(report[0x50:0x90], rd[:])
+		copy(report[0x90:0xC0], measurement48)
+		h384 := sha512Sum384(sevsnpabi.SignedComponent(report))
 		rInt, sInt, signErr := ecdsa.Sign(rand.Reader, vcekKey, h384[:])
 		if signErr != nil {
 			t.Fatalf("ecdsa.Sign P-384: %v", signErr)
 		}
-		var rBE, sBE [72]byte
-		rInt.FillBytes(rBE[:])
-		sInt.FillBytes(sBE[:])
-		copy(sigBuf[0:72], reverseBytes(rBE[:]))
-		copy(sigBuf[72:144], reverseBytes(sBE[:]))
-		return append(body, sigBuf...)
+		if err := sevsnpabi.SetSignature(rInt, sInt, report); err != nil {
+			t.Fatalf("sevsnpabi.SetSignature: %v", err)
+		}
+		return report
 	}
 
 	cfgNoAllowlist := HardwareAttestationConfig{TrustedSEVSNPRoots: sevPool}
@@ -885,9 +999,10 @@ func TestHWTiersHardeningRegressions(t *testing.T) {
 		TrustedSEVSNPRoots:              sevPool,
 		TrustedSEVSNPSplitEnclaveTuples: [][]byte{td[:]},
 	}
-	// Bit 19 set in CURRENT_TCB (0x38) with POLICY (0x08) = 0 MUST PASS:
+	validBasePolicy := sevsnpabi.SnpPolicyToBytes(sevsnpabi.SnpPolicy{})
+	// Bit 19 set in CURRENT_TCB (0x38) with valid POLICY (0x08) (bit 17=1, DEBUG=0) MUST PASS:
 	// capped at Tier 2 without split-enclave allowlist, promoted to Tier 1 when allowlisted.
-	rawOK := buildRawSEVReport(0, uint64(1)<<19, sevMeas[:], td[:])
+	rawOK := buildRawSEVReport(validBasePolicy, uint64(1)<<19, sevMeas[:], td[:])
 	if len(rawOK) != 1184 {
 		t.Fatalf("raw SEV-SNP ABI report len = %d, want 1184", len(rawOK))
 	}
@@ -913,19 +1028,20 @@ func TestHWTiersHardeningRegressions(t *testing.T) {
 	}
 	postureOK, err := VerifyHardwareEvidenceWithConfig(cfg, sevEvOK, nonce, now)
 	if err != nil {
-		t.Fatalf("valid raw 1184B P-384 SEV-SNP report (bit 19 in CURRENT_TCB, 0 in POLICY 0x08) failed: %v", err)
+		t.Fatalf("valid raw 1184B P-384 SEV-SNP report (bit 19 in CURRENT_TCB, DEBUG=0 in POLICY 0x08) failed: %v", err)
 	}
 	if postureOK.Tier != api.HardwareTier_HARDWARE_TIER_1_SPLIT_ENCLAVE {
 		t.Fatalf("got tier %v, want TIER_1", postureOK.Tier)
 	}
 
-	// Bit 19 (DEBUG=1) and bit 18 (MIGRATE_MA=1) in POLICY (0x08) MUST be rejected.
+	// Missing reserved-1 bit 17, DEBUG=1 (bit 19), and MIGRATE_MA=1 (bit 18) in POLICY (0x08) MUST be rejected.
 	for _, tc := range []struct {
 		name   string
 		policy uint64
 	}{
-		{"DEBUG=1", uint64(1) << 19},
-		{"MIGRATE_MA=1", uint64(1) << 18},
+		{"missing_reserved_bit17", 0},
+		{"DEBUG=1", sevsnpabi.SnpPolicyToBytes(sevsnpabi.SnpPolicy{Debug: true})},
+		{"MIGRATE_MA=1", sevsnpabi.SnpPolicyToBytes(sevsnpabi.SnpPolicy{MigrateMA: true})},
 	} {
 		rawBad := buildRawSEVReport(tc.policy, 0, sevMeas[:], td[:])
 		if _, err := VerifyHardwareEvidenceWithConfig(cfg, &api.HardwareEvidence{
@@ -943,7 +1059,7 @@ func TestHWTiersHardeningRegressions(t *testing.T) {
 
 	// Forged guest-chosen tuple_digest (matching REPORT_DATA but mismatching PSP MEASUREMENT) MUST be rejected.
 	forgedTD := sha256.Sum256([]byte("attacker-forged-tuple"))
-	rawForgedTD := buildRawSEVReport(0, 0, sevMeas[:], forgedTD[:])
+	rawForgedTD := buildRawSEVReport(validBasePolicy, 0, sevMeas[:], forgedTD[:])
 	if _, err := VerifyHardwareEvidenceWithConfig(cfg, &api.HardwareEvidence{
 		BindingNonce:   nonce,
 		HwPublicKey:    canonicalPub,
@@ -962,7 +1078,7 @@ func TestHWTiersHardeningRegressions(t *testing.T) {
 	}
 
 	// TDX unsigned split_l1_mode MUST NOT elevate to Tier 1, and TDATTRIBUTES.DEBUG=1 MUST reject.
-	tdxPool, tdxChain, tdxSigner := generateTestCertChain(t, "Intel-TDX-Root", "Intel-TDX-PCK", 200)
+	tdxPool, tdxChain, tdxSigner := generateTestTDXPCKChain(t)
 	tdxCfg := HardwareAttestationConfig{TrustedTDXRoots: tdxPool}
 	tdxMRTD := sha512.Sum384([]byte("tdx-mrtd-image-v1"))
 	tdxRTMRs := make([]byte, tdxRTMRLen)
@@ -987,52 +1103,64 @@ func TestHWTiersHardeningRegressions(t *testing.T) {
 		t.Fatal("TDX quote with TDATTRIBUTES.DEBUG=1 was accepted")
 	}
 
-	// Independent raw 584-byte Intel TDX TD_REPORT_BODY ABI vector:
-	// verify SEAM_ATTRIBUTES at 0x70 (must be 0), TD_ATTRIBUTES at 0x78 (bit 0 = DEBUG),
-	// MRTD at 0x88..0xB8, RTMR[0..3] at 0x148..0x208, and REPORT_DATA at 0x208..0x248.
-	buildRawTDXEvidence := func(seamAttr70, tdAttr78 uint64, mrtd48, claimedTD []byte) *api.HardwareEvidence {
-		body := make([]byte, 0x248) // 584 bytes exact TD_REPORT_BODY
-		binary.LittleEndian.PutUint64(body[0x70:0x78], seamAttr70)
-		binary.LittleEndian.PutUint64(body[0x78:0x80], tdAttr78)
-		copy(body[0x88:0xB8], mrtd48)
-		copy(body[0x148:0x208], tdxRTMRs)
-		rd := ExecTupleReportData(nonce, claimedTD, hwHash[:])
-		copy(body[0x208:0x248], rd[:])
-		sig, sErr := signHardwarePayload(tdxSigner, body)
-		if sErr != nil {
-			t.Fatalf("sign raw TDX body: %v", sErr)
+	// Independent Intel TDX DCAP QuoteV4 vector exercising SEAM_ATTRIBUTES,
+	// TD_ATTRIBUTES.DEBUG, MRTD/RTMR tuple binding, and REPORT_DATA via go-tdx-guest.
+	buildMutatedTDXEvidence := func(seamAttr70, tdAttr78 uint64, mrtd48, claimedTD []byte) *api.HardwareEvidence {
+		baseEv, _, bErr := BuildTDXHardwareEvidence(nonce, &hwKey.PublicKey, mrtd48, tdxRTMRs, false, false, tdxChain, tdxSigner)
+		if bErr != nil {
+			t.Fatalf("BuildTDXHardwareEvidence(base): %v", bErr)
 		}
-		envBytes, mErr := asn1.Marshal(enclaveQuoteEnvelopeASN1{
-			Body:      body,
-			CertChain: tdxChain,
-			Sig:       sig,
-		})
+		parsedAny, pErr := tdxabi.QuoteToProto(baseEv.GetTdx().GetQuote())
+		if pErr != nil {
+			t.Fatalf("tdxabi.QuoteToProto: %v", pErr)
+		}
+		q := parsedAny.(*tdxpb.QuoteV4)
+		binary.LittleEndian.PutUint64(q.TdQuoteBody.SeamAttributes, seamAttr70)
+		binary.LittleEndian.PutUint64(q.TdQuoteBody.TdAttributes, tdAttr78)
+		rd := ExecTupleReportData(nonce, claimedTD, hwHash[:])
+		q.TdQuoteBody.ReportData = slices.Clone(rd[:])
+		// Re-sign Header || TDQuoteBody with a fresh ephemeral AK bound in QE report.
+		akKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		akECDH, _ := akKey.PublicKey.ECDH()
+		akPub64 := slices.Clone(akECDH.Bytes()[1:])
+		hdrBytes, _ := tdxabi.HeaderToAbiBytes(q.Header)
+		bodyBytes, _ := tdxabi.TdQuoteBodyToAbiBytes(q.TdQuoteBody)
+		qSig, _ := signRawECDSAP256(akKey, append(hdrBytes, bodyBytes...))
+		q.SignedData.Signature = qSig
+		q.SignedData.EcdsaAttestationKey = akPub64
+		qeReport := q.SignedData.CertificationData.QeReportCertificationData.QeReport
+		qeDigest := sha256.Sum256(akPub64)
+		qeReport.ReportData = append(slices.Clone(qeDigest[:]), make([]byte, 32)...)
+		qeBytes, _ := tdxabi.EnclaveReportToAbiBytes(qeReport)
+		qeSig, _ := signRawECDSAP256(tdxSigner, qeBytes)
+		q.SignedData.CertificationData.QeReportCertificationData.QeReportSignature = qeSig
+		rawQuote, mErr := tdxabi.QuoteToAbiBytes(q)
 		if mErr != nil {
-			t.Fatalf("asn1.Marshal raw TDX: %v", mErr)
+			t.Fatalf("tdxabi.QuoteToAbiBytes: %v", mErr)
 		}
 		return &api.HardwareEvidence{
 			BindingNonce:   nonce,
 			HwPublicKey:    canonicalPub,
 			HwKeyAlgorithm: alg,
 			TupleDigest:    claimedTD,
-			Evidence:       &api.HardwareEvidence_Tdx{Tdx: &api.TDXEvidence{Quote: envBytes}},
+			Evidence:       &api.HardwareEvidence_Tdx{Tdx: &api.TDXEvidence{Quote: rawQuote}},
 		}
 	}
-	if _, err := VerifyHardwareEvidenceWithConfig(tdxCfg, buildRawTDXEvidence(0, 1, tdxMRTD[:], tdxTD[:]), nonce, now); err == nil {
-		t.Fatal("raw TDX TD_REPORT_BODY with TD_ATTRIBUTES.DEBUG=1 at 0x78 was accepted")
+	if _, err := VerifyHardwareEvidenceWithConfig(tdxCfg, buildMutatedTDXEvidence(0, 1, tdxMRTD[:], tdxTD[:]), nonce, now); err == nil {
+		t.Fatal("TDX QuoteV4 with TD_ATTRIBUTES.DEBUG=1 was accepted")
 	}
-	if _, err := VerifyHardwareEvidenceWithConfig(tdxCfg, buildRawTDXEvidence(1, 0, tdxMRTD[:], tdxTD[:]), nonce, now); err == nil {
-		t.Fatal("raw TDX TD_REPORT_BODY with non-zero SEAM_ATTRIBUTES at 0x70 was accepted")
+	if _, err := VerifyHardwareEvidenceWithConfig(tdxCfg, buildMutatedTDXEvidence(1, 0, tdxMRTD[:], tdxTD[:]), nonce, now); err == nil {
+		t.Fatal("TDX QuoteV4 with non-zero SEAM_ATTRIBUTES was accepted")
 	}
-	if _, err := VerifyHardwareEvidenceWithConfig(tdxCfg, buildRawTDXEvidence(0, 0, tdxMRTD[:], forgedTD[:]), nonce, now); err == nil {
-		t.Fatal("raw TDX TD_REPORT_BODY with forged tuple_digest mismatching MRTD/RTMR was accepted")
+	if _, err := VerifyHardwareEvidenceWithConfig(tdxCfg, buildMutatedTDXEvidence(0, 0, tdxMRTD[:], forgedTD[:]), nonce, now); err == nil {
+		t.Fatal("TDX QuoteV4 with forged tuple_digest mismatching MRTD/RTMR was accepted")
 	}
-	rawTDXPosture, err := VerifyHardwareEvidenceWithConfig(tdxCfg, buildRawTDXEvidence(0, 0, tdxMRTD[:], tdxTD[:]), nonce, now)
+	rawTDXPosture, err := VerifyHardwareEvidenceWithConfig(tdxCfg, buildMutatedTDXEvidence(0, 0, tdxMRTD[:], tdxTD[:]), nonce, now)
 	if err != nil {
-		t.Fatalf("valid raw 584B TDX TD_REPORT_BODY rejected: %v", err)
+		t.Fatalf("valid TDX QuoteV4 rejected: %v", err)
 	}
 	if rawTDXPosture.Tier != api.HardwareTier_HARDWARE_TIER_2_SINGLE_ENCLAVE {
-		t.Fatalf("raw TDX posture tier = %v, want TIER_2", rawTDXPosture.Tier)
+		t.Fatalf("TDX QuoteV4 posture tier = %v, want TIER_2", rawTDXPosture.Tier)
 	}
 
 	// TPM2: arbitrary blob, 0-PCR quote, resettable debug PCR 16, missing pcrs_cbor,
@@ -1150,36 +1278,23 @@ func TestHWTiersHardeningRegressions(t *testing.T) {
 	if postureP384, err := VerifyHardwareEvidenceWithConfig(HardwareAttestationConfig{TrustedTPMRoots: p384Pool}, p384Ev, nonce, now); err != nil || postureP384.Tier != api.HardwareTier_HARDWARE_TIER_3_HW_ROOTED_HOST {
 		t.Fatalf("P-384 AK certifying P-256 hwKey failed: posture=%+v err=%v", postureP384, err)
 	}
-	// Forged TPM2_Certify for an exportable key (TPMA_OBJECT = 0 in TPMT_PUBLIC)
+	// Forged TPM2_Certify for an exportable key (TPMA_OBJECT = {} in TPMT_PUBLIC)
 	// MUST be rejected even when signed by the TPM EK/AK and matching nonce.
-	exportablePubArea, err := marshalTPM2PublicArea(&hwKey.PublicKey, 0)
+	exportablePubArea, expObjName, err := marshalTPM2PublicArea(&hwKey.PublicKey, tpm2.TPMAObject{})
 	if err != nil {
 		t.Fatalf("marshalTPM2PublicArea(exportable): %v", err)
 	}
-	expAreaHash := sha256.Sum256(exportablePubArea)
 	certExtra := TPM2CertifyExtraData(nonce, hwHash[:])
-	var expCertBuf bytes.Buffer
-	var expU32 [4]byte
-	var expU16 [2]byte
-	binary.BigEndian.PutUint32(expU32[:], tpm2GeneratedMagic)
-	expCertBuf.Write(expU32[:])
-	binary.BigEndian.PutUint16(expU16[:], tpm2STAttestCertify)
-	expCertBuf.Write(expU16[:])
-	expCertBuf.Write([]byte{0, 0})
-	binary.BigEndian.PutUint16(expU16[:], uint16(len(certExtra)))
-	expCertBuf.Write(expU16[:])
-	expCertBuf.Write(certExtra)
-	expCertBuf.Write(make([]byte, 17+8))
-	binary.BigEndian.PutUint16(expU16[:], uint16(2+sha256.Size))
-	expCertBuf.Write(expU16[:])
-	binary.BigEndian.PutUint16(expU16[:], tpm2AlgSHA256)
-	expCertBuf.Write(expU16[:])
-	expCertBuf.Write(expAreaHash[:])
-	expCertBuf.Write([]byte{0, 0})
-	expCertSig, _ := signHardwarePayload(tpmSigner, expCertBuf.Bytes())
+	expCertAttest := tpm2.Marshal(&tpm2.TPMSAttest{
+		Magic:     tpm2.TPMGeneratedValue,
+		Type:      tpm2.TPMSTAttestCertify,
+		ExtraData: tpm2.TPM2BData{Buffer: certExtra},
+		Attested:  tpm2.NewTPMUAttest(tpm2.TPMSTAttestCertify, &tpm2.TPMSCertifyInfo{Name: *expObjName}),
+	})
+	expCertSig, _ := signHardwarePayload(tpmSigner, expCertAttest)
 	expPoPSig, _ := signHardwarePayload(hwKey, TPMKeyCertifyPoPPayload(nonce, hwHash[:]))
-	expAkPub, _ := asn1.Marshal(tpm2KeyCertifyASN1{
-		CertifyAttest: expCertBuf.Bytes(),
+	expAkPub, _ := hwCBOREncMode.Marshal(tpm2KeyCertifyBundle{
+		CertifyAttest: expCertAttest,
 		CertifySig:    expCertSig,
 		KeyPoPSig:     expPoPSig,
 		PublicArea:    exportablePubArea,
@@ -1191,27 +1306,18 @@ func TestHWTiersHardeningRegressions(t *testing.T) {
 	}
 	// Swapping TPMT_PUBLIC to a different key than declared hw_public_key MUST fail.
 	otherHWKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	otherPubArea, _ := marshalTPM2PublicArea(&otherHWKey.PublicKey, tpm2RequiredNonExportableAttrs)
-	otherAreaHash := sha256.Sum256(otherPubArea)
-	var otherCertBuf bytes.Buffer
-	binary.BigEndian.PutUint32(expU32[:], tpm2GeneratedMagic)
-	otherCertBuf.Write(expU32[:])
-	binary.BigEndian.PutUint16(expU16[:], tpm2STAttestCertify)
-	otherCertBuf.Write(expU16[:])
-	otherCertBuf.Write([]byte{0, 0})
-	binary.BigEndian.PutUint16(expU16[:], uint16(len(certExtra)))
-	otherCertBuf.Write(expU16[:])
-	otherCertBuf.Write(certExtra)
-	otherCertBuf.Write(make([]byte, 17+8))
-	binary.BigEndian.PutUint16(expU16[:], uint16(2+sha256.Size))
-	otherCertBuf.Write(expU16[:])
-	binary.BigEndian.PutUint16(expU16[:], tpm2AlgSHA256)
-	otherCertBuf.Write(expU16[:])
-	otherCertBuf.Write(otherAreaHash[:])
-	otherCertBuf.Write([]byte{0, 0})
-	otherCertSig, _ := signHardwarePayload(tpmSigner, otherCertBuf.Bytes())
-	otherAkPub, _ := asn1.Marshal(tpm2KeyCertifyASN1{
-		CertifyAttest: otherCertBuf.Bytes(),
+	otherPubArea, otherObjName, _ := marshalTPM2PublicArea(&otherHWKey.PublicKey, tpm2.TPMAObject{
+		FixedTPM: true, FixedParent: true, SensitiveDataOrigin: true, SignEncrypt: true,
+	})
+	otherCertAttest := tpm2.Marshal(&tpm2.TPMSAttest{
+		Magic:     tpm2.TPMGeneratedValue,
+		Type:      tpm2.TPMSTAttestCertify,
+		ExtraData: tpm2.TPM2BData{Buffer: certExtra},
+		Attested:  tpm2.NewTPMUAttest(tpm2.TPMSTAttestCertify, &tpm2.TPMSCertifyInfo{Name: *otherObjName}),
+	})
+	otherCertSig, _ := signHardwarePayload(tpmSigner, otherCertAttest)
+	otherAkPub, _ := hwCBOREncMode.Marshal(tpm2KeyCertifyBundle{
+		CertifyAttest: otherCertAttest,
 		CertifySig:    otherCertSig,
 		KeyPoPSig:     expPoPSig,
 		PublicArea:    otherPubArea,
@@ -1235,36 +1341,22 @@ func TestHWTiersHardeningRegressions(t *testing.T) {
 	}
 	// 0-PCR quote and resettable PCR-16 quote MUST fail parseTPM2QuoteAttest.
 	for _, tc := range []struct {
-		name  string
-		count uint32
-		mask  [3]byte
+		name string
+		sels []tpm2.TPMSPCRSelection
 	}{
-		{"zero_pcr_count", 0, [3]byte{}},
-		{"empty_pcr_bitmap", 1, [3]byte{0, 0, 0}},
-		{"resettable_pcr16", 1, [3]byte{0, 0, 0x01}},
+		{"zero_pcr_count", nil},
+		{"empty_pcr_bitmap", []tpm2.TPMSPCRSelection{{Hash: tpm2.TPMAlgSHA256, PCRSelect: []byte{0, 0, 0}}}},
+		{"resettable_pcr16", []tpm2.TPMSPCRSelection{{Hash: tpm2.TPMAlgSHA256, PCRSelect: []byte{0, 0, 0x01}}}},
 	} {
-		var qbuf bytes.Buffer
-		var u32 [4]byte
-		var u16 [2]byte
-		binary.BigEndian.PutUint32(u32[:], tpm2GeneratedMagic)
-		qbuf.Write(u32[:])
-		binary.BigEndian.PutUint16(u16[:], tpm2STAttestQuote)
-		qbuf.Write(u16[:])
-		qbuf.Write([]byte{0, 0}) // qualifiedSigner
-		qbuf.Write([]byte{0, 0}) // extraData
-		qbuf.Write(make([]byte, 17+8))
-		binary.BigEndian.PutUint32(u32[:], tc.count)
-		qbuf.Write(u32[:])
-		if tc.count == 1 {
-			binary.BigEndian.PutUint16(u16[:], tpm2AlgSHA256)
-			qbuf.Write(u16[:])
-			qbuf.WriteByte(3)
-			qbuf.Write(tc.mask[:])
-		}
-		binary.BigEndian.PutUint16(u16[:], sha256.Size)
-		qbuf.Write(u16[:])
-		qbuf.Write(pcr0[:])
-		if _, _, _, pErr := parseTPM2QuoteAttest(qbuf.Bytes()); pErr == nil {
+		qBytes := tpm2.Marshal(&tpm2.TPMSAttest{
+			Magic: tpm2.TPMGeneratedValue,
+			Type:  tpm2.TPMSTAttestQuote,
+			Attested: tpm2.NewTPMUAttest(tpm2.TPMSTAttestQuote, &tpm2.TPMSQuoteInfo{
+				PCRSelect: tpm2.TPMLPCRSelection{PCRSelections: tc.sels},
+				PCRDigest: tpm2.TPM2BDigest{Buffer: pcr0[:]},
+			}),
+		})
+		if _, _, _, pErr := parseTPM2QuoteAttest(qBytes); pErr == nil {
 			t.Fatalf("parseTPM2QuoteAttest(%s) unexpectedly succeeded", tc.name)
 		}
 	}
