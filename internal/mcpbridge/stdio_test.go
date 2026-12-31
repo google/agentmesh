@@ -355,3 +355,44 @@ func TestParseSSEPayloads_PropagatesScannerError(t *testing.T) {
 		t.Fatal("expected error for oversized SSE line")
 	}
 }
+
+func TestBridgeRun_PreservesWireFramesAndTrailingWhitespace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case bytes.Contains(body, []byte(`"parse-err"`)):
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}`))
+		case bytes.Contains(body, []byte(`18446744073709551615`)):
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":18446744073709551615,"result":{"ok":true}}`))
+		default:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1.5,"result":{"ok":true}}`))
+		}
+	}))
+	defer srv.Close()
+
+	bridge, err := New(Options{Client: srv.Client(), Endpoint: srv.URL})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	stdin := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1.5,"method":"ping"}   `, // trailing spaces must not abort bridge
+		`{"jsonrpc":"2.0","id":18446744073709551615,"method":"ping"}`,
+		`{"jsonrpc":"2.0","method":"parse-err"}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := bridge.Run(context.Background(), strings.NewReader(stdin), &out); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got := out.String()
+	for _, want := range []string{
+		`"id":1.5`,
+		`"id":18446744073709551615`,
+		`"id":null,"error":{"code":-32700`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("bridge stdout missing %q; full output:\n%s", want, got)
+		}
+	}
+}
