@@ -16,9 +16,11 @@ package p2plimits
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
+	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/prometheus/client_golang/prometheus"
@@ -44,6 +46,11 @@ const TransportQUIC = "quic-v1"
 // quicTransports are the transports with QUIC's per-connection stream limit.
 var quicTransports = map[string]bool{TransportQUIC: true, "quic": true, "webtransport": true}
 
+// maxStreamPressureLogEntries bounds the number of peers tracked for
+// stream-pressure warning deduplication so high peer churn cannot grow memory
+// unboundedly.
+const maxStreamPressureLogEntries = 4096
+
 // StreamPressure reports the connection of a host that carries the most
 // streams, by transport, and warns once per peer per RefusalLogInterval when
 // a QUIC connection is within reach of its stream limit: the next stream
@@ -55,7 +62,7 @@ type StreamPressure struct {
 	busiest   *prometheus.GaugeVec
 	warnf     func(format string, args ...any)
 	mu        sync.Mutex
-	lastLogAt map[peer.ID]time.Time
+	lastLogAt *ratelimit.TTLCache[peer.ID, struct{}]
 	now       func() time.Time
 	// reported are the transports busiest has a value for.
 	reported map[string]bool
@@ -68,13 +75,28 @@ type connLoad struct {
 	streams   int
 }
 
+func mustNewStreamPressureLogCache(size int, ttl time.Duration) *ratelimit.TTLCache[peer.ID, struct{}] {
+	cache, err := ratelimit.NewTTLCache[peer.ID, struct{}](size, ttl, nil)
+	if err != nil {
+		panic(fmt.Sprintf("p2plimits: invalid stream pressure log cache config: %v", err))
+	}
+	return cache
+}
+
 // ObserveStreamPressure returns a sampler over conns. busiest carries the
 // label transport; a nil warnf only samples.
 func ObserveStreamPressure(conns func() []network.Conn, busiest *prometheus.GaugeVec, warnf func(format string, args ...any)) *StreamPressure {
 	if warnf == nil {
 		warnf = func(string, ...any) {}
 	}
-	return &StreamPressure{conns: conns, busiest: busiest, warnf: warnf, lastLogAt: map[peer.ID]time.Time{}, now: time.Now, reported: map[string]bool{}}
+	return &StreamPressure{
+		conns:     conns,
+		busiest:   busiest,
+		warnf:     warnf,
+		lastLogAt: mustNewStreamPressureLogCache(maxStreamPressureLogEntries, RefusalLogInterval),
+		now:       time.Now,
+		reported:  map[string]bool{},
+	}
 }
 
 // SetClock replaces the clock the log limiter reads; for tests.
@@ -129,20 +151,25 @@ func (p *StreamPressure) observe(loads []connLoad) {
 
 	threshold := StreamPressureWarnAt
 	now := p.now()
-	for k, t := range p.lastLogAt {
-		if now.Sub(t) >= RefusalLogInterval {
-			delete(p.lastLogAt, k)
-		}
+	if p.lastLogAt == nil {
+		p.lastLogAt = mustNewStreamPressureLogCache(maxStreamPressureLogEntries, RefusalLogInterval)
 	}
+	p.lastLogAt.PruneAt(now)
 	var report []connLoad
 	for _, l := range loads {
 		if !quicTransports[l.transport] || l.streams < threshold {
 			continue
 		}
-		if _, recent := p.lastLogAt[l.peer]; recent {
+		if _, recent := p.lastLogAt.PeekAt(l.peer, now); recent {
 			continue
 		}
-		p.lastLogAt[l.peer] = now
+		// Cap per-interval warnings without evicting live suppression entries,
+		// preventing LRU thrashing if >maxStreamPressureLogEntries peers hit
+		// stream pressure within one RefusalLogInterval.
+		if p.lastLogAt.Len() >= maxStreamPressureLogEntries {
+			continue
+		}
+		p.lastLogAt.AddAt(l.peer, struct{}{}, now)
 		report = append(report, l)
 	}
 	p.mu.Unlock()

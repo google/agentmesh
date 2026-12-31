@@ -86,7 +86,7 @@ func TestStreamPressureNamesAQUICConnectionNearItsLimit(t *testing.T) {
 	if got := gaugeValue(t, busiest.WithLabelValues(TransportQUIC)); got != 10 {
 		t.Errorf("busiest quic after the load left = %v, want 10", got)
 	}
-	if n := len(p.lastLogAt); n != 0 {
+	if n := p.lastLogAt.Len(); n != 0 {
 		t.Errorf("peers remembered after an interval of quiet = %d, want 0", n)
 	}
 }
@@ -115,5 +115,73 @@ func TestStreamPressureClearsATransportWithNoConnectionLeft(t *testing.T) {
 		if got := gaugeValue(t, busiest.WithLabelValues(transport)); got != 0 {
 			t.Errorf("busiest %s after its last connection closed = %v, want 0", transport, got)
 		}
+	}
+}
+
+func TestMustNewStreamPressureLogCache(t *testing.T) {
+	tests := []struct {
+		name      string
+		size      int
+		ttl       time.Duration
+		wantPanic bool
+	}{
+		{name: "valid config", size: maxStreamPressureLogEntries, ttl: RefusalLogInterval, wantPanic: false},
+		{name: "zero size panics", size: 0, ttl: RefusalLogInterval, wantPanic: true},
+		{name: "zero ttl panics", size: 1, ttl: 0, wantPanic: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				if (r != nil) != tc.wantPanic {
+					t.Fatalf("mustNewStreamPressureLogCache(%d, %v) panic = %v, wantPanic = %v", tc.size, tc.ttl, r, tc.wantPanic)
+				}
+			}()
+			c := mustNewStreamPressureLogCache(tc.size, tc.ttl)
+			if c == nil {
+				t.Fatalf("mustNewStreamPressureLogCache(%d, %v) returned nil", tc.size, tc.ttl)
+			}
+		})
+	}
+}
+
+func TestStreamPressureBoundsTrackedPeers(t *testing.T) {
+	busiest := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "test_busiest_cap"}, []string{"transport"})
+	now := time.Unix(1_700_000_000, 0)
+	warnings := 0
+	p := ObserveStreamPressure(func() []network.Conn { return nil }, busiest, func(string, ...any) {
+		warnings++
+	})
+	p.SetClock(func() time.Time { return now })
+
+	loads := make([]connLoad, maxStreamPressureLogEntries+200)
+	for i := range loads {
+		loads[i] = connLoad{
+			peer:      test.RandPeerIDFatal(t),
+			transport: TransportQUIC,
+			streams:   StreamPressureWarnAt,
+		}
+	}
+	p.observe(loads)
+	if got := p.lastLogAt.Len(); got != maxStreamPressureLogEntries {
+		t.Fatalf("tracked peers = %d, want bounded cap %d", got, maxStreamPressureLogEntries)
+	}
+	if warnings != maxStreamPressureLogEntries {
+		t.Fatalf("initial warnings = %d, want capped %d", warnings, maxStreamPressureLogEntries)
+	}
+
+	// Re-sampling within the same RefusalLogInterval must not evict live peers
+	// or thrash warnings on every sample tick.
+	now = now.Add(15 * time.Second)
+	p.observe(loads)
+	if warnings != maxStreamPressureLogEntries {
+		t.Fatalf("warnings after intra-interval resample = %d, want unchanged %d", warnings, maxStreamPressureLogEntries)
+	}
+
+	now = now.Add(RefusalLogInterval)
+	p.observe(nil)
+	if got := p.lastLogAt.Len(); got != 0 {
+		t.Fatalf("tracked peers after expiry = %d, want 0", got)
 	}
 }
