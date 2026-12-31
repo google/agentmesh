@@ -18,7 +18,6 @@
 package httpsig
 
 import (
-	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -40,6 +39,7 @@ import (
 	"strings"
 	"time"
 
+	jose "github.com/go-jose/go-jose/v4"
 	"github.com/google/agentmesh/internal/tlsconfig"
 )
 
@@ -205,6 +205,10 @@ func PublicJWKFromSigner(s crypto.Signer) (JWK, error) {
 }
 
 func keyFromSigner(s crypto.Signer) (*Key, error) {
+	var (
+		pub crypto.PublicKey
+		alg string
+	)
 	switch k := s.(type) {
 	case *ecdsa.PrivateKey:
 		if k == nil || k.Curve == nil {
@@ -213,95 +217,106 @@ func keyFromSigner(s crypto.Signer) (*Key, error) {
 		if k.Curve != elliptic.P256() {
 			return nil, fmt.Errorf("unsupported EC curve %s (only P-256 is supported)", k.Curve.Params().Name)
 		}
-		rawPub, err := k.PublicKey.Bytes()
-		if err != nil {
+		if _, err := k.PublicKey.Bytes(); err != nil {
 			return nil, fmt.Errorf("encode EC P-256 public key: %w", err)
 		}
-		if len(rawPub) != 65 || rawPub[0] != 0x04 {
-			return nil, fmt.Errorf("unexpected EC P-256 uncompressed public key length %d", len(rawPub))
-		}
-		jwk := JWK{
-			Kty: "EC",
-			Crv: "P-256",
-			X:   base64.RawURLEncoding.EncodeToString(rawPub[1:33]),
-			Y:   base64.RawURLEncoding.EncodeToString(rawPub[33:65]),
-			Use: "sig",
-			Alg: AlgES256,
-		}
-		kid, err := Thumbprint(jwk)
-		if err != nil {
-			return nil, err
-		}
-		jwk.KID = kid
-		return &Key{Signer: k, Alg: AlgES256, KID: kid, JWK: jwk}, nil
+		pub = &k.PublicKey
+		alg = AlgES256
 	case ed25519.PrivateKey:
 		if len(k) != ed25519.PrivateKeySize {
 			return nil, fmt.Errorf("invalid Ed25519 private key length %d", len(k))
 		}
-		pub := k.Public().(ed25519.PublicKey)
-		jwk := JWK{
-			Kty: "OKP",
-			Crv: "Ed25519",
-			X:   base64.RawURLEncoding.EncodeToString(pub),
-			Use: "sig",
-			Alg: AlgEdDSA,
-		}
-		kid, err := Thumbprint(jwk)
-		if err != nil {
-			return nil, err
-		}
-		jwk.KID = kid
-		return &Key{Signer: k, Alg: AlgEdDSA, KID: kid, JWK: jwk}, nil
+		pub = k.Public().(ed25519.PublicKey)
+		alg = AlgEdDSA
 	default:
 		return nil, fmt.Errorf("unsupported signing key type %T", s)
 	}
+	jk := jose.JSONWebKey{
+		Key:       pub,
+		Use:       "sig",
+		Algorithm: alg,
+	}
+	thumb, err := jk.Thumbprint(crypto.SHA256)
+	if err != nil {
+		return nil, fmt.Errorf("compute JWK thumbprint: %w", err)
+	}
+	kid := base64.RawURLEncoding.EncodeToString(thumb)
+	jk.KeyID = kid
+	raw, err := jk.MarshalJSON()
+	if err != nil {
+		return nil, fmt.Errorf("marshal JWK: %w", err)
+	}
+	var jwk JWK
+	if err := json.Unmarshal(raw, &jwk); err != nil {
+		return nil, fmt.Errorf("decode marshaled JWK: %w", err)
+	}
+	return &Key{Signer: s, Alg: alg, KID: kid, JWK: jwk}, nil
 }
 
-func marshalCanonicalJSON(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
+func parseJoseJWK(jwk JWK) (jose.JSONWebKey, error) {
+	switch jwk.Kty {
+	case "EC":
+		if jwk.Crv != "P-256" {
+			return jose.JSONWebKey{}, fmt.Errorf("unsupported EC curve %q", jwk.Crv)
+		}
+		if jwk.Alg != "" && jwk.Alg != AlgES256 {
+			return jose.JSONWebKey{}, fmt.Errorf("EC P-256 JWK has incompatible alg %q", jwk.Alg)
+		}
+		if jwk.X == "" || jwk.Y == "" {
+			return jose.JSONWebKey{}, errors.New("EC JWK requires crv, x, and y")
+		}
+	case "OKP":
+		if jwk.Crv != "Ed25519" {
+			return jose.JSONWebKey{}, fmt.Errorf("unsupported OKP curve %q", jwk.Crv)
+		}
+		if jwk.Alg != "" && jwk.Alg != AlgEdDSA {
+			return jose.JSONWebKey{}, fmt.Errorf("Ed25519 JWK has incompatible alg %q", jwk.Alg)
+		}
+		if jwk.X == "" {
+			return jose.JSONWebKey{}, errors.New("OKP JWK requires crv and x")
+		}
+		if jwk.Y != "" {
+			return jose.JSONWebKey{}, errors.New("OKP JWK must not include y coordinate")
+		}
+	default:
+		return jose.JSONWebKey{}, fmt.Errorf("unsupported JWK kty %q", jwk.Kty)
 	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+	if strings.ContainsAny(jwk.X, "\r\n \t") || strings.ContainsAny(jwk.Y, "\r\n \t") {
+		return jose.JSONWebKey{}, errors.New("base64url value contains whitespace or line breaks")
+	}
+	// Enforce RFC 4648 §3.5 canonical base64url encoding (non-zero unused
+	// trailing bits rejected) before delegating to go-jose/v4, whose decoder
+	// uses non-strict RawURLEncoding.
+	if _, err := base64.RawURLEncoding.Strict().DecodeString(jwk.X); err != nil {
+		return jose.JSONWebKey{}, fmt.Errorf("invalid JWK x coordinate: %w", err)
+	}
+	if jwk.Kty == "EC" {
+		if _, err := base64.RawURLEncoding.Strict().DecodeString(jwk.Y); err != nil {
+			return jose.JSONWebKey{}, fmt.Errorf("invalid JWK y coordinate: %w", err)
+		}
+	}
+	raw, err := json.Marshal(jwk)
+	if err != nil {
+		return jose.JSONWebKey{}, fmt.Errorf("marshal JWK: %w", err)
+	}
+	var jk jose.JSONWebKey
+	if err := jk.UnmarshalJSON(raw); err != nil {
+		return jose.JSONWebKey{}, fmt.Errorf("parse JWK: %w", err)
+	}
+	return jk, nil
 }
 
 // Thumbprint computes the RFC 7638 JWK SHA-256 thumbprint (base64url, unpadded).
 func Thumbprint(jwk JWK) (string, error) {
-	var canonical []byte
-	var err error
-	switch jwk.Kty {
-	case "EC":
-		if jwk.Crv == "" || jwk.X == "" || jwk.Y == "" {
-			return "", errors.New("EC JWK requires crv, x, and y")
-		}
-		canonical, err = marshalCanonicalJSON(struct {
-			Crv string `json:"crv"`
-			Kty string `json:"kty"`
-			X   string `json:"x"`
-			Y   string `json:"y"`
-		}{Crv: jwk.Crv, Kty: jwk.Kty, X: jwk.X, Y: jwk.Y})
-	case "OKP":
-		if jwk.Crv == "" || jwk.X == "" {
-			return "", errors.New("OKP JWK requires crv and x")
-		}
-		if jwk.Y != "" {
-			return "", errors.New("OKP JWK must not include y coordinate")
-		}
-		canonical, err = marshalCanonicalJSON(struct {
-			Crv string `json:"crv"`
-			Kty string `json:"kty"`
-			X   string `json:"x"`
-		}{Crv: jwk.Crv, Kty: jwk.Kty, X: jwk.X})
-	default:
-		return "", fmt.Errorf("unsupported JWK kty %q", jwk.Kty)
-	}
+	jk, err := parseJoseJWK(jwk)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(canonical)
-	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
+	sum, err := jk.Thumbprint(crypto.SHA256)
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(sum), nil
 }
 
 // ComputeContentDigest computes the RFC 9530 SHA-256 Content-Digest / Repr-Digest
@@ -1275,64 +1290,22 @@ func findJWKByKID(keys []JWK, kid string, requireThumbprint bool) (JWK, error) {
 	return JWK{}, fmt.Errorf("signing key %q not found", kid)
 }
 
-func decodeStrictRawURLBase64(s string) ([]byte, error) {
-	if strings.ContainsAny(s, "\r\n \t") {
-		return nil, errors.New("base64url value contains whitespace or line breaks")
-	}
-	return base64.RawURLEncoding.Strict().DecodeString(s)
-}
-
 // PublicKeyFromJWK parses a public EC P-256 or Ed25519 key from a JWK.
 func PublicKeyFromJWK(jwk JWK) (crypto.PublicKey, error) {
-	switch jwk.Kty {
-	case "EC":
-		if jwk.Crv != "P-256" {
-			return nil, fmt.Errorf("unsupported EC curve %q", jwk.Crv)
+	jk, err := parseJoseJWK(jwk)
+	if err != nil {
+		return nil, err
+	}
+	switch k := jk.Key.(type) {
+	case *ecdsa.PublicKey:
+		if k.Curve != elliptic.P256() {
+			return nil, fmt.Errorf("unsupported EC curve %v", k.Curve)
 		}
-		if jwk.Alg != "" && jwk.Alg != AlgES256 {
-			return nil, fmt.Errorf("EC P-256 JWK has incompatible alg %q", jwk.Alg)
-		}
-		xb, err := decodeStrictRawURLBase64(jwk.X)
-		if err != nil {
-			return nil, fmt.Errorf("decode EC x: %w", err)
-		}
-		yb, err := decodeStrictRawURLBase64(jwk.Y)
-		if err != nil {
-			return nil, fmt.Errorf("decode EC y: %w", err)
-		}
-		// RFC 7518 §6.2.1.2-3: P-256 coordinates MUST be full 32-octet fixed-width values.
-		if len(xb) != 32 || len(yb) != 32 {
-			return nil, fmt.Errorf("EC P-256 coordinates must be 32 octets each (got x=%d, y=%d)", len(xb), len(yb))
-		}
-		var uncompressed [65]byte
-		uncompressed[0] = 0x04
-		copy(uncompressed[1:33], xb)
-		copy(uncompressed[33:65], yb)
-		pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed[:])
-		if err != nil {
-			return nil, fmt.Errorf("EC JWK point is not valid on P-256: %w", err)
-		}
-		return pub, nil
-	case "OKP":
-		if jwk.Crv != "Ed25519" {
-			return nil, fmt.Errorf("unsupported OKP curve %q", jwk.Crv)
-		}
-		if jwk.Alg != "" && jwk.Alg != AlgEdDSA {
-			return nil, fmt.Errorf("Ed25519 JWK has incompatible alg %q", jwk.Alg)
-		}
-		if jwk.Y != "" {
-			return nil, errors.New("OKP Ed25519 JWK must not include y coordinate")
-		}
-		xb, err := decodeStrictRawURLBase64(jwk.X)
-		if err != nil {
-			return nil, fmt.Errorf("decode Ed25519 x: %w", err)
-		}
-		if len(xb) != ed25519.PublicKeySize {
-			return nil, fmt.Errorf("invalid Ed25519 public key length %d", len(xb))
-		}
-		return ed25519.PublicKey(xb), nil
+		return k, nil
+	case ed25519.PublicKey:
+		return k, nil
 	default:
-		return nil, fmt.Errorf("unsupported JWK kty %q", jwk.Kty)
+		return nil, fmt.Errorf("unsupported JWK key type %T", jk.Key)
 	}
 }
 
