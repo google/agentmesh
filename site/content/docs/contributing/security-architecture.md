@@ -715,3 +715,14 @@ response directly).
    caller-supplied `X-Mesh-*` and `X-Peer-Id` headers and stamps verified
    `X-Mesh-Principal`, `X-Mesh-Roles`, `X-Mesh-Claims`, `X-Mesh-Labels`,
    `X-Mesh-Actor-Node`, `X-Mesh-Origin`, and `X-Mesh-Task`.
+
+---
+
+## See also
+
+- [High-assurance security architecture](../../concepts/high-assurance-architecture/)
+  for the BFT threshold signing protocol, hardware assurance lattice,
+  stratified quorum directory, flood-exempt revocation plane, runtime taint
+  barrier, inline MCP tool-manifest pinning, and post-restore entropy gate.
+- [Configuring high-assurance security controls](../../guides/high-assurance-deployment/)
+  for step-by-step operator and developer setup.
