@@ -16,6 +16,7 @@ package integration_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
@@ -84,7 +85,7 @@ func TestBiscuitExpiryIsEnforcedOnEveryPath(t *testing.T) {
 	// The grants mirror the shape this test always ran with (the no-policy
 	// mint fallback): unrestricted, because the subject here is expiry.
 	policyFile := filepath.Join(tmpDir, "policies.yaml")
-	policyYAML := "roles:\n  - name: mesh:role:node\n    allowed_services: [\"*\"]\n    allowed_publish: [\"*\"]\n    allowed_targets: []\n    custom_datalog: [\"target_unrestricted(true);\"]\nbindings:\n  - role: mesh:role:node\n    members: [\"user:expiry-user\"]\n"
+	policyYAML := "roles:\n  - name: mesh:role:node\n    allowed_services: [\"*\"]\n    allowed_publish: [\"*\"]\n    allowed_targets: [\"*\"]\nbindings:\n  - role: mesh:role:node\n    members: [\"user:expiry-user\"]\n"
 	if err := os.WriteFile(policyFile, []byte(policyYAML), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +122,12 @@ func TestBiscuitExpiryIsEnforcedOnEveryPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = store.Close() }()
+	if err := store.SaveControlPlaneURL(fmt.Sprintf("http://127.0.0.1:%d", cpPort)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveIdentity(biscuitToken); err != nil {
+		t.Fatal(err)
+	}
 
 	samNode, err := node.NewAgentMeshNode(node.Options{
 		PrivKey:            privKey,
@@ -131,6 +138,9 @@ func TestBiscuitExpiryIsEnforcedOnEveryPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	samNode.BiscuitTimeout = 5 * time.Second
+	if err := samNode.SyncControlPlane(context.Background()); err != nil {
+		t.Fatalf("SyncControlPlane: %v", err)
+	}
 
 	reqCtx := node.RequestContext{PeerID: peerID, Protocol: string(api.MCPProtocolID)}
 
