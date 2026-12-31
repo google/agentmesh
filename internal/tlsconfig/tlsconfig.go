@@ -68,6 +68,45 @@ func ValidateCACertURL(caCertPath, rawURL string) error {
 	return nil
 }
 
+var (
+	// ErrNoPEMBlocks reports that input bytes contained no PEM blocks.
+	ErrNoPEMBlocks = errors.New("no valid PEM blocks found")
+	// ErrMalformedPEMData reports damaged, sandwiched, truncated, or trailing
+	// non-whitespace data in a PEM bundle.
+	ErrMalformedPEMData = errors.New("malformed or trailing PEM data")
+)
+
+// DecodeStrictPEMBlocks decodes every PEM block in raw while failing closed on
+// empty inputs, damaged or sandwiched blocks (including damaged BEGIN/END
+// headers), or non-whitespace trailing data after the final block. Comments
+// before or between blocks (without PEM markers) remain permitted.
+func DecodeStrictPEMBlocks(raw []byte) ([]*pem.Block, error) {
+	var blocks []*pem.Block
+	rest := raw
+	for {
+		block, next := pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		consumed := rest[:len(rest)-len(next)]
+		if bytes.Count(consumed, []byte("-----BEGIN ")) > 1 || bytes.Count(consumed, []byte("-----END ")) > 1 {
+			return nil, fmt.Errorf("%w: damaged or sandwiched PEM block before block %d (blocks do not decode)", ErrMalformedPEMData, len(blocks))
+		}
+		blocks = append(blocks, block)
+		rest = next
+	}
+	if len(blocks) == 0 {
+		if bytes.Contains(raw, []byte("-----BEGIN ")) || bytes.Contains(raw, []byte("-----END ")) {
+			return nil, fmt.Errorf("%w: PEM markers present but blocks do not decode", ErrMalformedPEMData)
+		}
+		return nil, ErrNoPEMBlocks
+	}
+	if len(bytes.TrimSpace(rest)) > 0 {
+		return nil, fmt.Errorf("%w: trailing or undecodable data after %d PEM block(s) (blocks do not decode)", ErrMalformedPEMData, len(blocks))
+	}
+	return blocks, nil
+}
+
 // LoadCACertPool parses one or more PEM-encoded CA certificates from path into
 // a fresh x509.CertPool (custom-only, never merged with system roots). It fails
 // closed if any PEM block is damaged, non-CERTIFICATE, unparseable, or followed
@@ -77,37 +116,23 @@ func LoadCACertPool(path string) (*x509.CertPool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read CA certificate %q: %w", path, err)
 	}
+	blocks, err := DecodeStrictPEMBlocks(pemBytes)
+	if err != nil {
+		return nil, fmt.Errorf("CA certificate %q: %w", path, err)
+	}
 	pool := x509.NewCertPool()
-	rest := pemBytes
-	count := 0
-	for {
-		block, next := pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		consumed := rest[:len(rest)-len(next)]
-		if bytes.Count(consumed, []byte("-----BEGIN ")) > 1 {
-			return nil, fmt.Errorf("CA certificate %q: malformed PEM block before certificate %d", path, count)
-		}
+	for i, block := range blocks {
 		if block.Type != "CERTIFICATE" {
-			return nil, fmt.Errorf("CA certificate %q: PEM block %d has type %q, want \"CERTIFICATE\"", path, count, block.Type)
+			return nil, fmt.Errorf("CA certificate %q: PEM block %d has type %q, want \"CERTIFICATE\"", path, i, block.Type)
 		}
 		if len(block.Headers) != 0 {
-			return nil, fmt.Errorf("CA certificate %q: PEM block %d has unsupported PEM headers", path, count)
+			return nil, fmt.Errorf("CA certificate %q: PEM block %d has unsupported PEM headers", path, i)
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
-			return nil, fmt.Errorf("CA certificate %q: parse PEM block %d: %w", path, count, err)
+			return nil, fmt.Errorf("CA certificate %q: parse PEM block %d: %w", path, i, err)
 		}
 		pool.AddCert(cert)
-		count++
-		rest = next
-	}
-	if count == 0 {
-		return nil, fmt.Errorf("CA certificate %q: no valid PEM certificates found", path)
-	}
-	if len(bytes.TrimSpace(rest)) > 0 {
-		return nil, fmt.Errorf("CA certificate %q: trailing or malformed PEM data after %d certificate(s)", path, count)
 	}
 	return pool, nil
 }

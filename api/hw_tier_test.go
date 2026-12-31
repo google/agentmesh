@@ -261,14 +261,22 @@ func TestComputeHardwareKeyHash(t *testing.T) {
 	nonCanonicalEd := bytes.Repeat([]byte{0xff}, 32)
 	nonCanonicalEd[31] = 0x7f
 	nonCanonicalEd[0] = 0xf0 // y = p + 3 (non-canonical >= p)
+	smallOrderIdentity := [32]byte{0x01}
+	smallOrder8 := [32]byte{
+		0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0,
+		0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05,
+	}
+	negZeroIdentity := [32]byte{0x01}
+	negZeroIdentity[31] = 0x80
 	for _, tc := range []struct {
 		name string
 		raw  []byte
 	}{
 		{"short ed25519", []byte{1, 2, 3}},
 		{"small-order zero", make([]byte, 32)},
-		{"small-order identity", slices.Clone(ed25519SmallOrderY[1][:])},
-		{"small-order order 8", slices.Clone(ed25519SmallOrderY[2][:])},
+		{"small-order identity", slices.Clone(smallOrderIdentity[:])},
+		{"small-order order 8", slices.Clone(smallOrder8[:])},
+		{"negative zero x", slices.Clone(negZeroIdentity[:])},
 		{"off-curve ed25519", offCurveEd},
 		{"non-canonical y>=p", nonCanonicalEd},
 	} {

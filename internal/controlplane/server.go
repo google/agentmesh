@@ -51,6 +51,7 @@ import (
 	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/google/agentmesh/internal/storage"
 	"github.com/google/agentmesh/internal/tlsconfig"
+	"github.com/google/uuid"
 	golog "github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -3302,10 +3303,12 @@ func (s *Server) Addr() string {
 	return s.listener.Addr().String()
 }
 
-func cryptoRandUUID() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+func newUUIDv4() (string, error) {
+	u, err := uuid.NewRandom()
+	if err != nil {
+		return "", fmt.Errorf("generate UUIDv4: %w", err)
+	}
+	return u.String(), nil
 }
 
 func (s *Server) writeEnrollResponse(w http.ResponseWriter, resp *api.BootstrapEnrollResponse) {
@@ -3561,8 +3564,14 @@ func (s *Server) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 
 	// 3. Create new enrollment request (preserving verified hardware posture
 	// for manual approval mode).
+	enrollID, err := newUUIDv4()
+	if err != nil {
+		logger.Errorw("Failed to generate enrollment request ID", "peer_id", canonical, "error", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
 	enrollReq := &storage.EnrollmentRequest{
-		ID:           cryptoRandUUID(),
+		ID:           enrollID,
 		PeerID:       canonical,
 		PublicKey:    req.PublicKey,
 		TokenID:      tokenRecord.ID,

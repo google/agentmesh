@@ -22,6 +22,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/asn1"
 	"encoding/binary"
@@ -93,6 +94,8 @@ const (
 	meshEventHashDomainTag       = "agentmesh:mesh-event-hash:v1\x00"
 	maxRootKeyEpoch              = 0xFFFF
 	maxP256DERSigBytes           = 72
+	maxP384DERSigBytes           = 104
+	maxP521DERSigBytes           = 141
 )
 
 // ErrStaleMeshEvent indicates a cryptographically valid MeshEvent whose
@@ -136,39 +139,93 @@ func isNilInterfaceOrValue(v any) bool {
 	}
 }
 
-func normalizeP256LowS(derSig []byte) ([]byte, error) {
-	if len(derSig) == 0 || len(derSig) > maxP256DERSigBytes {
-		return nil, errors.New("invalid ASN.1 DER secp256r1 signature length")
+func ecdsaCurveParams(curve elliptic.Curve) (order, halfOrder *big.Int, maxDER int, hashFn func([]byte) []byte, err error) {
+	switch curve {
+	case elliptic.P256():
+		return p256Order, p256HalfOrder, maxP256DERSigBytes, func(m []byte) []byte { d := sha256.Sum256(m); return d[:] }, nil
+	case elliptic.P384():
+		n := elliptic.P384().Params().N
+		return n, new(big.Int).Rsh(n, 1), maxP384DERSigBytes, func(m []byte) []byte { d := sha512.Sum384(m); return d[:] }, nil
+	case elliptic.P521():
+		n := elliptic.P521().Params().N
+		return n, new(big.Int).Rsh(n, 1), maxP521DERSigBytes, func(m []byte) []byte { d := sha512.Sum512(m); return d[:] }, nil
+	default:
+		return nil, nil, 0, nil, fmt.Errorf("unsupported ecdsa curve %v", curve)
+	}
+}
+
+// NormalizeECDSALowS re-encodes a valid canonical ASN.1 DER ECDSA signature
+// for P-256, P-384, or P-521 into strict canonical low-S form (1 <= s <= N/2).
+func NormalizeECDSALowS(curve elliptic.Curve, derSig []byte) ([]byte, error) {
+	order, halfOrder, maxDER, _, err := ecdsaCurveParams(curve)
+	if err != nil {
+		return nil, err
+	}
+	if len(derSig) == 0 || len(derSig) > maxDER {
+		return nil, errors.New("invalid ASN.1 DER ecdsa signature length")
 	}
 	var parsed ecdsaDERSignature
 	rest, err := asn1.Unmarshal(derSig, &parsed)
 	if err != nil || len(rest) != 0 || parsed.R == nil || parsed.S == nil {
-		return nil, errors.New("malformed ASN.1 DER secp256r1 signature")
+		return nil, errors.New("malformed ASN.1 DER ecdsa signature")
 	}
-	if parsed.R.Sign() <= 0 || parsed.R.Cmp(p256Order) >= 0 || parsed.S.Sign() <= 0 || parsed.S.Cmp(p256Order) >= 0 {
-		return nil, errors.New("secp256r1 signature scalar out of range")
+	if parsed.R.Sign() <= 0 || parsed.R.Cmp(order) >= 0 || parsed.S.Sign() <= 0 || parsed.S.Cmp(order) >= 0 {
+		return nil, errors.New("ecdsa signature scalar out of range")
 	}
 	canonicalIn, err := asn1.Marshal(parsed)
 	if err != nil || !bytes.Equal(derSig, canonicalIn) {
-		return nil, errors.New("non-canonical ASN.1 DER secp256r1 signature")
+		return nil, errors.New("non-canonical ASN.1 DER ecdsa signature")
 	}
-	if parsed.S.Cmp(p256HalfOrder) > 0 {
-		parsed.S = new(big.Int).Sub(p256Order, parsed.S)
+	if parsed.S.Cmp(halfOrder) > 0 {
+		parsed.S = new(big.Int).Sub(order, parsed.S)
 		return asn1.Marshal(parsed)
 	}
 	return slices.Clone(derSig), nil
+}
+
+// VerifyECDSAStrictLowS verifies that sig is a canonical ASN.1 DER, low-S
+// ECDSA signature by pub over the curve-matched SHA-2 digest of payload
+// (SHA-256 for P-256, SHA-384 for P-384, SHA-512 for P-521).
+func VerifyECDSAStrictLowS(pub *ecdsa.PublicKey, payload, sig []byte) error {
+	if pub == nil || pub.X == nil || pub.Y == nil { //nolint:staticcheck // SA1019: stdlib pub.ECDH() panics in pointFromAffine when X or Y is nil
+		return errors.New("ecdsa verifying key is nil")
+	}
+	order, halfOrder, maxDER, hashFn, err := ecdsaCurveParams(pub.Curve)
+	if err != nil {
+		return err
+	}
+	if len(sig) == 0 || len(sig) > maxDER {
+		return errors.New("invalid ASN.1 DER ecdsa signature length")
+	}
+	if _, err := pub.ECDH(); err != nil {
+		return fmt.Errorf("invalid ecdsa verifying key: %w", err)
+	}
+	var parsed ecdsaDERSignature
+	rest, err := asn1.Unmarshal(sig, &parsed)
+	if err != nil || len(rest) != 0 || parsed.R == nil || parsed.S == nil {
+		return errors.New("malformed ASN.1 DER ecdsa signature")
+	}
+	if parsed.R.Sign() <= 0 || parsed.R.Cmp(order) >= 0 || parsed.S.Sign() <= 0 || parsed.S.Cmp(halfOrder) > 0 {
+		return errors.New("ecdsa signature must be canonical low-S")
+	}
+	reencoded, err := asn1.Marshal(parsed)
+	if err != nil || !bytes.Equal(sig, reencoded) {
+		return errors.New("non-canonical ASN.1 DER ecdsa signature")
+	}
+	if !ecdsa.Verify(pub, hashFn(payload), parsed.R, parsed.S) {
+		return errors.New("ecdsa signature verification failed")
+	}
+	return nil
+}
+
+func normalizeP256LowS(derSig []byte) ([]byte, error) {
+	return NormalizeECDSALowS(elliptic.P256(), derSig)
 }
 
 // VerifyP256StrictLowS verifies that sig is a canonical ASN.1 DER, low-S
 // secp256r1 ECDSA signature by pub over SHA-256(payload).
 func VerifyP256StrictLowS(pub *ecdsa.PublicKey, payload, sig []byte) error {
 	return verifyP256StrictLowS(pub, payload, sig)
-}
-
-// NormalizeP256LowS re-encodes a valid ASN.1 DER P-256 ECDSA signature into
-// strict canonical low-S form (1 <= s <= N/2).
-func NormalizeP256LowS(sig []byte) ([]byte, error) {
-	return normalizeP256LowS(sig)
 }
 
 // VerifyEd25519Strict verifies an RFC 8032 Ed25519 signature over payload,
@@ -330,32 +387,10 @@ func verifyP256StrictLowS(pub *ecdsa.PublicKey, payload, sig []byte) error {
 	if pub == nil || pub.Curve != elliptic.P256() {
 		return errors.New("ecdsa verifying key must be P-256")
 	}
-	if len(sig) == 0 || len(sig) > maxP256DERSigBytes {
-		return errors.New("invalid ASN.1 DER secp256r1 signature length")
-	}
 	if _, err := safeECDSAPublicKeyBytes(pub); err != nil {
 		return fmt.Errorf("invalid P-256 verifying key: %w", err)
 	}
-	if _, err := pub.ECDH(); err != nil {
-		return fmt.Errorf("invalid P-256 verifying key: %w", err)
-	}
-	var parsed ecdsaDERSignature
-	rest, err := asn1.Unmarshal(sig, &parsed)
-	if err != nil || len(rest) != 0 || parsed.R == nil || parsed.S == nil {
-		return errors.New("malformed ASN.1 DER secp256r1 signature")
-	}
-	if parsed.R.Sign() <= 0 || parsed.R.Cmp(p256Order) >= 0 || parsed.S.Sign() <= 0 || parsed.S.Cmp(p256HalfOrder) > 0 {
-		return errors.New("secp256r1 signature must be canonical low-S")
-	}
-	reencoded, err := asn1.Marshal(parsed)
-	if err != nil || !bytes.Equal(sig, reencoded) {
-		return errors.New("non-canonical ASN.1 DER secp256r1 signature")
-	}
-	digest := sha256.Sum256(payload)
-	if !ecdsa.Verify(pub, digest[:], parsed.R, parsed.S) {
-		return errors.New("secp256r1 signature verification failed")
-	}
-	return nil
+	return VerifyECDSAStrictLowS(pub, payload, sig)
 }
 
 func validateConcreteEd25519PrivateKey(k ed25519.PrivateKey) error {

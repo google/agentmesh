@@ -370,7 +370,7 @@ func TestKeysResponseV2DefeatsMITMInjection(t *testing.T) {
 			t.Fatal("VerifyKeysResponse MUST reject small-order Ed25519 key in PublicKeys")
 		}
 		// SignKeysResponse also rejects short private key without panicking.
-		if err := SignKeysResponse(&KeysResponse{PublicKeys: [][]byte{tier0Pub}}, []ed25519.PrivateKey{ed25519.PrivateKey{1, 2, 3}}, now); err == nil {
+		if err := SignKeysResponse(&KeysResponse{PublicKeys: [][]byte{tier0Pub}}, []ed25519.PrivateKey{{1, 2, 3}}, now); err == nil {
 			t.Fatal("SignKeysResponse MUST reject short ed25519.PrivateKey")
 		}
 	})

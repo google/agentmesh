@@ -27,7 +27,6 @@ import (
 	"crypto/sha512"
 	"crypto/subtle"
 	"crypto/x509"
-	"encoding/asn1"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/pem"
@@ -562,10 +561,6 @@ func ecdsaHashForCurve(c elliptic.Curve) (stdcrypto.Hash, func([]byte) []byte, e
 	}
 }
 
-type ecdsaDERSig struct {
-	R, S *big.Int
-}
-
 func validateHardwareRSAKey(k *rsa.PublicKey) error {
 	if k == nil || k.N == nil {
 		return errors.New("rsa public key is nil")
@@ -580,63 +575,13 @@ func validateHardwareRSAKey(k *rsa.PublicKey) error {
 	return nil
 }
 
-func normalizeECDSADERSigLowS(curve elliptic.Curve, derSig []byte) ([]byte, error) {
-	if curve == elliptic.P256() {
-		return api.NormalizeP256LowS(derSig)
-	}
-	var parsed ecdsaDERSig
-	rest, err := asn1.Unmarshal(derSig, &parsed)
-	if err != nil || len(rest) != 0 || parsed.R == nil || parsed.S == nil {
-		return nil, errors.New("malformed ASN.1 DER ecdsa signature")
-	}
-	order := curve.Params().N
-	halfOrder := new(big.Int).Rsh(order, 1)
-	if parsed.R.Sign() <= 0 || parsed.R.Cmp(order) >= 0 || parsed.S.Sign() <= 0 || parsed.S.Cmp(order) >= 0 {
-		return nil, errors.New("ecdsa signature scalar out of range")
-	}
-	if parsed.S.Cmp(halfOrder) > 0 {
-		parsed.S = new(big.Int).Sub(order, parsed.S)
-		return asn1.Marshal(parsed)
-	}
-	return slices.Clone(derSig), nil
-}
-
-func verifyECDSADERStrictLowS(pub *ecdsa.PublicKey, msg, sig []byte) error {
-	if pub.Curve == elliptic.P256() {
-		return api.VerifyP256StrictLowS(pub, msg, sig)
-	}
-	_, hashFn, err := ecdsaHashForCurve(pub.Curve)
-	if err != nil {
-		return err
-	}
-	var parsed ecdsaDERSig
-	rest, err := asn1.Unmarshal(sig, &parsed)
-	if err != nil || len(rest) != 0 || parsed.R == nil || parsed.S == nil {
-		return errors.New("malformed ASN.1 DER ecdsa hardware signature")
-	}
-	order := pub.Curve.Params().N
-	halfOrder := new(big.Int).Rsh(order, 1)
-	if parsed.R.Sign() <= 0 || parsed.R.Cmp(order) >= 0 || parsed.S.Sign() <= 0 || parsed.S.Cmp(halfOrder) > 0 {
-		return errors.New("non-canonical or high-S ecdsa hardware signature")
-	}
-	canonicalDER, err := asn1.Marshal(parsed)
-	if err != nil || !bytes.Equal(canonicalDER, sig) {
-		return errors.New("non-canonical ASN.1 DER ecdsa hardware signature")
-	}
-	digest := hashFn(msg)
-	if !ecdsa.Verify(pub, digest, parsed.R, parsed.S) {
-		return errors.New("ecdsa hardware signature verification failed")
-	}
-	return nil
-}
-
 func verifyHardwareSignature(pub stdcrypto.PublicKey, msg, sig []byte) error {
 	if len(sig) == 0 {
 		return errors.New("empty hardware signature")
 	}
 	switch k := pub.(type) {
 	case *ecdsa.PublicKey:
-		return verifyECDSADERStrictLowS(k, msg, sig)
+		return api.VerifyECDSAStrictLowS(k, msg, sig)
 	case ed25519.PublicKey:
 		return api.VerifyEd25519Strict(k, msg, sig)
 	case *rsa.PublicKey:
@@ -665,7 +610,7 @@ func signHardwarePayload(signer stdcrypto.Signer, msg []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		return normalizeECDSADERSigLowS(k.Curve, sig)
+		return api.NormalizeECDSALowS(k.Curve, sig)
 	case ed25519.PublicKey:
 		return signer.Sign(rand.Reader, msg, stdcrypto.Hash(0))
 	case *rsa.PublicKey:

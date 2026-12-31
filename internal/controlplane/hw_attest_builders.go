@@ -30,6 +30,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"slices"
 	"time"
 
@@ -437,6 +438,10 @@ func BuildSEVSNPHardwareEvidence(
 			},
 		},
 	}, hwKeyHash, nil
+}
+
+type ecdsaDERSig struct {
+	R, S *big.Int
 }
 
 func signRawECDSAP256(signer stdcrypto.Signer, msg []byte) ([]byte, error) {
