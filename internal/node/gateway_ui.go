@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	_ "embed"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/google/agentmesh/internal/usage"
 )
 
@@ -38,19 +40,31 @@ const (
 	maxUISessions       = 64
 )
 
+func mustNewUICache(ttl time.Duration) *ratelimit.TTLCache[[32]byte, struct{}] {
+	c, err := ratelimit.NewTTLCache[[32]byte, struct{}](maxUISessions, ttl, nil)
+	if err != nil {
+		panic(fmt.Sprintf("node: invalid gateway UI cache config: %v", err))
+	}
+	return c
+}
+
+func (rt *GatewayRuntime) ensureUICaches() {
+	rt.uiCachesOnce.Do(func() {
+		rt.uiHandoffs = mustNewUICache(uiHandoffTTL)
+		rt.uiCookies = mustNewUICache(uiSessionTTL)
+	})
+}
+
 // MintUISession mints a single-use, 60-second operator UI handoff code callable
 // exclusively over operator.sock by `agentmesh-node ui`. Exchanging it at
 // GET /ui?op_token= consumes the handoff code and mints a distinct 12h cookie.
 func (rt *GatewayRuntime) MintUISession() (string, time.Time) {
+	rt.ensureUICaches()
 	code := randomHex(32)
 	h := sha256.Sum256([]byte(code))
 	now := time.Now().UTC()
 	exp := now.Add(uiHandoffTTL)
-
-	rt.uiMu.Lock()
-	evictExpiredUIMapLocked(rt.uiHandoffs, now, maxUISessions)
-	rt.uiHandoffs[h] = exp
-	rt.uiMu.Unlock()
+	rt.uiHandoffs.AddAt(h, struct{}{}, now)
 	return code, exp
 }
 
@@ -58,71 +72,30 @@ func (rt *GatewayRuntime) exchangeUIHandoff(code string) (string, time.Time, boo
 	if code == "" {
 		return "", time.Time{}, false
 	}
+	rt.ensureUICaches()
 	h := sha256.Sum256([]byte(code))
 	now := time.Now().UTC()
 
-	rt.uiMu.Lock()
-	defer rt.uiMu.Unlock()
-
-	exp, ok := rt.uiHandoffs[h]
-	if !ok {
-		return "", time.Time{}, false
-	}
-	// Single-use: consume immediately whether expired or valid.
-	delete(rt.uiHandoffs, h)
-	if now.After(exp) {
+	// Single-use: consume atomically whether expired or valid.
+	if _, ok := rt.uiHandoffs.TakeAt(h, now); !ok {
 		return "", time.Time{}, false
 	}
 
 	cookieTok := randomHex(32)
 	cookieHash := sha256.Sum256([]byte(cookieTok))
 	cookieExp := now.Add(uiSessionTTL)
-	evictExpiredUIMapLocked(rt.uiCookies, now, maxUISessions)
-	rt.uiCookies[cookieHash] = cookieExp
+	rt.uiCookies.AddAt(cookieHash, struct{}{}, now)
 	return cookieTok, cookieExp, true
-}
-
-func evictExpiredUIMapLocked(m map[[32]byte]time.Time, now time.Time, maxEntries int) {
-	for k, exp := range m {
-		if now.After(exp) {
-			delete(m, k)
-		}
-	}
-	for len(m) >= maxEntries {
-		var oldestKey [32]byte
-		var oldestTime time.Time
-		first := true
-		for k, exp := range m {
-			if first || exp.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = exp
-				first = false
-			}
-		}
-		if first {
-			break
-		}
-		delete(m, oldestKey)
-	}
 }
 
 func (rt *GatewayRuntime) validUICookie(raw string) bool {
 	if raw == "" {
 		return false
 	}
+	rt.ensureUICaches()
 	h := sha256.Sum256([]byte(raw))
-	now := time.Now().UTC()
-	rt.uiMu.Lock()
-	defer rt.uiMu.Unlock()
-	exp, ok := rt.uiCookies[h]
-	if !ok {
-		return false
-	}
-	if now.After(exp) {
-		delete(rt.uiCookies, h)
-		return false
-	}
-	return true
+	_, ok := rt.uiCookies.GetAt(h, time.Now().UTC())
+	return ok
 }
 
 func (rt *GatewayRuntime) registerGatewayUIRoutes(mux *http.ServeMux) {
