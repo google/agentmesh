@@ -46,9 +46,9 @@ func TestNodeRevocationIntegration(t *testing.T) {
 	// 1. Create a mock policy file granting "router" role
 	policyFile := filepath.Join(tmpDir, "policies.yaml")
 	policyContent := `bindings:
-  - members: ["user:mock-user"]
+  - members: ["user:mock-user-1", "user:mock-user-2"]
     role: admin
-  - members: ["user:mock-user"]
+  - members: ["user:mock-user-1", "user:mock-user-2"]
     role: mesh:role:node
 roles:
   - name: admin
@@ -111,13 +111,14 @@ roles:
 
 	fetchPeerID(t, cpPort)
 
-	// 4. Start Node 1
+	// 4. Start Node 1 (distinct OIDC subject so banning Node 2 and its enrolling
+	// identity does not also revoke Node 1's subject on the router).
 	node1Home := filepath.Join(tmpDir, "node1_home")
 	node1 := launchNode(t, nodeBin,
 		append(os.Environ(), "HOME="+node1Home, "XDG_CONFIG_HOME="+filepath.Join(node1Home, ".config")),
 		node1Home, "run",
 		"--control-plane", fmt.Sprintf("http://127.0.0.1:%d", cpPort),
-		"--jwt", mintToken(map[string]interface{}{"sub": "mock-user", "roles": []string{api.RoleNode}}),
+		"--jwt", mintToken(map[string]interface{}{"sub": "mock-user-1", "roles": []string{api.RoleNode}}),
 		"--listen", "/ip4/127.0.0.1/udp/0/quic-v1",
 		"--allow-loopback",
 		"--api-token-path", tokenPath(t, "node1-token"),
@@ -130,7 +131,7 @@ roles:
 		append(os.Environ(), "HOME="+node2Home, "XDG_CONFIG_HOME="+filepath.Join(node2Home, ".config")),
 		node2Home, "run",
 		"--control-plane", fmt.Sprintf("http://127.0.0.1:%d", cpPort),
-		"--jwt", mintToken(map[string]interface{}{"sub": "mock-user", "roles": []string{api.RoleNode}}),
+		"--jwt", mintToken(map[string]interface{}{"sub": "mock-user-2", "roles": []string{api.RoleNode}}),
 		"--listen", "/ip4/127.0.0.1/udp/0/quic-v1",
 		"--allow-loopback",
 		"--api-token-path", tokenPath(t, "node2-token"),

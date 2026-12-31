@@ -25,6 +25,8 @@ import (
 
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
+	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"go.etcd.io/bbolt"
 )
 
@@ -50,24 +52,47 @@ func main() {
 		log.Fatal(err)
 	}
 
+	nodePriv, nodePub, err := libp2pcrypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		log.Fatal(err)
+	}
+	nodePeerID, err := peer.IDFromPublicKey(nodePub)
+	if err != nil {
+		log.Fatal(err)
+	}
+	nodePrivBytes, err := libp2pcrypto.MarshalPrivateKey(nodePriv)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	builder := biscuit.NewBuilder(priv)
-	_ = builder.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{
+	if err := builder.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{
 		Name: api.FactNode,
-		IDs:  []biscuit.Term{biscuit.String("12D3KooWHUTskEt6EwWk8sgzxHS9CH5dU5XHdPonVCKEdHoKCTtD")},
-	}})
-	_ = builder.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{
+		IDs:  []biscuit.Term{biscuit.String(nodePeerID.String())},
+	}}); err != nil {
+		log.Fatal(err)
+	}
+	if err := builder.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{
 		Name: api.FactRole,
 		IDs:  []biscuit.Term{biscuit.String(api.RoleNode)},
-	}})
-	_ = builder.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{
+	}}); err != nil {
+		log.Fatal(err)
+	}
+	if err := builder.AddAuthorityFact(biscuit.Fact{Predicate: biscuit.Predicate{
 		Name: api.FactExpiration,
 		IDs:  []biscuit.Term{biscuit.Date(time.Now().Add(24 * time.Hour))},
-	}})
+	}}); err != nil {
+		log.Fatal(err)
+	}
 	tok, err := builder.Build()
 	if err != nil {
 		log.Fatal(err)
 	}
 	biscuitBytes, err := tok.Serialize()
+	if err != nil {
+		log.Fatal(err)
+	}
+	addrsData, err := json.Marshal([]string{"/ip4/127.0.0.1/tcp/4002/p2p/QmYyQSo1sn1GjUuQwca9AdvV8Zeyvmxrww8dDnewPrfJs9"})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -77,13 +102,15 @@ func main() {
 		if err != nil {
 			return err
 		}
+		if err := b.Put([]byte("node_private_key"), nodePrivBytes); err != nil {
+			return err
+		}
 		if err := b.Put([]byte("identity_biscuit"), biscuitBytes); err != nil {
 			return err
 		}
 		if err := b.Put([]byte("control_plane_public_key"), pub); err != nil {
 			return err
 		}
-		addrsData, _ := json.Marshal([]string{"/ip4/127.0.0.1/tcp/4002/p2p/QmYyQSo1sn1GjUuQwca9AdvV8Zeyvmxrww8dDnewPrfJs9"})
 		if err := b.Put([]byte("router_addresses"), addrsData); err != nil {
 			return err
 		}
