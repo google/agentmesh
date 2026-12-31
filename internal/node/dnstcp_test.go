@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -223,5 +224,63 @@ func TestTCPFallbackResolver_NoServersReturnsOriginalResult(t *testing.T) {
 	_, err := r.LookupTXT(context.Background(), "_dnsaddr.example.com")
 	if !errors.Is(err, origErr) {
 		t.Errorf("LookupTXT() error = %v, want %v", err, origErr)
+	}
+}
+
+func TestFQDNName(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"_dnsaddr.example.com", "_dnsaddr.example.com."},
+		{"_dnsaddr.example.com.", "_dnsaddr.example.com."},
+		{"localhost", "localhost."},
+	}
+	for _, tc := range cases {
+		if got := fqdnName(tc.in); got != tc.want {
+			t.Errorf("fqdnName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestLookupTXTOverTCP_FailoverSingleDialAndCancel(t *testing.T) {
+	// Failing server accepts and immediately closes, counting dial attempts.
+	badLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = badLn.Close() })
+	var badDials atomic.Int32
+	go func() {
+		for {
+			c, err := badLn.Accept()
+			if err != nil {
+				return
+			}
+			badDials.Add(1)
+			_ = c.Close()
+		}
+	}()
+
+	want := []string{"dnsaddr=/ip4/1.2.3.4/tcp/4501/p2p/failover"}
+	good := startFakeDNSOverTCP(t, want)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got, err := lookupTXTOverTCP(ctx, "_dnsaddr.example.com", []string{badLn.Addr().String(), good})
+	if err != nil {
+		t.Fatalf("lookupTXTOverTCP failover failed: %v", err)
+	}
+	if len(got) != 1 || got[0] != want[0] {
+		t.Fatalf("lookupTXTOverTCP() = %v, want %v", got, want)
+	}
+	if dials := badDials.Load(); dials != 1 {
+		t.Fatalf("failing server dialed %d times, want 1", dials)
+	}
+
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := lookupTXTOverTCP(canceledCtx, "_dnsaddr.example.com", []string{good}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled lookupTXTOverTCP() err = %v, want context.Canceled", err)
 	}
 }

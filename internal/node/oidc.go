@@ -17,9 +17,9 @@ package node
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -37,16 +37,61 @@ import (
 	"golang.org/x/oauth2/clientcredentials"
 )
 
-// generatePKCE generates a PKCE code verifier and challenge.
-func generatePKCE() (string, string, error) {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
+// parseOIDCTokenResponse decodes an OAuth2/OIDC token endpoint response body,
+// preferring id_token when present and falling back to access_token. Unlike
+// golang.org/x/oauth2's token parser, it accepts id_token-only OIDC responses
+// (common on OIDC refresh/broker endpoints) and bounds non-200 error bodies.
+func parseOIDCTokenResponse(statusCode int, status string, body []byte) (jwtStr, refreshToken string, err error) {
+	if statusCode != http.StatusOK {
+		var errResp struct {
+			Error            string `json:"error"`
+			ErrorDescription string `json:"error_description"`
+		}
+		if json.Unmarshal(body, &errResp) == nil && errResp.Error != "" {
+			return "", "", fmt.Errorf("token error (status %s): %s - %s", status, errResp.Error, errResp.ErrorDescription)
+		}
+		return "", "", fmt.Errorf("token endpoint returned %s: %s", status, bodySnippet(body))
+	}
+	var tokenResp struct {
+		AccessToken  string `json:"access_token"`
+		IDToken      string `json:"id_token"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.Unmarshal(body, &tokenResp); err != nil {
+		return "", "", fmt.Errorf("failed to decode token response: %w", err)
+	}
+	jwtStr = tokenResp.AccessToken
+	if tokenResp.IDToken != "" {
+		jwtStr = tokenResp.IDToken
+	}
+	if jwtStr == "" {
+		return "", "", errors.New("token response did not contain an access_token or id_token")
+	}
+	return jwtStr, tokenResp.RefreshToken, nil
+}
+
+func (n *AgentMeshNode) postOIDCTokenForm(ctx context.Context, tokenURL string, form url.Values) (jwtStr, refreshToken string, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
 		return "", "", err
 	}
-	verifier := base64.RawURLEncoding.EncodeToString(b)
-	hash := sha256.Sum256([]byte(verifier))
-	challenge := base64.RawURLEncoding.EncodeToString(hash[:])
-	return verifier, challenge, nil
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := n.oidcHTTPClient(10 * time.Second).Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer func() {
+		if cErr := resp.Body.Close(); cErr != nil {
+			logger.Errorw("Failed to close response body", "error", cErr)
+		}
+	}()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxControlPlaneBodyBytes))
+	if err != nil {
+		return "", "", err
+	}
+	return parseOIDCTokenResponse(resp.StatusCode, resp.Status, body)
 }
 
 // FetchJWT fetches a JWT token using the Client Credentials flow.
@@ -161,10 +206,7 @@ func (n *AgentMeshNode) InteractiveLoginWithMode(ctx context.Context, authURL, t
 	}
 	state := base64.RawURLEncoding.EncodeToString(stateBytes)
 
-	verifier, challenge, err := generatePKCE()
-	if err != nil {
-		return "", fmt.Errorf("failed to generate PKCE: %w", err)
-	}
+	verifier := oauth2.GenerateVerifier()
 
 	var redirectURI string
 	var listener net.Listener
@@ -200,29 +242,33 @@ func (n *AgentMeshNode) InteractiveLoginWithMode(ctx context.Context, authURL, t
 		}
 	}
 
-	authReq, err := http.NewRequest("GET", authURL, nil)
+	parsedAuthURL, err := url.Parse(authURL)
 	if err != nil {
 		return "", fmt.Errorf("failed to create auth request: %w", err)
 	}
-	q := authReq.URL.Query()
-	q.Add("response_type", "code")
-	q.Add("client_id", clientID)
-	q.Add("redirect_uri", redirectURI)
-	scope := "openid email profile"
+	if parsedAuthURL.Fragment != "" {
+		return "", errors.New("authorization endpoint URL must not contain a fragment")
+	}
+	scopes := []string{"openid", "email", "profile"}
+	authOpts := []oauth2.AuthCodeOption{oauth2.S256ChallengeOption(verifier)}
 	if requestRefresh {
-		scope += " offline_access"
-		q.Add("access_type", "offline")
-		q.Add("prompt", "consent")
+		scopes = append(scopes, "offline_access")
+		authOpts = append(authOpts, oauth2.AccessTypeOffline, oauth2.SetAuthURLParam("prompt", "consent"))
 	}
-	q.Add("scope", scope)
-	q.Add("state", state)
-	q.Add("code_challenge", challenge)
-	q.Add("code_challenge_method", "S256")
 	if audience != "" {
-		q.Add("audience", audience)
+		authOpts = append(authOpts, oauth2.SetAuthURLParam("audience", audience))
 	}
-	authReq.URL.RawQuery = q.Encode()
-	targetURL := authReq.URL.String()
+	oauthCfg := &oauth2.Config{
+		ClientID:    clientID,
+		RedirectURL: redirectURI,
+		Scopes:      scopes,
+		Endpoint: oauth2.Endpoint{
+			AuthURL:   authURL,
+			TokenURL:  tokenURL,
+			AuthStyle: oauth2.AuthStyleInParams,
+		},
+	}
+	targetURL := oauthCfg.AuthCodeURL(state, authOpts...)
 
 	// In an interactive (loopback) flow, try to open the browser up front. If it
 	// can't be opened, nothing will complete the redirect, so when the provider
@@ -361,20 +407,7 @@ func (n *AgentMeshNode) InteractiveLoginWithMode(ctx context.Context, authURL, t
 	tokenData.Set("code", code)
 	tokenData.Set("redirect_uri", redirectURI)
 	tokenData.Set("code_verifier", verifier)
-
-	req, err := http.NewRequestWithContext(ctx, "POST", tokenURL, strings.NewReader(tokenData.Encode()))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	client := n.oidcHTTPClient(10 * time.Second)
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-
-	jwt, refreshToken, err := parseTokenResponse(resp)
+	jwtStr, refreshToken, err := n.postOIDCTokenForm(ctx, tokenURL, tokenData)
 	if err != nil {
 		return "", err
 	}
@@ -383,7 +416,7 @@ func (n *AgentMeshNode) InteractiveLoginWithMode(ctx context.Context, authURL, t
 			logger.Warnw("Failed to save refresh token", "error", err)
 		}
 	}
-	return jwt, nil
+	return jwtStr, nil
 }
 
 func stdinIsInteractive() bool {
@@ -615,48 +648,6 @@ func (n *AgentMeshNode) DeviceLogin(ctx context.Context, deviceAuthURL, tokenURL
 	}
 }
 
-func parseTokenResponse(resp *http.Response) (jwt string, refreshToken string, err error) {
-	defer func() {
-		if closeErr := resp.Body.Close(); closeErr != nil {
-			logger.Errorw("Failed to close response body", "error", closeErr)
-		}
-	}()
-
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxControlPlaneBodyBytes))
-	if readErr != nil {
-		return "", "", readErr
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		var errResp struct {
-			Error            string `json:"error"`
-			ErrorDescription string `json:"error_description"`
-		}
-		if unmarshalErr := json.Unmarshal(body, &errResp); unmarshalErr == nil && errResp.Error != "" {
-			return "", "", fmt.Errorf("token request failed: %s - %s", errResp.Error, errResp.ErrorDescription)
-		}
-		return "", "", fmt.Errorf("token request failed with status: %s", resp.Status)
-	}
-
-	var tokenResp struct {
-		AccessToken  string `json:"access_token"`
-		IdToken      string `json:"id_token"`
-		RefreshToken string `json:"refresh_token"`
-	}
-	if err := json.Unmarshal(body, &tokenResp); err != nil {
-		return "", "", err
-	}
-
-	jwt = tokenResp.AccessToken
-	if tokenResp.IdToken != "" {
-		jwt = tokenResp.IdToken
-	}
-	if jwt == "" {
-		return "", "", fmt.Errorf("token response did not contain an access_token or id_token")
-	}
-	return jwt, tokenResp.RefreshToken, nil
-}
-
 // oidcDiscoveryTimeout bounds a single OIDC discovery HTTP call so an
 // unresponsive issuer can't hang "join"/"run --join" indefinitely. A var
 // (not const) so tests can shrink it instead of waiting out the real value.
@@ -745,6 +736,7 @@ func openBrowser(targetURL string) error {
 }
 
 // RefreshJWT refreshes the OIDC token using the stored refresh token.
+// It returns a non-empty newRefreshToken only when the IdP rotates the refresh token.
 func (n *AgentMeshNode) RefreshJWT(ctx context.Context, tokenURL, clientID, clientSecret, refreshToken string) (string, string, error) {
 	tokenData := url.Values{}
 	tokenData.Set("grant_type", "refresh_token")
@@ -753,50 +745,12 @@ func (n *AgentMeshNode) RefreshJWT(ctx context.Context, tokenURL, clientID, clie
 	if clientSecret != "" {
 		tokenData.Set("client_secret", clientSecret)
 	}
-
-	req, err := http.NewRequestWithContext(ctx, "POST", tokenURL, strings.NewReader(tokenData.Encode()))
+	jwtStr, newRefresh, err := n.postOIDCTokenForm(ctx, tokenURL, tokenData)
 	if err != nil {
-		return "", "", err
+		return "", "", fmt.Errorf("refresh token request failed: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	client := n.oidcHTTPClient(10 * time.Second)
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", "", err
+	if newRefresh == refreshToken {
+		newRefresh = ""
 	}
-	defer func() {
-		if err := resp.Body.Close(); err != nil {
-			logger.Errorw("Failed to close response body", "error", err)
-		}
-	}()
-
-	if resp.StatusCode != http.StatusOK {
-		var errResp struct {
-			Error            string `json:"error"`
-			ErrorDescription string `json:"error_description"`
-		}
-		if err := json.NewDecoder(io.LimitReader(resp.Body, maxControlPlaneBodyBytes)).Decode(&errResp); err == nil && errResp.Error != "" {
-			return "", "", fmt.Errorf("refresh token request failed (status %s): %s - %s", resp.Status, errResp.Error, errResp.ErrorDescription)
-		}
-		return "", "", fmt.Errorf("refresh token request failed with status: %s", resp.Status)
-	}
-
-	var tokenResp struct {
-		AccessToken  string `json:"access_token"`
-		IdToken      string `json:"id_token"`
-		RefreshToken string `json:"refresh_token"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxControlPlaneBodyBytes)).Decode(&tokenResp); err != nil {
-		return "", "", err
-	}
-
-	jwtStr := tokenResp.AccessToken
-	if tokenResp.IdToken != "" {
-		jwtStr = tokenResp.IdToken
-	}
-	if jwtStr == "" {
-		return "", "", fmt.Errorf("token response did not contain an access_token or id_token")
-	}
-	return jwtStr, tokenResp.RefreshToken, nil
+	return jwtStr, newRefresh, nil
 }

@@ -16,20 +16,18 @@ package node
 
 import (
 	"context"
-	"encoding/binary"
-	"fmt"
-	"io"
+	"errors"
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	madns "github.com/multiformats/go-multiaddr-dns"
-	"golang.org/x/net/dns/dnsmessage"
 )
 
-// fqdnName appends a trailing dot, which dnsmessage.NewName requires for a
-// fully-qualified name, unless the caller already supplied one.
+// fqdnName ensures name ends with a trailing dot so net.Resolver queries it as
+// a rooted FQDN without expanding local resolv.conf search domains (e.g. ndots:5).
 func fqdnName(name string) string {
 	if strings.HasSuffix(name, ".") {
 		return name
@@ -44,15 +42,6 @@ func fqdnName(name string) string {
 // truncated reply a resolver would normally retry over TCP on its own - which
 // breaks resolution of libp2p's dnsaddr TXT records (often several entries)
 // even though the record itself is fine and a plain TCP query resolves it.
-//
-// Observed concretely on a ChromeOS Crostini VM: its DNS proxy answered a
-// multi-entry dnsaddr TXT record with an empty result over plain UDP, and a
-// direct UDP query to 8.8.8.8/1.1.1.1 from the same VM came back partial and
-// flagged as a malformed packet - while `dig +tcp` and a second Linux machine
-// on the same network resolved it correctly every time. That points at the
-// VM's handling of a fragmented/oversized UDP response, not the record or
-// the wider network, so retrying over TCP - which needs no fragmentation -
-// is the fix rather than anything specific to that one environment.
 type tcpFallbackResolver struct {
 	def madns.BasicResolver
 	// servers overrides the nameservers used for the TCP retry; only set in
@@ -103,97 +92,41 @@ func (r *tcpFallbackResolver) LookupTXT(ctx context.Context, name string) ([]str
 	return tcpTXT, nil
 }
 
-// lookupTXTOverTCP resolves a TXT record with a direct, length-prefixed
-// DNS-over-TCP exchange (RFC 1035 section 4.2.2) against servers in order,
-// bypassing the standard resolver's UDP-first behavior entirely.
+// lookupTXTOverTCP resolves a TXT record over DNS-over-TCP (RFC 1035 §4.2.2)
+// against servers in order using Go's pure-Go stdlib net.Resolver. Because
+// *net.TCPConn does not implement net.PacketConn, net.Resolver automatically
+// uses 2-byte big-endian length-prefixed TCP framing, validates TXID/RCode,
+// concatenates multi-string TXT RDATA, and honors context cancellation.
 func lookupTXTOverTCP(ctx context.Context, name string, servers []string) ([]string, error) {
-	qname, err := dnsmessage.NewName(fqdnName(name))
-	if err != nil {
-		return nil, fmt.Errorf("invalid DNS name %q: %w", name, err)
-	}
-	query := dnsmessage.Message{
-		Header: dnsmessage.Header{ID: uint16(time.Now().UnixNano()), RecursionDesired: true},
-		Questions: []dnsmessage.Question{{
-			Name:  qname,
-			Type:  dnsmessage.TypeTXT,
-			Class: dnsmessage.ClassINET,
-		}},
-	}
-	packed, err := query.Pack()
-	if err != nil {
-		return nil, fmt.Errorf("failed to build DNS query: %w", err)
-	}
-
+	d := net.Dialer{Timeout: 5 * time.Second}
+	fqdn := fqdnName(name)
 	var lastErr error
 	for _, server := range servers {
-		txt, err := exchangeTCP(ctx, server, packed)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		srv := server
+		var dialed atomic.Bool
+		r := &net.Resolver{
+			PreferGo: true,
+			Dial: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+				// Bound net.Resolver's internal resolv.conf retry loop to a
+				// single TCP attempt per server before failing over to the next.
+				if !dialed.CompareAndSwap(false, true) {
+					return nil, errors.New("dnstcp: server already attempted")
+				}
+				return d.DialContext(dialCtx, "tcp", srv)
+			},
+		}
+		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		txt, err := r.LookupTXT(qCtx, fqdn)
+		cancel()
 		if err == nil {
 			return txt, nil
 		}
 		lastErr = err
 	}
 	return nil, lastErr
-}
-
-func exchangeTCP(ctx context.Context, server string, query []byte) ([]string, error) {
-	d := net.Dialer{Timeout: 5 * time.Second}
-	conn, err := d.DialContext(ctx, "tcp", server)
-	if err != nil {
-		return nil, fmt.Errorf("dial %s: %w", server, err)
-	}
-	defer func() { _ = conn.Close() }()
-	deadline := time.Now().Add(5 * time.Second)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
-	_ = conn.SetDeadline(deadline)
-
-	// conn.Write/Read below only respect the deadline above, not ctx
-	// cancellation directly; close the connection as soon as the caller's
-	// context is done so a cancelled/timed-out caller isn't stuck waiting
-	// out the full deadline.
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = conn.Close()
-		case <-done:
-		}
-	}()
-
-	var lenBuf [2]byte
-	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(query)))
-	if _, err := conn.Write(lenBuf[:]); err != nil {
-		return nil, fmt.Errorf("writing length prefix to %s: %w", server, err)
-	}
-	if _, err := conn.Write(query); err != nil {
-		return nil, fmt.Errorf("writing query to %s: %w", server, err)
-	}
-
-	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-		return nil, fmt.Errorf("reading response length from %s: %w", server, err)
-	}
-	resp := make([]byte, binary.BigEndian.Uint16(lenBuf[:]))
-	if _, err := io.ReadFull(conn, resp); err != nil {
-		return nil, fmt.Errorf("reading response from %s: %w", server, err)
-	}
-
-	var msg dnsmessage.Message
-	if err := msg.Unpack(resp); err != nil {
-		return nil, fmt.Errorf("parsing DNS response from %s: %w", server, err)
-	}
-	if msg.RCode != dnsmessage.RCodeSuccess {
-		return nil, fmt.Errorf("%s returned %s", server, msg.RCode)
-	}
-
-	var out []string
-	for _, ans := range msg.Answers {
-		if txtRes, ok := ans.Body.(*dnsmessage.TXTResource); ok {
-			out = append(out, strings.Join(txtRes.TXT, ""))
-		}
-	}
-	return out, nil
 }
 
 // resolvConfPath is a package-level var (rather than a hardcoded literal)
