@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"filippo.io/edwards25519"
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 )
 
@@ -48,23 +49,22 @@ func TestEdwards25519MatchesStdlibEd25519(t *testing.T) {
 		h[31] |= 64
 		var wide [64]byte
 		copy(wide[:32], h[:32])
-		var s scalar
-		if err := s.setUniformBytes(wide[:]); err != nil {
+		s, err := edwards25519.NewScalar().SetUniformBytes(wide[:])
+		if err != nil {
 			t.Fatal(err)
 		}
-		var p, p2 point
-		p.scalarBaseMult(&s)
-		got := p.bytes()
+		p := edwards25519.NewIdentityPoint().ScalarBaseMult(s)
+		got := pointBytes(p)
 		if !bytes.Equal(got[:], wantPub) {
 			t.Fatalf("scalarBaseMult mismatch:\ngot  %x\nwant %x", got, wantPub)
 		}
-		p2.scalarMult(&s, &pointBase)
-		if !p.equal(&p2) {
-			t.Fatal("scalarMult(s, B) != scalarBaseMult(s)")
+		p2 := edwards25519.NewIdentityPoint().ScalarMult(s, edwards25519.NewGeneratorPoint())
+		if p.Equal(p2) != 1 {
+			t.Fatal("ScalarMult(s, B) != ScalarBaseMult(s)")
 		}
-		var dec point
-		if err := dec.setBytes(got[:]); err != nil || !dec.equal(&p) {
-			t.Fatalf("setBytes round-trip failed: err=%v", err)
+		dec, err := decodeCanonicalPoint(got[:])
+		if err != nil || dec.Equal(p) != 1 {
+			t.Fatalf("decodeCanonicalPoint round-trip failed: err=%v", err)
 		}
 	}
 
@@ -72,16 +72,15 @@ func TestEdwards25519MatchesStdlibEd25519(t *testing.T) {
 	nonCanon := bytes.Repeat([]byte{0xff}, 32)
 	nonCanon[0] = 0xed
 	nonCanon[31] = 0x7f
-	var p point
-	if err := p.setBytes(nonCanon); err == nil {
-		t.Fatal("expected setBytes to reject y == p")
+	if _, err := decodeCanonicalPoint(nonCanon); err == nil {
+		t.Fatal("expected decodeCanonicalPoint to reject y == p")
 	}
 	// Reject non-canonical negative zero x (y = 1, sign = 1).
 	negZero := make([]byte, 32)
 	negZero[0] = 1
 	negZero[31] = 0x80
-	if err := p.setBytes(negZero); err == nil {
-		t.Fatal("expected setBytes to reject negative zero x")
+	if _, err := decodeCanonicalPoint(negZero); err == nil {
+		t.Fatal("expected decodeCanonicalPoint to reject negative zero x")
 	}
 	// Reject non-canonical scalar >= l.
 	lBytes := []byte{
@@ -90,30 +89,28 @@ func TestEdwards25519MatchesStdlibEd25519(t *testing.T) {
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
 	}
-	var sc scalar
-	if err := sc.setCanonicalBytes(lBytes); err == nil {
-		t.Fatal("expected setCanonicalBytes to reject scalar == l")
+	if _, err := edwards25519.NewScalar().SetCanonicalBytes(lBytes); err == nil {
+		t.Fatal("expected SetCanonicalBytes to reject scalar == l")
 	}
 	// Scalar invert round-trip.
 	a, err := randomNonZeroScalar(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var inv, prod, one scalar
-	if !inv.invert(&a) {
-		t.Fatal("invert failed on non-zero scalar")
+	inv, ok := invertNonZeroScalar(a)
+	if !ok {
+		t.Fatal("invertNonZeroScalar failed on non-zero scalar")
 	}
-	prod.mul(&a, &inv)
-	one.setOne()
-	if prod.bytes() != one.bytes() {
-		t.Fatalf("a * a^-1 != 1: %x", prod.bytes())
+	prod := edwards25519.NewScalar().Multiply(a, inv)
+	if scalarBytes(prod) != scalarBytes(scalarOne) {
+		t.Fatalf("a * a^-1 != 1: %x", scalarBytes(prod))
 	}
 	// Small-order points detected.
-	var idPt point
-	if err := idPt.setBytes(append([]byte{1}, make([]byte, 31)...)); err != nil {
+	idPt, err := decodeCanonicalPoint(append([]byte{1}, make([]byte, 31)...))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !idPt.isSmallOrder() {
+	if !isSmallOrder(idPt) {
 		t.Fatal("identity must be reported as small-order")
 	}
 }
@@ -404,7 +401,7 @@ func TestFROSTBoundaryAndConcurrencyRegressions(t *testing.T) {
 	}
 
 	// VerifyKeyPackage rejects zero secret & identity commitment; Sign rejects > maxSigners.
-	idBytes := pointIdentity.bytes()
+	idBytes := pointBytes(identityPoint)
 	badKP := &KeyPackage{ID: 1, MinSigners: 2, MaxSigners: 3, GroupKey: idBytes, Commitments: [][32]byte{idBytes, idBytes}}
 	if err := VerifyKeyPackage(badKP); err == nil {
 		t.Fatal("VerifyKeyPackage accepted zero secret / identity commitment")
@@ -419,24 +416,24 @@ func TestFROSTBoundaryAndConcurrencyRegressions(t *testing.T) {
 	}
 
 	// isTorsionFree rejects mixed-order point B + T (order 2 torsion).
-	var order2 [32]byte // (0, -1): y = p - 1 = 0xed, 0xff...0xff, 0x7f
+	var order2 [32]byte // (0, -1): y = p - 1 = 0xec, 0xff...0xff, 0x7f
 	order2[0] = 0xec
 	for i := 1; i < 31; i++ {
 		order2[i] = 0xff
 	}
 	order2[31] = 0x7f
-	var tPt, mixed point
-	if err := tPt.setBytes(order2[:]); err != nil {
-		t.Fatalf("setBytes(order2): %v", err)
+	tPt, err := decodeCanonicalPoint(order2[:])
+	if err != nil {
+		t.Fatalf("decodeCanonicalPoint(order2): %v", err)
 	}
-	if !tPt.isSmallOrder() {
+	if !isSmallOrder(tPt) {
 		t.Fatal("expected order-2 point to be small-order")
 	}
-	mixed.add(&pointBase, &tPt)
-	if mixed.isSmallOrder() || mixed.isTorsionFree() {
+	mixed := edwards25519.NewIdentityPoint().Add(edwards25519.NewGeneratorPoint(), tPt)
+	if isSmallOrder(mixed) || isTorsionFree(mixed) {
 		t.Fatal("expected mixed-order B+T to be non-small-order and NOT torsion-free")
 	}
-	if !pointBase.isTorsionFree() {
+	if !isTorsionFree(edwards25519.NewGeneratorPoint()) {
 		t.Fatal("expected basepoint B to be torsion-free")
 	}
 
@@ -514,18 +511,19 @@ func TestFROSTRound2ShareAndSessionRegressions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var order2, y1, badY point
 	order2Bytes := [32]byte{0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f}
-	if err := order2.setBytes(order2Bytes[:]); err != nil {
+	order2, err := decodeCanonicalPoint(order2Bytes[:])
+	if err != nil {
 		t.Fatal(err)
 	}
 	y1Bytes := pub.VerifyingShares[1]
-	if err := y1.setBytes(y1Bytes[:]); err != nil {
+	y1, err := decodeCanonicalPoint(y1Bytes[:])
+	if err != nil {
 		t.Fatal(err)
 	}
-	badY.add(&y1, &order2)
+	badY := edwards25519.NewIdentityPoint().Add(y1, order2)
 	torsionPub := pub.Clone()
-	torsionPub.VerifyingShares[1] = badY.bytes()
+	torsionPub.VerifyingShares[1] = pointBytes(badY)
 	if err := VerifySignatureShare(torsionPub, comms, []byte("msg"), sh1); err == nil {
 		t.Fatal("VerifySignatureShare accepted non-torsion-free verifying share")
 	}
