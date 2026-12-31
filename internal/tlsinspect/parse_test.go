@@ -16,7 +16,6 @@ package tlsinspect
 
 import (
 	"bytes"
-	"crypto/fips140"
 	"crypto/tls"
 	"encoding/binary"
 	"io"
@@ -63,40 +62,6 @@ func fragmentHandshakePayload(payload []byte, chunkSize int) []byte {
 	return out.Bytes()
 }
 
-// injectECHExtension appends a syntactically valid 0xfe0d (ECH) extension to a
-// captured ClientHello TLS record without requiring non-FIPS X25519 keygen, so
-// ECH detection is tested under both standard and GODEBUG=fips140=only modes.
-func injectECHExtension(t *testing.T, rec []byte) []byte {
-	t.Helper()
-	if len(rec) < 9 {
-		t.Fatalf("record too short: %d", len(rec))
-	}
-	payload := append([]byte(nil), rec[5:]...)
-	// Skip handshake header (4), legacy_version (2), random (32).
-	off := 4 + 2 + 32
-	sidLen := int(payload[off])
-	off += 1 + sidLen
-	csLen := int(binary.BigEndian.Uint16(payload[off : off+2]))
-	off += 2 + csLen
-	compLen := int(payload[off])
-	off += 1 + compLen
-	extLenOff := off
-	extLen := int(binary.BigEndian.Uint16(payload[extLenOff : extLenOff+2]))
-	// Append a 4-byte ECH extension header + 4-byte payload (type=0xfe0d, len=4).
-	echExt := []byte{0xfe, 0x0d, 0x00, 0x04, 0x00, 0x01, 0x02, 0x03}
-	payload = append(payload, echExt...)
-	binary.BigEndian.PutUint16(payload[extLenOff:extLenOff+2], uint16(extLen+len(echExt)))
-	hsLen := len(payload) - 4
-	payload[1] = byte(hsLen >> 16)
-	payload[2] = byte(hsLen >> 8)
-	payload[3] = byte(hsLen)
-	out := make([]byte, 5+len(payload))
-	copy(out[:3], rec[:3])
-	binary.BigEndian.PutUint16(out[3:5], uint16(len(payload)))
-	copy(out[5:], payload)
-	return out
-}
-
 func TestReadClientHello(t *testing.T) {
 	normalRec := captureClientHelloRecord(t, &tls.Config{
 		ServerName:         "api.example.com",
@@ -129,19 +94,13 @@ func TestReadClientHello(t *testing.T) {
 	badFragVer.Write([]byte{RecordTypeHandshake, 0x03, 0x00, byte(len(rem) >> 8), byte(len(rem))})
 	badFragVer.Write(rem)
 
-	var echRec []byte
-	echWantSNI := "api.example.com"
-	if !fips140.Enabled() {
-		echRec = captureClientHelloRecord(t, &tls.Config{
-			MinVersion:                     tls.VersionTLS13,
-			ServerName:                     "inner.example.com",
-			EncryptedClientHelloConfigList: buildECHConfigList(t, "outer.example.com"),
-			InsecureSkipVerify:             true,
-		})
-		echWantSNI = "outer.example.com"
-	} else {
-		echRec = injectECHExtension(t, normalRec)
-	}
+	echRec := captureClientHelloRecord(t, &tls.Config{
+		MinVersion:                     tls.VersionTLS13,
+		ServerName:                     "inner.example.com",
+		EncryptedClientHelloConfigList: buildECHConfigList(t, "outer.example.com"),
+		InsecureSkipVerify:             true,
+	})
+	const echWantSNI = "outer.example.com"
 
 	cases := []struct {
 		name       string
@@ -260,20 +219,14 @@ func TestParseClientHelloHandshake(t *testing.T) {
 	})
 	normalPayload := normalRec[5:]
 
-	var echPayload []byte
-	echWantSNI := "svc.example.com"
-	if !fips140.Enabled() {
-		echRec := captureClientHelloRecord(t, &tls.Config{
-			MinVersion:                     tls.VersionTLS13,
-			ServerName:                     "inner.example.com",
-			EncryptedClientHelloConfigList: buildECHConfigList(t, "outer.example.com"),
-			InsecureSkipVerify:             true,
-		})
-		echPayload = echRec[5:]
-		echWantSNI = "outer.example.com"
-	} else {
-		echPayload = injectECHExtension(t, normalRec)[5:]
-	}
+	echRec := captureClientHelloRecord(t, &tls.Config{
+		MinVersion:                     tls.VersionTLS13,
+		ServerName:                     "inner.example.com",
+		EncryptedClientHelloConfigList: buildECHConfigList(t, "outer.example.com"),
+		InsecureSkipVerify:             true,
+	})
+	echPayload := echRec[5:]
+	const echWantSNI = "outer.example.com"
 
 	trailingPayload := append(append([]byte(nil), normalPayload...), 0x00)
 	nonClientHello := append([]byte{0x02}, normalPayload[1:]...)

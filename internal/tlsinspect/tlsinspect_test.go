@@ -30,12 +30,14 @@ import (
 )
 
 // buildECHConfigList constructs a valid RFC 9180 / draft-ietf-tls-esni-18
-// ECHConfigList for crypto/tls so a standard Go tls.Client emits a real
-// Encrypted Client Hello (0xfe0d) extension with outerSNI as its cleartext
-// public_name and encrypts the inner ServerName.
+// ECHConfigList for crypto/tls using FIPS 140-3 approved DHKEM(P-256,
+// HKDF-SHA256) + HKDF-SHA256 + AES-128-GCM so a standard Go tls.Client emits a
+// real Encrypted Client Hello (0xfe0d) extension under both default and
+// GODEBUG=fips140=only builds, with outerSNI as its cleartext public_name and
+// an encrypted inner ServerName.
 func buildECHConfigList(t *testing.T, outerSNI string) []byte {
 	t.Helper()
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	priv, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
 	}
@@ -43,7 +45,7 @@ func buildECHConfigList(t *testing.T, outerSNI string) []byte {
 
 	var contents []byte
 	contents = append(contents, 0x01)       // config_id = 1
-	contents = append(contents, 0x00, 0x20) // kem_id = DHKEM(X25519, HKDF-SHA256)
+	contents = append(contents, 0x00, 0x10) // kem_id = DHKEM(P-256, HKDF-SHA256)
 	contents = binary.BigEndian.AppendUint16(contents, uint16(len(pub)))
 	contents = append(contents, pub...)
 	contents = binary.BigEndian.AppendUint16(contents, 4) // cipher_suites length
@@ -194,6 +196,7 @@ func TestVerifyClientHelloWithTLSServer(t *testing.T) {
 	})
 
 	t.Run("encrypted_client_hello_ech_rejected_even_when_outer_sni_matches", func(t *testing.T) {
+		var gotSNI string
 		var inspectErr error
 		tlsCfg := baseTLSConfig()
 		tlsCfg.MinVersion = tls.VersionTLS13
@@ -203,13 +206,17 @@ func TestVerifyClientHelloWithTLSServer(t *testing.T) {
 		tlsCfg.EncryptedClientHelloConfigList = buildECHConfigList(t, "db.internal.example.com")
 
 		client := &http.Client{
-			Transport: interceptingTransport(ts.Listener.Addr().String(), "db.internal.example.com", tlsCfg, func(_ string, err error) {
+			Transport: interceptingTransport(ts.Listener.Addr().String(), "db.internal.example.com", tlsCfg, func(sni string, err error) {
+				gotSNI = sni
 				inspectErr = err
 			}),
 		}
 		_, err := client.Get("https://evil.example.com/healthz")
 		if err == nil {
 			t.Fatal("expected TLS handshake with ECH to be rejected")
+		}
+		if gotSNI != "db.internal.example.com" {
+			t.Fatalf("gotSNI = %q, want outer public_name db.internal.example.com", gotSNI)
 		}
 		if inspectErr == nil || !strings.Contains(inspectErr.Error(), "Encrypted Client Hello") {
 			t.Fatalf("expected ECH rejection error from VerifyClientHello, got %v", inspectErr)
