@@ -1754,9 +1754,7 @@ func TestTaintAndManifestHardeningRegressions(t *testing.T) {
 			fRec := httptest.NewRecorder()
 			n.serveHTTPMCPWithPinnedDigest(fRec, fReq, "mcp://docs", "peer-flood", fakeDigest, okHandler)
 		}
-		n.manifestMu.RLock()
-		mapLen := len(n.httpMCPVerifiers)
-		n.manifestMu.RUnlock()
+		mapLen := n.httpMCPVerifierCount()
 		if mapLen != 0 {
 			t.Fatalf("unverified digest flood persisted %d entries in httpMCPVerifiers, want 0", mapLen)
 		}
@@ -2218,11 +2216,9 @@ func TestTaintAndManifestBarrierAndCatalogRegressions(t *testing.T) {
 			n.storeVerifiedHTTPMCPVerifier("mcp://hot", hotKey, &mcpManifestVerifier{serviceName: "hot"})
 			n.evictHTTPMCPVerifier("mcp://hot", hotKey)
 		}
-		n.manifestMu.RLock()
-		orderLen := n.httpMCPVerifierOrder.Len()
-		n.manifestMu.RUnlock()
+		orderLen := n.httpMCPVerifierCount()
 		if orderLen != 0 {
-			t.Fatalf("httpMCPVerifierOrder leaked %d stale entries", orderLen)
+			t.Fatalf("httpMCPVerifiers leaked %d stale entries", orderLen)
 		}
 		// Fill to maxHTTPMCPVerifiers, putting hotKey last (newest), then add 1 more.
 		for i := 0; i < maxHTTPMCPVerifiers-1; i++ {
@@ -2691,7 +2687,7 @@ func TestTaintAndManifestPayloadAndHeaderRegressions(t *testing.T) {
 		probe := &catalogProbeState{done: make(chan struct{})}
 		n.manifestMu.Lock()
 		n.peerCatalogInFlight = map[peer.ID]*catalogProbeState{targetPeer: probe}
-		n.peerCatalogSynced = map[peer.ID]time.Time{targetPeer: time.Time{}}
+		n.peerCatalogSynced = map[peer.ID]time.Time{targetPeer: {}}
 		for i := 0; i < maxPeerCatalogSynced+5; i++ {
 			n.peerCatalogSynced[peer.ID(fmt.Sprintf("peer-filler-%d", i))] = time.Now().Add(-time.Hour)
 		}

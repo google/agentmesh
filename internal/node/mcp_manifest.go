@@ -17,7 +17,6 @@ package node
 import (
 	"bufio"
 	"bytes"
-	"container/list"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -34,6 +33,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -437,63 +437,53 @@ type httpMCPManifestKey struct {
 	pinned     [sha256.Size]byte
 }
 
-type httpMCPVerifierEntry struct {
-	key      httpMCPManifestKey
-	verifier *mcpManifestVerifier
-	elem     *list.Element
-}
-
 func (n *AgentMeshNode) lookupHTTPMCPVerifier(serviceKey string, pinned [sha256.Size]byte) (*mcpManifestVerifier, bool) {
 	serviceKey = api.CanonicalServiceKey(serviceKey)
 	key := httpMCPManifestKey{serviceKey: serviceKey, pinned: pinned}
 	n.manifestMu.RLock()
-	defer n.manifestMu.RUnlock()
-	if n.httpMCPVerifiers == nil {
+	cache := n.httpMCPVerifiers
+	n.manifestMu.RUnlock()
+	if cache == nil {
 		return nil, false
 	}
-	ent, ok := n.httpMCPVerifiers[key]
-	if !ok || ent == nil {
+	v, ok := cache.Get(key)
+	if !ok || v == nil {
 		return nil, false
 	}
-	return ent.verifier, true
+	return v, true
 }
 
 func (n *AgentMeshNode) storeVerifiedHTTPMCPVerifier(serviceKey string, pinned [sha256.Size]byte, v *mcpManifestVerifier) {
 	serviceKey = api.CanonicalServiceKey(serviceKey)
 	key := httpMCPManifestKey{serviceKey: serviceKey, pinned: pinned}
 	n.manifestMu.Lock()
-	defer n.manifestMu.Unlock()
 	if n.httpMCPVerifiers == nil {
-		n.httpMCPVerifiers = make(map[httpMCPManifestKey]*httpMCPVerifierEntry)
+		n.httpMCPVerifiers, _ = lru.New[httpMCPManifestKey, *mcpManifestVerifier](maxHTTPMCPVerifiers)
 	}
-	if n.httpMCPVerifierOrder == nil {
-		n.httpMCPVerifierOrder = list.New()
-	}
-	if ent, exists := n.httpMCPVerifiers[key]; exists {
-		ent.verifier = v
-		n.httpMCPVerifierOrder.MoveToBack(ent.elem)
-		return
-	}
-	for len(n.httpMCPVerifiers) >= maxHTTPMCPVerifiers && n.httpMCPVerifierOrder.Len() > 0 {
-		front := n.httpMCPVerifierOrder.Front()
-		n.httpMCPVerifierOrder.Remove(front)
-		delete(n.httpMCPVerifiers, front.Value.(httpMCPManifestKey))
-	}
-	elem := n.httpMCPVerifierOrder.PushBack(key)
-	n.httpMCPVerifiers[key] = &httpMCPVerifierEntry{key: key, verifier: v, elem: elem}
+	cache := n.httpMCPVerifiers
+	n.manifestMu.Unlock()
+	cache.Add(key, v)
 }
 
 func (n *AgentMeshNode) evictHTTPMCPVerifier(serviceKey string, pinned [sha256.Size]byte) {
 	serviceKey = api.CanonicalServiceKey(serviceKey)
 	key := httpMCPManifestKey{serviceKey: serviceKey, pinned: pinned}
-	n.manifestMu.Lock()
-	defer n.manifestMu.Unlock()
-	if ent, exists := n.httpMCPVerifiers[key]; exists {
-		if n.httpMCPVerifierOrder != nil && ent.elem != nil {
-			n.httpMCPVerifierOrder.Remove(ent.elem)
-		}
-		delete(n.httpMCPVerifiers, key)
+	n.manifestMu.RLock()
+	cache := n.httpMCPVerifiers
+	n.manifestMu.RUnlock()
+	if cache != nil {
+		cache.Remove(key)
 	}
+}
+
+func (n *AgentMeshNode) httpMCPVerifierCount() int {
+	n.manifestMu.RLock()
+	cache := n.httpMCPVerifiers
+	n.manifestMu.RUnlock()
+	if cache == nil {
+		return 0
+	}
+	return cache.Len()
 }
 
 // serveHTTPMCPWithPinnedDigest enforces inline HTTP/SSE MCP manifest pinning

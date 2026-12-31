@@ -632,45 +632,40 @@ func (n *AgentMeshNode) ensureEgressFlowMetadata(ctx context.Context, canonicalS
 		n.manifestMu.Unlock()
 		return []api.FlowRole{api.FlowRole_FLOW_ROLE_EXTERNAL_EGRESS}, nil, nil
 	}
-	inflight := n.egressFlowMetaInFlight
-	if inflight == nil {
-		inflight = &catalogProbeState{done: make(chan struct{})}
-		n.egressFlowMetaInFlight = inflight
-		n.manifestMu.Unlock()
-		go func() {
-			token := n.GetIdentity()
-			if len(token) == 0 && n.Store != nil {
-				token, _ = n.Store.LoadIdentity()
-			}
-			var syncErr error
-			if len(token) == 0 {
-				syncErr = errors.New("node has no identity token to fetch egress flow metadata")
-			} else {
-				probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				metaResp, mErr := n.controlPlane(cpURL).FetchEgressFlowMetadata(probeCtx, token)
-				cancel()
-				if mErr != nil {
-					syncErr = fmt.Errorf("fetch egress flow metadata: %w", mErr)
-				} else if metaResp != nil {
-					n.replaceEgressFlowMetadata(metaResp.GetEgress())
-				} else {
-					n.replaceEgressFlowMetadata(nil)
-				}
-			}
-			n.manifestMu.Lock()
-			inflight.err = syncErr
-			n.egressFlowMetaInFlight = nil
-			close(inflight.done)
-			n.manifestMu.Unlock()
-		}()
-	} else {
-		n.manifestMu.Unlock()
-	}
+	n.manifestMu.Unlock()
+
+	ch := n.egressFlowMetaSF.DoChan("egress", func() (any, error) {
+		n.manifestMu.RLock()
+		alreadySynced := n.egressFlowMetaSynced
+		n.manifestMu.RUnlock()
+		if alreadySynced {
+			return nil, nil
+		}
+		token := n.GetIdentity()
+		if len(token) == 0 && n.Store != nil {
+			token, _ = n.Store.LoadIdentity()
+		}
+		if len(token) == 0 {
+			return nil, errors.New("node has no identity token to fetch egress flow metadata")
+		}
+		probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		metaResp, mErr := n.controlPlane(cpURL).FetchEgressFlowMetadata(probeCtx, token)
+		cancel()
+		if mErr != nil {
+			return nil, fmt.Errorf("fetch egress flow metadata: %w", mErr)
+		}
+		if metaResp != nil {
+			n.replaceEgressFlowMetadata(metaResp.GetEgress())
+		} else {
+			n.replaceEgressFlowMetadata(nil)
+		}
+		return nil, nil
+	})
 
 	select {
-	case <-inflight.done:
-		if inflight.err != nil {
-			return nil, nil, inflight.err
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, nil, res.Err
 		}
 	case <-ctx.Done():
 		return nil, nil, ctx.Err()

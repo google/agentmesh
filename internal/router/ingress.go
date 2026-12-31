@@ -41,6 +41,7 @@ import (
 	"github.com/google/agentmesh/internal/httpsig"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/p2plimits"
+	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	gostream "github.com/libp2p/go-libp2p-gostream"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -353,81 +354,44 @@ type svcMissKey struct {
 	key  string
 }
 
+func (r *Router) getSvcMissCache() *ratelimit.TTLCache[svcMissKey, struct{}] {
+	r.svcMissOnce.Do(func() {
+		r.svcMissCache, _ = ratelimit.NewTTLCache[svcMissKey, struct{}](svcMissCacheMaxEntries, svcMissCacheTTL, nil)
+	})
+	return r.svcMissCache
+}
+
 func (r *Router) isServiceMissCached(p peer.ID, key []byte, now time.Time) bool {
-	k := svcMissKey{peer: p, key: string(key)}
-	r.svcMissMu.Lock()
-	defer r.svcMissMu.Unlock()
-	if exp, ok := r.svcMissCache[k]; ok {
-		if now.Before(exp) {
-			return true
-		}
-		delete(r.svcMissCache, k)
-	}
-	return false
+	_, ok := r.getSvcMissCache().GetAt(svcMissKey{peer: p, key: string(key)}, now)
+	return ok
 }
 
 func (r *Router) recordServiceMiss(p peer.ID, key []byte, now time.Time) {
-	k := svcMissKey{peer: p, key: string(key)}
-	r.svcMissMu.Lock()
-	defer r.svcMissMu.Unlock()
-	if r.svcMissCache == nil {
-		r.svcMissCache = make(map[svcMissKey]time.Time)
-	}
-	if len(r.svcMissCache) >= svcMissCacheMaxEntries {
-		for existingKey, exp := range r.svcMissCache {
-			if !now.Before(exp) {
-				delete(r.svcMissCache, existingKey)
-			}
-		}
-		if len(r.svcMissCache) >= svcMissCacheMaxEntries {
-			clear(r.svcMissCache)
-		}
-	}
-	r.svcMissCache[k] = now.Add(svcMissCacheTTL)
+	r.getSvcMissCache().AddAt(svcMissKey{peer: p, key: string(key)}, struct{}{}, now)
 }
 
 func (r *Router) clearServiceMissCache(p peer.ID, key []byte) {
-	r.svcMissMu.Lock()
-	delete(r.svcMissCache, svcMissKey{peer: p, key: string(key)})
-	r.svcMissMu.Unlock()
+	r.getSvcMissCache().Remove(svcMissKey{peer: p, key: string(key)})
+}
+
+func (r *Router) getDocMissCache() *ratelimit.TTLCache[peer.ID, struct{}] {
+	r.docMissOnce.Do(func() {
+		r.docMissCache, _ = ratelimit.NewTTLCache[peer.ID, struct{}](docMissCacheMaxEntries, docMissCacheTTL, nil)
+	})
+	return r.docMissCache
 }
 
 func (r *Router) isDocMissCached(p peer.ID, now time.Time) bool {
-	r.docMissMu.Lock()
-	defer r.docMissMu.Unlock()
-	if exp, ok := r.docMissCache[p]; ok {
-		if now.Before(exp) {
-			return true
-		}
-		delete(r.docMissCache, p)
-	}
-	return false
+	_, ok := r.getDocMissCache().GetAt(p, now)
+	return ok
 }
 
 func (r *Router) recordDocMiss(p peer.ID, now time.Time) {
-	r.docMissMu.Lock()
-	defer r.docMissMu.Unlock()
-	if r.docMissCache == nil {
-		r.docMissCache = make(map[peer.ID]time.Time)
-	}
-	if len(r.docMissCache) >= docMissCacheMaxEntries {
-		for k, exp := range r.docMissCache {
-			if !now.Before(exp) {
-				delete(r.docMissCache, k)
-			}
-		}
-		if len(r.docMissCache) >= docMissCacheMaxEntries {
-			// Clear bounded negative cache if still saturated under attack.
-			clear(r.docMissCache)
-		}
-	}
-	r.docMissCache[p] = now.Add(docMissCacheTTL)
+	r.getDocMissCache().AddAt(p, struct{}{}, now)
 }
 
 func (r *Router) clearDocMissCache(p peer.ID) {
-	r.docMissMu.Lock()
-	delete(r.docMissCache, p)
-	r.docMissMu.Unlock()
+	r.getDocMissCache().Remove(p)
 }
 
 // handleIngressDocument serves read-only signed documents published by

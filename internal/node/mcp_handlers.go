@@ -29,6 +29,7 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -197,7 +198,6 @@ func (n *AgentMeshNode) filterDiscoveredProvidersByLabels(ctx context.Context, p
 		return providers
 	}
 	const maxConcurrent = 8
-	sem := make(chan struct{}, maxConcurrent)
 
 	// Deduplicate peer IDs so a peer hosting multiple services is verified once.
 	uniquePeers := make([]peer.ID, 0, len(providers))
@@ -223,18 +223,18 @@ func (n *AgentMeshNode) filterDiscoveredProvidersByLabels(ctx context.Context, p
 	var (
 		mu      sync.Mutex
 		allowed = make(map[peer.ID]bool, len(uniquePeers))
-		wg      sync.WaitGroup
+		eg      errgroup.Group
 	)
+	eg.SetLimit(maxConcurrent)
 	for _, pid := range uniquePeers {
-		wg.Add(1)
-		go func(pid peer.ID) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
+		if ctx.Err() != nil {
+			logger.Debugw("[Discovery] Hiding provider from discover_remote_services", "peer_id", pid, "error", ctx.Err())
+			continue
+		}
+		eg.Go(func() error {
+			if ctx.Err() != nil {
 				logger.Debugw("[Discovery] Hiding provider from discover_remote_services", "peer_id", pid, "error", ctx.Err())
-				return
+				return nil
 			}
 			peerCtx := ctx
 			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -244,14 +244,15 @@ func (n *AgentMeshNode) filterDiscoveredProvidersByLabels(ctx context.Context, p
 			}
 			if vErr := n.VerifyPeerLabels(peerCtx, pid, requiredLabels); vErr != nil {
 				logger.Debugw("[Discovery] Hiding provider from discover_remote_services", "peer_id", pid, "error", vErr)
-				return
+				return nil
 			}
 			mu.Lock()
 			allowed[pid] = true
 			mu.Unlock()
-		}(pid)
+			return nil
+		})
 	}
-	wg.Wait()
+	_ = eg.Wait()
 
 	filtered := make([]*api.DiscoveredProvider, 0, len(providers))
 	for i, p := range providers {
@@ -659,22 +660,16 @@ func (n *AgentMeshNode) fanOutFetch(ctx context.Context, peers []peer.ID, servic
 
 func (n *AgentMeshNode) fanOutFetchWithLabels(ctx context.Context, peers []peer.ID, serviceName string, requiredLabels map[string]string) []remoteToolRow {
 	const maxConcurrent = 8
-	sem := make(chan struct{}, maxConcurrent)
 
 	var (
 		mu   sync.Mutex
 		rows []remoteToolRow
+		eg   errgroup.Group
 	)
+	eg.SetLimit(maxConcurrent)
 
-	var wg sync.WaitGroup
 	for _, pid := range peers {
-		pid := pid
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
+		eg.Go(func() error {
 			peerCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 
@@ -687,15 +682,16 @@ func (n *AgentMeshNode) fanOutFetchWithLabels(ctx context.Context, peers []peer.
 					Error:  fmt.Sprintf("failed to fetch tool catalogue: %v", err),
 				})
 				mu.Unlock()
-				return
+				return nil
 			}
 
 			mu.Lock()
 			rows = append(rows, peerRows...)
 			mu.Unlock()
-		}()
+			return nil
+		})
 	}
-	wg.Wait()
+	_ = eg.Wait()
 
 	return rows
 }
