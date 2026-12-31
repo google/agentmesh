@@ -34,6 +34,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/fipsmode"
+	"github.com/google/agentmesh/internal/safedial"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	golog "github.com/ipfs/go-log/v2"
 )
@@ -104,81 +105,22 @@ func NewOTLPHTTPClient(allowLoopback bool, caCertPath string) (*http.Client, err
 	}, nil
 }
 
-var forbiddenOTLPIPv6Prefixes = []netip.Prefix{
-	netip.MustParsePrefix("64:ff9b::/96"),
-	netip.MustParsePrefix("64:ff9b:1::/48"),
-	netip.MustParsePrefix("2002::/16"),
-	netip.MustParsePrefix("2001::/32"),
+func otlpDialPolicy(allowLoopback bool) safedial.Policy {
+	if allowLoopback {
+		return safedial.PolicyLoopbackOnly
+	}
+	return safedial.PolicyPrivateAndPublic
 }
 
 func isForbiddenOTLPAddr(addr netip.Addr, allowLoopback bool) bool {
-	ip := addr.Unmap()
-	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return true
-	}
-	if allowLoopback {
-		// Loopback endpoints must resolve only to loopback so DNS rebinding cannot
-		// pivot to link-local IMDS or arbitrary internal hosts.
-		return !ip.IsLoopback()
-	}
-	if ip.IsLoopback() || !ip.IsGlobalUnicast() {
-		return true
-	}
-	if ip.Is4() {
-		b := ip.As4()
-		if b[0] == 0 || b[0] >= 240 {
-			return true
-		}
-	}
-	if ip.Is6() {
-		for _, pfx := range forbiddenOTLPIPv6Prefixes {
-			if pfx.Contains(ip) {
-				return true
-			}
-		}
-	}
-	return false
+	return safedial.IsForbidden(addr, otlpDialPolicy(allowLoopback))
 }
 
 func dialSafeOTLPTCP(ctx context.Context, addr string, allowLoopback bool) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	var ips []netip.Addr
-	if parsed, pErr := netip.ParseAddr(host); pErr == nil {
-		ips = []netip.Addr{parsed}
-	} else {
-		resolved, rErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-		if rErr != nil {
-			return nil, rErr
-		}
-		ips = resolved
-	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("no IP addresses resolved for OTLP collector %s", host)
-	}
-	var allowed []netip.Addr
-	for _, ip := range ips {
-		if !isForbiddenOTLPAddr(ip, allowLoopback) {
-			allowed = append(allowed, ip)
-		}
-	}
-	if len(allowed) == 0 {
-		return nil, fmt.Errorf("OTLP dial to %s refused: resolved IP is in a forbidden range", host)
-	}
-	var d net.Dialer
-	d.Timeout = 10 * time.Second
-	d.KeepAlive = 30 * time.Second
-	var lastErr error
-	for _, ip := range allowed {
-		conn, dErr := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.Unmap().String(), port))
-		if dErr == nil {
-			return conn, nil
-		}
-		lastErr = dErr
-	}
-	return nil, lastErr
+	return safedial.DialTCP(ctx, addr, otlpDialPolicy(allowLoopback), net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	})
 }
 
 func buildOTLPMetricsURL(endpoint string) (targetURL, logURL string, err error) {
