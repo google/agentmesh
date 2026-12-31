@@ -134,3 +134,8 @@ docker buildx imagetools inspect ghcr.io/google/agentmesh-node@sha256:<digest> \
 
 - **Available today (TLS 1.3 key agreement):** Go 1.27's FIPS 140-3 TLS 1.3 stack includes hybrid ML-KEM key exchange (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`), which `internal/fipsmode.TLSConfig` permits by default alongside NIST P-256 and P-384.
 - **Planned (CNSA 2.0 signatures):** Once ML-DSA (FIPS 204) is standardized in `libp2p` peer identity specs and Biscuit token formats (v4+), Agent Mesh will add ML-DSA-65/87 peer identities and root signing keys behind the same `internal/fipsmode` key-policy gate without breaking pure-Go zero-CGO builds.
+
+## See also
+
+- [High-assurance security architecture](../site/content/docs/concepts/high-assurance-architecture.md): technical specification of threshold/KMS root custody, hardware assurance tiers, stratified quorum discovery, flood-exempt revocations, runtime taint barriers, MCP manifest pinning, post-restore entropy gating, and the full FIPS 140-3 compatibility matrix.
+- [Configuring high-assurance security controls](../site/content/docs/guides/high-assurance-deployment.md): operator and developer guide for configuring these controls in FIPS and non-FIPS deployments.
