@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/p2plimits"
 	"github.com/google/agentmesh/internal/tlsinspect"
 	gostream "github.com/libp2p/go-libp2p-gostream"
@@ -208,7 +209,20 @@ func dialSafeEgressTCP(ctx context.Context, addr string, allowLocal bool) (net.C
 // that ECH is absent) before dialing upstream, and audits bytes in each
 // direction and duration.
 func (s *EgressService) ServeTunnel(ctx context.Context, w http.ResponseWriter, r *http.Request, reqPort int) {
-	callerCtx := s.extractCallerContext(ctx)
+	authStartedAt := time.Now()
+	var callerCtx egressCallerContext
+	var streamTags tokenCacheTags
+	if s.node != nil {
+		var err error
+		callerCtx, streamTags, _, err = s.verifyCallerContext(ctx)
+		if err != nil {
+			recordEgressDecision(s.info.Name, egressOutcomeDeny)
+			refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
+			return
+		}
+	} else {
+		callerCtx = s.extractCallerContext(ctx)
+	}
 	if s.destination.GetMode() != api.EgressMode_EGRESS_MODE_TCP {
 		recordEgressDecision(s.info.Name, egressOutcomeDeny)
 		refuse(w, http.StatusForbidden, fmt.Sprintf("egress destination %q is HTTP-only; TCP tunnels are not permitted", s.info.Name), proxyStatusDenied)
@@ -226,6 +240,33 @@ func (s *EgressService) ServeTunnel(ctx context.Context, w http.ResponseWriter, 
 		return
 	}
 
+	// Never bind remote /libp2p-http tunnels into shared domain 0: only apply
+	// local enclave taint tracking when a non-zero local TaintDomainID is
+	// attributed on the connection context.
+	var domainID uint64
+	hasLocalDomain := false
+	allowDeclassified := false
+	var declassifyEpoch uint64
+	if attr, ok := CallerAttributionFromContext(ctx); ok && attr.TaintDomainID != 0 {
+		domainID = attr.TaintDomainID
+		hasLocalDomain = true
+	}
+	if meta, ok := outboundFlowMetaFromContext(ctx); ok && meta.hasLocalDomain {
+		domainID = meta.domainID
+		hasLocalDomain = true
+		allowDeclassified = meta.allowDeclassified
+		declassifyEpoch = meta.declassifyEpoch
+	}
+	flowRoles := defaultEgressFlowRoles(s.destination.GetFlowRoles())
+	taintLabels := s.destination.GetTaintLabels()
+	if s.node != nil && hasLocalDomain && len(flowRoles) > 0 {
+		if err := s.node.taintCtrl.CheckOutboundFlowWithDeclassification(domainID, flowRoles, allowDeclassified, declassifyEpoch); err != nil {
+			recordEgressDecision(s.info.Name, egressOutcomeDeny)
+			refuse(w, http.StatusForbidden, "Authorization denied by taint barrier", proxyStatusDenied)
+			return
+		}
+	}
+
 	rc := http.NewResponseController(w)
 	clientConn, clientBuf, err := rc.Hijack()
 	if err != nil {
@@ -235,6 +276,42 @@ func (s *EgressService) ServeTunnel(ctx context.Context, w http.ResponseWriter, 
 	defer func() { _ = clientConn.Close() }()
 	stopClientCancel := context.AfterFunc(ctx, func() { _ = clientConn.Close() })
 	defer stopClientCancel()
+
+	tunnelCtx, tunnelCancel := context.WithCancel(ctx)
+	defer tunnelCancel()
+
+	var upstreamMu sync.Mutex
+	var upstreamConnRef net.Conn
+	var tunnelTerminated bool
+	closeTunnel := func() {
+		tunnelCancel()
+		HardRSTConn(clientConn)
+		upstreamMu.Lock()
+		tunnelTerminated = true
+		u := upstreamConnRef
+		upstreamMu.Unlock()
+		if u != nil {
+			HardRSTConn(u)
+		}
+	}
+	if s.node != nil {
+		var unregister func()
+		if hasLocalDomain && len(flowRoles) > 0 {
+			var bErr error
+			unregister, bErr = s.node.taintCtrl.BeginOutboundFlowWithDeclassification(domainID, flowRoles, allowDeclassified, declassifyEpoch, &s.node.activeStreams, streamTags, closeTunnel)
+			if bErr != nil {
+				closeTunnel()
+				return
+			}
+		} else {
+			unregister = s.node.activeStreams.Register(streamTags, closeTunnel)
+		}
+		defer unregister()
+		if s.node.restoreFrozen.Load() || s.node.isTokenCacheTagsRevoked(streamTags, authStartedAt, time.Now()) {
+			closeTunnel()
+			return
+		}
+	}
 
 	_ = clientConn.SetWriteDeadline(time.Now().Add(tunnelHandshakeTimeout))
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
@@ -266,7 +343,7 @@ func (s *EgressService) ServeTunnel(ctx context.Context, w http.ResponseWriter, 
 	}
 
 	targetAddr := s.resolveTCPTargetAddr(reqPort)
-	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	dialCtx, cancel := context.WithTimeout(tunnelCtx, 10*time.Second)
 	upstreamConn, err := dialSafeEgressTCP(dialCtx, targetAddr, s.allowsLocalTarget())
 	cancel()
 	if err != nil {
@@ -280,14 +357,32 @@ func (s *EgressService) ServeTunnel(ctx context.Context, w http.ResponseWriter, 
 		)
 		return
 	}
+	upstreamMu.Lock()
+	if tunnelTerminated {
+		upstreamMu.Unlock()
+		_ = upstreamConn.Close()
+		return
+	}
+	upstreamConnRef = upstreamConn
+	upstreamMu.Unlock()
 	defer func() { _ = upstreamConn.Close() }()
 	stopUpstreamCancel := context.AfterFunc(ctx, func() { _ = upstreamConn.Close() })
 	defer stopUpstreamCancel()
 
 	start := time.Now()
 	_ = upstreamConn.SetWriteDeadline(time.Now().Add(tunnelHandshakeTimeout))
-	if _, err := upstreamConn.Write(rawHello); err != nil {
-		return
+	if s.node != nil && hasLocalDomain && len(flowRoles) > 0 {
+		if err := s.node.taintCtrl.GuardedOutboundWriteWithDeclassification(domainID, flowRoles, allowDeclassified, declassifyEpoch, func() error {
+			_, wErr := upstreamConn.Write(rawHello)
+			return wErr
+		}); err != nil {
+			closeTunnel()
+			return
+		}
+	} else {
+		if _, err := upstreamConn.Write(rawHello); err != nil {
+			return
+		}
 	}
 	_ = upstreamConn.SetWriteDeadline(time.Time{})
 
@@ -296,7 +391,35 @@ func (s *EgressService) ServeTunnel(ctx context.Context, w http.ResponseWriter, 
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		n, copyErr := io.Copy(upstreamConn, reader)
+		var n int64
+		var copyErr error
+		if s.node != nil && hasLocalDomain && len(flowRoles) > 0 {
+			buf := make([]byte, 32*1024)
+			for {
+				nr, rErr := reader.Read(buf)
+				if nr > 0 {
+					chunk := buf[:nr]
+					wErr := s.node.taintCtrl.GuardedOutboundWriteWithDeclassification(domainID, flowRoles, allowDeclassified, declassifyEpoch, func() error {
+						written, err := upstreamConn.Write(chunk)
+						n += int64(written)
+						return err
+					})
+					if wErr != nil {
+						copyErr = wErr
+						closeTunnel()
+						break
+					}
+				}
+				if rErr != nil {
+					if !errors.Is(rErr, io.EOF) {
+						copyErr = rErr
+					}
+					break
+				}
+			}
+		} else {
+			n, copyErr = io.Copy(upstreamConn, reader)
+		}
 		txBytes = int64(len(rawHello)) + n
 		if copyErr != nil {
 			_ = upstreamConn.Close()
@@ -312,7 +435,37 @@ func (s *EgressService) ServeTunnel(ctx context.Context, w http.ResponseWriter, 
 	go func() {
 		defer wg.Done()
 		var copyErr error
-		rxBytes, copyErr = io.Copy(clientConn, upstreamConn)
+		if s.node != nil && hasLocalDomain && hasTaintTriggerRole(flowRoles) {
+			buf := make([]byte, 32*1024)
+			barrierRan := false
+			for {
+				nr, rErr := upstreamConn.Read(buf)
+				if nr > 0 {
+					if !barrierRan {
+						barrierRan = true
+						if _, bErr := s.node.taintCtrl.OnInboundDataBeforeDelivery(domainID, flowRoles, taintLabels, &s.node.activeStreams, s.node.inboundVerifyOptions()); bErr != nil {
+							copyErr = bErr
+							closeTunnel()
+							break
+						}
+					}
+					nw, wErr := clientConn.Write(buf[:nr])
+					rxBytes += int64(nw)
+					if wErr != nil {
+						copyErr = wErr
+						break
+					}
+				}
+				if rErr != nil {
+					if !errors.Is(rErr, io.EOF) {
+						copyErr = rErr
+					}
+					break
+				}
+			}
+		} else {
+			rxBytes, copyErr = io.Copy(clientConn, upstreamConn)
+		}
 		if copyErr != nil {
 			_ = clientConn.Close()
 			_ = upstreamConn.Close()
@@ -351,6 +504,10 @@ func withConnectTunnel(node *AgentMeshNode, token string, next http.Handler) htt
 			next.ServeHTTP(w, r)
 			return
 		}
+		if node != nil && node.restoreFrozen.Load() {
+			http.Error(w, "Service Unavailable: Post-Restore Entropy Gate Frozen", http.StatusServiceUnavailable)
+			return
+		}
 		if proxyAuth := r.Header.Get("Proxy-Authorization"); proxyAuth != "" && r.Header.Get(api.HeaderMeshAuthentication) == "" {
 			r.Header.Set(api.HeaderMeshAuthentication, proxyAuth)
 		}
@@ -380,6 +537,10 @@ func parseConnectHostPort(r *http.Request) (string, int, error) {
 }
 
 func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Request) {
+	if node != nil && node.IsRestoreFrozen() {
+		refuse(w, http.StatusServiceUnavailable, "Post-Restore Entropy Gate Frozen", proxyStatusDenied)
+		return
+	}
 	host, port, err := parseConnectHostPort(r)
 	if err != nil {
 		refuse(w, http.StatusBadRequest, err.Error(), proxyStatusDenied)
@@ -396,8 +557,8 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	identity := node.GetOutboundRequestIdentity(r.Context())
-	if len(identity) == 0 {
+	sealedIdentity, domainID, hasLocalDomain, idErr := node.outboundBiscuitForContext(r.Context())
+	if idErr != nil || len(sealedIdentity) == 0 {
 		http.Error(w, "node has no credential yet", http.StatusServiceUnavailable)
 		return
 	}
@@ -427,21 +588,38 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 				if pid, pErr := node.localPeerID(); pErr == nil {
 					localPID = pid
 				}
+				flowRoles := defaultEgressFlowRoles(es.destination.GetFlowRoles())
 				reqCtx := RequestContext{
-					PeerID:   localPID,
-					Protocol: "local-api",
-					Target:   api.EgressServicePrefix + host,
-					HTTP:     &HTTPRequestFacts{Method: http.MethodConnect, Path: ""},
-					Egress:   &EgressFacts{Host: host, Port: port},
-					Local:    true,
+					PeerID:          localPID,
+					Protocol:        "local-api",
+					Target:          api.EgressServicePrefix + host,
+					HTTP:            &HTTPRequestFacts{Method: http.MethodConnect, Path: ""},
+					Egress:          &EgressFacts{Host: host, Port: port},
+					Local:           true,
+					TargetFlowRoles: flowRoles,
 				}
-				if err := node.VerifyBiscuitToken(identity, reqCtx); err != nil {
+				if hasLocalDomain {
+					reqCtx.TaintDomainID = domainID
+				}
+				_, _, _, usedDeclassify, err := node.verifyBiscuitTokenWithDetails(sealedIdentity, reqCtx)
+				if err != nil {
 					recordEgressDecision(host, egressOutcomeDeny)
 					refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
 					return
 				}
 				recordEgressDecision(host, egressOutcomeAllow)
-				es.ServeTunnel(WithCallerBiscuit(r.Context(), identity), w, r, port)
+				tunnelCtx := WithCallerBiscuit(r.Context(), sealedIdentity)
+				if hasLocalDomain {
+					tunnelCtx = withOutboundFlowMeta(tunnelCtx, outboundFlowMeta{
+						node:              node,
+						domainID:          domainID,
+						hasLocalDomain:    true,
+						flowRoles:         flowRoles,
+						taintLabels:       es.destination.GetTaintLabels(),
+						allowDeclassified: usedDeclassify,
+					})
+				}
+				es.ServeTunnel(tunnelCtx, w, r, port)
 				return
 			}
 		}
@@ -479,7 +657,7 @@ func handleConnectTunnel(node *AgentMeshNode, w http.ResponseWriter, r *http.Req
 			refusals = append(refusals, err)
 			continue
 		}
-		forwardConnectTunnelToPeer(node, w, r, targetPeer, host, port, identity)
+		forwardConnectTunnelToPeer(node, w, r, targetPeer, host, port, sealedIdentity)
 		return
 	}
 	status, text, errorType := connectRefusal(refusals, requiredLabels, node.egressFloor(), service)
@@ -530,6 +708,42 @@ func connectRefusal(errs []error, required, floor map[string]string, service str
 }
 
 func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *http.Request, targetPeer peer.ID, host string, port int, biscuitBytes []byte) {
+	authStartedAt := time.Now()
+	var domainID uint64
+	hasLocalDomain := false
+	if attr, ok := CallerAttributionFromContext(r.Context()); ok && attr.TaintDomainID != 0 {
+		domainID = attr.TaintDomainID
+		hasLocalDomain = true
+	}
+	canonicalEgress := api.CanonicalServiceKey(api.EgressServicePrefix + host)
+	var flowRoles []api.FlowRole
+	var taintLabels []string
+	if hasLocalDomain {
+		var mErr error
+		flowRoles, taintLabels, mErr = node.ensureEgressFlowMetadata(r.Context(), canonicalEgress)
+		if mErr != nil {
+			recordEgressDecision(host, egressOutcomeDeny)
+			refuse(w, http.StatusForbidden, "Authorization denied: egress flow metadata unavailable", proxyStatusDenied)
+			return
+		}
+		flowRoles = defaultEgressFlowRoles(flowRoles)
+	} else {
+		flowRoles, taintLabels = node.GetServiceFlowMetadataForPeer(targetPeer, canonicalEgress)
+	}
+	if hasLocalDomain && len(flowRoles) > 0 {
+		if err := node.taintCtrl.CheckOutboundFlow(domainID, flowRoles); err != nil {
+			recordEgressDecision(host, egressOutcomeDeny)
+			refuse(w, http.StatusForbidden, "Authorization denied by taint barrier", proxyStatusDenied)
+			return
+		}
+	}
+
+	streamTags, err := node.streamTagsForBiscuit(biscuitBytes, targetPeer)
+	if err != nil {
+		refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
+		return
+	}
+
 	dialCtx, cancel := context.WithTimeout(allowLimitedEgressConn(r.Context()), 10*time.Second)
 	node.prepareEgressPeer(dialCtx, targetPeer.String())
 	meshConn, err := gostream.Dial(dialCtx, node.Host, targetPeer, "/libp2p-http")
@@ -545,6 +759,46 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 	defer stopMeshCancel()
 
 	_ = meshConn.SetDeadline(time.Now().Add(tunnelHandshakeTimeout))
+	// Register the outbound tunnel immediately after gostream.Dial
+	// (BEFORE sending the upgrade request or waiting for 200 OK) so any
+	// concurrent taint event resets meshConn mid-handshake and guards the write.
+	var closeMu sync.Mutex
+	var clientConnRef net.Conn
+	var tunnelClosed bool
+	closeBoth := func() {
+		closeMu.Lock()
+		tunnelClosed = true
+		cc := clientConnRef
+		closeMu.Unlock()
+		if cc != nil {
+			HardRSTConn(cc)
+		}
+		HardRSTConn(meshConn)
+	}
+	var unregister func()
+	if hasLocalDomain && len(flowRoles) > 0 {
+		var bErr error
+		unregister, bErr = node.taintCtrl.BeginOutboundFlow(domainID, flowRoles, &node.activeStreams, streamTags, closeBoth)
+		if bErr != nil {
+			closeBoth()
+			recordEgressDecision(host, egressOutcomeDeny)
+			refuse(w, http.StatusForbidden, "Authorization denied by taint barrier", proxyStatusDenied)
+			return
+		}
+	} else {
+		unregister = node.activeStreams.Register(streamTags, closeBoth)
+	}
+	defer unregister()
+	if node.restoreFrozen.Load() {
+		closeBoth()
+		refuse(w, http.StatusServiceUnavailable, "Service unavailable: post-restore entropy gate frozen", proxyStatusDenied)
+		return
+	}
+	if node.isTokenCacheTagsRevoked(streamTags, authStartedAt, time.Now()) {
+		closeBoth()
+		refuse(w, http.StatusForbidden, "Authorization revoked", proxyStatusDenied)
+		return
+	}
 	reqLine := fmt.Sprintf("GET /egress/%s HTTP/1.1\r\nHost: %s:%d\r\nConnection: Upgrade\r\nUpgrade: %s\r\n%s: %d\r\n%s: %s\r\n\r\n",
 		host,
 		host,
@@ -555,8 +809,23 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 		api.HeaderMeshBiscuit,
 		base64.StdEncoding.EncodeToString(biscuitBytes),
 	)
-	if _, err := io.WriteString(meshConn, reqLine); err != nil {
-		logger.Warnw("[Egress] CONNECT send to peer failed", "peer_id", targetPeer.String(), "host", host, "port", port, "error", err)
+	writeReq := func() error {
+		_, err := io.WriteString(meshConn, reqLine)
+		return err
+	}
+	var writeErr error
+	if hasLocalDomain && len(flowRoles) > 0 {
+		writeErr = node.taintCtrl.GuardedOutboundWrite(domainID, flowRoles, writeReq)
+	} else {
+		writeErr = writeReq()
+	}
+	if writeErr != nil {
+		closeBoth()
+		if errors.Is(writeErr, identity.ErrFlowTaintDenied) {
+			refuse(w, http.StatusForbidden, "Authorization denied by taint barrier", proxyStatusDenied)
+			return
+		}
+		logger.Warnw("[Egress] CONNECT send to peer failed", "peer_id", targetPeer.String(), "host", host, "port", port, "error", writeErr)
 		refuse(w, http.StatusBadGateway, "failed to send tunnel request to egress peer", proxyStatusConfigurationError)
 		return
 	}
@@ -571,6 +840,14 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
+		// Fire the pre-delivery taint barrier strictly before returning
+		// non-200 headers/body from a PRIVATE_DATA or UNTRUSTED_INPUT peer.
+		if hasLocalDomain && hasTaintTriggerRole(flowRoles) {
+			if _, bErr := node.taintCtrl.OnInboundDataBeforeDelivery(domainID, flowRoles, taintLabels, &node.activeStreams, node.inboundVerifyOptions()); bErr != nil {
+				http.Error(w, "Internal Server Error: taint barrier failed", http.StatusInternalServerError)
+				return
+			}
+		}
 		if ps := resp.Header.Get("Proxy-Status"); ps != "" {
 			w.Header().Set("Proxy-Status", ps)
 		}
@@ -592,7 +869,22 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 	})
 	defer stopClientCancel()
 
+	closeMu.Lock()
+	alreadyClosed := tunnelClosed
+	clientConnRef = clientConn
+	closeMu.Unlock()
+	if alreadyClosed || node.restoreFrozen.Load() || node.isTokenCacheTagsRevoked(streamTags, authStartedAt, time.Now()) {
+		closeBoth()
+		return
+	}
+
 	_ = clientConn.SetWriteDeadline(time.Now().Add(tunnelHandshakeTimeout))
+	if hasLocalDomain && hasTaintTriggerRole(flowRoles) {
+		if _, bErr := node.taintCtrl.OnInboundDataBeforeDelivery(domainID, flowRoles, taintLabels, &node.activeStreams, node.inboundVerifyOptions()); bErr != nil {
+			closeBoth()
+			return
+		}
+	}
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
@@ -616,7 +908,33 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		if _, copyErr := io.Copy(meshConn, clientReader); copyErr != nil {
+		var copyErr error
+		if hasLocalDomain && len(flowRoles) > 0 {
+			buf := make([]byte, 32*1024)
+			for {
+				nr, rErr := clientReader.Read(buf)
+				if nr > 0 {
+					chunk := buf[:nr]
+					if wErr := node.taintCtrl.GuardedOutboundWrite(domainID, flowRoles, func() error {
+						_, err := meshConn.Write(chunk)
+						return err
+					}); wErr != nil {
+						copyErr = wErr
+						closeBoth()
+						break
+					}
+				}
+				if rErr != nil {
+					if !errors.Is(rErr, io.EOF) {
+						copyErr = rErr
+					}
+					break
+				}
+			}
+		} else {
+			_, copyErr = io.Copy(meshConn, clientReader)
+		}
+		if copyErr != nil {
 			_ = meshConn.Close()
 			_ = clientConn.Close()
 			return
@@ -629,7 +947,37 @@ func forwardConnectTunnelToPeer(node *AgentMeshNode, w http.ResponseWriter, r *h
 	}()
 	go func() {
 		defer wg.Done()
-		if _, copyErr := io.Copy(clientConn, meshReader); copyErr != nil {
+		var copyErr error
+		if hasLocalDomain && hasTaintTriggerRole(flowRoles) {
+			buf := make([]byte, 32*1024)
+			barrierRan := false
+			for {
+				nr, rErr := meshReader.Read(buf)
+				if nr > 0 {
+					if !barrierRan {
+						barrierRan = true
+						if _, bErr := node.taintCtrl.OnInboundDataBeforeDelivery(domainID, flowRoles, taintLabels, &node.activeStreams, node.inboundVerifyOptions()); bErr != nil {
+							copyErr = bErr
+							closeBoth()
+							break
+						}
+					}
+					if _, wErr := clientConn.Write(buf[:nr]); wErr != nil {
+						copyErr = wErr
+						break
+					}
+				}
+				if rErr != nil {
+					if !errors.Is(rErr, io.EOF) {
+						copyErr = rErr
+					}
+					break
+				}
+			}
+		} else {
+			_, copyErr = io.Copy(clientConn, meshReader)
+		}
+		if copyErr != nil {
 			_ = clientConn.Close()
 			_ = meshConn.Close()
 			return

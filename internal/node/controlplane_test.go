@@ -17,7 +17,11 @@ package node
 import (
 	"bytes"
 	"context"
+	stdcrypto "crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -25,11 +29,11 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/agentmesh/api"
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"google.golang.org/protobuf/proto"
@@ -67,6 +71,36 @@ func keysHandler(t *testing.T, pubs []ed25519.PublicKey, privs []ed25519.Private
 			}
 		}
 		protoHandler(t, resp)(w, r)
+	}
+}
+
+func signedInfoHandler(t *testing.T, priv ed25519.PrivateKey, resp *api.ControlPlaneInfoResponse) http.HandlerFunc {
+	t.Helper()
+	return func(w http.ResponseWriter, r *http.Request) {
+		cloned := proto.Clone(resp).(*api.ControlPlaneInfoResponse)
+		if priv != nil {
+			if err := api.SignControlPlaneInfo(cloned, 0, priv, time.Now()); err != nil {
+				t.Errorf("SignControlPlaneInfo: %v", err)
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		protoHandler(t, cloned)(w, r)
+	}
+}
+
+func signedPolicyHandler(t *testing.T, priv ed25519.PrivateKey, resp *api.PolicyConfigGetResponse) http.HandlerFunc {
+	t.Helper()
+	return func(w http.ResponseWriter, r *http.Request) {
+		cloned := proto.Clone(resp).(*api.PolicyConfigGetResponse)
+		if priv != nil && len(cloned.ProtoReflect().GetUnknown()) == 0 {
+			if err := api.SignPolicyResponse(cloned, 1, 0, priv, time.Now()); err != nil {
+				t.Errorf("SignPolicyResponse: %v", err)
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		protoHandler(t, cloned)(w, r)
 	}
 }
 
@@ -192,27 +226,23 @@ func TestReconcileBannedPeers(t *testing.T) {
 	newlyBanned := randomPeerID(t)
 	bannedAfterFetch := randomPeerID(t)
 
-	cache, err := lru.New[string, int64](10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := &AgentMeshNode{revokedPeers: cache}
+	n := &AgentMeshNode{}
 	fetchedAt := time.Now()
-	n.revokedPeers.Add(stillBanned.String(), fetchedAt.Add(-time.Hour).UnixMilli())
-	n.revokedPeers.Add(unbanned.String(), fetchedAt.Add(-time.Hour).UnixMilli())
-	n.revokedPeers.Add(bannedAfterFetch.String(), fetchedAt.UnixMilli())
+	n.BanPeer(stillBanned, fetchedAt.Add(-time.Hour))
+	n.BanPeer(unbanned, fetchedAt.Add(-time.Hour))
+	n.BanPeer(bannedAfterFetch, fetchedAt)
 
 	n.reconcileBannedPeers([]string{stillBanned.String(), peer.ToCid(newlyBanned).String(), "not-a-peer-id"}, fetchedAt)
 
 	for _, want := range []peer.ID{stillBanned, newlyBanned, bannedAfterFetch} {
-		if !n.revokedPeers.Contains(want.String()) {
+		if !n.IsPeerBanned(want.String()) {
 			t.Errorf("%s must be banned after reconciliation", want)
 		}
 	}
-	if n.revokedPeers.Contains(peer.ToCid(newlyBanned).String()) {
-		t.Error("the cache must be keyed on the canonical peer ID, not the wire encoding")
+	if got := n.revocations.BannedPeerCount(); got != 3 {
+		t.Errorf("BannedPeerCount = %d, want 3 canonical peer IDs", got)
 	}
-	if n.revokedPeers.Contains(unbanned.String()) {
+	if n.IsPeerBanned(unbanned.String()) {
 		t.Error("a peer absent from the control plane's ban set must be unbanned")
 	}
 }
@@ -226,7 +256,7 @@ func TestSyncControlPlane(t *testing.T) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/keys", keysHandler(t, []ed25519.PublicKey{oldPub, newPub}, []ed25519.PrivateKey{oldPriv, newPriv}))
-	mux.HandleFunc("/info", protoHandler(t, &api.ControlPlaneInfoResponse{
+	mux.HandleFunc("/info", signedInfoHandler(t, oldPriv, &api.ControlPlaneInfoResponse{
 		RouterAddresses: []string{"/ip4/10.0.0.1/tcp/4501/p2p/" + randomPeerID(t).String()},
 		BannedPeerIds:   []string{banned.String()},
 	}))
@@ -247,11 +277,7 @@ func TestSyncControlPlane(t *testing.T) {
 	if err := store.SaveMeshConfig(oldPub, nil); err != nil {
 		t.Fatal(err)
 	}
-	cache, err := lru.New[string, int64](10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := &AgentMeshNode{Store: store, revokedPeers: cache, trustedKeys: []TrustedKey{{Key: oldPub, ReceivedAt: time.Now()}}}
+	n := &AgentMeshNode{Store: store, trustedKeys: []TrustedKey{{Key: oldPub, ReceivedAt: time.Now()}}}
 	n.SetIdentityCache([]byte("identity"))
 
 	err = n.SyncControlPlane(context.Background())
@@ -261,7 +287,7 @@ func TestSyncControlPlane(t *testing.T) {
 	if !containsTrustedKey(n.trustedKeys, newPub) {
 		t.Error("rotated key not learned although /keys answered")
 	}
-	if !n.revokedPeers.Contains(banned.String()) {
+	if !n.IsPeerBanned(banned.String()) {
 		t.Error("ban not applied although /info answered")
 	}
 	_, addrs, err := store.LoadMeshConfig()
@@ -304,8 +330,9 @@ func TestSyncMeshPolicyUsesDatalogRules(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			cpPub, cpPriv := mustGenerateKey(t)
 			mux := http.NewServeMux()
-			mux.HandleFunc("/policies", protoHandler(t, tt.resp))
+			mux.HandleFunc("/policies", signedPolicyHandler(t, cpPriv, tt.resp))
 			srv := httptest.NewServer(mux)
 			defer srv.Close()
 
@@ -317,7 +344,7 @@ func TestSyncMeshPolicyUsesDatalogRules(t *testing.T) {
 			if err := store.SaveControlPlaneURL(srv.URL); err != nil {
 				t.Fatal(err)
 			}
-			n := &AgentMeshNode{Store: store}
+			n := &AgentMeshNode{Store: store, trustedKeys: []TrustedKey{{Key: cpPub, ReceivedAt: time.Now()}}}
 			n.SetIdentityCache([]byte("identity"))
 
 			err = n.syncMeshPolicy(context.Background())
@@ -346,8 +373,8 @@ func TestControlPlaneSyncLoop(t *testing.T) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/keys", keysHandler(t, []ed25519.PublicKey{oldPub, newPub}, []ed25519.PrivateKey{oldPriv, newPriv}))
-	mux.HandleFunc("/info", protoHandler(t, &api.ControlPlaneInfoResponse{}))
-	mux.HandleFunc("/policies", protoHandler(t, &api.PolicyConfigGetResponse{}))
+	mux.HandleFunc("/info", signedInfoHandler(t, oldPriv, &api.ControlPlaneInfoResponse{}))
+	mux.HandleFunc("/policies", signedPolicyHandler(t, oldPriv, &api.PolicyConfigGetResponse{}))
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -466,8 +493,8 @@ func TestSyncControlPlaneBeforeStart(t *testing.T) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/keys", keysHandler(t, []ed25519.PublicKey{cpPub, gracePub}, []ed25519.PrivateKey{cpPriv, gracePriv}))
-	mux.HandleFunc("/info", protoHandler(t, &api.ControlPlaneInfoResponse{RouterAddresses: []string{freshRouter}}))
-	mux.HandleFunc("/policies", protoHandler(t, &api.PolicyConfigGetResponse{}))
+	mux.HandleFunc("/info", signedInfoHandler(t, cpPriv, &api.ControlPlaneInfoResponse{RouterAddresses: []string{freshRouter}}))
+	mux.HandleFunc("/policies", signedPolicyHandler(t, cpPriv, &api.PolicyConfigGetResponse{}))
 	mux.HandleFunc("/refresh", func(w http.ResponseWriter, request *http.Request) {
 		body, err := io.ReadAll(request.Body)
 		var refresh api.TokenRefreshRequest
@@ -570,7 +597,7 @@ func TestSyncControlPlaneBeforeStart(t *testing.T) {
 // signed by a key the node trusts leaves the trust set untouched, in memory
 // and on disk, while the rest of the pull still lands.
 func TestSyncControlPlaneRefusesUntrustedKeySet(t *testing.T) {
-	cpPub, _ := mustGenerateKey(t)
+	cpPub, cpPriv := mustGenerateKey(t)
 	attackerPub, attackerPriv := mustGenerateKey(t)
 
 	for name, keysResp := range map[string]*api.KeysResponse{
@@ -586,8 +613,8 @@ func TestSyncControlPlaneRefusesUntrustedKeySet(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			mux := http.NewServeMux()
 			mux.HandleFunc("/keys", protoHandler(t, keysResp))
-			mux.HandleFunc("/info", protoHandler(t, &api.ControlPlaneInfoResponse{RouterAddresses: []string{"/ip4/127.0.0.1/tcp/4001"}}))
-			mux.HandleFunc("/policies", protoHandler(t, &api.PolicyConfigGetResponse{}))
+			mux.HandleFunc("/info", signedInfoHandler(t, cpPriv, &api.ControlPlaneInfoResponse{RouterAddresses: []string{"/ip4/127.0.0.1/tcp/4001"}}))
+			mux.HandleFunc("/policies", signedPolicyHandler(t, cpPriv, &api.PolicyConfigGetResponse{}))
 			srv := httptest.NewServer(mux)
 			defer srv.Close()
 
@@ -819,5 +846,154 @@ func TestOptionsDefault_CatalogReport(t *testing.T) {
 	custom.Default()
 	if custom.CatalogReportInterval != 3*time.Second || custom.CatalogReportInitialDelay != time.Second {
 		t.Errorf("Default overwrote explicit values: %+v", custom)
+	}
+}
+
+func TestSyncMeshPolicyTier0AndEpochRollback(t *testing.T) {
+	t0Pub, t0Priv := mustGenerateKey(t)
+	tier0ID, err := api.EncodeRootKeyID(api.RootKeyClassTier0BFTRoot, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var currentResp atomic.Pointer[api.PolicyConfigGetResponse]
+	signAt := func(epoch uint64, rules []string) *api.PolicyConfigGetResponse {
+		r := &api.PolicyConfigGetResponse{DatalogRules: rules}
+		if err := api.SignPolicyResponse(r, epoch, tier0ID, t0Priv, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	currentResp.Store(signAt(3, []string{`role("dev") <- group("developers")`}))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/policies", func(w http.ResponseWriter, r *http.Request) {
+		protoHandler(t, currentResp.Load())(w, r)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	if err := store.SaveControlPlaneURL(srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	n := &AgentMeshNode{Store: store}
+	n.SetIdentityCache([]byte("identity"))
+	n.SetTrustedTier0Keys(map[uint32]stdcrypto.PublicKey{tier0ID: t0Pub})
+
+	if err := n.syncMeshPolicy(context.Background()); err != nil {
+		t.Fatalf("Tier-0 syncMeshPolicy(epoch=3) failed: %v", err)
+	}
+	// Equal epoch re-sync with identical rules is accepted.
+	if err := n.syncMeshPolicy(context.Background()); err != nil {
+		t.Fatalf("Tier-0 syncMeshPolicy(epoch=3 repeat) failed: %v", err)
+	}
+	// Equal epoch with differing rules (torn read) is rejected.
+	currentResp.Store(signAt(3, []string{`role("other") <- group("developers")`}))
+	if err := n.syncMeshPolicy(context.Background()); err == nil || !strings.Contains(err.Error(), "different rules") {
+		t.Fatalf("expected equal-epoch differing rules error, got %v", err)
+	}
+	// Rollback to epoch=2 is rejected.
+	currentResp.Store(signAt(2, nil))
+	if err := n.syncMeshPolicy(context.Background()); err == nil || !strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("expected policy_epoch rollback error, got %v", err)
+	}
+}
+
+func TestSyncTrustedKeysV2RotationToP256AndRollback(t *testing.T) {
+	t0Pub, t0Priv := mustGenerateKey(t)
+	tier0EdID, err := api.EncodeRootKeyID(api.RootKeyClassTier0BFTRoot, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256Priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecdhPub, err := p256Priv.PublicKey.ECDH()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// SEC1 compressed P-256 public key (33 bytes).
+	uncomp := ecdhPub.Bytes()
+	comp := make([]byte, 33)
+	comp[0] = 0x02 | (uncomp[64] & 1)
+	copy(comp[1:], uncomp[1:33])
+	tier0P256ID, err := api.EncodeRootKeyID(api.RootKeyClassTier0BFTRoot, 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revTier1ID, err := api.EncodeRootKeyID(api.RootKeyClassTier1WorkloadCell, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var currentKeys atomic.Pointer[api.KeysResponse]
+	now := time.Now()
+	rotResp := &api.KeysResponse{
+		QuorumEpoch: 5,
+		RootKeys: []*api.RootKeyEntry{{
+			RootKeyId: tier0P256ID,
+			Algorithm: "secp256r1",
+			PublicKey: comp,
+		}},
+		RevokedIntermediateKeyIds: []uint32{revTier1ID},
+	}
+	if err := api.SignKeysResponseV2(rotResp, tier0EdID, t0Priv, now); err != nil {
+		t.Fatal(err)
+	}
+	currentKeys.Store(rotResp)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/keys", func(w http.ResponseWriter, r *http.Request) {
+		protoHandler(t, currentKeys.Load())(w, r)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	n := &AgentMeshNode{
+		Store:       store,
+		trustedKeys: []TrustedKey{{Key: t0Pub, ReceivedAt: now}},
+	}
+	if err := store.SaveTrustedKeys(n.trustedKeys); err != nil {
+		t.Fatal(err)
+	}
+	n.SetTrustedTier0Keys(map[uint32]stdcrypto.PublicKey{tier0EdID: t0Pub})
+
+	if err := n.syncTrustedKeys(context.Background(), srv.URL); err != nil {
+		t.Fatalf("syncTrustedKeys P-256 rotation failed: %v", err)
+	}
+	if got := n.getTrustedPublicKeys(); len(got) != 0 {
+		t.Fatalf("expected retired Ed25519 keys cleared on P-256 rotation, got %d", len(got))
+	}
+	if persisted, err := store.LoadTrustedKeys(); err != nil || len(persisted) != 0 {
+		t.Fatalf("expected persisted Ed25519 keys cleared on disk, got %d (err=%v)", len(persisted), err)
+	}
+	if !n.revocations.IsIntermediateKeyRevoked(revTier1ID, now) {
+		t.Fatal("expected revoked_intermediate_key_ids from /keys v2 applied")
+	}
+	// Quorum epoch rollback on /keys v2 must be rejected.
+	staleResp := &api.KeysResponse{
+		QuorumEpoch: 4,
+		RootKeys: []*api.RootKeyEntry{{
+			RootKeyId: tier0P256ID,
+			Algorithm: "secp256r1",
+			PublicKey: comp,
+		}},
+	}
+	if err := api.SignKeysResponseV2(staleResp, tier0P256ID, p256Priv, now); err != nil {
+		t.Fatal(err)
+	}
+	currentKeys.Store(staleResp)
+	if err := n.syncTrustedKeys(context.Background(), srv.URL); err == nil || !strings.Contains(err.Error(), "rollback") {
+		t.Fatalf("expected /keys v2 quorum_epoch rollback error, got %v", err)
 	}
 }

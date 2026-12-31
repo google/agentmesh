@@ -399,8 +399,8 @@ func providerWith(t *testing.T, n, addrBytes int) peer.AddrInfo {
 }
 
 // oversizeAddrBytes makes a record of api.DirectoryMaxAddrs addresses
-// larger than the frame, as the record of GHSA-gw5v-gc33-3wg6 was.
-const oversizeAddrBytes = 2100
+// larger than directoryMaxMessage, as the record of GHSA-gw5v-gc33-3wg6 was.
+const oversizeAddrBytes = directoryMaxMessage/api.DirectoryMaxAddrs + 512
 
 func recordsOmitted(t *testing.T) float64 {
 	t.Helper()
@@ -416,15 +416,16 @@ func recordsOmitted(t *testing.T) float64 {
 // fits the frame, a large record does not take the room of a small one,
 // and the records keep their order.
 func TestFitRecordsSharesTheFrame(t *testing.T) {
+	const frameBudget = 64 * 1024
 	type shape struct{ addrs, addrBytes, allowBytes int }
 	small := shape{addrs: 2, addrBytes: 128}
 	quarter := shape{addrs: api.DirectoryMaxAddrs / 4, addrBytes: api.DirectoryMaxAddrBytes}
 	half := shape{addrs: api.DirectoryMaxAddrs / 2, addrBytes: api.DirectoryMaxAddrBytes}
 	threeQuarters := shape{addrs: 3 * api.DirectoryMaxAddrs / 4, addrBytes: api.DirectoryMaxAddrBytes}
 	full := shape{addrs: api.DirectoryMaxAddrs, addrBytes: api.DirectoryMaxAddrBytes}
-	oversize := shape{addrs: api.DirectoryMaxAddrs, addrBytes: oversizeAddrBytes}
+	oversize := shape{addrs: api.DirectoryMaxAddrs, addrBytes: frameBudget/api.DirectoryMaxAddrs + 100}
 	// The ingress of a record counts as its addresses do.
-	oversizeIngress := shape{addrs: 2, addrBytes: 128, allowBytes: directoryMaxMessage}
+	oversizeIngress := shape{addrs: 2, addrBytes: 128, allowBytes: frameBudget}
 	for name, tc := range map[string]struct {
 		shapes []shape
 		want   []int // the positions of the records kept
@@ -455,7 +456,7 @@ func TestFitRecordsSharesTheFrame(t *testing.T) {
 				return out
 			}
 
-			kept, omitted := fitRecords(records, directoryMaxMessage)
+			kept, omitted := fitRecords(records, frameBudget)
 			if got := positions(kept); !slices.Equal(got, tc.want) {
 				t.Errorf("fitRecords kept the records at %v, want %v", got, tc.want)
 			}
@@ -466,8 +467,8 @@ func TestFitRecordsSharesTheFrame(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Marshal: %v", err)
 			}
-			if len(data) > directoryMaxMessage {
-				t.Errorf("the answer is %d bytes, want at most %d", len(data), directoryMaxMessage)
+			if len(data) > frameBudget {
+				t.Errorf("the answer is %d bytes, want at most %d", len(data), frameBudget)
 			}
 		})
 	}

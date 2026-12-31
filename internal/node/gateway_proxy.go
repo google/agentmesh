@@ -302,6 +302,11 @@ func (rt *GatewayRuntime) tryMeshConnect(w http.ResponseWriter, r *http.Request,
 		}
 		return false
 	}
+	if ms.node.IsRestoreFrozen() {
+		rt.recordEgressAudit(start, sessionID, clientName, api.TrustZonePrivate, hostPort, http.StatusServiceUnavailable, "deny", "restore_gate_frozen")
+		refuse(w, http.StatusServiceUnavailable, "Post-Restore Entropy Gate Frozen", proxyStatusDenied)
+		return true
+	}
 
 	servedLocally := ms.node.services != nil && func() bool {
 		_, ok := ms.node.services.GetTyped(api.ServiceType_SERVICE_TYPE_EGRESS, host)

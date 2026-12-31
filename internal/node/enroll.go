@@ -17,6 +17,7 @@ package node
 import (
 	"bytes"
 	"context"
+	stdcrypto "crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -163,7 +164,9 @@ func (n *AgentMeshNode) EnrollBootstrapCredential(ctx context.Context, controlPl
 // the newest key loaded the node would refuse every router. Best effort: a
 // control plane too old to serve /keys still enrolls with one key.
 func (n *AgentMeshNode) adoptEnrolledKeys(ctx context.Context, controlPlaneURL string, newest []byte) {
-	n.addTrustedKey(ed25519.PublicKey(newest))
+	if len(n.getTrustedTier0Keys()) == 0 && len(newest) == ed25519.PublicKeySize {
+		n.addTrustedKey(ed25519.PublicKey(newest))
+	}
 	if err := n.syncTrustedKeys(ctx, controlPlaneURL); err != nil {
 		logger.Warnw("Could not fetch the control plane's full key set after enrollment (continuing with the enrollment key only)", "error", err)
 	}
@@ -261,9 +264,24 @@ func (n *AgentMeshNode) reEnrollWithRefreshToken(ctx context.Context, trustedOnl
 	return err
 }
 
+func isValidControlPlaneKeyBytes(pub []byte, allowP256 bool) bool {
+	if len(pub) == ed25519.PublicKeySize {
+		return true
+	}
+	if allowP256 && len(pub) == 33 {
+		_, err := api.ParseSigningPublicKey("secp256r1", pub)
+		return err == nil
+	}
+	return false
+}
+
 func (n *AgentMeshNode) processEnrollResponse(resp *http.Response) (*api.EnrollResponse, error) {
 	peerID, _ := n.localPeerID()
 	return n.processEnrollResponseWithOpts(context.Background(), "", resp, peerID, false)
+}
+
+func (n *AgentMeshNode) processEnrollResponseForPeer(ctx context.Context, controlPlaneURL string, resp *http.Response, peerID peer.ID) (*api.EnrollResponse, error) {
+	return n.processEnrollResponseWithOpts(ctx, controlPlaneURL, resp, peerID, false)
 }
 
 func (n *AgentMeshNode) processEnrollResponseWithOpts(ctx context.Context, controlPlaneURL string, resp *http.Response, peerID peer.ID, trustedOnly bool) (*api.EnrollResponse, error) {
@@ -288,8 +306,15 @@ func (n *AgentMeshNode) processEnrollResponseWithOpts(ctx context.Context, contr
 	if len(enrollResp.BiscuitToken) == 0 {
 		return nil, fmt.Errorf("received empty biscuit token")
 	}
-	if len(enrollResp.ControlPlanePublicKey) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("received invalid control plane public key size: %d bytes (expected %d)", len(enrollResp.ControlPlanePublicKey), ed25519.PublicKeySize)
+
+	// In external KMS/HSM or BFT threshold, sync /keys v2 before verifying so Tier-1 intermediate certs
+	// are loaded before checking a Tier-1-signed enrollment biscuit.
+	if controlPlaneURL != "" && len(n.getTrustedTier0Keys()) > 0 && len(n.cloneIntermediateCerts()) == 0 {
+		_ = n.syncTrustedKeys(ctx, controlPlaneURL)
+	}
+	opts := n.scopedVerifyOptions(time.Now())
+	if !isValidControlPlaneKeyBytes(enrollResp.ControlPlanePublicKey, len(opts.TrustedTier0) > 0) {
+		return nil, fmt.Errorf("received invalid control plane public key size: %d bytes", len(enrollResp.ControlPlanePublicKey))
 	}
 	if peerID == "" {
 		var pidErr error
@@ -299,7 +324,17 @@ func (n *AgentMeshNode) processEnrollResponseWithOpts(ctx context.Context, contr
 		}
 	}
 
-	if trustedOnly {
+	if len(opts.TrustedTier0) > 0 {
+		b, key, _, _, err := identity.VerifyBiscuitWithScope(enrollResp.BiscuitToken, peerID, n.BiscuitTimeout, opts)
+		if err != nil {
+			return nil, fmt.Errorf("enrolled biscuit token failed scoped verification: %w", err)
+		}
+		if n.config.RequiredRole != "" {
+			if err := identity.RequireRoleWithKey(b, key, n.config.RequiredRole, n.BiscuitTimeout); err != nil {
+				return nil, fmt.Errorf("enrolled biscuit token lacks required role %q: %w", n.config.RequiredRole, err)
+			}
+		}
+	} else if trustedOnly {
 		// Allow a legitimate signing key rotation chained from an already
 		// trusted key via signed /keys before rejecting an unknown key.
 		if !n.isTrustedKey(enrollResp.ControlPlanePublicKey) && controlPlaneURL != "" {
@@ -340,13 +375,8 @@ func (n *AgentMeshNode) processEnrollResponseWithOpts(ctx context.Context, contr
 		}
 	}
 
-	if err := n.Store.SaveIdentity(enrollResp.BiscuitToken); err != nil {
-		return nil, fmt.Errorf("failed to save identity: %v", err)
-	}
-	n.SetIdentityCache(enrollResp.BiscuitToken)
-
-	if err := n.Store.SaveIdentityExpiration(expireUnix(enrollResp.ExpireTime)); err != nil {
-		return nil, fmt.Errorf("failed to save identity expiration: %v", err)
+	if err := n.saveIdentityIfUnfrozen(enrollResp.BiscuitToken, expireUnix(enrollResp.ExpireTime)); err != nil {
+		return nil, err
 	}
 	if err := n.Store.SaveMeshConfig(enrollResp.ControlPlanePublicKey, enrollResp.RouterAddresses); err != nil {
 		return nil, fmt.Errorf("failed to save mesh config: %v", err)
@@ -564,7 +594,11 @@ func (n *AgentMeshNode) enrollBootstrapCredential(ctx context.Context, controlPl
 		return nil, fmt.Errorf("received empty biscuit token from enrollment response")
 	}
 
-	if len(enrollResp.ControlPlanePublicKey) != ed25519.PublicKeySize {
+	if len(n.getTrustedTier0Keys()) > 0 && len(n.cloneIntermediateCerts()) == 0 {
+		_ = n.syncTrustedKeys(ctx, controlPlaneURL)
+	}
+	opts := n.scopedVerifyOptions(time.Now())
+	if !isValidControlPlaneKeyBytes(enrollResp.ControlPlanePublicKey, len(opts.TrustedTier0) > 0) {
 		return nil, fmt.Errorf("received invalid control plane public key size: %d bytes", len(enrollResp.ControlPlanePublicKey))
 	}
 
@@ -581,17 +615,22 @@ func (n *AgentMeshNode) enrollBootstrapCredential(ctx context.Context, controlPl
 		if err := n.verifyOwnBiscuit(enrollResp.BiscuitToken); err != nil {
 			return nil, fmt.Errorf("re-enrollment credential does not verify under a trusted control plane key: %w", err)
 		}
+	} else if len(opts.TrustedTier0) > 0 {
+		b, key, _, _, err := identity.VerifyBiscuitWithScope(enrollResp.BiscuitToken, peerID, n.BiscuitTimeout, opts)
+		if err != nil {
+			return nil, fmt.Errorf("enrolled biscuit token failed scoped verification: %w", err)
+		}
+		if n.config.RequiredRole != "" {
+			if err := identity.RequireRoleWithKey(b, key, n.config.RequiredRole, n.BiscuitTimeout); err != nil {
+				return nil, fmt.Errorf("enrolled biscuit token lacks required role %q: %w", n.config.RequiredRole, err)
+			}
+		}
 	} else if err := identity.VerifyBiscuitRole(enrollResp.BiscuitToken, ed25519.PublicKey(enrollResp.ControlPlanePublicKey), n.config.RequiredRole, n.BiscuitTimeout); err != nil {
 		return nil, fmt.Errorf("enrolled biscuit token lacks required role %q: %w", n.config.RequiredRole, err)
 	}
 
-	if err := n.Store.SaveIdentity(enrollResp.BiscuitToken); err != nil {
-		return nil, fmt.Errorf("failed to save identity: %v", err)
-	}
-	n.SetIdentityCache(enrollResp.BiscuitToken)
-
-	if err := n.Store.SaveIdentityExpiration(expireUnix(enrollResp.ExpireTime)); err != nil {
-		return nil, fmt.Errorf("failed to save identity expiration: %v", err)
+	if err := n.saveIdentityIfUnfrozen(enrollResp.BiscuitToken, expireUnix(enrollResp.ExpireTime)); err != nil {
+		return nil, err
 	}
 
 	if err := n.Store.SaveMeshConfig(enrollResp.ControlPlanePublicKey, enrollResp.RouterAddresses); err != nil {
@@ -603,11 +642,38 @@ func (n *AgentMeshNode) enrollBootstrapCredential(ctx context.Context, controlPl
 }
 
 // isTrustedKey reports whether pub is one of the control plane keys this
-// node trusts now.
+// node trusts now (supporting both local-dev Ed25519 keys and external KMS/HSM or BFT threshold Tier-0
+// Ed25519/P-256 root keys). When Tier-0 keys are pinned, legacy trustedKeys
+// are never consulted.
 func (n *AgentMeshNode) isTrustedKey(pub []byte) bool {
-	for _, k := range n.getTrustedPublicKeys() {
-		if k.Equal(ed25519.PublicKey(pub)) {
-			return true
+	if tier0 := n.getTrustedTier0Keys(); len(tier0) > 0 {
+		var parsed stdcrypto.PublicKey
+		switch len(pub) {
+		case ed25519.PublicKeySize:
+			parsed = ed25519.PublicKey(pub)
+		case 33:
+			p, err := api.ParseSigningPublicKey("secp256r1", pub)
+			if err != nil {
+				return false
+			}
+			parsed = p
+		default:
+			return false
+		}
+		for _, k := range tier0 {
+			if eq, ok := k.(interface {
+				Equal(stdcrypto.PublicKey) bool
+			}); ok && eq.Equal(parsed) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(pub) == ed25519.PublicKeySize {
+		for _, k := range n.getTrustedPublicKeys() {
+			if k.Equal(ed25519.PublicKey(pub)) {
+				return true
+			}
 		}
 	}
 	return false

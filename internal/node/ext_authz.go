@@ -24,6 +24,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/envoy"
@@ -84,8 +85,15 @@ func evaluateExtAuthz(ctx context.Context, node *AgentMeshNode, in extAuthzCheck
 			Message:    "Service Unavailable: Node Not Initialized",
 		}
 	}
+	if node.restoreFrozen.Load() {
+		return extAuthzCheckResult{
+			Allowed:    false,
+			HTTPStatus: http.StatusServiceUnavailable,
+			Message:    "Service Unavailable: Post-Restore Entropy Gate Frozen",
+		}
+	}
 
-	rawBiscuit, status, err := extractAndVerifyExtAuthzBiscuit(ctx, node, in.Headers)
+	rawBiscuit, fromBiscuit, status, err := extractAndVerifyExtAuthzBiscuit(ctx, node, in.Headers)
 	if err != nil {
 		logger.Warnw("ExtAuthz denied",
 			"stage", "credential",
@@ -225,14 +233,20 @@ func evaluateExtAuthz(ctx context.Context, node *AgentMeshNode, in extAuthzCheck
 	if reqPath == "" {
 		reqPath = "/"
 	}
+	isTwoPassMCPPreCheck := in.HeadersOnly && strings.HasPrefix(target, api.MCPServicePrefix) && strings.EqualFold(method, http.MethodPost) && in.MCPTool == ""
 	reqCtx := RequestContext{
 		PeerID:             callerPeer,
 		Protocol:           "ext_authz",
-		Target:             target,
+		Target:             api.CanonicalServiceKey(target),
+		TargetScope:        api.CanonicalServiceKey(target),
 		MCPTool:            in.MCPTool,
 		AllowMCPStreamInit: in.AllowMCPStreamInit,
+		PreCheckOnly:       isTwoPassMCPPreCheck,
 		HTTP:               &HTTPRequestFacts{Method: method, Path: reqPath},
 		Local:              isLocal,
+	}
+	if attr, ok := CallerAttributionFromContext(ctx); ok && attr.TaintDomainID != 0 {
+		reqCtx.TaintDomainID = attr.TaintDomainID
 	}
 	if after, ok := strings.CutPrefix(target, api.EgressServicePrefix); ok {
 		reqCtx.Egress = &EgressFacts{Host: after, Port: 443}
@@ -258,6 +272,45 @@ func evaluateExtAuthz(ctx context.Context, node *AgentMeshNode, in extAuthzCheck
 			Allowed:    false,
 			HTTPStatus: http.StatusForbidden,
 			Message:    fmt.Sprintf("Forbidden: %v", err),
+		}
+	}
+	// Envoy ext_authz / ext_proc evaluates HTTP bearer credentials (no libp2p
+	// Noise/TLS transport binding). Enforce tp_hw_pop whenever the role or
+	// target egress/service policy requires hardware proof-of-possession.
+	if fromBiscuit {
+		now := time.Now()
+		svcType, svcName := api.ParseServiceTarget(target)
+		rawQuery := ""
+		if idx := strings.IndexByte(in.Path, '?'); idx >= 0 {
+			rawQuery = in.Path[idx+1:]
+		}
+		popTarget := canonicalHTTPTarget(target+reqPath, rawQuery)
+		node.MeshPolicyMu.RLock()
+		meshRules := node.MeshPolicyRules
+		node.MeshPolicyMu.RUnlock()
+		auditorFloorRank := node.auditorTierFloorForPeers(claims.PeerIDs(), now)
+		forceRequirePoP := false
+		if svcType != "" && svcName != "" && node.services != nil {
+			if st, err := api.ParseServiceType(svcType); err == nil {
+				if svc, ok := node.services.GetTyped(st, svcName); ok && svc.Info() != nil {
+					minTier := svc.Info().GetMinCallerHwTier()
+					if err := api.ValidateHardwareTier(minTier); err != nil {
+						return extAuthzCheckResult{
+							Allowed:    false,
+							HTTPStatus: http.StatusForbidden,
+							Message:    fmt.Sprintf("Forbidden: invalid service min_caller_hw_tier: %v", err),
+						}
+					}
+					forceRequirePoP = api.HardwareTierRequiresHWPoP(minTier)
+				}
+			}
+		}
+		if err := identity.EnforceHTTPSHWPoPForTargetWithRequirement(claims, meshRules, auditorFloorRank, svcType, svcName, method, popTarget, forceRequirePoP, isTwoPassMCPPreCheck, now, node.getHWPoPNonceCache(), node.BiscuitTimeout); err != nil {
+			return extAuthzCheckResult{
+				Allowed:    false,
+				HTTPStatus: http.StatusForbidden,
+				Message:    fmt.Sprintf("Forbidden: %v", err),
+			}
 		}
 	}
 
@@ -427,13 +480,14 @@ func evaluateExtAuthz(ctx context.Context, node *AgentMeshNode, in extAuthzCheck
 	}
 }
 
-func extractAndVerifyExtAuthzBiscuit(ctx context.Context, node *AgentMeshNode, headers map[string]string) ([]byte, int, error) {
+func extractAndVerifyExtAuthzBiscuit(ctx context.Context, node *AgentMeshNode, headers map[string]string) ([]byte, bool, int, error) {
+	opts := node.inboundVerifyOptions()
 	if rawB64 := strings.TrimSpace(headers[strings.ToLower(api.HeaderMeshBiscuit)]); rawB64 != "" {
-		raw, err := decodeBiscuitToken(rawB64)
+		raw, err := decodeBiscuitTokenWithOptions(rawB64, opts)
 		if err != nil {
-			return nil, http.StatusForbidden, fmt.Errorf("invalid %s header: %w", api.HeaderMeshBiscuit, err)
+			return nil, true, http.StatusForbidden, fmt.Errorf("invalid %s header: %w", api.HeaderMeshBiscuit, err)
 		}
-		return raw, http.StatusOK, nil
+		return raw, true, http.StatusOK, nil
 	}
 
 	var bearer string
@@ -449,20 +503,20 @@ func extractAndVerifyExtAuthzBiscuit(ctx context.Context, node *AgentMeshNode, h
 		}
 	}
 	if bearer == "" {
-		return nil, http.StatusUnauthorized, errors.New("unauthorized: missing Bearer token or X-Mesh-Biscuit header")
+		return nil, false, http.StatusUnauthorized, errors.New("unauthorized: missing Bearer token or X-Mesh-Biscuit header")
 	}
 
-	if raw, err := decodeBiscuitToken(bearer); err == nil {
-		return raw, http.StatusOK, nil
+	if raw, err := decodeBiscuitTokenWithOptions(bearer, opts); err == nil {
+		return raw, true, http.StatusOK, nil
 	}
 	if isLikelyJWT(bearer) {
 		resp, err := node.ExchangeSubjectJWT(ctx, bearer, api.TokenTypeJWT, nil, false)
 		if err != nil {
-			return nil, http.StatusForbidden, fmt.Errorf("JWT token exchange failed: %w", err)
+			return nil, false, http.StatusForbidden, fmt.Errorf("JWT token exchange failed: %w", err)
 		}
-		return resp.GetBiscuitToken(), http.StatusOK, nil
+		return resp.GetBiscuitToken(), false, http.StatusOK, nil
 	}
-	return nil, http.StatusForbidden, errors.New("forbidden: unrecognizable credential")
+	return nil, false, http.StatusForbidden, errors.New("forbidden: unrecognizable credential")
 }
 
 func buildExtAuthzProvenanceHeaders(rawBiscuit []byte, claims *identity.VerifiedBiscuitClaims) map[string]string {

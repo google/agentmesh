@@ -15,12 +15,16 @@
 package node
 
 import (
+	"context"
 	"crypto/tls"
+	"net"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	cpclient "github.com/google/agentmesh/internal/controlplane/client"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/tlsconfig"
 )
 
@@ -59,6 +63,88 @@ func SetCACertPath(path string) error {
 	return nil
 }
 
+type restoreGateRoundTripper struct {
+	node *AgentMeshNode
+	base http.RoundTripper
+}
+
+func (rt *restoreGateRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.node != nil && rt.node.IsRestoreFrozen() {
+		if req == nil || req.URL == nil || req.Method != http.MethodPost {
+			return nil, ErrRestoreGateFrozen
+		}
+		if err := rt.node.CheckOutboundAllowed(req.URL.String()); err != nil {
+			return nil, err
+		}
+		if req.Host != "" {
+			if strings.ContainsAny(req.Host, "/\\?#@") {
+				return nil, ErrRestoreGateFrozen
+			}
+			us, uh, up, uOK := normalizedOrigin(req.URL.String())
+			hs, hh, hp, hOK := normalizedOrigin(req.URL.Scheme + "://" + req.Host)
+			if !uOK || !hOK || us != hs || uh != hh || up != hp {
+				return nil, ErrRestoreGateFrozen
+			}
+		}
+	}
+	base := rt.base
+	if base == nil {
+		fipsActive := fipsmode.Active() || (rt.node != nil && rt.node.config.FIPS)
+		base = fipsmode.HTTPTransportForMode(nil, fipsActive)
+	}
+	return base.RoundTrip(req)
+}
+
+// restoreGatedHTTPClient returns an HTTP client whose *http.Transport enforces
+// the post-restore entropy gate (rejecting all outbound dials while frozen) and
+// FIPS 140-3 TLS policy. Returning a hardened *http.Transport directly allows
+// downstream callers (such as credprovider) to pass it through
+// fipsmode.HTTPTransport without triggering custom-RoundTripper rejection.
+func (n *AgentMeshNode) restoreGatedHTTPClient(timeout time.Duration) *http.Client {
+	fipsActive := fipsmode.Active() || (n != nil && n.config.FIPS)
+	base := fipsmode.HTTPTransportForMode(nil, fipsActive)
+	if tr, ok := base.(*http.Transport); ok {
+		cloned := tr.Clone()
+		cloned.DisableKeepAlives = true
+		baseDial := cloned.DialContext
+		if baseDial == nil {
+			baseDial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		}
+		cloned.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if n != nil && n.IsRestoreFrozen() {
+				return nil, ErrRestoreGateFrozen
+			}
+			return baseDial(ctx, network, addr)
+		}
+		if cloned.DialTLSContext != nil {
+			baseDialTLS := cloned.DialTLSContext
+			cloned.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if n != nil && n.IsRestoreFrozen() {
+					return nil, ErrRestoreGateFrozen
+				}
+				return baseDialTLS(ctx, network, addr)
+			}
+		}
+		return &http.Client{
+			Timeout:   timeout,
+			Transport: cloned,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				if n != nil && n.IsRestoreFrozen() {
+					return ErrRestoreGateFrozen
+				}
+				return nil
+			},
+		}
+	}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &restoreGateRoundTripper{
+			node: n,
+			base: base,
+		},
+	}
+}
+
 // controlPlaneHTTPClient is the client for package-level requests the node
 // makes to its control plane; the plaintext policy is re-checked on every hop.
 func controlPlaneHTTPClient(timeout time.Duration) *http.Client {
@@ -77,7 +163,8 @@ func (n *AgentMeshNode) meshTLSConfig() *tls.Config {
 
 // cpHTTPClient returns an HTTP client for control-plane requests honoring this
 // node's per-instance or process-wide --insecure-control-plane and --ca-cert
-// settings.
+// settings, and enforcing CheckOutboundAllowed on every request/redirect while
+// the post-restore entropy gate is frozen.
 func (n *AgentMeshNode) cpHTTPClient(timeout time.Duration) *http.Client {
 	var base http.RoundTripper
 	if n != nil && n.cpTransport != nil {
@@ -85,19 +172,27 @@ func (n *AgentMeshNode) cpHTTPClient(timeout time.Duration) *http.Client {
 	} else {
 		base = transportOrNil(controlPlaneTransport.Load())
 	}
-	return cpclient.NewHTTPClientWithTransport(timeout, base, func() bool {
+	c := cpclient.NewHTTPClientWithTransport(timeout, base, func() bool {
 		return allowInsecureControlPlane.Load() || (n != nil && n.config.AllowInsecureControlPlane)
 	}, "agentmesh-node")
+	if n != nil {
+		c.Transport = &restoreGateRoundTripper{node: n, base: c.Transport}
+	}
+	return c
 }
 
 // oidcHTTPClient returns an HTTP client for OIDC discovery, login, and token
 // refresh. It enforces the plaintext transport policy (for local dev issuers)
 // while always using system root CAs so a private mesh --ca-cert never breaks
-// public OIDC providers.
+// public OIDC providers, and blocks outbound traffic while restore-frozen.
 func (n *AgentMeshNode) oidcHTTPClient(timeout time.Duration) *http.Client {
-	return cpclient.NewHTTPClient(timeout, func() bool {
+	c := cpclient.NewHTTPClient(timeout, func() bool {
 		return allowInsecureControlPlane.Load() || (n != nil && n.config.AllowInsecureControlPlane)
 	}, "agentmesh-node")
+	if n != nil {
+		c.Transport = &restoreGateRoundTripper{node: n, base: c.Transport}
+	}
+	return c
 }
 
 // transportOrNil avoids returning a typed-nil *http.Transport as an interface

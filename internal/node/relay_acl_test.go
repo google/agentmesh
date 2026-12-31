@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -105,11 +104,7 @@ func TestExpiredAdmissionLosesRelayRights(t *testing.T) {
 // already admitted: the relay ACL reads authPeers, so leaving a stale entry
 // there keeps granting reservations to a revoked peer.
 func TestBannedPeerLosesRelayRights(t *testing.T) {
-	revokedCache, err := lru.New[string, int64](10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	node := &AgentMeshNode{revokedPeers: revokedCache, BiscuitTimeout: 500 * time.Millisecond}
+	node := &AgentMeshNode{BiscuitTimeout: 500 * time.Millisecond}
 	acl := &nodeRelayACL{node: node}
 
 	peerID, err := peer.Decode("12D3KooWAFv4iJst5G6MjwXhZ66K5zS1tP7A9vSg4vK8f1T7X8t9")

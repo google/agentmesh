@@ -22,6 +22,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -34,15 +35,59 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/fipsmode"
+	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/tlsconfig"
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
+
+// SidecarOptions configures StartSidecarServerWithOptions, including the
+// optional dedicated 0600 operator-only Unix socket that isolates node custody
+// endpoints (/mesh/identity, /mesh/peer/, /debug/) from the workload socket.
+type SidecarOptions struct {
+	Addr                             string
+	SocketPath                       string
+	OperatorSocketPath               string
+	Token                            string
+	CertFile                         string
+	KeyFile                          string
+	CAFile                           string
+	RequireOperatorSocketForEvidence bool
+	RequireStrictPeerAttribution     bool
+}
 
 // StartSidecarServer serves the node's local API on a TCP address, on a Unix
 // socket, or on both. An empty addr disables the TCP listener; an empty
 // socketPath disables the socket.
 func StartSidecarServer(node *AgentMeshNode, addr, socketPath, token, certFile, keyFile, caFile string) (*http.Server, error) {
+	return StartSidecarServerWithOptions(node, SidecarOptions{
+		Addr:       addr,
+		SocketPath: socketPath,
+		Token:      token,
+		CertFile:   certFile,
+		KeyFile:    keyFile,
+		CAFile:     caFile,
+	})
+}
+
+// StartSidecarServerWithOptions serves the node's local API with optional
+// custody separation between the workload Unix socket and an operator-only
+// 0600 Unix socket for /mesh/identity, /mesh/peer/, and /debug/.
+func StartSidecarServerWithOptions(node *AgentMeshNode, opts SidecarOptions) (*http.Server, error) {
+	addr := opts.Addr
+	socketPath := opts.SocketPath
+	operatorSocketPath := opts.OperatorSocketPath
+	token := opts.Token
+	certFile := opts.CertFile
+	keyFile := opts.KeyFile
+	caFile := opts.CAFile
+	separateOperator := operatorSocketPath != "" || opts.RequireOperatorSocketForEvidence
+
+	if socketPath != "" && operatorSocketPath != "" && filepath.Clean(socketPath) == filepath.Clean(operatorSocketPath) {
+		return nil, fmt.Errorf("operator socket path %q must differ from workload socket path %q", operatorSocketPath, socketPath)
+	}
+
 	mux := http.NewServeMux()
 
 	// Public endpoints
@@ -54,12 +99,12 @@ func StartSidecarServer(node *AgentMeshNode, addr, socketPath, token, certFile, 
 	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
 		handleOAuthAuthorizationServer(node, w, r)
 	})
-	mux.HandleFunc("/oauth/token", func(w http.ResponseWriter, r *http.Request) {
-		handleNodeOAuthToken(node, token, w, r)
-	})
-	mux.HandleFunc("/oauth/revoke", func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/oauth/token", withNotRestoreFrozen(node, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handleNodeOAuthTokenWithCustody(node, token, separateOperator, w, r)
+	})))
+	mux.Handle("/oauth/revoke", withNotRestoreFrozen(node, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handleNodeOAuthRevoke(node, token, w, r)
-	})
+	})))
 	newNodeEnvoyGateway(node).RegisterRoutes(mux)
 
 	// Gated like the rest: the labels carry peer IDs and per-peer request counts,
@@ -79,18 +124,25 @@ func StartSidecarServer(node *AgentMeshNode, addr, socketPath, token, certFile, 
 
 	// Identity evidence is local owner/control-plane material, not an agent tool.
 	// Require a channel that authenticates the sidecar back to the caller: the
-	// filesystem-protected Unix socket, or verified mTLS when TCP is unavoidable.
-	mux.Handle("/mesh/identity", withAuth(token, true, requireIdentityEvidenceTransport(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// filesystem-protected Unix socket (specifically the operator-only socket
+	// when custody separation is enabled), or verified mTLS when TCP is unavoidable.
+	evidenceTransportGate := requireIdentityEvidenceTransport
+	debugHandler := withAuth(token, true, newDebugHandler(node))
+	if separateOperator {
+		evidenceTransportGate = requireOperatorCustodyTransport
+		debugHandler = withAuth(token, true, requireOperatorCustodyTransport(newDebugHandler(node)))
+	}
+	mux.Handle("/mesh/identity", withNotRestoreFrozen(node, withAuth(token, true, evidenceTransportGate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handleIdentityEvidence(node, w, r)
-	}))))
-	mux.Handle("/mesh/identity/", withAuth(token, true, requireIdentityEvidenceTransport(http.HandlerFunc(handleIdentityEvidenceNotFound))))
-	mux.Handle("/mesh/peer/", withAuth(token, true, requireIdentityEvidenceTransport(withMeshConnection(node, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	})))))
+	mux.Handle("/mesh/identity/", withNotRestoreFrozen(node, withAuth(token, true, evidenceTransportGate(http.HandlerFunc(handleIdentityEvidenceNotFound)))))
+	mux.Handle("/mesh/peer/", withAuth(token, true, evidenceTransportGate(withMeshConnection(node, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handlePeerEvidence(node, w, r)
 	})))))
 
 	// Operator diagnostics (#318): agent-invisible, and deliberately not behind
 	// withMeshConnection — they must answer while the mesh is unreachable.
-	mux.Handle("/debug/", withAuth(token, true, newDebugHandler(node)))
+	mux.Handle("/debug/", debugHandler)
 
 	// Mount Egress Proxy. allowAuthorizationFallback=false is required here: this
 	// handler forwards Authorization to the destination service, so it must never
@@ -113,9 +165,9 @@ func StartSidecarServer(node *AgentMeshNode, addr, socketPath, token, certFile, 
 	// Authorization survives the gate is dropped by the egress handler, which
 	// presents the node's own credential to the destination. Not behind
 	// withMeshConnection: the destination is outside the mesh.
-	mux.Handle("/egress/", withCallerOrTokenAuth(node, token, true, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/egress/", withNotRestoreFrozen(node, withCallerOrTokenAuth(node, token, true, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handleLocalEgress(node, w, r)
-	})))
+	}))))
 
 	// Mount MCP handler
 	mcpHandler := NewMCPHandler(node)
@@ -126,8 +178,12 @@ func StartSidecarServer(node *AgentMeshNode, addr, socketPath, token, certFile, 
 	protocols.SetHTTP2(true)
 	protocols.SetUnencryptedHTTP2(true)
 
+	rootHandler := withConnectTunnel(node, token, mux)
+	if opts.RequireStrictPeerAttribution {
+		rootHandler = requireStrictUnixAttribution(rootHandler)
+	}
 	server := &http.Server{
-		Handler: observeRequests(withConnectTunnel(node, token, mux)),
+		Handler: observeRequests(rootHandler),
 		// Bound header-read time only: bodies/responses can legitimately stream
 		// (MCP sessions, inference completions), so no ReadTimeout/WriteTimeout.
 		ReadHeaderTimeout: 10 * time.Second,
@@ -136,7 +192,7 @@ func StartSidecarServer(node *AgentMeshNode, addr, socketPath, token, certFile, 
 		Protocols:         &protocols,
 	}
 
-	if addr == "" && socketPath == "" {
+	if addr == "" && socketPath == "" && operatorSocketPath == "" {
 		return nil, fmt.Errorf("no local API listener configured: set --bind-addr, --socket-path, or both")
 	}
 	if err := tlsconfig.ValidatePair(certFile, keyFile); err != nil {
@@ -148,7 +204,7 @@ func StartSidecarServer(node *AgentMeshNode, addr, socketPath, token, certFile, 
 
 	var socketListener net.Listener
 	if socketPath != "" {
-		l, err := bindLocalSocket(socketPath, addr == "")
+		l, err := bindLocalSocket(socketPath, addr == "" && operatorSocketPath == "")
 		if err != nil {
 			return nil, err
 		}
@@ -158,16 +214,51 @@ func StartSidecarServer(node *AgentMeshNode, addr, socketPath, token, certFile, 
 		}
 	}
 
+	var opSocketListener net.Listener
+	if operatorSocketPath != "" {
+		opDir := filepath.Dir(operatorSocketPath)
+		if err := os.MkdirAll(opDir, 0700); err != nil {
+			if socketListener != nil {
+				_ = socketListener.Close()
+			}
+			return nil, fmt.Errorf("creating operator socket directory %q: %w", opDir, err)
+		}
+		if dirInfo, err := os.Stat(opDir); err != nil {
+			if socketListener != nil {
+				_ = socketListener.Close()
+			}
+			return nil, fmt.Errorf("stat operator socket directory %q: %w", opDir, err)
+		} else if dirInfo.Mode().Perm()&0077 != 0 {
+			if socketListener != nil {
+				_ = socketListener.Close()
+			}
+			return nil, fmt.Errorf("operator socket directory %q has mode %o; must be owner-only (0700) to avoid bind/chmod race", opDir, dirInfo.Mode().Perm())
+		}
+		l, err := listenLocalSocket(operatorSocketPath)
+		if err != nil {
+			if socketListener != nil {
+				_ = socketListener.Close()
+			}
+			return nil, fmt.Errorf("bind operator socket %q: %w", operatorSocketPath, err)
+		}
+		opSocketListener = &operatorSocketListener{Listener: l}
+		node.BoundOperatorSocketPath = operatorSocketPath
+	}
+
 	if addr != "" {
 		if err := serveTCP(server, node, addr, token, certFile, keyFile, caFile); err != nil {
 			if socketListener != nil {
 				_ = socketListener.Close()
+			}
+			if opSocketListener != nil {
+				_ = opSocketListener.Close()
 			}
 			return nil, err
 		}
 	}
 
 	serveSocket(server, socketListener, socketPath)
+	serveSocket(server, opSocketListener, operatorSocketPath)
 
 	return server, nil
 }
@@ -330,17 +421,49 @@ func listenLocalSocket(path string) (net.Listener, error) {
 }
 
 type localSocketContextKey struct{}
+type operatorSocketContextKey struct{}
+
+type operatorSocketListener struct {
+	net.Listener
+}
+
+func (l *operatorSocketListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &operatorSocketConn{Conn: c}, nil
+}
+
+type operatorSocketConn struct {
+	net.Conn
+}
+
+func (c *operatorSocketConn) Unwrap() net.Conn {
+	return c.Conn
+}
 
 // markLocalSocketConn tags connections accepted on the Unix socket so the auth
-// gate can tell them apart from anything arriving over TCP.
+// gate can tell them apart from anything arriving over TCP, distinguishes the
+// operator custody socket from the workload socket, and attaches race-free
+// OS caller attribution (SO_PEERPIDFD -> cgroup v2 inode on Linux).
 func markLocalSocketConn(ctx context.Context, c net.Conn) context.Context {
+	if _, isOp := c.(*operatorSocketConn); isOp {
+		ctx = context.WithValue(ctx, operatorSocketContextKey{}, true)
+		ctx = context.WithValue(ctx, localSocketContextKey{}, true)
+	}
 	if addr := c.LocalAddr(); addr != nil && addr.Network() == "unix" {
-		return context.WithValue(ctx, localSocketContextKey{}, true)
+		ctx = context.WithValue(ctx, localSocketContextKey{}, true)
+		if attr, err := extractUnixCallerAttribution(c); err == nil {
+			ctx = context.WithValue(ctx, callerAttributionContextKey{}, attr)
+		} else {
+			logger.Debugf("[SidecarAuth] Unix caller attribution unavailable: %v", err)
+		}
 	}
 	return ctx
 }
 
-// fromLocalSocket reports whether the request arrived over the node's Unix socket.
+// fromLocalSocket reports whether the request arrived over any of the node's Unix sockets.
 func fromLocalSocket(r *http.Request) bool {
 	authorized, _ := r.Context().Value(localSocketContextKey{}).(bool)
 	return authorized
@@ -351,6 +474,32 @@ func fromLocalSocket(r *http.Request) bool {
 // token does not count, because applications hold it.
 func fromTrustedTransport(r *http.Request) bool {
 	return fromLocalSocket(r) || (r.TLS != nil && len(r.TLS.VerifiedChains) > 0)
+}
+
+// fromOperatorSocket reports whether the request arrived over the dedicated
+// operator-only 0600 Unix socket.
+func fromOperatorSocket(r *http.Request) bool {
+	authorized, _ := r.Context().Value(operatorSocketContextKey{}).(bool)
+	return authorized
+}
+
+func requireStrictUnixAttribution(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL != nil && (r.URL.Path == "/healthz" || r.URL.Path == "/readyz" || r.URL.Path == "/metrics") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !fromLocalSocket(r) {
+			http.Error(w, "Forbidden: strict peer attribution requires attributed Unix domain socket (TCP taint-washing blocked)", http.StatusForbidden)
+			return
+		}
+		attr, ok := CallerAttributionFromContext(r.Context())
+		if !ok || !attr.VerifiedByPIDFD || attr.TaintDomainID == 0 {
+			http.Error(w, "Forbidden: race-free Unix caller attribution unavailable", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // StartUnauthSidecarServer serves the enrollment-only API of a node that has no
@@ -465,6 +614,16 @@ func handleReadyzFor(node *AgentMeshNode) http.HandlerFunc {
 			logger.Errorw("Failed to write response", "error", err)
 		}
 	}
+}
+
+func withNotRestoreFrozen(node *AgentMeshNode, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if node != nil && node.IsRestoreFrozen() {
+			http.Error(w, "Service Unavailable: Post-Restore Entropy Gate Frozen", http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func withMeshConnection(node *AgentMeshNode, next http.Handler) http.Handler {
@@ -780,13 +939,49 @@ func (node *AgentMeshNode) prepareEgressPeer(ctx context.Context, peerID string)
 	}
 }
 
+// libp2pSplitTransport isolates tracked local taint-domain /libp2p-http
+// requests onto a fresh per-request libp2phttp.Transport backed by a
+// taintGuardedHost with fixedMeta explicitly bound, so tracked requests never
+// share pooled streams and do not rely on the transport preserving arbitrary
+// request context values across NewStream.
+type libp2pSplitTransport struct {
+	node   *AgentMeshNode
+	base   host.Host
+	shared http.RoundTripper
+}
+
+func (t *libp2pSplitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.node != nil && t.base != nil {
+		if meta, ok := outboundFlowMetaFromContext(req.Context()); ok && meta.hasLocalDomain && len(meta.flowRoles) > 0 {
+			m := meta
+			perReqHost := &taintGuardedHost{Host: t.base, node: t.node, fixedMeta: &m}
+			outReq := req.Clone(req.Context())
+			outReq.Close = true
+			return newLibp2pHTTPTransport(perReqHost).RoundTrip(outReq)
+		}
+	}
+	return t.shared.RoundTrip(req)
+}
+
 func createEgressProxy(node *AgentMeshNode) http.Handler {
-	transport := newLibp2pHTTPTransport(node.Host)
+	var transport http.RoundTripper
+	if node != nil && node.Host != nil {
+		transport = &libp2pSplitTransport{
+			node:   node,
+			base:   node.Host,
+			shared: newLibp2pHTTPTransport(&taintGuardedHost{Host: node.Host, node: node}),
+		}
+	} else {
+		transport = newLibp2pHTTPTransport(nil)
+	}
 
 	proxy := &httputil.ReverseProxy{
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			req := pr.Out.WithContext(allowLimitedEgressConn(pr.Out.Context()))
+			if meta, ok := outboundFlowMetaFromContext(pr.In.Context()); ok && meta.hasLocalDomain && len(meta.flowRoles) > 0 {
+				req.Close = true
+			}
 			pr.Out = req
 
 			parts := strings.SplitN(req.URL.Path, "/", 6)
@@ -823,11 +1018,18 @@ func createEgressProxy(node *AgentMeshNode) http.Handler {
 			http.Error(w, "Service Unavailable: Node Not Initialized", http.StatusServiceUnavailable)
 			return
 		}
-		biscuitBytes := node.GetOutboundRequestIdentity(r.Context())
-		if biscuitBytes == nil {
-			logger.Errorw("[Proxy] Failed to load node identity for egress request; rejecting", "path", r.URL.Path)
-			http.Error(w, "Service Unavailable: Missing Node Identity", http.StatusServiceUnavailable)
-			return
+		if len(CallerBiscuitFromContext(r.Context())) == 0 && len(node.GetIdentity()) == 0 {
+			var hasStored bool
+			if node.Store != nil {
+				if raw, lErr := node.Store.LoadIdentity(); lErr == nil && len(raw) > 0 {
+					hasStored = true
+				}
+			}
+			if !hasStored {
+				logger.Errorw("[Proxy] Failed to load node identity for egress request; rejecting", "path", r.URL.Path)
+				http.Error(w, "Service Unavailable: Missing Node Identity", http.StatusServiceUnavailable)
+				return
+			}
 		}
 		// The remote's policy is decided on the /{type}/{name} prefix this
 		// proxy forwards verbatim; a ".." in the rest is not ours to send.
@@ -878,7 +1080,7 @@ func createEgressProxy(node *AgentMeshNode) http.Handler {
 		}
 		service := ""
 		if route.serviceName != "" {
-			service = route.serviceType + "://" + route.serviceName
+			service = api.CanonicalServiceKey(route.serviceType + "://" + route.serviceName)
 		}
 		if err := node.VerifyProvider(r.Context(), pid, requiredLabels, service); err != nil {
 			logger.Warnw("[Egress] Refused egress to peer", "peer_id", pid, "target", service, "error", err)
@@ -887,6 +1089,121 @@ func createEgressProxy(node *AgentMeshNode) http.Handler {
 			return
 		}
 
+		var attrDomainID uint64
+		hasAttrDomain := false
+		if attr, ok := CallerAttributionFromContext(r.Context()); ok && attr.TaintDomainID != 0 {
+			attrDomainID = attr.TaintDomainID
+			hasAttrDomain = true
+		}
+		var flowRoles []api.FlowRole
+		var taintLabels []string
+		if hasAttrDomain && service != "" {
+			var mErr error
+			flowRoles, taintLabels, mErr = node.ensureRemoteServiceFlowMetadata(r.Context(), pid, route.serviceType, service)
+			if mErr != nil {
+				http.Error(w, "Forbidden: remote service flow metadata unavailable: "+mErr.Error(), http.StatusForbidden)
+				return
+			}
+			if route.serviceType == api.ServiceTypeStringEgress {
+				flowRoles = defaultEgressFlowRoles(flowRoles)
+			}
+		} else {
+			flowRoles, taintLabels = node.GetServiceFlowMetadataForPeer(pid, service)
+		}
+
+		var allowedScopes []string
+		if service != "" {
+			allowedScopes = []string{service + "@" + pid.String(), service}
+			if route.serviceType == api.ServiceTypeStringEgress {
+				allowedScopes = append(allowedScopes, api.NormalizeMeshHost(route.serviceName))
+			}
+		}
+		var payloadSHA256 []byte
+		if hasAttrDomain && node.callerOrWorkingHasDeclassify(r.Context(), attrDomainID, flowRoles, node.inboundVerifyOptions()) {
+			localPID, _ := node.localPeerID()
+			var bErr error
+			payloadSHA256, bErr = bufferDeclassifyPayload(r, localPID.String(), node.CloneGeneration(), route.upstreamPath)
+			if bErr != nil {
+				status := http.StatusBadRequest
+				prefix := "Bad Request: "
+				if errors.Is(bErr, errDeclassifyBodyTooLarge) {
+					status = http.StatusRequestEntityTooLarge
+					prefix = "Payload Too Large: "
+				}
+				http.Error(w, prefix+bErr.Error(), status)
+				return
+			}
+		}
+		biscuitBytes, domainID, hasLocalDomain, idErr := node.outboundBiscuitForTarget(r.Context(), service, flowRoles, allowedScopes, payloadSHA256)
+		if idErr != nil || len(biscuitBytes) == 0 {
+			if errors.Is(idErr, identity.ErrFlowTaintDenied) {
+				http.Error(w, "Forbidden: "+idErr.Error(), http.StatusForbidden)
+				return
+			}
+			logger.Errorf("[Proxy] Failed to load sealed node identity for egress request: %v", idErr)
+			http.Error(w, "Service Unavailable: Missing Node Identity", http.StatusServiceUnavailable)
+			return
+		}
+
+		authStartedAt := time.Now()
+		var usedDeclassify bool
+		var declassifyEpoch uint64
+		var pinnedManifest []byte
+		if node.hasTrustedControlPlaneKeys() && node.Host != nil {
+			reqCtx := RequestContext{
+				PeerID:              node.Host.ID(),
+				Protocol:            "local-api",
+				Target:              service,
+				HTTP:                &HTTPRequestFacts{Method: r.Method, Path: "/" + route.upstreamPath},
+				Local:               true,
+				TargetFlowRoles:     flowRoles,
+				AllowedTargetScopes: allowedScopes,
+				PayloadSHA256:       payloadSHA256,
+			}
+			if hasLocalDomain {
+				reqCtx.TaintDomainID = domainID
+			}
+			if route.serviceType == api.ServiceTypeStringMCP {
+				preCtx := reqCtx
+				preCtx.AllowMCPStreamInit = true
+				preCtx.PreCheckOnly = true
+				if err := node.VerifyBiscuitToken(biscuitBytes, preCtx); err != nil {
+					http.Error(w, "Forbidden: "+err.Error(), http.StatusForbidden)
+					return
+				}
+				mcpTool, allowInit, mErr := inspectMCPHTTPRequestBody(r)
+				if mErr != nil {
+					http.Error(w, mErr.Error(), http.StatusRequestEntityTooLarge)
+					return
+				}
+				reqCtx.MCPTool = mcpTool
+				reqCtx.AllowMCPStreamInit = allowInit
+			}
+			verified, authErr := node.verifyBiscuitTokenDetailed(biscuitBytes, reqCtx)
+			if authErr != nil {
+				http.Error(w, "Forbidden: "+authErr.Error(), http.StatusForbidden)
+				return
+			}
+			usedDeclassify = verified.usedDeclassify
+			declassifyEpoch = verified.declassifyEpoch
+			pinnedManifest = verified.pinnedManifest
+		} else if hasLocalDomain && len(flowRoles) > 0 {
+			if err := node.taintCtrl.CheckOutboundFlow(domainID, flowRoles); err != nil {
+				http.Error(w, "Forbidden: "+err.Error(), http.StatusForbidden)
+				return
+			}
+		}
+
+		streamTags, tagErr := node.streamTagsForBiscuit(biscuitBytes, pid)
+		if tagErr != nil {
+			http.Error(w, "Forbidden: "+tagErr.Error(), http.StatusForbidden)
+			return
+		}
+
+		if usedDeclassify {
+			sanitizeDeclassifiedHTTPHeaders(r)
+			r.Header.Set(headerMeshCloneGen, strconv.FormatUint(node.CloneGeneration(), 10))
+		}
 		r.Header.Set(api.HeaderMeshBiscuit, base64.StdEncoding.EncodeToString(biscuitBytes))
 
 		// Strip the local sidecar gate header and caller cookies before forwarding off-node; a caller-supplied
@@ -894,10 +1211,97 @@ func createEgressProxy(node *AgentMeshNode) http.Handler {
 		r.Header.Del(api.HeaderMeshAuthentication)
 		r.Header.Del("Cookie")
 
-		if serveEgressLocally(node, transport, w, r) {
+		proxyCtx, cleanupStream, revoked, flowErr := node.registerHTTPFlowStream(w, r, streamTags, domainID, hasLocalDomain, flowRoles, usedDeclassify, declassifyEpoch, authStartedAt)
+		if flowErr != nil {
+			http.Error(w, "Forbidden: "+flowErr.Error(), http.StatusForbidden)
 			return
 		}
+		if revoked {
+			http.Error(w, "Forbidden: credential revoked", http.StatusForbidden)
+			return
+		}
+		defer cleanupStream()
+		proxyCtx = withOutboundFlowMeta(proxyCtx, outboundFlowMeta{
+			node:              node,
+			domainID:          domainID,
+			hasLocalDomain:    hasLocalDomain,
+			flowRoles:         flowRoles,
+			taintLabels:       taintLabels,
+			allowDeclassified: usedDeclassify,
+			declassifyEpoch:   declassifyEpoch,
+			tags:              streamTags,
+		})
+		r = r.WithContext(proxyCtx)
+		if hasLocalDomain && len(flowRoles) > 0 && r.Body != nil && r.Body != http.NoBody {
+			r.Body = &taintGuardedReadCloser{
+				ReadCloser:        r.Body,
+				ctrl:              &node.taintCtrl,
+				domainID:          domainID,
+				flowRoles:         flowRoles,
+				allowDeclassified: usedDeclassify,
+				declassifyEpoch:   declassifyEpoch,
+			}
+		}
 
-		proxy.ServeHTTP(w, r)
+		outW := w
+		var barrierW *taintBarrierResponseWriter
+		if hasLocalDomain && hasTaintTriggerRole(flowRoles) {
+			barrierW = &taintBarrierResponseWriter{
+				w:         w,
+				ctrl:      &node.taintCtrl,
+				streams:   &node.activeStreams,
+				opts:      node.inboundVerifyOptions(),
+				domainID:  domainID,
+				srcRoles:  flowRoles,
+				srcLabels: taintLabels,
+			}
+			outW = barrierW
+		}
+
+		finalHandler := http.HandlerFunc(func(hw http.ResponseWriter, hr *http.Request) {
+			if serveEgressLocally(node, transport, hw, hr) {
+				return
+			}
+			proxy.ServeHTTP(hw, hr)
+		})
+
+		if route.serviceType == api.ServiceTypeStringMCP {
+			var manifestSources [][]byte
+			if len(pinnedManifest) > 0 {
+				manifestSources = append(manifestSources, pinnedManifest)
+			}
+			if d, ok := node.GetPinnedMCPToolManifest(service); ok {
+				manifestSources = append(manifestSources, d[:])
+			}
+			parsed, pErr := identity.UnmarshalInboundWithOptions(biscuitBytes, node.inboundVerifyOptions())
+			if pErr != nil {
+				http.Error(w, "Forbidden: invalid biscuit: "+pErr.Error(), http.StatusForbidden)
+				return
+			}
+			if parsed != nil {
+				for _, tr := range parsed.TaskRules {
+					if d := tr.GetPinnedToolManifests()[service]; len(d) > 0 {
+						manifestSources = append(manifestSources, d)
+					}
+				}
+			}
+			pinnedDigest, hasPin, mergeErr := identity.MergePinnedToolManifests(manifestSources...)
+			if mergeErr != nil {
+				http.Error(w, "Forbidden: "+mergeErr.Error(), http.StatusForbidden)
+				return
+			}
+			if hasPin {
+				node.serveHTTPMCPWithPinnedDigest(outW, r, service, pid.String(), pinnedDigest, finalHandler)
+				if barrierW != nil {
+					barrierW.EnsureBarrierAfterHandler()
+				}
+				return
+			}
+		}
+
+		finalHandler.ServeHTTP(outW, r)
+		if barrierW != nil {
+			barrierW.EnsureBarrierAfterHandler()
+		}
 	})
 }

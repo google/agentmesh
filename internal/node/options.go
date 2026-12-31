@@ -197,6 +197,9 @@ type Options struct {
 	// FIPS enables strict FIPS 140-3 transport, TLS, and key-type enforcement
 	// for this node. Also activated automatically when fipsmode.Active() is true.
 	FIPS bool
+	// OnSuppressionEvidence, when non-nil, receives verified coupled directory
+	// fraud proofs (e.g. RECORD_OMISSION) detected during quorum reads.
+	OnSuppressionEvidence func(ev *api.SuppressionEvidence, records []*api.SignedProviderRecord)
 }
 
 // Default applies default values to Options if they are not specified.

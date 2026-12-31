@@ -437,13 +437,24 @@ func TestForwardConnectTunnelOverLimitedRelay(t *testing.T) {
 	go func() { _ = providerSrv.Serve(meshLn) }()
 	t.Cleanup(func() { _ = providerSrv.Close() })
 
-	consumerNode := &AgentMeshNode{Host: consumerHost}
+	cpPub, cpPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	consumerBiscuit, err := identity.MintBootstrapBiscuitToken(cpPriv, consumerHost.ID(), api.RoleNode, time.Now().Add(time.Hour), nil, nil)
+	if err != nil {
+		t.Fatalf("MintBootstrapBiscuitToken: %v", err)
+	}
+	consumerNode := &AgentMeshNode{
+		Host:        consumerHost,
+		trustedKeys: []TrustedKey{{Key: cpPub}},
+	}
 
 	t.Run("relayed policy denial returns 403 with Proxy-Status", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodConnect, "http://github.com:443", nil)
 		req.Host = "github.com:443"
-		forwardConnectTunnelToPeer(consumerNode, rec, req, providerHost.ID(), "github.com", 443, []byte("test-biscuit"))
+		forwardConnectTunnelToPeer(consumerNode, rec, req, providerHost.ID(), "github.com", 443, consumerBiscuit)
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("got status %d (%q), want 403", rec.Code, strings.TrimSpace(rec.Body.String()))
 		}
@@ -454,7 +465,7 @@ func TestForwardConnectTunnelOverLimitedRelay(t *testing.T) {
 
 	t.Run("relayed allowed TCP tunnel splices TLS end-to-end", func(t *testing.T) {
 		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			forwardConnectTunnelToPeer(consumerNode, w, r, providerHost.ID(), "pg.internal.example", 5432, []byte("test-biscuit"))
+			forwardConnectTunnelToPeer(consumerNode, w, r, providerHost.ID(), "pg.internal.example", 5432, consumerBiscuit)
 		}))
 		defer proxySrv.Close()
 
@@ -687,7 +698,18 @@ func TestForwardConnectTunnelHalfCloseAndHandshakeTimeout(t *testing.T) {
 	if err := callerHost.Connect(ctx, peer.AddrInfo{ID: providerHost.ID(), Addrs: providerHost.Addrs()}); err != nil {
 		t.Fatalf("connect: %v", err)
 	}
-	callerNode := &AgentMeshNode{Host: callerHost}
+	cpPub, cpPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	callerBiscuit, err := identity.MintBootstrapBiscuitToken(cpPriv, callerHost.ID(), api.RoleNode, time.Now().Add(time.Hour), nil, nil)
+	if err != nil {
+		t.Fatalf("MintBootstrapBiscuitToken: %v", err)
+	}
+	callerNode := &AgentMeshNode{
+		Host:        callerHost,
+		trustedKeys: []TrustedKey{{Key: cpPub}},
+	}
 
 	t.Run("client half-close preserves streaming server response without RST", func(t *testing.T) {
 		providerHost.SetStreamHandler("/libp2p-http", func(s network.Stream) {
@@ -712,7 +734,7 @@ func TestForwardConnectTunnelHalfCloseAndHandshakeTimeout(t *testing.T) {
 		t.Cleanup(func() { providerHost.RemoveStreamHandler("/libp2p-http") })
 
 		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			forwardConnectTunnelToPeer(callerNode, w, r, providerHost.ID(), "stream.internal.example", 443, []byte("test-biscuit"))
+			forwardConnectTunnelToPeer(callerNode, w, r, providerHost.ID(), "stream.internal.example", 443, callerBiscuit)
 		}))
 		defer proxySrv.Close()
 
@@ -777,7 +799,7 @@ func TestForwardConnectTunnelHalfCloseAndHandshakeTimeout(t *testing.T) {
 		req := httptest.NewRequest(http.MethodConnect, "http://hang.internal.example:443", nil)
 		req.Host = "hang.internal.example:443"
 		start := time.Now()
-		forwardConnectTunnelToPeer(callerNode, rec, req, providerHost.ID(), "hang.internal.example", 443, []byte("test-biscuit"))
+		forwardConnectTunnelToPeer(callerNode, rec, req, providerHost.ID(), "hang.internal.example", 443, callerBiscuit)
 		if rec.Code != http.StatusBadGateway {
 			t.Fatalf("status = %d, want 502", rec.Code)
 		}

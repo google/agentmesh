@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/identity"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -221,13 +222,20 @@ var passThroughDrainTimeout = 5 * time.Second
 
 // HandleStreamPassThrough connects to the backend and proxies JSON-RPC messages.
 func (m *MCPService) HandleStreamPassThrough(s network.Stream, reqCtx RequestContext) {
-	m.HandleStreamPassThroughWithRevocation(s, reqCtx, nil)
+	m.HandleStreamPassThroughContext(context.Background(), s, reqCtx, nil)
 }
 
 // HandleStreamPassThroughWithRevocation connects to the backend and proxies
 // JSON-RPC messages while enforcing authority expiration (reqCtx.EffectiveExp)
 // and optional mid-stream revocation checks.
 func (m *MCPService) HandleStreamPassThroughWithRevocation(s network.Stream, reqCtx RequestContext, checkRevoked func() error) {
+	m.HandleStreamPassThroughContext(context.Background(), s, reqCtx, checkRevoked)
+}
+
+// HandleStreamPassThroughContext connects to the backend and proxies JSON-RPC
+// messages until either leg ends, EffectiveExp expires, checkRevoked fails, or
+// parentCtx is canceled (e.g. by targeted revocation).
+func (m *MCPService) HandleStreamPassThroughContext(parentCtx context.Context, s network.Stream, reqCtx RequestContext, checkRevoked func() error) {
 	defer func() {
 		if err := s.Close(); err != nil {
 			logger.Debugf("[MCPService] Failed to close MCP stream: %v", err)
@@ -240,12 +248,15 @@ func (m *MCPService) HandleStreamPassThroughWithRevocation(s network.Stream, req
 		return
 	}
 
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	var ctx context.Context
 	var cancel context.CancelFunc
 	if !reqCtx.EffectiveExp.IsZero() {
-		ctx, cancel = context.WithDeadline(context.Background(), reqCtx.EffectiveExp)
+		ctx, cancel = context.WithDeadline(parentCtx, reqCtx.EffectiveExp)
 	} else {
-		ctx, cancel = context.WithCancel(context.Background())
+		ctx, cancel = context.WithCancel(parentCtx)
 	}
 	defer cancel()
 
@@ -296,8 +307,43 @@ func (m *MCPService) HandleStreamPassThroughWithRevocation(s network.Stream, req
 	// nothing left to drain for), and with both goroutines able to send, an
 	// unlucky interleaving where the main select has already consumed one
 	// value could otherwise leave the second sender blocked forever.
+	// Resolve and validate effective pinned RFC 8785 JCS MCP tool-manifest
+	// SHA-256 across ServiceInfo, Block-0 mcp_tool_manifest, and TAR
+	// pinned_tool_manifests (fail closed on any conflict).
+	svcKey := api.MCPServicePrefix + m.info.GetName()
+	var manifestSources [][]byte
+	if len(m.info.GetToolManifestSha256()) > 0 {
+		manifestSources = append(manifestSources, m.info.GetToolManifestSha256())
+	}
+	if len(reqCtx.PinnedToolManifest) > 0 {
+		manifestSources = append(manifestSources, reqCtx.PinnedToolManifest)
+	}
+	for _, tr := range reqCtx.TaskRules {
+		if d := tr.GetPinnedToolManifests()[svcKey]; len(d) > 0 {
+			manifestSources = append(manifestSources, d)
+		}
+	}
+	pinnedDigest, hasPin, mergeErr := identity.MergePinnedToolManifests(manifestSources...)
+	if mergeErr != nil {
+		logger.Warnf("[MCPService] %s: %v", m.info.Name, mergeErr)
+		_ = s.Reset()
+		return
+	}
+	manifestVerifier := newMCPManifestVerifier(m.info.GetName(), reqCtx.PeerID.String(), pinnedDigest, hasPin, reqCtx.OnManifestAlert)
+
 	clientErrc := make(chan error, 2)
 	backendDone := make(chan struct{})
+	var clientWriteMu sync.Mutex
+	writeClient := func(msg jsonrpc.Message) error {
+		clientWriteMu.Lock()
+		defer clientWriteMu.Unlock()
+		return clientConn.Write(ctx, msg)
+	}
+	closeClientWrite := func() error {
+		clientWriteMu.Lock()
+		defer clientWriteMu.Unlock()
+		return s.CloseWrite()
+	}
 
 	go func() {
 		defer close(backendDone)
@@ -305,12 +351,25 @@ func (m *MCPService) HandleStreamPassThroughWithRevocation(s network.Stream, req
 			msg, err := backendConn.Read(ctx)
 			if err != nil {
 				logger.Debugf("[MCPService] %s: backend read error: %v", m.info.Name, err)
-				if cwErr := s.CloseWrite(); cwErr != nil {
+				if cwErr := closeClientWrite(); cwErr != nil {
 					logger.Debugf("[MCPService] %s: failed to close write side to client: %v", m.info.Name, cwErr)
 				}
 				return
 			}
-			if err := clientConn.Write(ctx, msg); err != nil {
+			if notif, ok := msg.(*jsonrpc.Request); ok {
+				manifestVerifier.OnBackendNotification(notif)
+			}
+			if resp, ok := msg.(*jsonrpc.Response); ok {
+				if errResp := manifestVerifier.OnBackendResponse(resp); errResp != nil {
+					logger.Warnf("[MCPService] %s: blocked tools/list response: %v", m.info.Name, errResp.Error)
+					if werr := writeClient(errResp); werr != nil {
+						clientErrc <- werr
+						return
+					}
+					continue
+				}
+			}
+			if err := writeClient(msg); err != nil {
 				logger.Debugf("[MCPService] %s: client write error: %v", m.info.Name, err)
 				clientErrc <- err
 				return
@@ -340,7 +399,7 @@ func (m *MCPService) HandleStreamPassThroughWithRevocation(s network.Stream, req
 			}
 			if req, ok := msg.(*jsonrpc.Request); ok && preflightMethodsUnsupportedByPassThrough[req.Method] {
 				resp := &jsonrpc.Response{ID: req.ID, Error: &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: req.Method + " is not supported by this pass-through proxy"}}
-				if werr := clientConn.Write(ctx, resp); werr != nil {
+				if werr := writeClient(resp); werr != nil {
 					logger.Debugf("[MCPService] %s: failed to reject %s: %v", m.info.Name, req.Method, werr)
 					clientErrc <- werr
 					return
@@ -354,8 +413,21 @@ func (m *MCPService) HandleStreamPassThroughWithRevocation(s network.Stream, req
 					if !req.IsCall() {
 						continue
 					}
-					if werr := clientConn.Write(ctx, errResp); werr != nil {
+					if werr := writeClient(errResp); werr != nil {
 						logger.Debugf("[MCPService] %s: failed to write TAR rejection: %v", m.info.Name, werr)
+						clientErrc <- werr
+						return
+					}
+					continue
+				}
+			}
+			if req, ok := msg.(*jsonrpc.Request); ok {
+				if errResp := manifestVerifier.OnClientRequest(req); errResp != nil {
+					logger.Warnf("[MCPService] %s: blocked client MCP request: %v", m.info.Name, errResp.Error)
+					if !req.IsCall() {
+						continue
+					}
+					if werr := writeClient(errResp); werr != nil {
 						clientErrc <- werr
 						return
 					}
@@ -372,14 +444,19 @@ func (m *MCPService) HandleStreamPassThroughWithRevocation(s network.Stream, req
 
 	// No timeout here: the exchange runs for as long as both legs are
 	// making progress. Only once the backend leg ends (backendDone) does a
-	// bounded wait for the client to also finish begin, below.
+	// bounded wait for the client to also finish begin, below. Context
+	// cancellation (for example synchronous revocation teardown) exits
+	// immediately without waiting for passThroughDrainTimeout.
 	select {
+	case <-ctx.Done():
+		return
 	case <-clientErrc:
 		return
 	case <-backendDone:
 	}
 
 	select {
+	case <-ctx.Done():
 	case <-clientErrc:
 	case <-time.After(passThroughDrainTimeout):
 		logger.Debugf("[MCPService] %s: client did not hang up within %v of the backend finishing; closing", m.info.Name, passThroughDrainTimeout)
@@ -440,20 +517,21 @@ func (m *MCPService) authorizeMCPRequest(req *jsonrpc.Request, reqCtx RequestCon
 		}
 		return nil
 	case req.Method == "tools/call":
-		// The params go to the backend as the same bytes: the tool checked
-		// here must be the one tool they name to every parser.
-		name, err := api.MCPToolCallName(req.Params)
+		// The params go to the backend as canonical RFC 8785 JCS bytes: the
+		// tool checked here must be the one tool they name to every parser.
+		toolName, canonParams, err := api.ExtractStrictMCPCallToolName(req.Params)
 		if err != nil {
 			logger.Warnf("[MCPService] %s: refused tools/call from %s that does not name one tool: %v", svcName, reqCtx.PeerID, err)
 			return &jsonrpc.Response{ID: req.ID, Error: &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "tools/call must name one tool: " + err.Error()}}
 		}
+		req.Params = canonParams
 		if err := api.EvaluateTaskRules(reqCtx.TaskRules, api.TaskRequestContext{
 			ServiceType: "mcp",
 			ServiceName: svcName,
-			MCPTool:     name,
+			MCPTool:     toolName,
 		}, time.Now()); err != nil {
-			logger.Warnf("[MCPService] %s: TAR denied tools/call %q from %s: %v", svcName, name, reqCtx.PeerID, err)
-			return taskDenied(req.ID, fmt.Sprintf("tool %q", name), err)
+			logger.Warnf("[MCPService] %s: TAR denied tools/call %q from %s: %v", svcName, toolName, reqCtx.PeerID, err)
+			return taskDenied(req.ID, fmt.Sprintf("tool %q", toolName), err)
 		}
 		return nil
 	default:

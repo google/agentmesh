@@ -841,8 +841,8 @@ func TestRouterGossipSubBannedEvent(t *testing.T) {
 		t.Errorf("expected peer %s to be evicted from authenticatedPeers upon receiving MeshEvent_BANNED", bannedPeerIDStr)
 	}
 
-	if _, banned := r.bannedPeers.Load(bannedPeerID); !banned {
-		t.Errorf("expected peer %s to be stored in bannedPeers blocklist upon receiving MeshEvent_BANNED", bannedPeerIDStr)
+	if !r.IsPeerBanned(bannedPeerID) {
+		t.Errorf("expected peer %s to be stored in revocations blocklist upon receiving MeshEvent_BANNED", bannedPeerIDStr)
 	}
 }
 
@@ -1279,20 +1279,20 @@ func TestReconcileBannedPeers(t *testing.T) {
 	r := &Router{}
 	// Prior state, as a running router would hold it.
 	past := time.Now().Add(-time.Minute)
-	r.bannedPeers.Store(stillBanned, past)
-	r.bannedPeers.Store(unbanned, past)
+	r.revocations.BanPeer(stillBanned.String(), past)
+	r.revocations.BanPeer(unbanned.String(), past)
 	r.authenticatedPeers.Store(newlyBanned, true)
 
 	fetchedAt := time.Now()
 	r.reconcileBannedPeers([]string{stillBanned.String(), newlyBanned.String()}, fetchedAt)
 
-	if _, banned := r.bannedPeers.Load(stillBanned); !banned {
+	if !r.IsPeerBanned(stillBanned) {
 		t.Error("a peer still in the ban set must stay banned")
 	}
-	if _, banned := r.bannedPeers.Load(newlyBanned); !banned {
+	if !r.IsPeerBanned(newlyBanned) {
 		t.Error("a peer newly in the ban set must become banned")
 	}
-	if _, banned := r.bannedPeers.Load(unbanned); banned {
+	if r.IsPeerBanned(unbanned) {
 		t.Error("a peer no longer in the ban set must be unbanned: /info is the only signal an unban has")
 	}
 	if _, admitted := r.authenticatedPeers.Load(newlyBanned); admitted {
@@ -1301,7 +1301,7 @@ func TestReconcileBannedPeers(t *testing.T) {
 
 	// An undecodable entry must be skipped, not abort the reconciliation.
 	r.reconcileBannedPeers([]string{"not-a-peer-id", stillBanned.String()}, time.Now())
-	if _, banned := r.bannedPeers.Load(stillBanned); !banned {
+	if !r.IsPeerBanned(stillBanned) {
 		t.Error("a malformed entry must not discard the valid ones")
 	}
 
@@ -1313,9 +1313,9 @@ func TestReconcileBannedPeers(t *testing.T) {
 	// roughly one run in ten with the ban deleted at the instant it arrived.
 	simultaneous := newPeer(t)
 	tick := time.Now()
-	r.bannedPeers.Store(simultaneous, tick)
+	r.revocations.BanPeer(simultaneous.String(), tick)
 	r.reconcileBannedPeers(nil, tick)
-	if _, banned := r.bannedPeers.Load(simultaneous); !banned {
+	if !r.IsPeerBanned(simultaneous) {
 		t.Error("a ban recorded at the fetch instant must survive: the answer is not newer than the ban, so it cannot report it unbanned")
 	}
 }

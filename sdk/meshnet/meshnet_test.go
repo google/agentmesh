@@ -819,7 +819,12 @@ func TestCredentialLapseExponentialBackoffAndSignal(t *testing.T) {
 		writeProto(w, resp)
 	})
 	mux.HandleFunc("/info", func(w http.ResponseWriter, _ *http.Request) {
-		writeProto(w, &api.ControlPlaneInfoResponse{RouterAddresses: routerAddrs})
+		resp := &api.ControlPlaneInfoResponse{RouterAddresses: routerAddrs}
+		if err := api.SignControlPlaneInfo(resp, 0, cpPriv, time.Now()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeProto(w, resp)
 	})
 	mux.HandleFunc("/policies", func(w http.ResponseWriter, _ *http.Request) {
 		compiled, _ := api.BuildPolicyRules([]*api.PolicyRole{
@@ -829,10 +834,20 @@ func TestCredentialLapseExponentialBackoffAndSignal(t *testing.T) {
 		for _, r := range compiled {
 			texts = append(texts, r.Text)
 		}
-		writeProto(w, &api.PolicyConfigGetResponse{DatalogRules: texts})
+		resp := &api.PolicyConfigGetResponse{DatalogRules: texts}
+		if err := api.SignPolicyResponse(resp, 1, 0, cpPriv, time.Now()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeProto(w, resp)
 	})
 	mux.HandleFunc("/revocations", func(w http.ResponseWriter, _ *http.Request) {
-		writeProto(w, &api.RevocationsResponse{})
+		resp := &api.RevocationsResponse{}
+		if err := api.SignRevocationsResponse(resp, 0, cpPriv, time.Now()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeProto(w, resp)
 	})
 	mux.HandleFunc("/register", func(w http.ResponseWriter, r *http.Request) {
 		var req api.EnrollRequest

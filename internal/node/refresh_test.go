@@ -144,8 +144,8 @@ func TestRotationRefreshDuringControlPlaneSync(t *testing.T) {
 			mux := http.NewServeMux()
 			mux.HandleFunc("/keys", keysHandler(t, []ed25519.PublicKey{harness.cpPub, newPub}, []ed25519.PrivateKey{harness.cpPriv, newPriv}))
 			mux.HandleFunc("/refresh", refresh)
-			mux.HandleFunc("/info", protoHandler(t, &api.ControlPlaneInfoResponse{}))
-			mux.HandleFunc("/policies", protoHandler(t, &api.PolicyConfigGetResponse{}))
+			mux.HandleFunc("/info", signedInfoHandler(t, harness.cpPriv, &api.ControlPlaneInfoResponse{}))
+			mux.HandleFunc("/policies", signedPolicyHandler(t, harness.cpPriv, &api.PolicyConfigGetResponse{}))
 			server := httptest.NewServer(mux)
 			defer server.Close()
 			if err := harness.node.Store.SaveControlPlaneURL(server.URL); err != nil {
@@ -215,8 +215,8 @@ func TestRotationRefreshSurvivesRestart(t *testing.T) {
 			mux := http.NewServeMux()
 			mux.HandleFunc("/keys", keysHandler(t, []ed25519.PublicKey{harness.cpPub, newPub}, []ed25519.PrivateKey{harness.cpPriv, newPriv}))
 			mux.HandleFunc("/refresh", refresh)
-			mux.HandleFunc("/info", protoHandler(t, &api.ControlPlaneInfoResponse{}))
-			mux.HandleFunc("/policies", protoHandler(t, &api.PolicyConfigGetResponse{}))
+			mux.HandleFunc("/info", signedInfoHandler(t, harness.cpPriv, &api.ControlPlaneInfoResponse{}))
+			mux.HandleFunc("/policies", signedPolicyHandler(t, harness.cpPriv, &api.PolicyConfigGetResponse{}))
 			server := httptest.NewServer(mux)
 			defer server.Close()
 			if err := store.SaveControlPlaneURL(server.URL); err != nil {

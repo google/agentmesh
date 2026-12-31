@@ -73,6 +73,7 @@ var (
 	// checks exactly that.
 	gatedProtocols = []protocol.ID{
 		api.IngressProtocolID,
+		api.RevocationPushProtocolID,
 		pubsub.FloodSubID,
 		api.DHTProtocolID,
 	}
@@ -218,9 +219,31 @@ func TestExternalIngressProtocolServesOnlyRouters(t *testing.T) {
 		}
 	})
 
+	t.Run("member is refused on revocation push at the routerHost gate", func(t *testing.T) {
+		member := newAdmittedPeer(t, ctx, node, r, api.RoleNode)
+		before := counterValue(t, streamsRefusedTotal.WithLabelValues(streamScopeNotRouter, string(api.RevocationPushProtocolID)))
+
+		s, err := member.NewStream(ctx, node.Host.ID(), api.RevocationPushProtocolID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Reset() }()
+		if _, err := s.Write([]byte("forged")); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 64)
+		_ = s.SetReadDeadline(time.Now().Add(5 * time.Second))
+		if n, err := s.Read(buf); err == nil {
+			t.Fatalf("revocation push protocol answered a member %q; routerHost must reset the stream", buf[:n])
+		}
+		waitForCounter(t, func() float64 {
+			return counterValue(t, streamsRefusedTotal.WithLabelValues(streamScopeNotRouter, string(api.RevocationPushProtocolID)))
+		}, before+1, 5*time.Second)
+	})
+
 	t.Run("ban withdraws router standing", func(t *testing.T) {
 		router := newAdmittedPeer(t, ctx, node, r, api.RoleRouter)
-		node.banPeer(router.ID(), time.Now().UnixMilli())
+		node.banPeer(router.ID(), time.Now())
 		if node.isAdmitted(router.ID()) || node.isAdmittedRouter(router.ID()) {
 			t.Fatal("banned peer still admitted")
 		}

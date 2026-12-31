@@ -28,7 +28,6 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/libp2p/go-libp2p"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -60,15 +59,10 @@ func newIdentityEvidenceTestNode(t *testing.T, labels map[string]string) (*Agent
 	if err := store.SaveControlPlaneURL("https://cp.example"); err != nil {
 		t.Fatalf("save control-plane URL: %v", err)
 	}
-	revokedPeers, err := lru.New[string, int64](16)
-	if err != nil {
-		t.Fatalf("create revocation cache: %v", err)
-	}
 	node := &AgentMeshNode{
 		Host:           host,
 		Store:          store,
 		trustedKeys:    []TrustedKey{{Key: controlPlanePublic, ReceivedAt: time.Now().UTC().Add(-time.Minute)}},
-		revokedPeers:   revokedPeers,
 		BiscuitTimeout: time.Second,
 	}
 	node.SetIdentityCache(biscuitBytes)
@@ -142,7 +136,7 @@ func TestIdentityEvidenceReturnsVerifiableClosedResponse(t *testing.T) {
 
 func TestBuildIdentityEvidenceFailsClosedWhenLocalPeerIsRevoked(t *testing.T) {
 	node, _, _ := newIdentityEvidenceTestNode(t, nil)
-	node.revokedPeers.Add(node.Host.ID().String(), time.Now().Unix())
+	node.BanPeer(node.Host.ID(), time.Now())
 
 	if _, err := node.buildIdentityEvidence(time.Now().UTC()); err == nil {
 		t.Fatal("revoked local peer must not produce identity evidence")
@@ -201,11 +195,11 @@ func TestBuildPeerEvidenceFailsClosedOnBindingRevocationAndKeyRotation(t *testin
 		t.Fatalf("requested/connection mismatch must fail closed")
 	}
 
-	node.revokedPeers.Add(provider.ID().String(), time.Now().Unix())
+	node.BanPeer(provider.ID(), time.Now())
 	if _, err := node.buildPeerEvidence(provider.ID(), observation, time.Now().UTC()); err == nil {
 		t.Fatalf("revoked peer must fail closed")
 	}
-	node.revokedPeers.Remove(provider.ID().String())
+	node.UnbanPeer(provider.ID())
 
 	newPublic, _, _ := ed25519.GenerateKey(rand.Reader)
 	node.keysMu.Lock()

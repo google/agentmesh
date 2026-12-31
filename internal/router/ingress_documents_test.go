@@ -245,8 +245,8 @@ func TestRouterSignedIngressDocumentsDHTAndHTTP(t *testing.T) {
 	})
 
 	t.Run("banned peer immediately returns 404", func(t *testing.T) {
-		b.bannedPeers.Store(member.ID(), struct{}{})
-		defer b.bannedPeers.Delete(member.ID())
+		b.revocations.BanPeer(member.ID().String(), time.Now())
+		defer b.revocations.UnbanPeer(member.ID().String())
 		resp, err := http.Get(httpSrv.URL + "/ingress/" + member.ID().String() + "/.well-known/jwks.json")
 		if err != nil {
 			t.Fatalf("GET jwks.json (banned): %v", err)
@@ -432,8 +432,8 @@ func TestRouterSignedIngressDocumentsAntiRollbackAndSecurity(t *testing.T) {
 		}
 
 		// Router B bans member; lagging router A tries to place member's record.
-		b.bannedPeers.Store(member.ID(), struct{}{})
-		defer b.bannedPeers.Delete(member.ID())
+		b.revocations.BanPeer(member.ID().String(), time.Now())
+		defer b.revocations.UnbanPeer(member.ID().String())
 		bannedResp := ask(t, a.Host, b.Host.ID(), &api.DirectoryRequest{
 			Request: &api.DirectoryRequest_Provide{Provide: &api.DirectoryProvide{
 				Key:       api.PeerKey(member.ID()),
@@ -558,7 +558,7 @@ func TestDocWatermarkKeepsLongestExpiryAndAppliesToLookupMerge(t *testing.T) {
 		t.Fatalf("B putRecord(d1): %v", err)
 	}
 
-	entries := a.findProviders(context.Background(), peerKey, directoryMaxLimit)
+	entries, _ := a.findProviders(context.Background(), peerKey, directoryMaxLimit)
 	for _, entry := range entries {
 		if entry.info.ID == member.ID() && entry.documents != nil {
 			t.Fatal("findProviders merged stale D1 bundle from lagging router B despite newer local watermark T2")

@@ -226,11 +226,19 @@ func ResolveTokenSource(ctx context.Context, cfg TokenSourceConfig) (TokenSource
 	if strings.TrimSpace(cfg.IssuerURL) != "" {
 		return NewClientCredentialsTokenSource(cfg.Node, cfg.IssuerURL, cfg.ClientID, cfg.ClientSecret), true, nil
 	}
-	if provider == "gcp" {
-		return NewGCPMetadataTokenSource(cfg.Audience, cfg.MetadataEndpoint, cfg.HTTPClient), true, nil
+	httpClient := cfg.HTTPClient
+	if httpClient == nil && cfg.Node != nil {
+		httpClient = cfg.Node.restoreGatedHTTPClient(5 * time.Second)
 	}
-	if provider == "auto" && ProbeGCPMetadata(ctx, cfg.MetadataEndpoint, cfg.HTTPClient) {
-		return NewGCPMetadataTokenSource(cfg.Audience, cfg.MetadataEndpoint, cfg.HTTPClient), true, nil
+	if provider == "gcp" {
+		return NewGCPMetadataTokenSource(cfg.Audience, cfg.MetadataEndpoint, httpClient), true, nil
+	}
+	probeClient := cfg.HTTPClient
+	if probeClient == nil && cfg.Node != nil {
+		probeClient = cfg.Node.restoreGatedHTTPClient(1500 * time.Millisecond)
+	}
+	if provider == "auto" && ProbeGCPMetadata(ctx, cfg.MetadataEndpoint, probeClient) {
+		return NewGCPMetadataTokenSource(cfg.Audience, cfg.MetadataEndpoint, httpClient), true, nil
 	}
 	return NewRefreshTokenSource(cfg.Node, cfg.ClientSecret), false, nil
 }

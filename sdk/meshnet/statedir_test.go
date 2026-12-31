@@ -610,18 +610,25 @@ func newFakeControlPlaneHTTPWithKeys(t *testing.T, pub ed25519.PublicKey, priv e
 		writeProto(w, resp)
 	})
 	mux.HandleFunc("/info", func(w http.ResponseWriter, _ *http.Request) {
+		_, privKey := f.currentKeys()
 		f.mu.Lock()
 		addrs := append([]string(nil), f.routerAddrs...)
 		routers := append([]*api.RouterInfo(nil), f.routers...)
 		banned := append([]string(nil), f.bannedPeerIDs...)
 		f.mu.Unlock()
-		writeProto(w, &api.ControlPlaneInfoResponse{
+		resp := &api.ControlPlaneInfoResponse{
 			RouterAddresses: addrs,
 			Routers:         routers,
 			BannedPeerIds:   banned,
-		})
+		}
+		if err := api.SignControlPlaneInfo(resp, 0, privKey, time.Now()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeProto(w, resp)
 	})
 	mux.HandleFunc("/policies", func(w http.ResponseWriter, _ *http.Request) {
+		_, privKey := f.currentKeys()
 		compiled, warnings := api.BuildPolicyRules([]*api.PolicyRole{
 			{
 				Name:            api.RoleNode,
@@ -648,10 +655,26 @@ func newFakeControlPlaneHTTPWithKeys(t *testing.T, pub ed25519.PublicKey, priv e
 		f.mu.Lock()
 		texts = append(texts, f.extraDatalogRules...)
 		f.mu.Unlock()
-		writeProto(w, &api.PolicyConfigGetResponse{DatalogRules: texts})
+		resp := &api.PolicyConfigGetResponse{DatalogRules: texts}
+		if err := api.SignPolicyResponse(resp, 1, 0, privKey, time.Now()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeProto(w, resp)
 	})
 	mux.HandleFunc("/revocations", func(w http.ResponseWriter, _ *http.Request) {
-		writeProto(w, &api.RevocationsResponse{})
+		_, privKey := f.currentKeys()
+		f.mu.Lock()
+		banned := append([]string(nil), f.bannedPeerIDs...)
+		f.mu.Unlock()
+		resp := &api.RevocationsResponse{
+			BannedPeerIds: banned,
+		}
+		if err := api.SignRevocationsResponse(resp, 0, privKey, time.Now()); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeProto(w, resp)
 	})
 	mux.HandleFunc("/enroll", func(w http.ResponseWriter, r *http.Request) {
 		if f.failEnroll.Load() {

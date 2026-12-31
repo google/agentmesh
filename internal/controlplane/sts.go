@@ -15,6 +15,7 @@
 package controlplane
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -751,6 +752,15 @@ func (s *Server) checkBiscuitRevocationAndBans(ctx context.Context, claims *iden
 	}
 	now := time.Now()
 	seenPeers := make(map[string]struct{}, 3)
+	for _, h := range claims.HWKeyHashes() {
+		revoked, err := s.store.IsHWKeyRevoked(ctx, h[:], now)
+		if err != nil {
+			return http.StatusInternalServerError, fmt.Errorf("failed to check hardware key revocation: %w", err)
+		}
+		if revoked {
+			return http.StatusForbidden, errors.New("hardware key is revoked")
+		}
+	}
 	for _, rawPeerID := range []string{claims.NodePeerID, claims.ActorNodePeerID, claims.ClientPeerID} {
 		if rawPeerID == "" {
 			continue
@@ -793,6 +803,15 @@ func (s *Server) checkBiscuitRevocationAndBans(ctx context.Context, claims *iden
 			}
 			if keyErr := fipsp2p.ValidatePublicKey(pubKey, true); keyErr != nil {
 				return http.StatusForbidden, fmt.Errorf("peer %s public key is not FIPS 140-3 compliant: %w", canonical, keyErr)
+			}
+		}
+		if len(nodeRec.HWKeyHash) == sha256.Size {
+			revoked, rErr := s.store.IsHWKeyRevoked(ctx, nodeRec.HWKeyHash, now)
+			if rErr != nil {
+				return http.StatusInternalServerError, fmt.Errorf("failed to check hardware key revocation for peer %s: %w", canonical, rErr)
+			}
+			if revoked {
+				return http.StatusForbidden, fmt.Errorf("hardware key of peer %s is revoked", canonical)
 			}
 		}
 		if nodeRec.OwnerID != "" {
@@ -856,6 +875,14 @@ func (s *Server) HandleRevocations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	// Snapshot the revocation head BEFORE reading DB sets so revocation_head_seq
+	// never leads the returned revocation entries.
+	epoch, _, revSeq, revHash, err := s.directoryEpochSnapshot(ctx)
+	if err != nil {
+		logger.Errorf("Failed to load revocation head for /revocations: %v", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
 	bannedPeers, err := s.store.ListBannedPeerIDs(ctx)
 	if err != nil {
 		logger.Errorw("Failed to retrieve banned peers for /revocations", "error", err)
@@ -868,9 +895,99 @@ func (s *Server) HandleRevocations(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
+	now := time.Now()
+	revokedHWMap, err := s.store.ListRevokedHWKeys(ctx, now)
+	if err != nil {
+		logger.Errorf("Failed to retrieve revoked hardware keys for /revocations: %v", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	revokedHWHashes := make([][]byte, 0, len(revokedHWMap))
+	for h := range revokedHWMap {
+		hCopy := make([]byte, sha256.Size)
+		copy(hCopy, h[:])
+		revokedHWHashes = append(revokedHWHashes, hCopy)
+	}
+	sort.Slice(revokedHWHashes, func(i, j int) bool {
+		return string(revokedHWHashes[i]) < string(revokedHWHashes[j])
+	})
+
+	nodes, nErr := s.store.ListNodes(ctx, storage.NodeFilter{States: []storage.NodeState{storage.NodeAdmitted}, Now: now})
+	if nErr != nil {
+		logger.Errorf("Failed to list nodes for /revocations tier downgrades: %v", nErr)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	var downgraded []*api.PeerTierDowngrade
+	for i := range nodes {
+		if nodes[i].AuditorTierFloor != api.HardwareTier_HARDWARE_TIER_UNSPECIFIED {
+			downgraded = append(downgraded, &api.PeerTierDowngrade{
+				PeerId:           nodes[i].PeerID,
+				DowngradedHwTier: nodes[i].AuditorTierFloor,
+			})
+		}
+	}
+	sort.Slice(downgraded, func(i, j int) bool {
+		return downgraded[i].PeerId < downgraded[j].PeerId
+	})
+
+	bannedIdentities, bErr := s.store.ListBannedIdentities(ctx)
+	if bErr != nil {
+		logger.Errorf("Failed to list banned identities for /revocations: %v", bErr)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	seenSubjectDigests := make(map[[sha256.Size]byte]struct{}, len(bannedIdentities))
+	revokedSubjectDigests := make([][]byte, 0, len(bannedIdentities))
+	for _, idKey := range bannedIdentities {
+		iss, sub, ok := strings.Cut(idKey, "|")
+		if !ok {
+			continue
+		}
+		d, dErr := api.SubjectRevocationDigest(iss, sub)
+		if dErr != nil {
+			continue
+		}
+		if _, dup := seenSubjectDigests[d]; dup {
+			continue
+		}
+		seenSubjectDigests[d] = struct{}{}
+		dCopy := make([]byte, sha256.Size)
+		copy(dCopy, d[:])
+		revokedSubjectDigests = append(revokedSubjectDigests, dCopy)
+	}
+	sort.Slice(revokedSubjectDigests, func(i, j int) bool {
+		return string(revokedSubjectDigests[i]) < string(revokedSubjectDigests[j])
+	})
+
+	revokedIntermediates, err := s.mergedRevokedIntermediateKeyIDs(ctx, now)
+	if err != nil {
+		logger.Errorf("Failed to load revoked intermediate key IDs for /revocations: %v", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+
 	resp := &api.RevocationsResponse{
-		RevocationIds: revocationIDs,
-		BannedPeerIds: bannedPeers,
+		RevocationIds:             revocationIDs,
+		BannedPeerIds:             bannedPeers,
+		RevokedHwKeyHashes:        revokedHWHashes,
+		RevokedSubjectDigests:     revokedSubjectDigests,
+		RevokedIntermediateKeyIds: revokedIntermediates,
+		DowngradedPeerTiers:       downgraded,
+		QuorumEpoch:               epoch,
+		RevocationHeadSeq:         revSeq,
+		RevocationHeadHash:        revHash,
+	}
+	signer, signingKeyID, err := s.signerFor(ctx, PurposeRevocationsResponse)
+	if err != nil {
+		logger.Errorf("Failed to load signing key for /revocations: %v", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	if err := api.SignRevocationsResponse(resp, signingKeyID, signer, time.Now()); err != nil {
+		logger.Errorf("Failed to sign /revocations response: %v", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
 	}
 	respData, err := proto.Marshal(resp)
 	if err != nil {
@@ -951,14 +1068,87 @@ func (s *Server) HandleTokenExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	biscuitData, biscuitExpiry, subjectID, resolvedRoles, attestedClaims, status, err := s.mintDelegatedBiscuitFromJWT(
+	exchangeNow := time.Now()
+	// Check persisted enrolled actor hardware key revocation BEFORE processing
+	// any newly supplied ActorHardwareEvidence so a revoked actor cannot swap keys.
+	if len(nodeRecord.HWKeyHash) == sha256.Size {
+		if revoked, rErr := s.store.IsHWKeyRevoked(r.Context(), nodeRecord.HWKeyHash, exchangeNow); rErr != nil {
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		} else if revoked {
+			http.Error(w, "Actor hardware key is revoked", http.StatusForbidden)
+			return
+		}
+	}
+	if req.ActorHardwareEvidence != nil || req.SubjectHardwareEvidence != nil {
+		if err := s.checkHWChallengeNotSeen(challengePayload, exchangeNow); err != nil {
+			writeChallengeError(w, "Invalid token exchange challenge: "+err.Error())
+			return
+		}
+	}
+
+	actorHW := PostureFromEnrolledNode(nodeRecord)
+	if req.ActorHardwareEvidence != nil {
+		freshActor, hwErr := s.VerifyHardwareEvidence(r.Context(), req.ActorHardwareEvidence, HardwareBindingNonceActor(challengePayload), exchangeNow)
+		if hwErr != nil {
+			http.Error(w, "Actor hardware attestation failed: "+hwErr.Error(), http.StatusForbidden)
+			return
+		}
+		if nodeRecord.AuditorTierFloor != api.HardwareTier_HARDWARE_TIER_UNSPECIFIED &&
+			api.HardwareTierRank(nodeRecord.AuditorTierFloor) > api.HardwareTierRank(freshActor.Tier) {
+			freshActor.Tier = nodeRecord.AuditorTierFloor
+		}
+		actorHW = freshActor
+	}
+	if len(actorHW.HWKeyHash) == sha256.Size {
+		if revoked, rErr := s.store.IsHWKeyRevoked(r.Context(), actorHW.HWKeyHash, exchangeNow); rErr != nil {
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		} else if revoked {
+			http.Error(w, "Actor hardware key is revoked", http.StatusForbidden)
+			return
+		}
+	}
+	subjTokDigest := sha256.Sum256([]byte(req.SubjectToken))
+	subjectHW, err := s.VerifyHardwareEvidence(r.Context(), req.SubjectHardwareEvidence, HardwareBindingNonceSubject(challengePayload, subjTokDigest[:]), exchangeNow)
+	if err != nil {
+		http.Error(w, "Subject hardware attestation failed: "+err.Error(), http.StatusForbidden)
+		return
+	}
+	if req.SubjectHardwareEvidence != nil &&
+		((len(actorHW.HWKeyHash) == sha256.Size && bytes.Equal(subjectHW.HWKeyHash, actorHW.HWKeyHash)) ||
+			(len(nodeRecord.HWKeyHash) == sha256.Size && bytes.Equal(subjectHW.HWKeyHash, nodeRecord.HWKeyHash))) {
+		http.Error(w, "Subject hardware attestation cannot reuse the carrying actor node's hardware key", http.StatusForbidden)
+		return
+	}
+	if len(subjectHW.HWKeyHash) == sha256.Size {
+		if revoked, rErr := s.store.IsHWKeyRevoked(r.Context(), subjectHW.HWKeyHash, exchangeNow); rErr != nil {
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		} else if revoked {
+			http.Error(w, "Subject hardware key is revoked", http.StatusForbidden)
+			return
+		}
+	}
+
+	var commitHWChallenge func() error
+	if req.ActorHardwareEvidence != nil || req.SubjectHardwareEvidence != nil {
+		commitHWChallenge = func() error {
+			return s.consumeHWChallengeOnce(challengePayload, exchangeNow)
+		}
+	}
+
+	biscuitData, biscuitExpiry, subjectID, resolvedRoles, attestedClaims, status, err := s.mintDelegatedBiscuitFromJWTWithHardware(
 		r.Context(),
 		req.SubjectToken,
 		actorPeerID,
+		subjectHW,
+		actorHW,
 		req.TaskRule,
 		req.Seal,
 		0,
 		true,
+		commitHWChallenge,
 	)
 	if err != nil {
 		logger.Infow("Border Crossing",
@@ -1008,6 +1198,31 @@ func (s *Server) mintDelegatedBiscuitFromJWT(
 	requestedTTLSeconds int64,
 	allowWorkload bool,
 ) ([]byte, time.Time, string, []string, map[string][]string, int, error) {
+	now := time.Now().UTC()
+	var actorHW *identity.HardwarePosture
+	if actorPeerID != "" {
+		if nodeRec, err := s.store.GetNode(ctx, actorPeerID.String()); err == nil && nodeRec != nil {
+			actorHW = PostureFromEnrolledNode(nodeRec)
+		}
+	}
+	if actorHW == nil {
+		actorHW = SoftwareOnlyPosture(now)
+	}
+	return s.mintDelegatedBiscuitFromJWTWithHardware(ctx, subjectJWT, actorPeerID, SoftwareOnlyPosture(now), actorHW, taskRule, seal, requestedTTLSeconds, allowWorkload, nil)
+}
+
+func (s *Server) mintDelegatedBiscuitFromJWTWithHardware(
+	ctx context.Context,
+	subjectJWT string,
+	actorPeerID peer.ID,
+	subjectHW *identity.HardwarePosture,
+	actorHW *identity.HardwarePosture,
+	taskRule *api.TaskAuthorizationRule,
+	seal bool,
+	requestedTTLSeconds int64,
+	allowWorkload bool,
+	commitHWChallenge func() error,
+) ([]byte, time.Time, string, []string, map[string][]string, int, error) {
 	verifyCtx, cancel := context.WithTimeout(ctx, JWTVerificationTimeout)
 	defer cancel()
 
@@ -1033,6 +1248,11 @@ func (s *Server) mintDelegatedBiscuitFromJWT(
 			return nil, time.Time{}, "", nil, nil, http.StatusForbidden, errors.New("identity is banned")
 		}
 	}
+	if commitHWChallenge != nil {
+		if err := commitHWChallenge(); err != nil {
+			return nil, time.Time{}, "", nil, nil, http.StatusUnauthorized, errors.New("invalid token exchange challenge: " + err.Error())
+		}
+	}
 
 	subjectPrincipal := verifiedEmail(claims)
 	if subjectPrincipal == "" {
@@ -1041,12 +1261,6 @@ func (s *Server) mintDelegatedBiscuitFromJWT(
 		} else {
 			subjectPrincipal = subjectKey
 		}
-	}
-
-	privKey, _, err := s.store.GetCurrentKey(ctx)
-	if err != nil {
-		logger.Errorw("Failed to retrieve current signing key", "error", err)
-		return nil, time.Time{}, "", nil, nil, http.StatusInternalServerError, errors.New("internal server error")
 	}
 
 	policyRoles, bindings, err := s.store.GetMeshPolicy(ctx)
@@ -1062,7 +1276,7 @@ func (s *Server) mintDelegatedBiscuitFromJWT(
 	}
 
 	// Pass empty peerID so node:<peer> bindings on the origin node never leak to the delegated subject.
-	rawRoles := resolveRoles("", claims, bindings)
+	rawRoles := resolveRolesWithHW("", claims, bindings, true, subjectHW, actorHW)
 	var resolvedRoles []string
 	for _, r := range rawRoles {
 		if r == api.RoleRouter {
@@ -1088,7 +1302,49 @@ func (s *Server) mintDelegatedBiscuitFromJWT(
 		biscuitExpiry = token.Expiry
 	}
 
-	biscuitData, err := identity.MintDelegatedBiscuitTokenWithClaims(privKey, claims, actorPeerID, biscuitExpiry, resolvedRoles, policyRoles, attestedClaims, taskRule, seal)
+	// Reject premature TokenExchangeRequest.seal=true on taint-governed roles,
+	// taint TARs, or meshes with flow-role-classified egress destinations
+	// (enclave must retain an unsealed working handle to append runtime taint
+	// blocks and seal only outbound wire copies).
+	if seal {
+		taintGoverned := taskRuleHasRuntimeTaint(taskRule)
+		if !taintGoverned {
+			for _, pr := range policyRoles {
+				if pr != nil && slices.Contains(resolvedRoles, pr.Name) && len(pr.GetAllowedDeclassifierKeyHashes()) > 0 {
+					taintGoverned = true
+					break
+				}
+			}
+		}
+		if !taintGoverned {
+			egressDests, egErr := s.store.GetEgressDestinations(ctx)
+			if egErr != nil && !errors.Is(egErr, storage.ErrNotFound) {
+				logger.Errorf("Failed to load egress destinations for seal check: %v", egErr)
+				return nil, time.Time{}, "", nil, nil, http.StatusInternalServerError, errors.New("internal server error")
+			}
+			for _, d := range egressDests {
+				if d != nil && len(d.GetFlowRoles()) > 0 {
+					taintGoverned = true
+					break
+				}
+			}
+		}
+		if taintGoverned {
+			return nil, time.Time{}, "", nil, nil, http.StatusBadRequest, errors.New("cannot seal delegated biscuit at mint time for taint-governed roles; enclave seals outbound wire copies")
+		}
+	}
+
+	signer, rootKeyID, err := s.signerForMintRequest(ctx, resolvedRoles, subjectHW, actorHW, nil, claims, attestedClaims, policyRoles)
+	if err != nil {
+		logger.Errorf("Failed to retrieve signing key for delegated biscuit: %v", err)
+		return nil, time.Time{}, "", nil, nil, http.StatusInternalServerError, errors.New("internal server error")
+	}
+	biscuitExpiry, err = s.clampExpiryForIssuer(ctx, rootKeyID, biscuitExpiry, now)
+	if err != nil {
+		logger.Errorf("Delegated biscuit issuer ceiling rejected expiry: %v", err)
+		return nil, time.Time{}, "", nil, nil, http.StatusInternalServerError, errors.New("internal server error")
+	}
+	biscuitData, err := identity.MintDelegatedBiscuitTokenWithSigner(signer, rootKeyID, claims, actorPeerID, biscuitExpiry, resolvedRoles, policyRoles, attestedClaims, subjectHW, actorHW, taskRule, seal)
 	if err != nil {
 		logger.Errorw("Delegated Biscuit minting failed", "actor_node", actorPeerID.String(), "error", err)
 		return nil, time.Time{}, "", nil, nil, http.StatusBadRequest, fmt.Errorf("failed to mint delegated biscuit: %w", err)
@@ -1166,14 +1422,28 @@ func (s *Server) HandleSTSToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Read the egress policy once. The served_by check, the audience and the
-	// Biscuit authorization below must decide on the same canonical host name,
-	// and none of them can decide without it.
-	destHost := api.NormalizeMeshHost(strings.TrimPrefix(strings.TrimSpace(req.Destination), api.EgressServicePrefix))
-	if err := api.ValidateEgressName(destHost); err != nil {
-		reason := fmt.Sprintf("invalid egress destination %q: %v", req.Destination, err)
-		logSTSDenyBeforeBiscuit(nodeRecord.PeerID, &req, reason)
-		http.Error(w, reason, http.StatusBadRequest)
+	// Check calling egress node's hardware key revocation and served_by
+	// hardware posture constraints before minting a border JWT.
+	egressNodeHW := PostureFromEnrolledNode(nodeRecord)
+	if len(egressNodeHW.HWKeyHash) == sha256.Size {
+		if revoked, rErr := s.store.IsHWKeyRevoked(r.Context(), egressNodeHW.HWKeyHash, time.Now()); rErr != nil {
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		} else if revoked {
+			logSTSDenyBeforeBiscuit(nodeRecord.PeerID, &req, "calling egress node hardware key is revoked")
+			http.Error(w, "Calling node hardware key is revoked", http.StatusForbidden)
+			return
+		}
+	}
+
+	// Strictly normalize and validate destination (stripping "egress://"
+	// case-insensitively and validating hostname grammar) so unnormalized
+	// strings like "EGRESS://host" or "host/" can never bypass served_by,
+	// audience resolution, or FlowRole taint enforcement.
+	destHost, destErr := normalizeAndValidateSTSDestination(req.Destination)
+	if destErr != nil {
+		logSTSDenyBeforeBiscuit(nodeRecord.PeerID, &req, destErr.Error())
+		http.Error(w, destErr.Error(), http.StatusBadRequest)
 		return
 	}
 	egressList, err := s.store.GetEgressDestinations(r.Context())
@@ -1182,14 +1452,13 @@ func (s *Server) HandleSTSToken(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
-
-	// Verify that if the destination is configured in PolicyConfig.egress with
-	// served_by constraints, the calling agentmesh-node is authorized to serve it.
+	var targetEgress *api.EgressDestination
 	for _, d := range egressList {
 		if d != nil && d.GetName() == destHost {
+			targetEgress = d
 			if len(d.GetServedBy()) > 0 {
 				callingRoles := s.nodeRoles(r.Context(), nodeRecord)
-				if !api.EgressServedBy(d, callingRoles, nodeRecord.Labels) {
+				if !api.EgressServedByWithHardware(d, callingRoles, nodeRecord.Labels, egressNodeHW.Tier, egressNodeHW.CapMask) {
 					reason := fmt.Sprintf("calling node %s is not in served_by for egress://%s", nodeRecord.PeerID, destHost)
 					logSTSDenyBeforeBiscuit(nodeRecord.PeerID, &req, reason)
 					http.Error(w, reason, http.StatusForbidden)
@@ -1207,7 +1476,14 @@ func (s *Server) HandleSTSToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claims, status, err := s.authorizeBiscuitForEgress(r.Context(), req.Biscuit, destHost, egressList)
+	// Fail closed: every outbound /sts/token border JWT mint targets at least
+	// FLOW_ROLE_EXTERNAL_EGRESS unless the configured EgressDestination
+	// specifies explicit FlowRoles.
+	egressFlowRoles := []api.FlowRole{api.FlowRole_FLOW_ROLE_EXTERNAL_EGRESS}
+	if targetEgress != nil && len(targetEgress.GetFlowRoles()) > 0 {
+		egressFlowRoles = targetEgress.GetFlowRoles()
+	}
+	claims, status, err := s.authorizeBiscuitForEgressWithTaint(r.Context(), req.Biscuit, destHost, egressList, nodeRecord.PeerID, egressFlowRoles, req.GetPayloadSha256())
 	if err == nil && claims.NodePeerID != "" && len(claims.TaskRules) == 0 {
 		clientPID, decErr := peer.Decode(claims.ClientPeerID)
 		nodePID, nodeDecErr := peer.Decode(nodeRecord.PeerID)
@@ -1273,6 +1549,23 @@ func (s *Server) HandleSTSToken(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(claims.Labels) > 0 {
 		jwtClaims["mesh_labels"] = claims.Labels
+	}
+	// Project non-declarable hardware assurance posture into the outbound ES256
+	// border JWT for GCP WIF CEL and AWS IAM Session Policy enforcement.
+	jwtClaims["mesh_hw_tier"] = api.HardwareTierName(claims.HWTier)
+	jwtClaims["mesh_effective_hw_tier"] = api.HardwareTierName(claims.EffectiveHWTier)
+	jwtClaims["mesh_effective_hw_rank"] = claims.EffectiveHWRank
+	if claims.ActorNodePeerID != "" {
+		jwtClaims["mesh_actor_hw_tier"] = api.HardwareTierName(claims.ActorHWTier)
+	}
+	if claims.HWFamily != "" {
+		jwtClaims["mesh_hw_family"] = claims.HWFamily
+	}
+	if len(claims.HWKeyHash) == sha256.Size {
+		jwtClaims["mesh_hw_key_hash"] = hex.EncodeToString(claims.HWKeyHash)
+	}
+	if len(claims.TupleDigest) == sha256.Size {
+		jwtClaims["mesh_tuple_digest"] = hex.EncodeToString(claims.TupleDigest)
 	}
 
 	signedJWT, err := s.oidcSigner.SignJWT(r.Context(), jwtClaims)
@@ -1396,19 +1689,56 @@ func mustParseSTSRule(s string) biscuit.Rule {
 	return r
 }
 
+func normalizeAndValidateSTSDestination(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if len(s) >= len(api.EgressServicePrefix) && strings.EqualFold(s[:len(api.EgressServicePrefix)], api.EgressServicePrefix) {
+		s = s[len(api.EgressServicePrefix):]
+	}
+	host := api.NormalizeMeshHost(s)
+	if err := api.ValidateEgressName(host); err != nil {
+		return "", fmt.Errorf("invalid destination %q: %w", raw, err)
+	}
+	return host, nil
+}
+
+func taskRuleHasRuntimeTaint(rule *api.TaskAuthorizationRule) bool {
+	if rule == nil {
+		return false
+	}
+	return len(rule.GetTaintLabels()) > 0 ||
+		len(rule.GetDeniedRoles()) > 0 ||
+		len(rule.GetPinnedToolManifests()) > 0 ||
+		rule.GetTaintDomainId() != 0
+}
+
+func (s *Server) getDeclassifyNonceCache() *identity.HWPoPNonceCache {
+	s.declassifyNonceOnce.Do(func() {
+		s.declassifyNonceCache = identity.NewHWPoPNonceCache(16384)
+	})
+	return s.declassifyNonceCache
+}
+
 // authorizeBiscuitForEgress verifies the caller's Biscuit and its tar_block chain
 // against egress://<destination>, with egressDests as the egress policy. Once
 // the Biscuit has verified, it returns the claims even when it refuses the
 // request, so the caller's Border Crossing line can name the origin peer the
 // Biscuit is bound to.
 func (s *Server) authorizeBiscuitForEgress(ctx context.Context, rawBiscuit []byte, destination string, egressDests []*api.EgressDestination) (*identity.VerifiedBiscuitClaims, int, error) {
-	trustedKeys, err := s.store.GetAllValidPublicKeys(ctx)
+	return s.authorizeBiscuitForEgressWithTaint(ctx, rawBiscuit, destination, egressDests, "", nil, nil)
+}
+
+func (s *Server) authorizeBiscuitForEgressWithTaint(
+	ctx context.Context,
+	rawBiscuit []byte,
+	destination string,
+	egressDests []*api.EgressDestination,
+	egressPeerID string,
+	targetFlowRoles []api.FlowRole,
+	payloadSHA256 []byte,
+) (*identity.VerifiedBiscuitClaims, int, error) {
+	claims, status, err := s.inspectVerifiedBiscuit(ctx, rawBiscuit)
 	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("failed to load signing keys: %w", err)
-	}
-	claims, err := identity.InspectVerifiedBiscuit(rawBiscuit, trustedKeys, s.config.BiscuitTimeout)
-	if err != nil {
-		return nil, http.StatusForbidden, fmt.Errorf("invalid caller biscuit: %w", err)
+		return nil, status, fmt.Errorf("invalid caller biscuit: %w", err)
 	}
 	if slices.Contains(claims.Roles, api.RoleRouter) {
 		return claims, http.StatusForbidden, errors.New("router biscuits cannot be used to mint outbound border JWTs")
@@ -1427,7 +1757,7 @@ func (s *Server) authorizeBiscuitForEgress(ctx context.Context, rawBiscuit []byt
 		return claims, http.StatusForbidden, err
 	}
 
-	authorizer, err := claims.Biscuit.Authorizer(claims.VerifyingKey, identity.AuthorizerOptions(s.config.BiscuitTimeout)...)
+	authorizer, err := claims.NewAuthorizer(s.config.BiscuitTimeout)
 	if err != nil {
 		return claims, http.StatusForbidden, err
 	}
@@ -1450,11 +1780,63 @@ func (s *Server) authorizeBiscuitForEgress(ctx context.Context, rawBiscuit []byt
 	// (plain or HTTP-narrowed, stsDestinationRules); per-request method and
 	// path restrictions are enforced by the egress agentmesh-node on the
 	// wire HTTP request.
+	// Fail closed on transient store errors when loading AuditorTierFloor, and
+	// apply per-peer downgrade floors to subject, actor, and effective tiers
+	// so outbound ES256 border JWT claims never advertise stale pre-downgrade tiers.
+	var auditorFloorRank int64
+	var actorFloorRank int64
+	var subjectFloorRank int64
+	for _, pidStr := range claims.PeerIDs() {
+		nodeRec, nErr := s.store.GetNode(ctx, pidStr)
+		if nErr != nil && !errors.Is(nErr, storage.ErrNotFound) {
+			return claims, http.StatusInternalServerError, fmt.Errorf("failed to load node downgrade posture for %s: %w", pidStr, nErr)
+		}
+		if nodeRec != nil && nodeRec.AuditorTierFloor != api.HardwareTier_HARDWARE_TIER_UNSPECIFIED {
+			r := api.HardwareTierRank(nodeRec.AuditorTierFloor)
+			if r > auditorFloorRank {
+				auditorFloorRank = r
+			}
+			if claims.ActorNodePeerID != "" && pidStr == claims.ActorNodePeerID && r > actorFloorRank {
+				actorFloorRank = r
+			}
+			if (claims.NodePeerID != "" && pidStr == claims.NodePeerID) ||
+				(claims.ActorNodePeerID == "" && pidStr == claims.ClientPeerID) {
+				if r > subjectFloorRank {
+					subjectFloorRank = r
+				}
+			}
+		}
+	}
+	if subjectFloorRank > api.HardwareTierRank(claims.HWTier) {
+		if t, tErr := api.HardwareTierFromRank(subjectFloorRank); tErr == nil {
+			claims.HWTier = t
+			claims.HWRank = subjectFloorRank
+		}
+	}
+	if claims.ActorNodePeerID != "" && actorFloorRank > api.HardwareTierRank(claims.ActorHWTier) {
+		if t, tErr := api.HardwareTierFromRank(actorFloorRank); tErr == nil {
+			claims.ActorHWTier = t
+			claims.ActorHWRank = actorFloorRank
+		}
+	}
+	if auditorFloorRank > claims.EffectiveHWRank {
+		claims.EffectiveHWRank = auditorFloorRank
+		if t, tErr := api.HardwareTierFromRank(auditorFloorRank); tErr == nil {
+			claims.EffectiveHWTier = t
+		}
+	}
+	if claims.ActorNodePeerID == "" && claims.EffectiveHWRank > api.HardwareTierRank(claims.HWTier) {
+		claims.HWTier = claims.EffectiveHWTier
+		claims.HWRank = claims.EffectiveHWRank
+	}
+
 	meshReq := identity.MeshRequest{
-		ServiceType:    api.ServiceTypeStringEgress,
-		ServiceName:    destination,
-		Unrestricted:   true,
-		ConnectionPeer: clientPeer,
+		ServiceType:          api.ServiceTypeStringEgress,
+		ServiceName:          destination,
+		Unrestricted:         true,
+		ConnectionPeer:       clientPeer,
+		AuditorTierFloorRank: auditorFloorRank,
+		ParsedInbound:        claims.Parsed,
 	}
 	localRules := append([]biscuit.Rule(nil), stsDestinationRules...)
 	for _, role := range roles {
@@ -1485,7 +1867,27 @@ func (s *Server) authorizeBiscuitForEgress(ctx context.Context, rawBiscuit []byt
 		return claims, http.StatusForbidden, fmt.Errorf("standing policy denied egress://%s: %w", destination, err)
 	}
 
-	if err := api.EvaluateTaskRulesForDestination(claims.TaskRules, "egress", destination, time.Now()); err != nil {
+	canonicalScope := api.EgressServicePrefix + destination
+	allowedScopes := []string{canonicalScope}
+	if egressPeerID != "" {
+		allowedScopes = append(allowedScopes, canonicalScope+"@"+egressPeerID)
+	}
+	if len(targetFlowRoles) == 0 {
+		targetFlowRoles = []api.FlowRole{api.FlowRole_FLOW_ROLE_EXTERNAL_EGRESS}
+	}
+	if _, err := identity.EvaluateTaskAndTaintChain(claims.Parsed, identity.TaintEvaluationRequest{
+		TaskRequest: api.TaskRequestContext{
+			ServiceType: api.ServiceTypeStringEgress,
+			ServiceName: destination,
+		},
+		DestinationOnly:      true,
+		TargetFlowRoles:      targetFlowRoles,
+		AllowedTargetScopes:  allowedScopes,
+		PayloadSHA256:        payloadSHA256,
+		DeclassifyNonceCache: s.getDeclassifyNonceCache(),
+		Authorizer:           authorizer,
+		Now:                  time.Now().UTC(),
+	}); err != nil {
 		return claims, http.StatusForbidden, err
 	}
 
@@ -1866,6 +2268,27 @@ func (s *Server) handleOAuthAuthorizeGet(w http.ResponseWriter, r *http.Request)
 				return
 			}
 		}
+		if len(nodeRec.HWKeyHash) == sha256.Size {
+			revoked, rErr := s.store.IsHWKeyRevoked(r.Context(), nodeRec.HWKeyHash, time.Now())
+			if rErr != nil {
+				logger.Errorw("Failed to check actor hardware key revocation", "actor_node", pID.String(), "error", rErr)
+				http.Error(w, "Internal server error", http.StatusInternalServerError)
+				return
+			}
+			if revoked {
+				logger.Warnw("Border Crossing",
+					"direction", "inbound",
+					"endpoint", "/oauth/authorize",
+					"decision", "deny",
+					"client_id", clientID,
+					"subject", subjectKey,
+					"actor_node", pID.String(),
+					"reason", "actor hardware key is revoked",
+				)
+				http.Error(w, "Forbidden: actor hardware key is revoked", http.StatusForbidden)
+				return
+			}
+		}
 		actorPeerID = pID
 	}
 
@@ -2179,26 +2602,24 @@ func decodeBase64Biscuit(encoded string) ([]byte, error) {
 
 var errRouterActor = errors.New("router credentials cannot exchange tokens")
 
-func (s *Server) resolveDefaultActorPeer(ctx context.Context, r *http.Request) (peer.ID, error) {
+func (s *Server) resolveDefaultActorPeer(ctx context.Context, r *http.Request) (peer.ID, bool, error) {
 	nodeRecord, err := s.admittedNode(r)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if nodeRecord != nil {
 		if nodeRecord.Role == api.RoleRouter {
-			return "", errRouterActor
+			return "", false, errRouterActor
 		}
-		return peer.Decode(nodeRecord.PeerID)
+		pid, err := peer.Decode(nodeRecord.PeerID)
+		return pid, true, err
 	}
-	_, pub, err := s.store.GetCurrentKey(ctx)
+	pub, err := s.rootSigner.CurrentPublicKey(ctx)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	ck, err := crypto.UnmarshalEd25519PublicKey(pub)
-	if err != nil {
-		return "", err
-	}
-	return peer.IDFromPublicKey(ck)
+	pid, err := peerIDFromSigningPublicKey(pub)
+	return pid, false, err
 }
 
 func (s *Server) handleOAuthAuthCodeGrant(w http.ResponseWriter, r *http.Request) {
@@ -2279,9 +2700,11 @@ func (s *Server) handleOAuthAuthCodeGrant(w http.ResponseWriter, r *http.Request
 	}
 
 	actorPeerID := entry.ActorPeerID
+	checkEnrolledActor := actorPeerID != ""
 	if actorPeerID == "" {
+		var isEnrolled bool
 		var err error
-		actorPeerID, err = s.resolveDefaultActorPeer(r.Context(), r)
+		actorPeerID, isEnrolled, err = s.resolveDefaultActorPeer(r.Context(), r)
 		if err != nil {
 			if errors.Is(err, errRouterActor) {
 				logger.Infow("Border Crossing",
@@ -2305,6 +2728,51 @@ func (s *Server) handleOAuthAuthCodeGrant(w http.ResponseWriter, r *http.Request
 			)
 			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Could not resolve actor node peer_id: "+err.Error())
 			return
+		}
+		checkEnrolledActor = isEnrolled
+	}
+	if checkEnrolledActor && actorPeerID != "" {
+		now := time.Now()
+		nodeRec, err := s.store.GetNode(r.Context(), actorPeerID.String())
+		if err != nil || nodeRec == nil || nodeRec.CheckAdmission(now) != nil || nodeRec.Role == api.RoleRouter {
+			logger.Infow("Border Crossing",
+				"direction", "inbound",
+				"endpoint", "/oauth/token",
+				"grant", api.GrantTypeAuthorizationCode,
+				"decision", "deny",
+				"client_id", entry.ClientID,
+				"actor_node", actorPeerID.String(),
+				"reason", "actor node is no longer admitted",
+			)
+			writeOAuthError(w, http.StatusForbidden, "access_denied", "Actor node is no longer admitted")
+			return
+		}
+		if s.fipsActive() {
+			pubKey, keyErr := crypto.UnmarshalPublicKey(nodeRec.PublicKey)
+			if keyErr != nil || fipsp2p.ValidatePublicKey(pubKey, true) != nil {
+				writeOAuthError(w, http.StatusForbidden, "access_denied", "Actor node public key is not FIPS 140-3 compliant")
+				return
+			}
+		}
+		if len(nodeRec.HWKeyHash) == sha256.Size {
+			revoked, rErr := s.store.IsHWKeyRevoked(r.Context(), nodeRec.HWKeyHash, now)
+			if rErr != nil {
+				writeOAuthError(w, http.StatusInternalServerError, "server_error", "Failed to check actor hardware key revocation")
+				return
+			}
+			if revoked {
+				logger.Warnw("Border Crossing",
+					"direction", "inbound",
+					"endpoint", "/oauth/token",
+					"grant", api.GrantTypeAuthorizationCode,
+					"decision", "deny",
+					"client_id", entry.ClientID,
+					"actor_node", actorPeerID.String(),
+					"reason", "actor hardware key is revoked",
+				)
+				writeOAuthError(w, http.StatusForbidden, "access_denied", "Actor hardware key is revoked")
+				return
+			}
 		}
 	}
 
@@ -2427,12 +2895,7 @@ func (s *Server) handleOAuthTokenExchangeGrant(w http.ResponseWriter, r *http.Re
 			writeOAuthError(w, http.StatusBadRequest, "invalid_request", "Invalid biscuit subject_token")
 			return
 		}
-		trustedKeys, err := s.store.GetAllValidPublicKeys(r.Context())
-		if err != nil {
-			writeOAuthError(w, http.StatusInternalServerError, "server_error", "Failed to load signing keys")
-			return
-		}
-		claims, err := identity.InspectVerifiedBiscuit(rawBiscuit, trustedKeys, s.config.BiscuitTimeout)
+		claims, status, err := s.inspectVerifiedBiscuit(r.Context(), rawBiscuit)
 		if err != nil {
 			logger.Infow("Border Crossing",
 				"direction", "inbound",
@@ -2441,6 +2904,10 @@ func (s *Server) handleOAuthTokenExchangeGrant(w http.ResponseWriter, r *http.Re
 				"decision", "deny",
 				"reason", "invalid subject biscuit",
 			)
+			if status >= 500 {
+				writeOAuthError(w, http.StatusInternalServerError, "server_error", "Failed to load signing keys")
+				return
+			}
 			writeOAuthError(w, http.StatusUnauthorized, "invalid_grant", "Invalid subject biscuit: "+err.Error())
 			return
 		}
@@ -2557,7 +3024,7 @@ func (s *Server) handleOAuthTokenExchangeGrant(w http.ResponseWriter, r *http.Re
 			writeOAuthError(w, http.StatusForbidden, "access_denied", errRouterActor.Error())
 			return
 		}
-		actorPeerID, err := s.resolveDefaultActorPeer(r.Context(), r)
+		actorPeerID, _, err := s.resolveDefaultActorPeer(r.Context(), r)
 		if err != nil {
 			if errors.Is(err, errRouterActor) {
 				logger.Infow("Border Crossing",

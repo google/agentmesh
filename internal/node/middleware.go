@@ -17,9 +17,12 @@ package node
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -81,6 +84,43 @@ type RequestContext struct {
 	// in the verified caller Biscuit so long-lived streams can detect mid-stream
 	// token revocation.
 	RevocationIDs []string
+
+	// StreamTags binds the active stream to its verified peer IDs, targeted
+	// subject digests (SHA-256(iss || 0x00 || sub)), Biscuit revocation IDs,
+	// and hardware key hashes for synchronous revocation teardown.
+	StreamTags tokenCacheTags
+
+	// AuthStartedAt records the wall-clock timestamp captured immediately
+	// before authorization verification so downstream activeStreamTracker
+	// TOCTOU barriers also catch HW_TIER_DOWNGRADED events landing during auth.
+	AuthStartedAt time.Time
+
+	// TaintDomainID binds local/enclave requests to their OS/enclave taint
+	// domain (SO_PEERPIDFD -> cgroup v2 inode) for monotonic taint floor checks.
+	TaintDomainID uint64
+
+	// TargetFlowRoles overrides or augments the target service's FlowRoles for
+	// chronological taint evaluation.
+	TargetFlowRoles     []api.FlowRole
+	AllowedTargetScopes []string
+
+	// TargetScope and PayloadSHA256 carry single-shot P-256 tp_declassify
+	// binding inputs when evaluating a declassified outbound request.
+	TargetScope   string
+	PayloadSHA256 []byte
+
+	// PreCheckOnly checks tp_declassify / tp_hw_pop nonces without consuming
+	// them on multi-pass verifiers (such as pre-body HTTP MCP authorization).
+	PreCheckOnly bool
+
+	// PinnedToolManifest holds the merged 32-byte RFC 8785 JCS SHA-256 MCP
+	// tool-manifest digest extracted from Block-0 mcp_tool_manifest, TAR
+	// pinned_tool_manifests, and ServiceInfo.ToolManifestSha256.
+	PinnedToolManifest []byte
+
+	// OnManifestAlert optionally receives inline MCP tool-manifest integrity
+	// violations for security telemetry and external auditor alerting.
+	OnManifestAlert func(MCPManifestAlert)
 }
 
 // HTTPRequestFacts is what an HTTP request contributes to policy.
@@ -177,12 +217,26 @@ func (n *AgentMeshNode) WithBiscuitAuth(next func(network.Stream, RequestContext
 			logger.Warnf("[Auth] Invalid auth frame from %s", remotePeer)
 			return
 		}
+		if n.restoreFrozen.Load() {
+			logger.Warnf("[Auth] Rejecting auth frame from %s: post-restore entropy gate is frozen", remotePeer)
+			_ = ts.Reset()
+			return
+		}
+		if err := n.checkPeerQuorumMinEpoch(authFrame.GetQuorumMinEpoch()); err != nil {
+			logger.Warnf("[Auth] Rejecting auth frame from %s: %v", remotePeer, err)
+			writer := msgio.NewVarintWriter(ts)
+			// Omit QuorumMinEpoch and numeric floor on failure so callers cannot echo it.
+			respBytes, _ := proto.Marshal(&api.AuthResponse{Success: false, Error: ErrStaleQuorumEpoch.Error()})
+			_ = writer.WriteMsg(respBytes)
+			return
+		}
 
 		reqCtx = RequestContext{
-			PeerID:   remotePeer,
-			User:     "", // Not used in Authorize
-			Protocol: string(ts.Protocol()),
-			Target:   authFrame.TargetService,
+			PeerID:        remotePeer,
+			User:          "", // Not used in Authorize
+			Protocol:      string(ts.Protocol()),
+			Target:        authFrame.TargetService,
+			AuthStartedAt: time.Now(),
 		}
 
 		writer := msgio.NewVarintWriter(ts)
@@ -203,11 +257,18 @@ func (n *AgentMeshNode) WithBiscuitAuth(next func(network.Stream, RequestContext
 		reqCtx.EffectiveExp = verified.effectiveExp
 		reqCtx.ActorNode = verified.actorNode
 		reqCtx.RevocationIDs = verified.revocationIDs
+		reqCtx.StreamTags = verified.streamTags
+		reqCtx.PinnedToolManifest = verified.pinnedManifest
 
+		if n.restoreFrozen.Load() {
+			logger.Warnf("[Auth] Rejecting auth frame from %s: froze during verification", remotePeer)
+			_ = ts.Reset()
+			return
+		}
 		// Valid. Mutual auth: return our sealed control-plane-minted identity so
 		// the caller can verify this node's attested facts (e.g. region) before
 		// sending request data without being able to attenuate it offline.
-		resp := &api.AuthResponse{Success: true, Biscuit: n.GetSealedIdentity()}
+		resp := &api.AuthResponse{Success: true, Biscuit: n.GetSealedIdentity(), QuorumMinEpoch: n.quorumMinEpoch.Load()}
 		respBytes, _ := proto.Marshal(resp)
 		if err := writer.WriteMsg(respBytes); err != nil {
 			logger.Errorf("[Auth] Failed to write ACK to %s: %v", remotePeer, err)
@@ -225,15 +286,20 @@ func (n *AgentMeshNode) WithBiscuitAuth(next func(network.Stream, RequestContext
 }
 
 type verifiedStreamAuth struct {
-	user          string
-	email         string
-	roles         []string
-	claims        map[string][]string
-	taskRules     []*api.TaskAuthorizationRule
-	effectiveExp  time.Time
-	actorNode     string
-	nodePeerID    string
-	revocationIDs []string
+	user                     string
+	email                    string
+	roles                    []string
+	claims                   map[string][]string
+	taskRules                []*api.TaskAuthorizationRule
+	effectiveExp             time.Time
+	actorNode                string
+	nodePeerID               string
+	revocationIDs            []string
+	streamTags               tokenCacheTags
+	pinnedManifest           []byte
+	usedDeclassify           bool
+	declassifyEpoch          uint64
+	consumedDeclassifyNonces [][sha256.Size]byte
 }
 
 func (n *AgentMeshNode) checkCallerRevoked(peerID peer.ID, actorNode string, revocationIDs []string) error {
@@ -249,17 +315,15 @@ func (n *AgentMeshNode) checkCallerRevoked(peerID peer.ID, actorNode string, rev
 }
 
 func (n *AgentMeshNode) checkPeerRevoked(peerID peer.ID, actorNode string) error {
-	if n == nil || n.revokedPeers == nil {
+	if n == nil {
 		return nil
 	}
-	if peerID != "" {
-		if _, isRevoked := n.revokedPeers.Get(peerID.String()); isRevoked {
-			return fmt.Errorf("peer %s is revoked", peerID.String())
-		}
+	if peerID != "" && n.revocations.IsPeerIDBanned(peerID) {
+		return fmt.Errorf("peer %s is revoked", peerID.String())
 	}
 	if actorNode != "" {
 		if actorPID, err := peer.Decode(actorNode); err == nil {
-			if _, isRevoked := n.revokedPeers.Get(actorPID.String()); isRevoked {
+			if n.revocations.IsPeerIDBanned(actorPID) {
 				return fmt.Errorf("actor_node %s is revoked", actorPID.String())
 			}
 		}
@@ -273,12 +337,20 @@ func (n *AgentMeshNode) VerifyBiscuitToken(biscuitBytes []byte, reqCtx RequestCo
 	return err
 }
 
-func (n *AgentMeshNode) verifyBiscuitTokenWithRules(biscuitBytes []byte, reqCtx RequestContext) ([]*api.TaskAuthorizationRule, error) {
+func (n *AgentMeshNode) verifyBiscuitTokenWithRules(biscuitBytes []byte, reqCtx RequestContext) ([]*api.TaskAuthorizationRule, tokenCacheTags, error) {
 	res, err := n.verifyBiscuitTokenDetailed(biscuitBytes, reqCtx)
 	if err != nil {
-		return nil, err
+		return nil, tokenCacheTags{}, err
 	}
-	return res.taskRules, nil
+	return res.taskRules, res.streamTags, nil
+}
+
+func (n *AgentMeshNode) verifyBiscuitTokenWithDetails(biscuitBytes []byte, reqCtx RequestContext) ([]*api.TaskAuthorizationRule, tokenCacheTags, []byte, bool, error) {
+	res, err := n.verifyBiscuitTokenDetailed(biscuitBytes, reqCtx)
+	if err != nil {
+		return nil, tokenCacheTags{}, nil, false, err
+	}
+	return res.taskRules, res.streamTags, res.pinnedManifest, res.usedDeclassify, nil
 }
 
 var errPeerRevoked = errors.New("peer is revoked")
@@ -296,43 +368,30 @@ func wireAuthError(err error) string {
 func (n *AgentMeshNode) verifyBiscuitTokenDetailed(biscuitBytes []byte, reqCtx RequestContext) (*verifiedStreamAuth, error) {
 	remotePeer := reqCtx.PeerID
 
-	// Check revocation cache
-	if n.revokedPeers != nil {
-		if _, isRevoked := n.revokedPeers.Get(remotePeer.String()); isRevoked {
-			logger.Warnf("[Auth] Peer %s is revoked", remotePeer)
-			return nil, errPeerRevoked
-		}
+	// Check non-evictable revocation store.
+	if n.revocations.IsPeerIDBanned(remotePeer) {
+		logger.Warnf("[Auth] Peer %s is revoked", remotePeer)
+		return nil, errPeerRevoked
 	}
 
-	n.keysMu.RLock()
-	keys := n.trustedKeys
-	n.keysMu.RUnlock()
-
-	var authorized bool
-	var result *verifiedStreamAuth
-	var lastErr error
-	for _, pubKey := range keys {
-		logger.Infof("[Auth] Trying key: %x", pubKey.Key)
-		if res, err := n.authorizeDetailed(biscuitBytes, reqCtx, pubKey.Key); err == nil {
-			authorized = true
-			result = res
-			break
-		} else {
-			lastErr = err
-			if !errors.Is(err, biscuit.ErrInvalidSignature) {
-				break
-			}
-		}
+	now := time.Now()
+	opts := n.scopedVerifyOptions(now)
+	if len(opts.TrustedTier0) == 0 && len(opts.TrustedLegacy) == 0 {
+		return nil, fmt.Errorf("authorization failed: no trusted control plane keys")
 	}
-
-	if !authorized {
-		if lastErr != nil {
-			return nil, lastErr
-		}
-		return nil, fmt.Errorf("authorization failed")
+	parsed, _, verifyingKey, _, _, tier1Cert, err := identity.VerifyBiscuitWithScopeAuthorizer(biscuitBytes, "", n.BiscuitTimeout, opts)
+	if err != nil {
+		return nil, err
 	}
-
-	return result, nil
+	var tier1Scope *api.IssuerScopeConstraints
+	if tier1Cert != nil {
+		tier1Scope = tier1Cert.GetScope()
+	}
+	authorizer, err := identity.NewScopedAuthorizer(parsed.Biscuit, verifyingKey, tier1Scope, n.BiscuitTimeout)
+	if err != nil {
+		return nil, err
+	}
+	return n.authorizeParsed(parsed, authorizer, reqCtx, now)
 }
 
 func (n *AgentMeshNode) Authorize(rawToken []byte, req RequestContext, pubKey ed25519.PublicKey) error {
@@ -344,40 +403,86 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 	if len(pubKey) != ed25519.PublicKeySize {
 		return nil, fmt.Errorf("invalid public key size: %d", len(pubKey))
 	}
-	b, taskRules, err := identity.UnmarshalInbound(rawToken)
+	now := time.Now()
+	if opts := n.scopedVerifyOptions(now); len(opts.TrustedTier0) > 0 {
+		parsed, _, verifyingKey, _, _, tier1Cert, err := identity.VerifyBiscuitWithScopeAuthorizer(rawToken, "", n.BiscuitTimeout, opts)
+		if err != nil {
+			return nil, err
+		}
+		var tier1Scope *api.IssuerScopeConstraints
+		if tier1Cert != nil {
+			tier1Scope = tier1Cert.GetScope()
+		}
+		authorizer, err := identity.NewScopedAuthorizer(parsed.Biscuit, verifyingKey, tier1Scope, n.BiscuitTimeout)
+		if err != nil {
+			return nil, err
+		}
+		return n.authorizeParsed(parsed, authorizer, req, now)
+	}
+	parsed, err := identity.UnmarshalInboundWithOptions(rawToken, n.inboundVerifyOptions())
 	if err != nil {
 		return nil, fmt.Errorf("invalid biscuit: %w", err)
 	}
+	authorizer, err := parsed.Biscuit.Authorizer(pubKey, identity.AuthorizerOptions(n.BiscuitTimeout)...)
+	if err != nil {
+		return nil, err
+	}
+	return n.authorizeParsed(parsed, authorizer, req, now)
+}
+
+func (n *AgentMeshNode) authorizeParsed(parsed *identity.ParsedInboundBiscuit, authorizer biscuit.Authorizer, req RequestContext, now time.Time) (*verifiedStreamAuth, error) {
+	b := parsed.Biscuit
+	taskRules := parsed.TaskRules
 	if n.IsBiscuitRevoked(b) {
 		logger.Infow("Audit Traceability", append(req.auditFields(), "decision", "deny", "reason", "biscuit is revoked")...)
 		return nil, fmt.Errorf("biscuit is revoked")
-	}
-
-	authorizer, err := b.Authorizer(pubKey, identity.AuthorizerOptions(n.BiscuitTimeout)...)
-	if err != nil {
-		return nil, err
 	}
 
 	if err := identity.RequireAuthorityRequestBinding(b, req.PeerID); err != nil {
 		return nil, err
 	}
 
+	var auditorPeers []string
+	if req.PeerID != "" {
+		auditorPeers = append(auditorPeers, req.PeerID.String())
+	}
+	for _, factName := range []string{api.FactNode, api.FactActorNode, api.FactClientPeerID} {
+		if pVals, qErr := queryStringFacts(authorizer, factName); qErr == nil {
+			for _, pv := range pVals {
+				if pv != "" && !slices.Contains(auditorPeers, pv) {
+					auditorPeers = append(auditorPeers, pv)
+				}
+			}
+		}
+	}
+	auditorFloorRank := n.auditorTierFloorForPeers(auditorPeers, now)
+
 	// The request as every enforcement point describes it: the service it
 	// names, or the connection protocol in the system namespace when it
 	// names none; the HTTP line and egress destination when present; and
 	// the connection peer, which binds client_peer_id to this stream.
 	meshReq := identity.MeshRequest{
-		ConnectionPeer:     req.PeerID,
-		Unrestricted:       req.Local,
-		MCPTool:            req.MCPTool,
-		AllowMCPStreamInit: req.AllowMCPStreamInit || (req.HTTP == nil && req.MCPTool == "" && req.Protocol == string(api.MCPProtocolID)),
+		ConnectionPeer:       req.PeerID,
+		Unrestricted:         req.Local,
+		MCPTool:              req.MCPTool,
+		AllowMCPStreamInit:   req.AllowMCPStreamInit || (req.HTTP == nil && req.MCPTool == "" && req.Protocol == string(api.MCPProtocolID)),
+		AuditorTierFloorRank: auditorFloorRank,
+		HWPoPNonceCache:      n.getHWPoPNonceCache(),
+		ParsedInbound:        parsed,
+		Now:                  now,
 	}
 	if req.Target == "" {
 		meshReq.ServiceType = api.SystemNamespace
 		meshReq.ServiceName = req.Protocol
 	} else {
-		meshReq.ServiceType, meshReq.ServiceName = api.ParseServiceTarget(req.Target)
+		rawType, rawName := api.ParseServiceTarget(req.Target)
+		meshReq.ServiceType = strings.ToLower(rawType)
+		meshReq.ServiceName = rawName
+		if meshReq.ServiceType == api.ServiceTypeStringEgress {
+			meshReq.ServiceName = api.NormalizeMeshHost(rawName)
+		}
 	}
+	meshReq.HWPoPPreCheckOnly = req.PreCheckOnly
 	if req.HTTP != nil {
 		meshReq.HasHTTP = true
 		meshReq.Method = req.HTTP.Method
@@ -398,6 +503,23 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 		logger.Debugf("Authorizer failure: %v, token: %s", err, b.String())
 		logger.Debugf("Authorizer state: %s", authorizer.PrintWorld())
 		return nil, err
+	}
+
+	// Enforce per-service ServiceInfo.min_caller_hw_tier and
+	// required_caller_hw_caps on ALL service invocation paths (/libp2p-http,
+	// /mesh/mcp/1.0.0, ext_authz, and local egress), and gather target FlowRoles
+	// and pinned MCP tool-manifest digest for chronological taint evaluation.
+	var svcInfo *api.ServiceInfo
+	if n.services != nil && meshReq.ServiceType != "" && meshReq.ServiceType != api.SystemNamespace && meshReq.ServiceName != "" {
+		if svcType, stErr := api.ParseServiceType(meshReq.ServiceType); stErr == nil {
+			if svc, ok := n.services.GetTyped(svcType, meshReq.ServiceName); ok && svc != nil && svc.Info() != nil {
+				svcInfo = svc.Info()
+				if hwErr := checkAuthorizerServiceHardware(authorizer, svcInfo); hwErr != nil {
+					logger.Infow("Audit Traceability", append(req.auditFields(), "decision", "deny", "reason", hwErr.Error())...)
+					return nil, hwErr
+				}
+			}
+		}
 	}
 
 	if n.nodeConfig != nil && (n.nodeConfig.RequireTaskScope || n.nodeConfig.MaxTaskTTL > 0) && (!req.Local || req.Protocol == "ext_authz") {
@@ -424,45 +546,167 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 		}
 	}
 
-	if len(taskRules) > 0 {
-		if err := api.EvaluateTaskRules(taskRules, meshReq.TaskRequest(), time.Now()); err != nil {
-			logger.Infow("Audit Traceability", append(req.auditFields(), "decision", "deny", "reason", err.Error())...)
-			return nil, err
+	// Combine target FlowRoles from RequestContext, ServiceInfo, and node metadata.
+	targetFlowRoles := slices.Clone(req.TargetFlowRoles)
+	if svcInfo != nil {
+		for _, r := range svcInfo.GetFlowRoles() {
+			if r != api.FlowRole_FLOW_ROLE_UNSPECIFIED && !slices.Contains(targetFlowRoles, r) {
+				targetFlowRoles = append(targetFlowRoles, r)
+			}
+		}
+	}
+	if meshReq.ServiceType != "" && meshReq.ServiceName != "" {
+		metaRoles, _ := n.GetServiceFlowMetadata(api.CanonicalServiceKey(meshReq.ServiceType + "://" + meshReq.ServiceName))
+		for _, r := range metaRoles {
+			if r != api.FlowRole_FLOW_ROLE_UNSPECIFIED && !slices.Contains(targetFlowRoles, r) {
+				targetFlowRoles = append(targetFlowRoles, r)
+			}
+		}
+	}
+	if meshReq.ServiceType == api.ServiceTypeStringEgress && len(targetFlowRoles) == 0 {
+		targetFlowRoles = []api.FlowRole{api.FlowRole_FLOW_ROLE_EXTERNAL_EGRESS}
+	}
+
+	// Never conflate unrelated remote peers into domain 0: only consult the
+	// local enclave taint floor when a non-zero attributed TaintDomainID is present.
+	var enclaveFloor *identity.TaintFloor
+	if req.TaintDomainID != 0 {
+		enclaveFloor = n.taintCtrl.Floor(req.TaintDomainID)
+	}
+	targetScope := req.TargetScope
+	if targetScope == "" && meshReq.ServiceType != "" && meshReq.ServiceName != "" {
+		targetScope = api.CanonicalServiceKey(meshReq.ServiceType + "://" + meshReq.ServiceName)
+	}
+	allowedScopes := slices.Clone(req.AllowedTargetScopes)
+	if targetScope != "" && !slices.Contains(allowedScopes, targetScope) {
+		allowedScopes = append(allowedScopes, targetScope)
+	}
+	if targetScope != "" && n.Host != nil && n.Host.ID() != "" {
+		pinned := targetScope + "@" + n.Host.ID().String()
+		if !slices.Contains(allowedScopes, pinned) {
+			allowedScopes = append(allowedScopes, pinned)
+		}
+	}
+
+	var taintOutcome *identity.TaintChainOutcome
+	usedDeclassify := false
+	var declassifyEpoch uint64
+	if enclaveFloor != nil {
+		declassifyEpoch = enclaveFloor.TaintEpoch
+	}
+	if len(taskRules) > 0 || len(parsed.ThirdPartyBlocks) > 0 || enclaveFloor != nil {
+		var tErr error
+		taintOutcome, tErr = identity.EvaluateTaskAndTaintChain(parsed, identity.TaintEvaluationRequest{
+			TaskRequest:          meshReq.TaskRequest(),
+			TargetFlowRoles:      targetFlowRoles,
+			TargetScope:          targetScope,
+			AllowedTargetScopes:  allowedScopes,
+			PayloadSHA256:        req.PayloadSHA256,
+			EnclaveFloor:         enclaveFloor,
+			DeclassifyNonceCache: n.getDeclassifyNonceCache(),
+			PreCheckOnly:         req.PreCheckOnly,
+			Authorizer:           authorizer,
+			Now:                  now,
+		})
+		if tErr != nil {
+			logger.Infow("Audit Traceability", append(req.auditFields(), "decision", "deny", "reason", tErr.Error())...)
+			return nil, tErr
+		}
+		usedDeclassify = taintOutcome != nil && taintOutcome.UsedDeclassify
+	}
+	var consumedDeclassifyNonces [][sha256.Size]byte
+	if taintOutcome != nil && len(taintOutcome.ConsumedNonceKeys) > 0 {
+		consumedDeclassifyNonces = slices.Clone(taintOutcome.ConsumedNonceKeys)
+	}
+
+	// Merge pinned MCP tool-manifest SHA-256 digests from Block-0
+	// mcp_tool_manifest, TAR pinned_tool_manifests, and ServiceInfo (fail-closed
+	// on any mismatch between sources).
+	var pinnedManifest []byte
+	if meshReq.ServiceType == api.ServiceTypeStringMCP && meshReq.ServiceName != "" {
+		svcKey := api.CanonicalServiceKey(api.MCPServicePrefix + meshReq.ServiceName)
+		authManifests, mErr := identity.ExtractAuthorityToolManifests(authorizer)
+		if mErr != nil {
+			return nil, mErr
+		}
+		var sources [][]byte
+		if svcInfo != nil && len(svcInfo.GetToolManifestSha256()) > 0 {
+			sources = append(sources, svcInfo.GetToolManifestSha256())
+		}
+		if d, ok := authManifests[svcKey]; ok {
+			sources = append(sources, d[:])
+		}
+		if taintOutcome != nil {
+			if d, ok := taintOutcome.PinnedToolManifests[svcKey]; ok {
+				sources = append(sources, d[:])
+			}
+		}
+		if len(req.PinnedToolManifest) > 0 {
+			sources = append(sources, req.PinnedToolManifest)
+		}
+		if d, ok := n.GetPinnedMCPToolManifest(svcKey); ok {
+			sources = append(sources, d[:])
+		}
+		merged, hasMerged, mergeErr := identity.MergePinnedToolManifests(sources...)
+		if mergeErr != nil {
+			return nil, mergeErr
+		}
+		if hasMerged {
+			pinnedManifest = slices.Clone(merged[:])
 		}
 	}
 
 	var userStr, emailStr, roleStr, actorNodeStr, nodePeerIDStr string
+	var userStrs []string
+	var actorNodes []string
 
-	if facts, _ := authorizer.Query(biscuit.Rule{
+	userFacts, err := authorizer.Query(biscuit.Rule{
 		Head: biscuit.Predicate{Name: "get_user", IDs: []biscuit.Term{biscuit.Variable("u")}},
 		Body: []biscuit.Predicate{{Name: api.FactUser, IDs: []biscuit.Term{biscuit.Variable("u")}}},
-	}); len(facts) > 0 && len(facts[0].IDs) > 0 {
-		if s, ok := facts[0].IDs[0].(biscuit.String); ok {
-			userStr = string(s)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to query user facts: %w", err)
+	}
+	for _, f := range userFacts {
+		if len(f.IDs) == 1 {
+			if s, ok := f.IDs[0].(biscuit.String); ok && string(s) != "" {
+				if !slices.Contains(userStrs, string(s)) {
+					userStrs = append(userStrs, string(s))
+				}
+			}
 		}
 	}
+	if len(userStrs) > 0 {
+		userStr = userStrs[0]
+	}
 
-	if facts, _ := authorizer.Query(biscuit.Rule{
+	emailFacts, err := authorizer.Query(biscuit.Rule{
 		Head: biscuit.Predicate{Name: "get_email", IDs: []biscuit.Term{biscuit.Variable("e")}},
 		Body: []biscuit.Predicate{{Name: api.FactEmail, IDs: []biscuit.Term{biscuit.Variable("e")}}},
-	}); len(facts) > 0 && len(facts[0].IDs) > 0 {
-		if s, ok := facts[0].IDs[0].(biscuit.String); ok {
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to query email facts: %w", err)
+	}
+	if len(emailFacts) > 0 && len(emailFacts[0].IDs) > 0 {
+		if s, ok := emailFacts[0].IDs[0].(biscuit.String); ok {
 			emailStr = string(s)
 		}
 	}
 
 	var roles []string
-	if facts, _ := authorizer.Query(biscuit.Rule{
+	roleFacts, err := authorizer.Query(biscuit.Rule{
 		Head: biscuit.Predicate{Name: "get_role", IDs: []biscuit.Term{biscuit.Variable("r")}},
 		Body: []biscuit.Predicate{{Name: api.FactRole, IDs: []biscuit.Term{biscuit.Variable("r")}}},
-	}); len(facts) > 0 {
-		for _, f := range facts {
-			if len(f.IDs) > 0 {
-				if s, ok := f.IDs[0].(biscuit.String); ok {
-					roles = append(roles, string(s))
-					if roleStr == "" {
-						roleStr = string(s)
-					}
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to query role facts: %w", err)
+	}
+	for _, f := range roleFacts {
+		if len(f.IDs) > 0 {
+			if s, ok := f.IDs[0].(biscuit.String); ok {
+				roles = append(roles, string(s))
+				if roleStr == "" {
+					roleStr = string(s)
 				}
 			}
 		}
@@ -500,12 +744,20 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 		}
 	}
 
-	if facts, _ := authorizer.Query(biscuit.Rule{
+	actorFacts, err := authorizer.Query(biscuit.Rule{
 		Head: biscuit.Predicate{Name: "get_actor_node", IDs: []biscuit.Term{biscuit.Variable("a")}},
 		Body: []biscuit.Predicate{{Name: api.FactActorNode, IDs: []biscuit.Term{biscuit.Variable("a")}}},
-	}); len(facts) > 0 && len(facts[0].IDs) > 0 {
-		if s, ok := facts[0].IDs[0].(biscuit.String); ok {
-			actorNodeStr = string(s)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to query actor_node facts: %w", err)
+	}
+	for _, f := range actorFacts {
+		if len(f.IDs) == 1 {
+			if s, ok := f.IDs[0].(biscuit.String); ok && string(s) != "" {
+				if !slices.Contains(actorNodes, string(s)) {
+					actorNodes = append(actorNodes, string(s))
+				}
+			}
 		}
 	}
 
@@ -528,22 +780,115 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 		"email", emailStr,
 		"role", roleStr,
 	)
-	if actorNodeStr != "" {
-		if n.revokedPeers != nil {
-			if actorPID, pErr := peer.Decode(actorNodeStr); pErr == nil {
-				if _, isRevoked := n.revokedPeers.Get(actorPID.String()); isRevoked {
-					logger.Infow("Audit Traceability", append(req.auditFields(), "decision", "deny", "reason", "actor_node is revoked")...)
-					return nil, fmt.Errorf("actor_node %s is revoked", actorPID.String())
+	now = time.Now()
+	streamTags := tokenCacheTags{
+		BiscuitIDs: biscuitIDKeys(b.RevocationIds()),
+	}
+	if rkid := b.RootKeyID(); rkid != nil {
+		if n.revocations.IsIntermediateKeyRevoked(*rkid, now) {
+			logger.Infow("Audit Traceability", append(req.auditFields(), "decision", "deny", "reason", "intermediate issuer key is revoked")...)
+			return nil, errors.New("intermediate issuer key is revoked")
+		}
+		streamTags.RootKeyIDs = append(streamTags.RootKeyIDs, *rkid)
+	}
+	if req.PeerID != "" {
+		streamTags.PeerIDs = append(streamTags.PeerIDs, req.PeerID.String())
+	}
+	for _, actorNodeStrVal := range actorNodes {
+		actorPID, pErr := peer.Decode(actorNodeStrVal)
+		if pErr != nil {
+			return nil, fmt.Errorf("invalid actor_node peer ID in biscuit: %w", pErr)
+		}
+		canonicalActor := actorPID.String()
+		if actorNodeStr == "" {
+			actorNodeStr = canonicalActor
+		}
+		if !slices.Contains(streamTags.PeerIDs, canonicalActor) {
+			streamTags.PeerIDs = append(streamTags.PeerIDs, canonicalActor)
+		}
+		if n.revocations.IsPeerBanned(canonicalActor) {
+			logger.Infow("Audit Traceability", append(req.auditFields(), "decision", "deny", "reason", "actor_node is revoked")...)
+			return nil, fmt.Errorf("actor_node %s is revoked", canonicalActor)
+		}
+	}
+	if len(actorNodes) > 0 {
+		auditFields = append(auditFields, "actor_node", actorNodes[0])
+	}
+
+	claims, cErr := queryClaimFacts(authorizer)
+	if cErr != nil {
+		return nil, fmt.Errorf("failed to query claim facts: %w", cErr)
+	}
+	if len(claims) > 0 {
+		auditFields = append(auditFields, "claims", api.FormatClaims(claims))
+		subjects := make([]string, 0, len(userStrs)+len(claims["sub"]))
+		for _, u := range userStrs {
+			if !slices.Contains(subjects, u) {
+				subjects = append(subjects, u)
+			}
+		}
+		for _, sub := range claims["sub"] {
+			if sub != "" && !slices.Contains(subjects, sub) {
+				subjects = append(subjects, sub)
+			}
+		}
+		for _, iss := range claims["iss"] {
+			for _, sub := range subjects {
+				d, dErr := api.SubjectRevocationDigest(iss, sub)
+				if dErr != nil {
+					continue
+				}
+				if !slices.Contains(streamTags.SubjectDigests, d) {
+					streamTags.SubjectDigests = append(streamTags.SubjectDigests, d)
+				}
+				if n.revocations.IsSubjectDigestRevoked(d, now) {
+					logger.Infow("Audit Traceability", append(req.auditFields(), "decision", "deny", "reason", "subject is revoked")...)
+					return nil, errors.New("subject is revoked")
 				}
 			}
 		}
-		auditFields = append(auditFields, "actor_node", actorNodeStr)
+	}
+
+	for _, factName := range []string{"hw_key_hash", "actor_hw_key_hash"} {
+		facts, qErr := authorizer.Query(biscuit.Rule{
+			Head: biscuit.Predicate{Name: "get_hw", IDs: []biscuit.Term{biscuit.Variable("h")}},
+			Body: []biscuit.Predicate{{Name: factName, IDs: []biscuit.Term{biscuit.Variable("h")}}},
+		})
+		if qErr != nil {
+			return nil, fmt.Errorf("failed to query %s facts: %w", factName, qErr)
+		}
+		for _, f := range facts {
+			if len(f.IDs) == 1 {
+				if raw, ok := f.IDs[0].(biscuit.Bytes); ok && len(raw) == sha256.Size {
+					var h [sha256.Size]byte
+					copy(h[:], raw)
+					if !slices.Contains(streamTags.HWKeyHashes, h) {
+						streamTags.HWKeyHashes = append(streamTags.HWKeyHashes, h)
+					}
+					if n.revocations.IsHWKeyRevoked(h, now) {
+						logger.Infow("Audit Traceability", append(req.auditFields(), "decision", "deny", "reason", "hardware key is revoked")...)
+						return nil, errors.New("hardware key is revoked")
+					}
+				}
+			}
+		}
+	}
+	if parsed != nil {
+		for _, tp := range parsed.ThirdPartyBlocks {
+			if tp == nil || tp.KeyHash == ([sha256.Size]byte{}) {
+				continue
+			}
+			if !slices.Contains(streamTags.HWKeyHashes, tp.KeyHash) {
+				streamTags.HWKeyHashes = append(streamTags.HWKeyHashes, tp.KeyHash)
+			}
+			if n.revocations.IsHWKeyRevoked(tp.KeyHash, now) {
+				logger.Infow("Audit Traceability", append(req.auditFields(), "decision", "deny", "reason", "third-party hardware key is revoked")...)
+				return nil, errors.New("hardware key is revoked")
+			}
+		}
 	}
 	if len(taskRules) > 0 {
 		auditFields = append(auditFields, "task", taskRules[len(taskRules)-1].GetName())
-	}
-	if claims, cErr := queryClaimFacts(authorizer); cErr == nil && len(claims) > 0 {
-		auditFields = append(auditFields, "claims", api.FormatClaims(claims))
 	}
 	if labels, lErr := queryLabelFacts(authorizer); lErr == nil && len(labels) > 0 {
 		auditFields = append(auditFields, "labels", api.FormatLabels(labels))
@@ -556,16 +901,85 @@ func (n *AgentMeshNode) authorizeDetailed(rawToken []byte, req RequestContext, p
 	}
 
 	return &verifiedStreamAuth{
-		user:          userStr,
-		email:         emailStr,
-		roles:         roles,
-		claims:        idClaims,
-		taskRules:     taskRules,
-		effectiveExp:  effectiveExp,
-		actorNode:     actorNodeStr,
-		nodePeerID:    nodePeerIDStr,
-		revocationIDs: encodeBiscuitRevocationIDs(b),
+		user:                     userStr,
+		email:                    emailStr,
+		roles:                    roles,
+		claims:                   idClaims,
+		taskRules:                taskRules,
+		effectiveExp:             effectiveExp,
+		actorNode:                actorNodeStr,
+		nodePeerID:               nodePeerIDStr,
+		revocationIDs:            encodeBiscuitRevocationIDs(b),
+		streamTags:               streamTags,
+		pinnedManifest:           pinnedManifest,
+		usedDeclassify:           usedDeclassify,
+		declassifyEpoch:          declassifyEpoch,
+		consumedDeclassifyNonces: consumedDeclassifyNonces,
 	}, nil
+}
+
+func checkAuthorizerServiceHardware(authorizer biscuit.Authorizer, svcInfo *api.ServiceInfo) error {
+	if svcInfo == nil {
+		return nil
+	}
+	minTier := svcInfo.GetMinCallerHwTier()
+	reqCaps := svcInfo.GetRequiredCallerHwCaps()
+	if minTier == api.HardwareTier_HARDWARE_TIER_UNSPECIFIED && reqCaps == 0 {
+		return nil
+	}
+	if minTier != api.HardwareTier_HARDWARE_TIER_UNSPECIFIED {
+		missingFacts, err := authorizer.Query(biscuit.Rule{
+			Head: biscuit.Predicate{Name: "q_miss", IDs: []biscuit.Term{biscuit.Variable("v")}},
+			Body: []biscuit.Predicate{{Name: api.FactHWTierMissing, IDs: []biscuit.Term{biscuit.Variable("v")}}},
+		})
+		if err != nil {
+			return fmt.Errorf("query %s: %w", api.FactHWTierMissing, err)
+		}
+		if len(missingFacts) > 0 {
+			return fmt.Errorf("service %q requires hardware tier %v, but caller lacks hardware attestation", svcInfo.GetName(), minTier)
+		}
+		rankFacts, err := authorizer.Query(biscuit.Rule{
+			Head: biscuit.Predicate{Name: "q_eff", IDs: []biscuit.Term{biscuit.Variable("r")}},
+			Body: []biscuit.Predicate{{Name: api.FactEffectiveHWRank, IDs: []biscuit.Term{biscuit.Variable("r")}}},
+		})
+		if err != nil {
+			return fmt.Errorf("query %s: %w", api.FactEffectiveHWRank, err)
+		}
+		if len(rankFacts) == 0 {
+			return fmt.Errorf("service %q requires hardware tier %v, but caller effective hardware rank is absent", svcInfo.GetName(), minTier)
+		}
+		var worstRank int64 = -1
+		for _, f := range rankFacts {
+			if len(f.IDs) == 1 {
+				if r, ok := f.IDs[0].(biscuit.Integer); ok && int64(r) > worstRank {
+					worstRank = int64(r)
+				}
+			}
+		}
+		if worstRank < 0 || !api.HardwareTierMeetsMin(worstRank, minTier) {
+			return fmt.Errorf("caller effective hardware rank %d does not satisfy service %q min_caller_hw_tier %v", worstRank, svcInfo.GetName(), minTier)
+		}
+	}
+	if reqCaps != 0 {
+		capFacts, err := authorizer.Query(biscuit.Rule{
+			Head: biscuit.Predicate{Name: "q_caps", IDs: []biscuit.Term{biscuit.Variable("m")}},
+			Body: []biscuit.Predicate{{Name: api.FactEffectiveHWCapsMask, IDs: []biscuit.Term{biscuit.Variable("m")}}},
+		})
+		if err != nil {
+			return fmt.Errorf("query %s: %w", api.FactEffectiveHWCapsMask, err)
+		}
+		if len(capFacts) == 0 {
+			return fmt.Errorf("service %q requires hardware capabilities 0x%x, but caller capability mask is absent", svcInfo.GetName(), reqCaps)
+		}
+		for _, f := range capFacts {
+			if len(f.IDs) == 1 {
+				if m, ok := f.IDs[0].(biscuit.Integer); !ok || !api.HardwareCapMaskSatisfies(uint64(m), reqCaps) {
+					return fmt.Errorf("caller hardware capabilities do not satisfy service %q required_caller_hw_caps 0x%x", svcInfo.GetName(), reqCaps)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // auditFields is what every authorization decision logs about the request:
@@ -623,11 +1037,7 @@ func (n *AgentMeshNode) ownTargetFacts() ([]biscuit.Fact, error) {
 		logger.Debugf("[Auth] Node identity is missing, no target facts to match against")
 		return nil, nil
 	}
-	ourB, err := biscuit.Unmarshal(ourIdentity)
-	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal node identity: %w", err)
-	}
-	facts, err := identity.TargetFactsFromBiscuit(ourB, n.trustedPublicKeys(), n.BiscuitTimeout)
+	facts, err := identity.TargetFactsFromBiscuitWithScope(ourIdentity, n.BiscuitTimeout, n.scopedVerifyOptions(time.Now()))
 	if err != nil {
 		return nil, fmt.Errorf("failed to inject target facts: %w", err)
 	}

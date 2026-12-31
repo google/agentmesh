@@ -25,7 +25,6 @@ import (
 
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -46,14 +45,8 @@ func TestConnectionGater(t *testing.T) {
 		}
 	}()
 
-	cache, err := lru.New[string, int64](100)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	node := &AgentMeshNode{
 		Store:          store,
-		revokedPeers:   cache,
 		BiscuitTimeout: 500 * time.Millisecond,
 	}
 	gater := &nodeConnGate{node: node}
@@ -76,8 +69,8 @@ func TestConnectionGater(t *testing.T) {
 		t.Errorf("expected InterceptSecured to allow peer1")
 	}
 
-	// Case 2: Peer is in revoked cache
-	node.revokedPeers.Add(peer2.String(), time.Now().Unix())
+	// Case 2: Peer is in revoked store
+	node.BanPeer(peer2, time.Now())
 	if gater.InterceptPeerDial(peer2) {
 		t.Errorf("expected InterceptPeerDial to deny peer2 (in revoked cache)")
 	}

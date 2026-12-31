@@ -247,4 +247,9 @@ func (s *Server) gcExpiredNodes(now time.Time) {
 		nodesDeletedTotal.WithLabelValues(deletedReasonEphemeral).Add(float64(ephemeral))
 		logger.Infow("Deleted ephemeral node records that did not refresh within the retention", "deleted", ephemeral, "retention", s.config.EphemeralNodeRetention.String())
 	}
+	if prunedHW, err := s.store.DeleteExpiredRevokedHWKeys(ctx, now); err != nil {
+		logger.Errorw("Failed to delete expired revoked hardware key records", "error", err)
+	} else if prunedHW > 0 {
+		logger.Debugw("Deleted expired revoked hardware key records", "deleted", prunedHW)
+	}
 }

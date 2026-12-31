@@ -134,6 +134,11 @@ type ServiceRegistry struct {
 	// at construction (see NewServiceRegistry); never mutated afterwards, so
 	// reading it needs no lock.
 	backendProbeTimeout time.Duration
+
+	// node optionally points back to the owning AgentMeshNode so registered
+	// services (such as InferenceService) inherit the post-restore entropy gate
+	// and programmatic FIPS settings.
+	node *AgentMeshNode
 }
 
 // NewServiceRegistry constructs a registry bounding backend probes by
@@ -191,6 +196,9 @@ func (r *ServiceRegistry) Register(ctx context.Context, svc Service) error {
 		return fmt.Errorf("service name %q is already registered as %s; a name cannot serve two types", info.Name, existing.Info().Type)
 	}
 
+	if isvc, ok := svc.(*InferenceService); ok && isvc.node == nil && r.node != nil {
+		isvc.node = r.node
+	}
 	if err := svc.Init(ctx); err != nil {
 		return fmt.Errorf("init %s: %w", info.Name, err)
 	}
@@ -534,6 +542,23 @@ func (r *ServiceRegistry) ResolveMCPByHostPath(normHost, reqPath string) (name s
 		return "", true
 	}
 	return name, false
+}
+
+// ForEachService invokes fn on a snapshot of every currently registered
+// service without holding r.mu during the callback.
+func (r *ServiceRegistry) ForEachService(fn func(Service)) {
+	if r == nil || fn == nil {
+		return
+	}
+	r.mu.RLock()
+	svcs := make([]Service, 0, len(r.services))
+	for _, svc := range r.services {
+		svcs = append(svcs, svc)
+	}
+	r.mu.RUnlock()
+	for _, svc := range svcs {
+		fn(svc)
+	}
 }
 
 // insertService inserts a service into the registry without calling Init or
