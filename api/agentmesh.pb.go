@@ -299,6 +299,231 @@ func (ResponseInspection) EnumDescriptor() ([]byte, []int) {
 	return file_api_agentmesh_proto_rawDescGZIP(), []int{4}
 }
 
+// Permanent hardware assurance lattice. UNSPECIFIED = 0 preserves proto3
+// backward compatibility on policy fields while failing closed to
+// HARDWARE_TIER_4_SOFTWARE_ONLY on enrollment and node records.
+type HardwareTier int32
+
+const (
+	HardwareTier_HARDWARE_TIER_UNSPECIFIED         HardwareTier = 0
+	HardwareTier_HARDWARE_TIER_0_SILICON_INTERLOCK HardwareTier = 1 // Datalog rank 0: hardware-enforced silicon taint interlock
+	HardwareTier_HARDWARE_TIER_1_SPLIT_ENCLAVE     HardwareTier = 2 // Datalog rank 10: SEV-SNP VMPL0 / TDX 1.5 L1 + measured enclave proxy
+	HardwareTier_HARDWARE_TIER_2_SINGLE_ENCLAVE    HardwareTier = 3 // Datalog rank 20: Nitro / single-ring SNP|TDX / AVF / KVM+vTPM
+	HardwareTier_HARDWARE_TIER_3_HW_ROOTED_HOST    HardwareTier = 4 // Datalog rank 30: TPM 2.0 / Apple SE / StrongBox / FIDO2|PIV
+	HardwareTier_HARDWARE_TIER_4_SOFTWARE_ONLY     HardwareTier = 5 // Datalog rank 40: K8s SA / OIDC / bare containers
+)
+
+// Enum value maps for HardwareTier.
+var (
+	HardwareTier_name = map[int32]string{
+		0: "HARDWARE_TIER_UNSPECIFIED",
+		1: "HARDWARE_TIER_0_SILICON_INTERLOCK",
+		2: "HARDWARE_TIER_1_SPLIT_ENCLAVE",
+		3: "HARDWARE_TIER_2_SINGLE_ENCLAVE",
+		4: "HARDWARE_TIER_3_HW_ROOTED_HOST",
+		5: "HARDWARE_TIER_4_SOFTWARE_ONLY",
+	}
+	HardwareTier_value = map[string]int32{
+		"HARDWARE_TIER_UNSPECIFIED":         0,
+		"HARDWARE_TIER_0_SILICON_INTERLOCK": 1,
+		"HARDWARE_TIER_1_SPLIT_ENCLAVE":     2,
+		"HARDWARE_TIER_2_SINGLE_ENCLAVE":    3,
+		"HARDWARE_TIER_3_HW_ROOTED_HOST":    4,
+		"HARDWARE_TIER_4_SOFTWARE_ONLY":     5,
+	}
+)
+
+func (x HardwareTier) Enum() *HardwareTier {
+	p := new(HardwareTier)
+	*p = x
+	return p
+}
+
+func (x HardwareTier) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (HardwareTier) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_agentmesh_proto_enumTypes[5].Descriptor()
+}
+
+func (HardwareTier) Type() protoreflect.EnumType {
+	return &file_api_agentmesh_proto_enumTypes[5]
+}
+
+func (x HardwareTier) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use HardwareTier.Descriptor instead.
+func (HardwareTier) EnumDescriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{5}
+}
+
+// Network topology stratum separating core DHT routers from edge ingress and endpoints.
+type NetworkStratum int32
+
+const (
+	NetworkStratum_NETWORK_STRATUM_UNSPECIFIED NetworkStratum = 0
+	NetworkStratum_NETWORK_STRATUM_0_CORE      NetworkStratum = 1
+	NetworkStratum_NETWORK_STRATUM_1_EDGE      NetworkStratum = 2
+	NetworkStratum_NETWORK_STRATUM_2_ENDPOINT  NetworkStratum = 3
+)
+
+// Enum value maps for NetworkStratum.
+var (
+	NetworkStratum_name = map[int32]string{
+		0: "NETWORK_STRATUM_UNSPECIFIED",
+		1: "NETWORK_STRATUM_0_CORE",
+		2: "NETWORK_STRATUM_1_EDGE",
+		3: "NETWORK_STRATUM_2_ENDPOINT",
+	}
+	NetworkStratum_value = map[string]int32{
+		"NETWORK_STRATUM_UNSPECIFIED": 0,
+		"NETWORK_STRATUM_0_CORE":      1,
+		"NETWORK_STRATUM_1_EDGE":      2,
+		"NETWORK_STRATUM_2_ENDPOINT":  3,
+	}
+)
+
+func (x NetworkStratum) Enum() *NetworkStratum {
+	p := new(NetworkStratum)
+	*p = x
+	return p
+}
+
+func (x NetworkStratum) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (NetworkStratum) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_agentmesh_proto_enumTypes[6].Descriptor()
+}
+
+func (NetworkStratum) Type() protoreflect.EnumType {
+	return &file_api_agentmesh_proto_enumTypes[6]
+}
+
+func (x NetworkStratum) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use NetworkStratum.Descriptor instead.
+func (NetworkStratum) EnumDescriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{6}
+}
+
+// Orthogonal data-flow security roles for runtime information-flow enforcement.
+type FlowRole int32
+
+const (
+	FlowRole_FLOW_ROLE_UNSPECIFIED      FlowRole = 0
+	FlowRole_FLOW_ROLE_INTERNAL_CONTROL FlowRole = 1
+	FlowRole_FLOW_ROLE_PRIVATE_DATA     FlowRole = 2
+	FlowRole_FLOW_ROLE_UNTRUSTED_INPUT  FlowRole = 3
+	FlowRole_FLOW_ROLE_EXTERNAL_EGRESS  FlowRole = 4
+	FlowRole_FLOW_ROLE_PRIVILEGED_WRITE FlowRole = 5
+)
+
+// Enum value maps for FlowRole.
+var (
+	FlowRole_name = map[int32]string{
+		0: "FLOW_ROLE_UNSPECIFIED",
+		1: "FLOW_ROLE_INTERNAL_CONTROL",
+		2: "FLOW_ROLE_PRIVATE_DATA",
+		3: "FLOW_ROLE_UNTRUSTED_INPUT",
+		4: "FLOW_ROLE_EXTERNAL_EGRESS",
+		5: "FLOW_ROLE_PRIVILEGED_WRITE",
+	}
+	FlowRole_value = map[string]int32{
+		"FLOW_ROLE_UNSPECIFIED":      0,
+		"FLOW_ROLE_INTERNAL_CONTROL": 1,
+		"FLOW_ROLE_PRIVATE_DATA":     2,
+		"FLOW_ROLE_UNTRUSTED_INPUT":  3,
+		"FLOW_ROLE_EXTERNAL_EGRESS":  4,
+		"FLOW_ROLE_PRIVILEGED_WRITE": 5,
+	}
+)
+
+func (x FlowRole) Enum() *FlowRole {
+	p := new(FlowRole)
+	*p = x
+	return p
+}
+
+func (x FlowRole) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (FlowRole) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_agentmesh_proto_enumTypes[7].Descriptor()
+}
+
+func (FlowRole) Type() protoreflect.EnumType {
+	return &file_api_agentmesh_proto_enumTypes[7]
+}
+
+func (x FlowRole) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use FlowRole.Descriptor instead.
+func (FlowRole) EnumDescriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{7}
+}
+
+type QuarantineState int32
+
+const (
+	QuarantineState_QUARANTINE_STATE_UNSPECIFIED QuarantineState = 0
+	QuarantineState_QUARANTINE_STATE_ACTIVE      QuarantineState = 1
+	QuarantineState_QUARANTINE_STATE_DEGRADED    QuarantineState = 2
+	QuarantineState_QUARANTINE_STATE_QUARANTINED QuarantineState = 3
+)
+
+// Enum value maps for QuarantineState.
+var (
+	QuarantineState_name = map[int32]string{
+		0: "QUARANTINE_STATE_UNSPECIFIED",
+		1: "QUARANTINE_STATE_ACTIVE",
+		2: "QUARANTINE_STATE_DEGRADED",
+		3: "QUARANTINE_STATE_QUARANTINED",
+	}
+	QuarantineState_value = map[string]int32{
+		"QUARANTINE_STATE_UNSPECIFIED": 0,
+		"QUARANTINE_STATE_ACTIVE":      1,
+		"QUARANTINE_STATE_DEGRADED":    2,
+		"QUARANTINE_STATE_QUARANTINED": 3,
+	}
+)
+
+func (x QuarantineState) Enum() *QuarantineState {
+	p := new(QuarantineState)
+	*p = x
+	return p
+}
+
+func (x QuarantineState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (QuarantineState) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_agentmesh_proto_enumTypes[8].Descriptor()
+}
+
+func (QuarantineState) Type() protoreflect.EnumType {
+	return &file_api_agentmesh_proto_enumTypes[8]
+}
+
+func (x QuarantineState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use QuarantineState.Descriptor instead.
+func (QuarantineState) EnumDescriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{8}
+}
+
 // GatewayMode names the active data trust boundary for an agentmesh-node
 // gateway session or default route.
 type GatewayMode int32
@@ -345,11 +570,11 @@ func (x GatewayMode) String() string {
 }
 
 func (GatewayMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_agentmesh_proto_enumTypes[5].Descriptor()
+	return file_api_agentmesh_proto_enumTypes[9].Descriptor()
 }
 
 func (GatewayMode) Type() protoreflect.EnumType {
-	return &file_api_agentmesh_proto_enumTypes[5]
+	return &file_api_agentmesh_proto_enumTypes[9]
 }
 
 func (x GatewayMode) Number() protoreflect.EnumNumber {
@@ -358,7 +583,7 @@ func (x GatewayMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use GatewayMode.Descriptor instead.
 func (GatewayMode) EnumDescriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{5}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{9}
 }
 
 // RoutePreference controls provider ordering when GatewayMode is BOTH.
@@ -395,11 +620,11 @@ func (x RoutePreference) String() string {
 }
 
 func (RoutePreference) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_agentmesh_proto_enumTypes[6].Descriptor()
+	return file_api_agentmesh_proto_enumTypes[10].Descriptor()
 }
 
 func (RoutePreference) Type() protoreflect.EnumType {
-	return &file_api_agentmesh_proto_enumTypes[6]
+	return &file_api_agentmesh_proto_enumTypes[10]
 }
 
 func (x RoutePreference) Number() protoreflect.EnumNumber {
@@ -408,7 +633,7 @@ func (x RoutePreference) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RoutePreference.Descriptor instead.
 func (RoutePreference) EnumDescriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{6}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{10}
 }
 
 type RouterGoAway_Reason int32
@@ -444,11 +669,11 @@ func (x RouterGoAway_Reason) String() string {
 }
 
 func (RouterGoAway_Reason) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_agentmesh_proto_enumTypes[7].Descriptor()
+	return file_api_agentmesh_proto_enumTypes[11].Descriptor()
 }
 
 func (RouterGoAway_Reason) Type() protoreflect.EnumType {
-	return &file_api_agentmesh_proto_enumTypes[7]
+	return &file_api_agentmesh_proto_enumTypes[11]
 }
 
 func (x RouterGoAway_Reason) Number() protoreflect.EnumNumber {
@@ -463,9 +688,16 @@ func (RouterGoAway_Reason) EnumDescriptor() ([]byte, []int) {
 type MeshEvent_Type int32
 
 const (
-	MeshEvent_BANNED        MeshEvent_Type = 0
-	MeshEvent_KEY_ROTATION  MeshEvent_Type = 1
-	MeshEvent_POLICY_UPDATE MeshEvent_Type = 2
+	MeshEvent_BANNED               MeshEvent_Type = 0
+	MeshEvent_KEY_ROTATION         MeshEvent_Type = 1
+	MeshEvent_POLICY_UPDATE        MeshEvent_Type = 2
+	MeshEvent_EPOCH_CHECKPOINT     MeshEvent_Type = 3
+	MeshEvent_INTERMEDIATE_REVOKED MeshEvent_Type = 4
+	MeshEvent_QUARANTINE_COMMIT    MeshEvent_Type = 5
+	MeshEvent_HW_KEY_REVOKED       MeshEvent_Type = 6
+	MeshEvent_HW_TIER_DOWNGRADED   MeshEvent_Type = 7
+	MeshEvent_SUBJECT_REVOKED      MeshEvent_Type = 8
+	MeshEvent_BISCUIT_REVOKED      MeshEvent_Type = 9
 )
 
 // Enum value maps for MeshEvent_Type.
@@ -474,11 +706,25 @@ var (
 		0: "BANNED",
 		1: "KEY_ROTATION",
 		2: "POLICY_UPDATE",
+		3: "EPOCH_CHECKPOINT",
+		4: "INTERMEDIATE_REVOKED",
+		5: "QUARANTINE_COMMIT",
+		6: "HW_KEY_REVOKED",
+		7: "HW_TIER_DOWNGRADED",
+		8: "SUBJECT_REVOKED",
+		9: "BISCUIT_REVOKED",
 	}
 	MeshEvent_Type_value = map[string]int32{
-		"BANNED":        0,
-		"KEY_ROTATION":  1,
-		"POLICY_UPDATE": 2,
+		"BANNED":               0,
+		"KEY_ROTATION":         1,
+		"POLICY_UPDATE":        2,
+		"EPOCH_CHECKPOINT":     3,
+		"INTERMEDIATE_REVOKED": 4,
+		"QUARANTINE_COMMIT":    5,
+		"HW_KEY_REVOKED":       6,
+		"HW_TIER_DOWNGRADED":   7,
+		"SUBJECT_REVOKED":      8,
+		"BISCUIT_REVOKED":      9,
 	}
 )
 
@@ -493,11 +739,11 @@ func (x MeshEvent_Type) String() string {
 }
 
 func (MeshEvent_Type) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_agentmesh_proto_enumTypes[8].Descriptor()
+	return file_api_agentmesh_proto_enumTypes[12].Descriptor()
 }
 
 func (MeshEvent_Type) Type() protoreflect.EnumType {
-	return &file_api_agentmesh_proto_enumTypes[8]
+	return &file_api_agentmesh_proto_enumTypes[12]
 }
 
 func (x MeshEvent_Type) Number() protoreflect.EnumNumber {
@@ -542,11 +788,11 @@ func (x ExtProcProcessingMode_HeaderMode) String() string {
 }
 
 func (ExtProcProcessingMode_HeaderMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_agentmesh_proto_enumTypes[9].Descriptor()
+	return file_api_agentmesh_proto_enumTypes[13].Descriptor()
 }
 
 func (ExtProcProcessingMode_HeaderMode) Type() protoreflect.EnumType {
-	return &file_api_agentmesh_proto_enumTypes[9]
+	return &file_api_agentmesh_proto_enumTypes[13]
 }
 
 func (x ExtProcProcessingMode_HeaderMode) Number() protoreflect.EnumNumber {
@@ -597,11 +843,11 @@ func (x ExtProcProcessingMode_BodyMode) String() string {
 }
 
 func (ExtProcProcessingMode_BodyMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_agentmesh_proto_enumTypes[10].Descriptor()
+	return file_api_agentmesh_proto_enumTypes[14].Descriptor()
 }
 
 func (ExtProcProcessingMode_BodyMode) Type() protoreflect.EnumType {
-	return &file_api_agentmesh_proto_enumTypes[10]
+	return &file_api_agentmesh_proto_enumTypes[14]
 }
 
 func (x ExtProcProcessingMode_BodyMode) Number() protoreflect.EnumNumber {
@@ -613,12 +859,74 @@ func (ExtProcProcessingMode_BodyMode) EnumDescriptor() ([]byte, []int) {
 	return file_api_agentmesh_proto_rawDescGZIP(), []int{41, 1}
 }
 
+type SuppressionEvidence_Kind int32
+
+const (
+	SuppressionEvidence_KIND_UNSPECIFIED       SuppressionEvidence_Kind = 0
+	SuppressionEvidence_RECORD_OMISSION        SuppressionEvidence_Kind = 1
+	SuppressionEvidence_REVOCATION_SUPPRESSION SuppressionEvidence_Kind = 2
+	SuppressionEvidence_EQUIVOCATION           SuppressionEvidence_Kind = 3
+)
+
+// Enum value maps for SuppressionEvidence_Kind.
+var (
+	SuppressionEvidence_Kind_name = map[int32]string{
+		0: "KIND_UNSPECIFIED",
+		1: "RECORD_OMISSION",
+		2: "REVOCATION_SUPPRESSION",
+		3: "EQUIVOCATION",
+	}
+	SuppressionEvidence_Kind_value = map[string]int32{
+		"KIND_UNSPECIFIED":       0,
+		"RECORD_OMISSION":        1,
+		"REVOCATION_SUPPRESSION": 2,
+		"EQUIVOCATION":           3,
+	}
+)
+
+func (x SuppressionEvidence_Kind) Enum() *SuppressionEvidence_Kind {
+	p := new(SuppressionEvidence_Kind)
+	*p = x
+	return p
+}
+
+func (x SuppressionEvidence_Kind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SuppressionEvidence_Kind) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_agentmesh_proto_enumTypes[15].Descriptor()
+}
+
+func (SuppressionEvidence_Kind) Type() protoreflect.EnumType {
+	return &file_api_agentmesh_proto_enumTypes[15]
+}
+
+func (x SuppressionEvidence_Kind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SuppressionEvidence_Kind.Descriptor instead.
+func (SuppressionEvidence_Kind) EnumDescriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{107, 0}
+}
+
 type AuthFrame struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Biscuit       []byte                 `protobuf:"bytes,1,opt,name=biscuit,proto3" json:"biscuit,omitempty"`
 	TargetService string                 `protobuf:"bytes,2,opt,name=target_service,json=targetService,proto3" json:"target_service,omitempty"` // Optional: specific service requested
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// 32-byte measured execution tuple digest (enclave proxy || dm-verity || policy).
+	TupleDigest []byte `protobuf:"bytes,3,opt,name=tuple_digest,json=tupleDigest,proto3" json:"tuple_digest,omitempty"`
+	// Fresh or cached hardware attestation evidence bound to tls_exporter_secret.
+	ExecutionTupleQuote *HardwareEvidence `protobuf:"bytes,4,opt,name=execution_tuple_quote,json=executionTupleQuote,proto3" json:"execution_tuple_quote,omitempty"`
+	// Signature by enclave attestation key over channel binding + tuple_digest.
+	ChannelBindingSig []byte `protobuf:"bytes,5,opt,name=channel_binding_sig,json=channelBindingSig,proto3" json:"channel_binding_sig,omitempty"`
+	// Monotonic minimum quorum epoch observed by the sender (rollback defense).
+	QuorumMinEpoch uint64 `protobuf:"varint,6,opt,name=quorum_min_epoch,json=quorumMinEpoch,proto3" json:"quorum_min_epoch,omitempty"`
+	// Optional SPDM hardware-enforced live taint quote.
+	LiveTaintQuote []byte `protobuf:"bytes,7,opt,name=live_taint_quote,json=liveTaintQuote,proto3" json:"live_taint_quote,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *AuthFrame) Reset() {
@@ -665,13 +973,53 @@ func (x *AuthFrame) GetTargetService() string {
 	return ""
 }
 
+func (x *AuthFrame) GetTupleDigest() []byte {
+	if x != nil {
+		return x.TupleDigest
+	}
+	return nil
+}
+
+func (x *AuthFrame) GetExecutionTupleQuote() *HardwareEvidence {
+	if x != nil {
+		return x.ExecutionTupleQuote
+	}
+	return nil
+}
+
+func (x *AuthFrame) GetChannelBindingSig() []byte {
+	if x != nil {
+		return x.ChannelBindingSig
+	}
+	return nil
+}
+
+func (x *AuthFrame) GetQuorumMinEpoch() uint64 {
+	if x != nil {
+		return x.QuorumMinEpoch
+	}
+	return 0
+}
+
+func (x *AuthFrame) GetLiveTaintQuote() []byte {
+	if x != nil {
+		return x.LiveTaintQuote
+	}
+	return nil
+}
+
 type AuthResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
-	Error         string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`     // populated only if success is false
-	Biscuit       []byte                 `protobuf:"bytes,3,opt,name=biscuit,proto3" json:"biscuit,omitempty"` // The server's own Biscuit token (for mutual auth)
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	Success             bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Error               string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`     // populated only if success is false
+	Biscuit             []byte                 `protobuf:"bytes,3,opt,name=biscuit,proto3" json:"biscuit,omitempty"` // The server's own Biscuit token (for mutual auth)
+	TupleDigest         []byte                 `protobuf:"bytes,4,opt,name=tuple_digest,json=tupleDigest,proto3" json:"tuple_digest,omitempty"`
+	ExecutionTupleQuote *HardwareEvidence      `protobuf:"bytes,5,opt,name=execution_tuple_quote,json=executionTupleQuote,proto3" json:"execution_tuple_quote,omitempty"`
+	ChannelBindingSig   []byte                 `protobuf:"bytes,6,opt,name=channel_binding_sig,json=channelBindingSig,proto3" json:"channel_binding_sig,omitempty"`
+	QuorumMinEpoch      uint64                 `protobuf:"varint,7,opt,name=quorum_min_epoch,json=quorumMinEpoch,proto3" json:"quorum_min_epoch,omitempty"`
+	LiveTaintQuote      []byte                 `protobuf:"bytes,8,opt,name=live_taint_quote,json=liveTaintQuote,proto3" json:"live_taint_quote,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *AuthResponse) Reset() {
@@ -721,6 +1069,41 @@ func (x *AuthResponse) GetError() string {
 func (x *AuthResponse) GetBiscuit() []byte {
 	if x != nil {
 		return x.Biscuit
+	}
+	return nil
+}
+
+func (x *AuthResponse) GetTupleDigest() []byte {
+	if x != nil {
+		return x.TupleDigest
+	}
+	return nil
+}
+
+func (x *AuthResponse) GetExecutionTupleQuote() *HardwareEvidence {
+	if x != nil {
+		return x.ExecutionTupleQuote
+	}
+	return nil
+}
+
+func (x *AuthResponse) GetChannelBindingSig() []byte {
+	if x != nil {
+		return x.ChannelBindingSig
+	}
+	return nil
+}
+
+func (x *AuthResponse) GetQuorumMinEpoch() uint64 {
+	if x != nil {
+		return x.QuorumMinEpoch
+	}
+	return 0
+}
+
+func (x *AuthResponse) GetLiveTaintQuote() []byte {
+	if x != nil {
+		return x.LiveTaintQuote
 	}
 	return nil
 }
@@ -787,13 +1170,33 @@ type MeshEvent struct {
 	Type   MeshEvent_Type         `protobuf:"varint,1,opt,name=type,proto3,enum=agentmesh.v1.MeshEvent_Type" json:"type,omitempty"`
 	PeerId string                 `protobuf:"bytes,2,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
 	// When the control plane recorded the event. Receivers ignore an event
-	// further than a few minutes from their clock and, for bans, one older
-	// than the last they applied for the peer.
-	EventTime     *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=event_time,json=eventTime,proto3" json:"event_time,omitempty"`
-	NewPublicKey  []byte                 `protobuf:"bytes,4,opt,name=new_public_key,json=newPublicKey,proto3" json:"new_public_key,omitempty"`
-	Signature     []byte                 `protobuf:"bytes,5,opt,name=signature,proto3" json:"signature,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// further than a few minutes from their clock and, for bans, enforce
+	// monotonic (quorum_epoch, seq_no) ordering.
+	EventTime           *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=event_time,json=eventTime,proto3" json:"event_time,omitempty"`
+	NewPublicKey        []byte                 `protobuf:"bytes,4,opt,name=new_public_key,json=newPublicKey,proto3" json:"new_public_key,omitempty"`
+	Signature           []byte                 `protobuf:"bytes,5,opt,name=signature,proto3" json:"signature,omitempty"`
+	QuorumEpoch         uint64                 `protobuf:"varint,6,opt,name=quorum_epoch,json=quorumEpoch,proto3" json:"quorum_epoch,omitempty"`
+	SigningKeyId        uint32                 `protobuf:"varint,7,opt,name=signing_key_id,json=signingKeyId,proto3" json:"signing_key_id,omitempty"`
+	SeqNo               uint64                 `protobuf:"varint,8,opt,name=seq_no,json=seqNo,proto3" json:"seq_no,omitempty"`
+	TransparencyReceipt *TransparencyReceipt   `protobuf:"bytes,9,opt,name=transparency_receipt,json=transparencyReceipt,proto3" json:"transparency_receipt,omitempty"`
+	Payload             []byte                 `protobuf:"bytes,10,opt,name=payload,proto3" json:"payload,omitempty"`
+	Roughtime           *RoughtimeAnchor       `protobuf:"bytes,11,opt,name=roughtime,proto3" json:"roughtime,omitempty"`
+	// 32-byte revocation digest: SHA-256(issuer || 0x00 || subject) for
+	// SUBJECT_REVOKED, or raw 32-byte Biscuit revocation ID for BISCUIT_REVOKED.
+	RevocationDigest []byte `protobuf:"bytes,12,opt,name=revocation_digest,json=revocationDigest,proto3" json:"revocation_digest,omitempty"`
+	// 32-byte canonical H(PK_hw) for HW_KEY_REVOKED.
+	RevokedHwKeyHash []byte `protobuf:"bytes,13,opt,name=revoked_hw_key_hash,json=revokedHwKeyHash,proto3" json:"revoked_hw_key_hash,omitempty"`
+	// Floor hardware tier for HW_TIER_DOWNGRADED. Receivers MUST reject
+	// HARDWARE_TIER_UNSPECIFIED (0) or treat it fail-closed as TIER_4.
+	DowngradedHwTier HardwareTier `protobuf:"varint,14,opt,name=downgraded_hw_tier,json=downgradedHwTier,proto3,enum=agentmesh.v1.HardwareTier" json:"downgraded_hw_tier,omitempty"`
+	// Hash-chain link to the immediately preceding MeshEvent (seq_no - 1).
+	PrevEventHash []byte `protobuf:"bytes,15,opt,name=prev_event_hash,json=prevEventHash,proto3" json:"prev_event_hash,omitempty"`
+	// Expiry bound for non-evictable revocation store pruning.
+	RevocationExpireTime *timestamppb.Timestamp `protobuf:"bytes,16,opt,name=revocation_expire_time,json=revocationExpireTime,proto3" json:"revocation_expire_time,omitempty"`
+	// Typed intermediate cell key ID for INTERMEDIATE_REVOKED.
+	RevokedIntermediateKeyId uint32 `protobuf:"varint,17,opt,name=revoked_intermediate_key_id,json=revokedIntermediateKeyId,proto3" json:"revoked_intermediate_key_id,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *MeshEvent) Reset() {
@@ -861,6 +1264,90 @@ func (x *MeshEvent) GetSignature() []byte {
 	return nil
 }
 
+func (x *MeshEvent) GetQuorumEpoch() uint64 {
+	if x != nil {
+		return x.QuorumEpoch
+	}
+	return 0
+}
+
+func (x *MeshEvent) GetSigningKeyId() uint32 {
+	if x != nil {
+		return x.SigningKeyId
+	}
+	return 0
+}
+
+func (x *MeshEvent) GetSeqNo() uint64 {
+	if x != nil {
+		return x.SeqNo
+	}
+	return 0
+}
+
+func (x *MeshEvent) GetTransparencyReceipt() *TransparencyReceipt {
+	if x != nil {
+		return x.TransparencyReceipt
+	}
+	return nil
+}
+
+func (x *MeshEvent) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+func (x *MeshEvent) GetRoughtime() *RoughtimeAnchor {
+	if x != nil {
+		return x.Roughtime
+	}
+	return nil
+}
+
+func (x *MeshEvent) GetRevocationDigest() []byte {
+	if x != nil {
+		return x.RevocationDigest
+	}
+	return nil
+}
+
+func (x *MeshEvent) GetRevokedHwKeyHash() []byte {
+	if x != nil {
+		return x.RevokedHwKeyHash
+	}
+	return nil
+}
+
+func (x *MeshEvent) GetDowngradedHwTier() HardwareTier {
+	if x != nil {
+		return x.DowngradedHwTier
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
+func (x *MeshEvent) GetPrevEventHash() []byte {
+	if x != nil {
+		return x.PrevEventHash
+	}
+	return nil
+}
+
+func (x *MeshEvent) GetRevocationExpireTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.RevocationExpireTime
+	}
+	return nil
+}
+
+func (x *MeshEvent) GetRevokedIntermediateKeyId() uint32 {
+	if x != nil {
+		return x.RevokedIntermediateKeyId
+	}
+	return 0
+}
+
 type EnrollRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Jwt           string                 `protobuf:"bytes,1,opt,name=jwt,proto3" json:"jwt,omitempty"`
@@ -880,8 +1367,11 @@ type EnrollRequest struct {
 	// The JWT proves who is asking; this proves they hold the key they are
 	// asking to bind, so an identity cannot register (and overwrite) another
 	// node's peer_id.
-	ChallengeUnixMs    int64  `protobuf:"varint,6,opt,name=challenge_unix_ms,json=challengeUnixMs,proto3" json:"challenge_unix_ms,omitempty"`
-	ChallengeSignature []byte `protobuf:"bytes,7,opt,name=challenge_signature,json=challengeSignature,proto3" json:"challenge_signature,omitempty"`
+	ChallengeUnixMs    int64             `protobuf:"varint,6,opt,name=challenge_unix_ms,json=challengeUnixMs,proto3" json:"challenge_unix_ms,omitempty"`
+	ChallengeSignature []byte            `protobuf:"bytes,7,opt,name=challenge_signature,json=challengeSignature,proto3" json:"challenge_signature,omitempty"`
+	HardwareEvidence   *HardwareEvidence `protobuf:"bytes,8,opt,name=hardware_evidence,json=hardwareEvidence,proto3" json:"hardware_evidence,omitempty"`
+	QuorumMinEpoch     uint64            `protobuf:"varint,9,opt,name=quorum_min_epoch,json=quorumMinEpoch,proto3" json:"quorum_min_epoch,omitempty"`
+	CloneGen           []byte            `protobuf:"bytes,10,opt,name=clone_gen,json=cloneGen,proto3" json:"clone_gen,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -965,6 +1455,27 @@ func (x *EnrollRequest) GetChallengeSignature() []byte {
 	return nil
 }
 
+func (x *EnrollRequest) GetHardwareEvidence() *HardwareEvidence {
+	if x != nil {
+		return x.HardwareEvidence
+	}
+	return nil
+}
+
+func (x *EnrollRequest) GetQuorumMinEpoch() uint64 {
+	if x != nil {
+		return x.QuorumMinEpoch
+	}
+	return 0
+}
+
+func (x *EnrollRequest) GetCloneGen() []byte {
+	if x != nil {
+		return x.CloneGen
+	}
+	return nil
+}
+
 type EnrollResponse struct {
 	state                 protoimpl.MessageState `protogen:"open.v1"`
 	BiscuitToken          []byte                 `protobuf:"bytes,1,opt,name=biscuit_token,json=biscuitToken,proto3" json:"biscuit_token,omitempty"`
@@ -972,6 +1483,9 @@ type EnrollResponse struct {
 	ControlPlanePublicKey []byte                 `protobuf:"bytes,3,opt,name=control_plane_public_key,json=controlPlanePublicKey,proto3" json:"control_plane_public_key,omitempty"`
 	RouterAddresses       []string               `protobuf:"bytes,4,rep,name=router_addresses,json=routerAddresses,proto3" json:"router_addresses,omitempty"`
 	ExpireTime            *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	QuorumEpoch           uint64                 `protobuf:"varint,6,opt,name=quorum_epoch,json=quorumEpoch,proto3" json:"quorum_epoch,omitempty"`
+	Roughtime             *RoughtimeAnchor       `protobuf:"bytes,7,opt,name=roughtime,proto3" json:"roughtime,omitempty"`
+	InitialKeySet         *KeysResponse          `protobuf:"bytes,8,opt,name=initial_key_set,json=initialKeySet,proto3" json:"initial_key_set,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
 }
@@ -1041,6 +1555,27 @@ func (x *EnrollResponse) GetExpireTime() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *EnrollResponse) GetQuorumEpoch() uint64 {
+	if x != nil {
+		return x.QuorumEpoch
+	}
+	return 0
+}
+
+func (x *EnrollResponse) GetRoughtime() *RoughtimeAnchor {
+	if x != nil {
+		return x.Roughtime
+	}
+	return nil
+}
+
+func (x *EnrollResponse) GetInitialKeySet() *KeysResponse {
+	if x != nil {
+		return x.InitialKeySet
+	}
+	return nil
+}
+
 type BootstrapEnrollRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	BootstrapToken string                 `protobuf:"bytes,1,opt,name=bootstrap_token,json=bootstrapToken,proto3" json:"bootstrap_token,omitempty"`
@@ -1056,8 +1591,11 @@ type BootstrapEnrollRequest struct {
 	// and peer_id must be derived from public_key: this is what entitles a
 	// repeated POST /enroll to re-fetch an existing enrollment's biscuit, so
 	// a bootstrap token alone must never satisfy it.
-	ChallengeUnixMs    int64  `protobuf:"varint,6,opt,name=challenge_unix_ms,json=challengeUnixMs,proto3" json:"challenge_unix_ms,omitempty"`
-	ChallengeSignature []byte `protobuf:"bytes,7,opt,name=challenge_signature,json=challengeSignature,proto3" json:"challenge_signature,omitempty"`
+	ChallengeUnixMs    int64             `protobuf:"varint,6,opt,name=challenge_unix_ms,json=challengeUnixMs,proto3" json:"challenge_unix_ms,omitempty"`
+	ChallengeSignature []byte            `protobuf:"bytes,7,opt,name=challenge_signature,json=challengeSignature,proto3" json:"challenge_signature,omitempty"`
+	HardwareEvidence   *HardwareEvidence `protobuf:"bytes,8,opt,name=hardware_evidence,json=hardwareEvidence,proto3" json:"hardware_evidence,omitempty"`
+	QuorumMinEpoch     uint64            `protobuf:"varint,9,opt,name=quorum_min_epoch,json=quorumMinEpoch,proto3" json:"quorum_min_epoch,omitempty"`
+	CloneGen           []byte            `protobuf:"bytes,10,opt,name=clone_gen,json=cloneGen,proto3" json:"clone_gen,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -1141,6 +1679,27 @@ func (x *BootstrapEnrollRequest) GetChallengeSignature() []byte {
 	return nil
 }
 
+func (x *BootstrapEnrollRequest) GetHardwareEvidence() *HardwareEvidence {
+	if x != nil {
+		return x.HardwareEvidence
+	}
+	return nil
+}
+
+func (x *BootstrapEnrollRequest) GetQuorumMinEpoch() uint64 {
+	if x != nil {
+		return x.QuorumMinEpoch
+	}
+	return 0
+}
+
+func (x *BootstrapEnrollRequest) GetCloneGen() []byte {
+	if x != nil {
+		return x.CloneGen
+	}
+	return nil
+}
+
 // BootstrapEnrollResponse answers POST /enroll and GET /enroll/status.
 // Polling GET /enroll/status requires proof of possession of the key
 // submitted at /enroll: alongside the `peer_id` query parameter, the caller
@@ -1156,6 +1715,9 @@ type BootstrapEnrollResponse struct {
 	ControlPlanePublicKey []byte                 `protobuf:"bytes,5,opt,name=control_plane_public_key,json=controlPlanePublicKey,proto3" json:"control_plane_public_key,omitempty"` // Populated only if APPROVED
 	RouterAddresses       []string               `protobuf:"bytes,6,rep,name=router_addresses,json=routerAddresses,proto3" json:"router_addresses,omitempty"`                       // Populated only if APPROVED
 	ExpireTime            *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`                                      // Populated only if APPROVED
+	QuorumEpoch           uint64                 `protobuf:"varint,8,opt,name=quorum_epoch,json=quorumEpoch,proto3" json:"quorum_epoch,omitempty"`
+	Roughtime             *RoughtimeAnchor       `protobuf:"bytes,9,opt,name=roughtime,proto3" json:"roughtime,omitempty"`
+	InitialKeySet         *KeysResponse          `protobuf:"bytes,10,opt,name=initial_key_set,json=initialKeySet,proto3" json:"initial_key_set,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
 }
@@ -1239,6 +1801,27 @@ func (x *BootstrapEnrollResponse) GetExpireTime() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *BootstrapEnrollResponse) GetQuorumEpoch() uint64 {
+	if x != nil {
+		return x.QuorumEpoch
+	}
+	return 0
+}
+
+func (x *BootstrapEnrollResponse) GetRoughtime() *RoughtimeAnchor {
+	if x != nil {
+		return x.Roughtime
+	}
+	return nil
+}
+
+func (x *BootstrapEnrollResponse) GetInitialKeySet() *KeysResponse {
+	if x != nil {
+		return x.InitialKeySet
+	}
+	return nil
+}
+
 // ServiceIngress configures external router HTTP ingress for an inbound service
 // (a2a, mcp, or inference). Absent means the service is reachable only inside
 // the mesh.
@@ -1307,9 +1890,19 @@ type ServiceInfo struct {
 	Name        string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
 	Description string                 `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
 	// Optional external ingress exposure for this service.
-	Ingress       *ServiceIngress `protobuf:"bytes,4,opt,name=ingress,proto3" json:"ingress,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Ingress *ServiceIngress `protobuf:"bytes,4,opt,name=ingress,proto3" json:"ingress,omitempty"`
+	// Orthogonal data-flow security roles for runtime tainting.
+	FlowRoles []FlowRole `protobuf:"varint,5,rep,packed,name=flow_roles,json=flowRoles,proto3,enum=agentmesh.v1.FlowRole" json:"flow_roles,omitempty"`
+	// 32-byte SHA-256 of RFC 8785 (JCS) canonical JSON of sorted MCP tools/list.
+	ToolManifestSha256 []byte `protobuf:"bytes,6,opt,name=tool_manifest_sha256,json=toolManifestSha256,proto3" json:"tool_manifest_sha256,omitempty"`
+	// Fine-grained taint labels emitted when read (e.g. "pii:payroll").
+	TaintLabels []string `protobuf:"bytes,7,rep,name=taint_labels,json=taintLabels,proto3" json:"taint_labels,omitempty"`
+	// Minimum caller hardware tier required to invoke this service.
+	MinCallerHwTier HardwareTier `protobuf:"varint,8,opt,name=min_caller_hw_tier,json=minCallerHwTier,proto3,enum=agentmesh.v1.HardwareTier" json:"min_caller_hw_tier,omitempty"`
+	// Required orthogonal hardware capability bitmask for callers.
+	RequiredCallerHwCaps uint64 `protobuf:"varint,9,opt,name=required_caller_hw_caps,json=requiredCallerHwCaps,proto3" json:"required_caller_hw_caps,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *ServiceInfo) Reset() {
@@ -1368,6 +1961,41 @@ func (x *ServiceInfo) GetIngress() *ServiceIngress {
 		return x.Ingress
 	}
 	return nil
+}
+
+func (x *ServiceInfo) GetFlowRoles() []FlowRole {
+	if x != nil {
+		return x.FlowRoles
+	}
+	return nil
+}
+
+func (x *ServiceInfo) GetToolManifestSha256() []byte {
+	if x != nil {
+		return x.ToolManifestSha256
+	}
+	return nil
+}
+
+func (x *ServiceInfo) GetTaintLabels() []string {
+	if x != nil {
+		return x.TaintLabels
+	}
+	return nil
+}
+
+func (x *ServiceInfo) GetMinCallerHwTier() HardwareTier {
+	if x != nil {
+		return x.MinCallerHwTier
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
+func (x *ServiceInfo) GetRequiredCallerHwCaps() uint64 {
+	if x != nil {
+		return x.RequiredCallerHwCaps
+	}
+	return 0
 }
 
 type CommandBackend struct {
@@ -1605,7 +2233,19 @@ type ControlPlaneInfoResponse struct {
 	// and nowhere else, so they agree without configuration of their own; a
 	// control plane that leaves it unset leaves them on the defaults the
 	// api package names.
-	Directory     *DirectoryParameters `protobuf:"bytes,7,opt,name=directory,proto3" json:"directory,omitempty"`
+	Directory   *DirectoryParameters `protobuf:"bytes,7,opt,name=directory,proto3" json:"directory,omitempty"`
+	QuorumEpoch uint64               `protobuf:"varint,8,opt,name=quorum_epoch,json=quorumEpoch,proto3" json:"quorum_epoch,omitempty"`
+	// 32-byte unpredictable threshold-signed salt rotating Kademlia OverlayID_e.
+	KademliaEpochSalt  []byte           `protobuf:"bytes,9,opt,name=kademlia_epoch_salt,json=kademliaEpochSalt,proto3" json:"kademlia_epoch_salt,omitempty"`
+	SigningKeyId       uint32           `protobuf:"varint,10,opt,name=signing_key_id,json=signingKeyId,proto3" json:"signing_key_id,omitempty"`
+	Signature          []byte           `protobuf:"bytes,11,opt,name=signature,proto3" json:"signature,omitempty"`
+	RevocationHeadSeq  uint64           `protobuf:"varint,12,opt,name=revocation_head_seq,json=revocationHeadSeq,proto3" json:"revocation_head_seq,omitempty"`
+	RevocationHeadHash []byte           `protobuf:"bytes,13,opt,name=revocation_head_hash,json=revocationHeadHash,proto3" json:"revocation_head_hash,omitempty"`
+	Roughtime          *RoughtimeAnchor `protobuf:"bytes,14,opt,name=roughtime,proto3" json:"roughtime,omitempty"`
+	// Post-signature transparency receipt; excluded from signature (field 11).
+	TransparencyReceipt *TransparencyReceipt `protobuf:"bytes,15,opt,name=transparency_receipt,json=transparencyReceipt,proto3" json:"transparency_receipt,omitempty"`
+	// Signing timestamp for freshness checks against replay.
+	SignTime      *timestamppb.Timestamp `protobuf:"bytes,16,opt,name=sign_time,json=signTime,proto3" json:"sign_time,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1689,6 +2329,69 @@ func (x *ControlPlaneInfoResponse) GetDirectory() *DirectoryParameters {
 	return nil
 }
 
+func (x *ControlPlaneInfoResponse) GetQuorumEpoch() uint64 {
+	if x != nil {
+		return x.QuorumEpoch
+	}
+	return 0
+}
+
+func (x *ControlPlaneInfoResponse) GetKademliaEpochSalt() []byte {
+	if x != nil {
+		return x.KademliaEpochSalt
+	}
+	return nil
+}
+
+func (x *ControlPlaneInfoResponse) GetSigningKeyId() uint32 {
+	if x != nil {
+		return x.SigningKeyId
+	}
+	return 0
+}
+
+func (x *ControlPlaneInfoResponse) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+func (x *ControlPlaneInfoResponse) GetRevocationHeadSeq() uint64 {
+	if x != nil {
+		return x.RevocationHeadSeq
+	}
+	return 0
+}
+
+func (x *ControlPlaneInfoResponse) GetRevocationHeadHash() []byte {
+	if x != nil {
+		return x.RevocationHeadHash
+	}
+	return nil
+}
+
+func (x *ControlPlaneInfoResponse) GetRoughtime() *RoughtimeAnchor {
+	if x != nil {
+		return x.Roughtime
+	}
+	return nil
+}
+
+func (x *ControlPlaneInfoResponse) GetTransparencyReceipt() *TransparencyReceipt {
+	if x != nil {
+		return x.TransparencyReceipt
+	}
+	return nil
+}
+
+func (x *ControlPlaneInfoResponse) GetSignTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.SignTime
+	}
+	return nil
+}
+
 // DirectoryParameters are the settings of the DHT the routers serve, set
 // once per mesh on the control plane (agentmesh-control-plane
 // --dht-replication, --dht-reprovide-interval) and published on /info.
@@ -1704,9 +2407,17 @@ type DirectoryParameters struct {
 	// reprovide intervals, so a provider that stopped without unpublishing
 	// leaves within it and two missed announcements do not unlist one that
 	// did not.
-	RecordTtl     *durationpb.Duration `protobuf:"bytes,3,opt,name=record_ttl,json=recordTtl,proto3" json:"record_ttl,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RecordTtl            *durationpb.Duration `protobuf:"bytes,3,opt,name=record_ttl,json=recordTtl,proto3" json:"record_ttl,omitempty"`
+	QuorumW              uint32               `protobuf:"varint,4,opt,name=quorum_w,json=quorumW,proto3" json:"quorum_w,omitempty"`
+	QuorumR              uint32               `protobuf:"varint,5,opt,name=quorum_r,json=quorumR,proto3" json:"quorum_r,omitempty"`
+	MaxPerHwFamily       uint32               `protobuf:"varint,6,opt,name=max_per_hw_family,json=maxPerHwFamily,proto3" json:"max_per_hw_family,omitempty"`
+	MaxPerOperator       uint32               `protobuf:"varint,7,opt,name=max_per_operator,json=maxPerOperator,proto3" json:"max_per_operator,omitempty"`
+	MinDomains           uint32               `protobuf:"varint,8,opt,name=min_domains,json=minDomains,proto3" json:"min_domains,omitempty"`
+	MaxPartitionHorizon  *durationpb.Duration `protobuf:"bytes,9,opt,name=max_partition_horizon,json=maxPartitionHorizon,proto3" json:"max_partition_horizon,omitempty"`
+	MinPartitionStratum0 uint32               `protobuf:"varint,10,opt,name=min_partition_stratum0,json=minPartitionStratum0,proto3" json:"min_partition_stratum0,omitempty"`
+	MinPartitionDomains  uint32               `protobuf:"varint,11,opt,name=min_partition_domains,json=minPartitionDomains,proto3" json:"min_partition_domains,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *DirectoryParameters) Reset() {
@@ -1758,6 +2469,62 @@ func (x *DirectoryParameters) GetRecordTtl() *durationpb.Duration {
 		return x.RecordTtl
 	}
 	return nil
+}
+
+func (x *DirectoryParameters) GetQuorumW() uint32 {
+	if x != nil {
+		return x.QuorumW
+	}
+	return 0
+}
+
+func (x *DirectoryParameters) GetQuorumR() uint32 {
+	if x != nil {
+		return x.QuorumR
+	}
+	return 0
+}
+
+func (x *DirectoryParameters) GetMaxPerHwFamily() uint32 {
+	if x != nil {
+		return x.MaxPerHwFamily
+	}
+	return 0
+}
+
+func (x *DirectoryParameters) GetMaxPerOperator() uint32 {
+	if x != nil {
+		return x.MaxPerOperator
+	}
+	return 0
+}
+
+func (x *DirectoryParameters) GetMinDomains() uint32 {
+	if x != nil {
+		return x.MinDomains
+	}
+	return 0
+}
+
+func (x *DirectoryParameters) GetMaxPartitionHorizon() *durationpb.Duration {
+	if x != nil {
+		return x.MaxPartitionHorizon
+	}
+	return nil
+}
+
+func (x *DirectoryParameters) GetMinPartitionStratum0() uint32 {
+	if x != nil {
+		return x.MinPartitionStratum0
+	}
+	return 0
+}
+
+func (x *DirectoryParameters) GetMinPartitionDomains() uint32 {
+	if x != nil {
+		return x.MinPartitionDomains
+	}
+	return 0
 }
 
 // DirectoryRequest is what a member asks a router it is attached to over
@@ -1904,7 +2671,9 @@ type DirectoryProvide struct {
 	// Optional signed read-only documents published under the member's own peer
 	// key (PeerKey), replicated across Kademlia routers and served at
 	// GET/HEAD /ingress/<peer_id>/<path>.
-	Documents     *SignedIngressDocuments `protobuf:"bytes,6,opt,name=documents,proto3" json:"documents,omitempty"`
+	Documents *SignedIngressDocuments `protobuf:"bytes,6,opt,name=documents,proto3" json:"documents,omitempty"`
+	// End-to-end provider-signed record verified by every Stratum-0 replica.
+	SignedRecord  *SignedProviderRecord `protobuf:"bytes,7,opt,name=signed_record,json=signedRecord,proto3" json:"signed_record,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1981,16 +2750,24 @@ func (x *DirectoryProvide) GetDocuments() *SignedIngressDocuments {
 	return nil
 }
 
+func (x *DirectoryProvide) GetSignedRecord() *SignedProviderRecord {
+	if x != nil {
+		return x.SignedRecord
+	}
+	return nil
+}
+
 // DirectoryWithdraw removes the sender's record under key, from the router
 // asked and from the routers closest to the key: what a member sends when
 // it stops a service or leaves the mesh, so that callers do not find it
 // until the record would have expired. provider is as in DirectoryProvide.
 type DirectoryWithdraw struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Key           []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
-	Provider      string                 `protobuf:"bytes,2,opt,name=provider,proto3" json:"provider,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Key              []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	Provider         string                 `protobuf:"bytes,2,opt,name=provider,proto3" json:"provider,omitempty"`
+	SignedWithdrawal *SignedWithdrawal      `protobuf:"bytes,3,opt,name=signed_withdrawal,json=signedWithdrawal,proto3" json:"signed_withdrawal,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *DirectoryWithdraw) Reset() {
@@ -2037,11 +2814,20 @@ func (x *DirectoryWithdraw) GetProvider() string {
 	return ""
 }
 
+func (x *DirectoryWithdraw) GetSignedWithdrawal() *SignedWithdrawal {
+	if x != nil {
+		return x.SignedWithdrawal
+	}
+	return nil
+}
+
 // DirectoryFindProviders asks for up to limit providers of key.
 type DirectoryFindProviders struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Key           []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
 	Limit         uint32                 `protobuf:"varint,2,opt,name=limit,proto3" json:"limit,omitempty"`
+	CallerNonce   []byte                 `protobuf:"bytes,3,opt,name=caller_nonce,json=callerNonce,proto3" json:"caller_nonce,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,4,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2090,10 +2876,26 @@ func (x *DirectoryFindProviders) GetLimit() uint32 {
 	return 0
 }
 
+func (x *DirectoryFindProviders) GetCallerNonce() []byte {
+	if x != nil {
+		return x.CallerNonce
+	}
+	return nil
+}
+
+func (x *DirectoryFindProviders) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
 // DirectoryFindPeer asks where peer_id is reached.
 type DirectoryFindPeer struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	PeerId        string                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
+	CallerNonce   []byte                 `protobuf:"bytes,2,opt,name=caller_nonce,json=callerNonce,proto3" json:"caller_nonce,omitempty"`
+	Epoch         uint64                 `protobuf:"varint,3,opt,name=epoch,proto3" json:"epoch,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2135,16 +2937,32 @@ func (x *DirectoryFindPeer) GetPeerId() string {
 	return ""
 }
 
+func (x *DirectoryFindPeer) GetCallerNonce() []byte {
+	if x != nil {
+		return x.CallerNonce
+	}
+	return nil
+}
+
+func (x *DirectoryFindPeer) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
 // DirectoryResponse answers one DirectoryRequest. providers answers
 // find_providers; peer answers find_peer, unset when nobody knows the
 // peer; error is set when the router could not run the request.
 type DirectoryResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Providers     []*PeerRecord          `protobuf:"bytes,1,rep,name=providers,proto3" json:"providers,omitempty"`
-	Peer          *PeerRecord            `protobuf:"bytes,2,opt,name=peer,proto3" json:"peer,omitempty"`
-	Error         string                 `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState     `protogen:"open.v1"`
+	Providers        []*PeerRecord              `protobuf:"bytes,1,rep,name=providers,proto3" json:"providers,omitempty"`
+	Peer             *PeerRecord                `protobuf:"bytes,2,opt,name=peer,proto3" json:"peer,omitempty"`
+	Error            string                     `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
+	PlacementReceipt *DirectoryPlacementReceipt `protobuf:"bytes,4,opt,name=placement_receipt,json=placementReceipt,proto3" json:"placement_receipt,omitempty"`
+	SignedAnswer     *SignedDirectoryAnswer     `protobuf:"bytes,5,opt,name=signed_answer,json=signedAnswer,proto3" json:"signed_answer,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *DirectoryResponse) Reset() {
@@ -2198,6 +3016,20 @@ func (x *DirectoryResponse) GetError() string {
 	return ""
 }
 
+func (x *DirectoryResponse) GetPlacementReceipt() *DirectoryPlacementReceipt {
+	if x != nil {
+		return x.PlacementReceipt
+	}
+	return nil
+}
+
+func (x *DirectoryResponse) GetSignedAnswer() *SignedDirectoryAnswer {
+	if x != nil {
+		return x.SignedAnswer
+	}
+	return nil
+}
+
 // PeerRecord is a peer and the addresses it is reached at, relayed ones
 // included, each ending in its peer ID.
 type PeerRecord struct {
@@ -2208,6 +3040,7 @@ type PeerRecord struct {
 	Ingress *ServiceIngress `protobuf:"bytes,3,opt,name=ingress,proto3" json:"ingress,omitempty"`
 	// Present on PeerKey records that publish signed read-only ingress documents.
 	Documents     *SignedIngressDocuments `protobuf:"bytes,4,opt,name=documents,proto3" json:"documents,omitempty"`
+	SignedRecord  *SignedProviderRecord   `protobuf:"bytes,5,opt,name=signed_record,json=signedRecord,proto3" json:"signed_record,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2266,6 +3099,13 @@ func (x *PeerRecord) GetIngress() *ServiceIngress {
 func (x *PeerRecord) GetDocuments() *SignedIngressDocuments {
 	if x != nil {
 		return x.Documents
+	}
+	return nil
+}
+
+func (x *PeerRecord) GetSignedRecord() *SignedProviderRecord {
+	if x != nil {
+		return x.SignedRecord
 	}
 	return nil
 }
@@ -2510,9 +3350,16 @@ type RouterInfo struct {
 	// Base HTTPS/HTTP URL where this router serves external ingress, without a
 	// trailing slash (e.g. "https://bananas.sam-mesh.dev/ingress"). Empty when
 	// external ingress is disabled on this router.
-	IngressUrl    string `protobuf:"bytes,6,opt,name=ingress_url,json=ingressUrl,proto3" json:"ingress_url,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	IngressUrl       string         `protobuf:"bytes,6,opt,name=ingress_url,json=ingressUrl,proto3" json:"ingress_url,omitempty"`
+	HwTier           HardwareTier   `protobuf:"varint,7,opt,name=hw_tier,json=hwTier,proto3,enum=agentmesh.v1.HardwareTier" json:"hw_tier,omitempty"`
+	HwFamily         string         `protobuf:"bytes,8,opt,name=hw_family,json=hwFamily,proto3" json:"hw_family,omitempty"`
+	Stratum          NetworkStratum `protobuf:"varint,9,opt,name=stratum,proto3,enum=agentmesh.v1.NetworkStratum" json:"stratum,omitempty"`
+	HwKeyHash        []byte         `protobuf:"bytes,10,opt,name=hw_key_hash,json=hwKeyHash,proto3" json:"hw_key_hash,omitempty"`
+	OperatorDomain   string         `protobuf:"bytes,11,opt,name=operator_domain,json=operatorDomain,proto3" json:"operator_domain,omitempty"`
+	VrfPublicKeyP256 []byte         `protobuf:"bytes,12,opt,name=vrf_public_key_p256,json=vrfPublicKeyP256,proto3" json:"vrf_public_key_p256,omitempty"`
+	HwCapMask        uint64         `protobuf:"varint,13,opt,name=hw_cap_mask,json=hwCapMask,proto3" json:"hw_cap_mask,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *RouterInfo) Reset() {
@@ -2587,6 +3434,55 @@ func (x *RouterInfo) GetIngressUrl() string {
 	return ""
 }
 
+func (x *RouterInfo) GetHwTier() HardwareTier {
+	if x != nil {
+		return x.HwTier
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
+func (x *RouterInfo) GetHwFamily() string {
+	if x != nil {
+		return x.HwFamily
+	}
+	return ""
+}
+
+func (x *RouterInfo) GetStratum() NetworkStratum {
+	if x != nil {
+		return x.Stratum
+	}
+	return NetworkStratum_NETWORK_STRATUM_UNSPECIFIED
+}
+
+func (x *RouterInfo) GetHwKeyHash() []byte {
+	if x != nil {
+		return x.HwKeyHash
+	}
+	return nil
+}
+
+func (x *RouterInfo) GetOperatorDomain() string {
+	if x != nil {
+		return x.OperatorDomain
+	}
+	return ""
+}
+
+func (x *RouterInfo) GetVrfPublicKeyP256() []byte {
+	if x != nil {
+		return x.VrfPublicKeyP256
+	}
+	return nil
+}
+
+func (x *RouterInfo) GetHwCapMask() uint64 {
+	if x != nil {
+		return x.HwCapMask
+	}
+	return 0
+}
+
 type RouterLeaseRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	PeerId         string                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
@@ -2612,9 +3508,12 @@ type RouterLeaseRequest struct {
 	Connections     int32 `protobuf:"varint,9,opt,name=connections,proto3" json:"connections,omitempty"`
 	ConnectionLimit int32 `protobuf:"varint,10,opt,name=connection_limit,json=connectionLimit,proto3" json:"connection_limit,omitempty"`
 	// Optional base URL where this router serves external HTTP ingress.
-	IngressUrl    string `protobuf:"bytes,11,opt,name=ingress_url,json=ingressUrl,proto3" json:"ingress_url,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	IngressUrl       string            `protobuf:"bytes,11,opt,name=ingress_url,json=ingressUrl,proto3" json:"ingress_url,omitempty"`
+	RedactPeerGraph  bool              `protobuf:"varint,12,opt,name=redact_peer_graph,json=redactPeerGraph,proto3" json:"redact_peer_graph,omitempty"`
+	RequestedStratum NetworkStratum    `protobuf:"varint,13,opt,name=requested_stratum,json=requestedStratum,proto3,enum=agentmesh.v1.NetworkStratum" json:"requested_stratum,omitempty"`
+	FreshQuote       *HardwareEvidence `protobuf:"bytes,14,opt,name=fresh_quote,json=freshQuote,proto3" json:"fresh_quote,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *RouterLeaseRequest) Reset() {
@@ -2724,6 +3623,27 @@ func (x *RouterLeaseRequest) GetIngressUrl() string {
 	return ""
 }
 
+func (x *RouterLeaseRequest) GetRedactPeerGraph() bool {
+	if x != nil {
+		return x.RedactPeerGraph
+	}
+	return false
+}
+
+func (x *RouterLeaseRequest) GetRequestedStratum() NetworkStratum {
+	if x != nil {
+		return x.RequestedStratum
+	}
+	return NetworkStratum_NETWORK_STRATUM_UNSPECIFIED
+}
+
+func (x *RouterLeaseRequest) GetFreshQuote() *HardwareEvidence {
+	if x != nil {
+		return x.FreshQuote
+	}
+	return nil
+}
+
 type RouterLeaseResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
@@ -2812,9 +3732,17 @@ type PolicyRole struct {
 	// documents in the mesh directory. An egress destination with
 	// signing.publish_public_key or ingress_documents grants this automatically
 	// to its served_by nodes.
-	AllowIngressDocuments bool `protobuf:"varint,9,opt,name=allow_ingress_documents,json=allowIngressDocuments,proto3" json:"allow_ingress_documents,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	AllowIngressDocuments        bool                 `protobuf:"varint,9,opt,name=allow_ingress_documents,json=allowIngressDocuments,proto3" json:"allow_ingress_documents,omitempty"`
+	MinHwTier                    HardwareTier         `protobuf:"varint,10,opt,name=min_hw_tier,json=minHwTier,proto3,enum=agentmesh.v1.HardwareTier" json:"min_hw_tier,omitempty"`
+	MinActorHwTier               HardwareTier         `protobuf:"varint,11,opt,name=min_actor_hw_tier,json=minActorHwTier,proto3,enum=agentmesh.v1.HardwareTier" json:"min_actor_hw_tier,omitempty"`
+	RequireHwPopOnHttps          bool                 `protobuf:"varint,12,opt,name=require_hw_pop_on_https,json=requireHwPopOnHttps,proto3" json:"require_hw_pop_on_https,omitempty"`
+	RequireFreshCheckTtl         *durationpb.Duration `protobuf:"bytes,13,opt,name=require_fresh_check_ttl,json=requireFreshCheckTtl,proto3" json:"require_fresh_check_ttl,omitempty"`
+	RequiredHwCaps               uint64               `protobuf:"varint,14,opt,name=required_hw_caps,json=requiredHwCaps,proto3" json:"required_hw_caps,omitempty"`
+	RequiredActorHwCaps          uint64               `protobuf:"varint,15,opt,name=required_actor_hw_caps,json=requiredActorHwCaps,proto3" json:"required_actor_hw_caps,omitempty"`
+	AllowedDeclassifierKeyHashes [][]byte             `protobuf:"bytes,16,rep,name=allowed_declassifier_key_hashes,json=allowedDeclassifierKeyHashes,proto3" json:"allowed_declassifier_key_hashes,omitempty"`
+	PartitionReseedAllowed       bool                 `protobuf:"varint,17,opt,name=partition_reseed_allowed,json=partitionReseedAllowed,proto3" json:"partition_reseed_allowed,omitempty"`
+	unknownFields                protoimpl.UnknownFields
+	sizeCache                    protoimpl.SizeCache
 }
 
 func (x *PolicyRole) Reset() {
@@ -2906,6 +3834,62 @@ func (x *PolicyRole) GetAllowedIngress() []*IngressGrant {
 func (x *PolicyRole) GetAllowIngressDocuments() bool {
 	if x != nil {
 		return x.AllowIngressDocuments
+	}
+	return false
+}
+
+func (x *PolicyRole) GetMinHwTier() HardwareTier {
+	if x != nil {
+		return x.MinHwTier
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
+func (x *PolicyRole) GetMinActorHwTier() HardwareTier {
+	if x != nil {
+		return x.MinActorHwTier
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
+func (x *PolicyRole) GetRequireHwPopOnHttps() bool {
+	if x != nil {
+		return x.RequireHwPopOnHttps
+	}
+	return false
+}
+
+func (x *PolicyRole) GetRequireFreshCheckTtl() *durationpb.Duration {
+	if x != nil {
+		return x.RequireFreshCheckTtl
+	}
+	return nil
+}
+
+func (x *PolicyRole) GetRequiredHwCaps() uint64 {
+	if x != nil {
+		return x.RequiredHwCaps
+	}
+	return 0
+}
+
+func (x *PolicyRole) GetRequiredActorHwCaps() uint64 {
+	if x != nil {
+		return x.RequiredActorHwCaps
+	}
+	return 0
+}
+
+func (x *PolicyRole) GetAllowedDeclassifierKeyHashes() [][]byte {
+	if x != nil {
+		return x.AllowedDeclassifierKeyHashes
+	}
+	return nil
+}
+
+func (x *PolicyRole) GetPartitionReseedAllowed() bool {
+	if x != nil {
+		return x.PartitionReseedAllowed
 	}
 	return false
 }
@@ -3089,8 +4073,17 @@ type EgressDestination struct {
 	// Templates may reference {{ingress_url}}, {{peer_id}}, {{destination}},
 	// {{key_id}}, {{public_jwk}}, and {{public_jwks}}.
 	IngressDocuments []*EgressIngressDocument `protobuf:"bytes,13,rep,name=ingress_documents,json=ingressDocuments,proto3" json:"ingress_documents,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Minimum effective_hw_rank of the caller.
+	MinHwTier HardwareTier `protobuf:"varint,14,opt,name=min_hw_tier,json=minHwTier,proto3,enum=agentmesh.v1.HardwareTier" json:"min_hw_tier,omitempty"`
+	// Minimum hw_tier of the serving egress node.
+	MinServerHwTier HardwareTier `protobuf:"varint,15,opt,name=min_server_hw_tier,json=minServerHwTier,proto3,enum=agentmesh.v1.HardwareTier" json:"min_server_hw_tier,omitempty"`
+	// Data-flow security roles; empty defaults fail-closed to [EXTERNAL_EGRESS].
+	FlowRoles            []FlowRole `protobuf:"varint,16,rep,packed,name=flow_roles,json=flowRoles,proto3,enum=agentmesh.v1.FlowRole" json:"flow_roles,omitempty"`
+	TaintLabels          []string   `protobuf:"bytes,17,rep,name=taint_labels,json=taintLabels,proto3" json:"taint_labels,omitempty"`
+	RequiredHwCaps       uint64     `protobuf:"varint,18,opt,name=required_hw_caps,json=requiredHwCaps,proto3" json:"required_hw_caps,omitempty"`
+	RequiredServerHwCaps uint64     `protobuf:"varint,19,opt,name=required_server_hw_caps,json=requiredServerHwCaps,proto3" json:"required_server_hw_caps,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *EgressDestination) Reset() {
@@ -3212,6 +4205,48 @@ func (x *EgressDestination) GetIngressDocuments() []*EgressIngressDocument {
 		return x.IngressDocuments
 	}
 	return nil
+}
+
+func (x *EgressDestination) GetMinHwTier() HardwareTier {
+	if x != nil {
+		return x.MinHwTier
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
+func (x *EgressDestination) GetMinServerHwTier() HardwareTier {
+	if x != nil {
+		return x.MinServerHwTier
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
+func (x *EgressDestination) GetFlowRoles() []FlowRole {
+	if x != nil {
+		return x.FlowRoles
+	}
+	return nil
+}
+
+func (x *EgressDestination) GetTaintLabels() []string {
+	if x != nil {
+		return x.TaintLabels
+	}
+	return nil
+}
+
+func (x *EgressDestination) GetRequiredHwCaps() uint64 {
+	if x != nil {
+		return x.RequiredHwCaps
+	}
+	return 0
+}
+
+func (x *EgressDestination) GetRequiredServerHwCaps() uint64 {
+	if x != nil {
+		return x.RequiredServerHwCaps
+	}
+	return 0
 }
 
 // HTTPMessageSignature configures generic outbound RFC 9421 HTTP message
@@ -4330,9 +5365,13 @@ type PolicyBinding struct {
 	// all hold alongside a matching member (for example {"iss":
 	// "https://idp.example", "device.trust_tier": "high"}). Multiple bindings
 	// may target the same role to express OR-of-AND conditions.
-	Claims        map[string]string `protobuf:"bytes,3,rep,name=claims,proto3" json:"claims,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Claims              map[string]string `protobuf:"bytes,3,rep,name=claims,proto3" json:"claims,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	MinHwTier           HardwareTier      `protobuf:"varint,4,opt,name=min_hw_tier,json=minHwTier,proto3,enum=agentmesh.v1.HardwareTier" json:"min_hw_tier,omitempty"`
+	AllowedHwFamilies   []string          `protobuf:"bytes,5,rep,name=allowed_hw_families,json=allowedHwFamilies,proto3" json:"allowed_hw_families,omitempty"`
+	AllowedTupleDigests [][]byte          `protobuf:"bytes,6,rep,name=allowed_tuple_digests,json=allowedTupleDigests,proto3" json:"allowed_tuple_digests,omitempty"`
+	RequiredHwCaps      uint64            `protobuf:"varint,7,opt,name=required_hw_caps,json=requiredHwCaps,proto3" json:"required_hw_caps,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *PolicyBinding) Reset() {
@@ -4384,6 +5423,34 @@ func (x *PolicyBinding) GetClaims() map[string]string {
 		return x.Claims
 	}
 	return nil
+}
+
+func (x *PolicyBinding) GetMinHwTier() HardwareTier {
+	if x != nil {
+		return x.MinHwTier
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
+func (x *PolicyBinding) GetAllowedHwFamilies() []string {
+	if x != nil {
+		return x.AllowedHwFamilies
+	}
+	return nil
+}
+
+func (x *PolicyBinding) GetAllowedTupleDigests() [][]byte {
+	if x != nil {
+		return x.AllowedTupleDigests
+	}
+	return nil
+}
+
+func (x *PolicyBinding) GetRequiredHwCaps() uint64 {
+	if x != nil {
+		return x.RequiredHwCaps
+	}
+	return 0
 }
 
 // PolicyConfig is the mesh policy as the operator writes it: roles, bindings,
@@ -4517,6 +5584,14 @@ type PolicyConfigGetResponse struct {
 	DatalogRules []string `protobuf:"bytes,1,rep,name=datalog_rules,json=datalogRules,proto3" json:"datalog_rules,omitempty"`
 	// Optional mesh gateway guardrails when configured in PolicyConfig.
 	GatewayPolicy *GatewayPolicy `protobuf:"bytes,2,opt,name=gateway_policy,json=gatewayPolicy,proto3" json:"gateway_policy,omitempty"`
+	PolicyEpoch   uint64         `protobuf:"varint,3,opt,name=policy_epoch,json=policyEpoch,proto3" json:"policy_epoch,omitempty"`
+	PolicyDigest  []byte         `protobuf:"bytes,4,opt,name=policy_digest,json=policyDigest,proto3" json:"policy_digest,omitempty"`
+	SigningKeyId  uint32         `protobuf:"varint,5,opt,name=signing_key_id,json=signingKeyId,proto3" json:"signing_key_id,omitempty"`
+	Signature     []byte         `protobuf:"bytes,6,opt,name=signature,proto3" json:"signature,omitempty"`
+	// Post-signature transparency receipt; excluded from signature (field 6).
+	TransparencyReceipt *TransparencyReceipt `protobuf:"bytes,7,opt,name=transparency_receipt,json=transparencyReceipt,proto3" json:"transparency_receipt,omitempty"`
+	// Signing timestamp for freshness checks against replay.
+	SignTime      *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=sign_time,json=signTime,proto3" json:"sign_time,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4561,6 +5636,48 @@ func (x *PolicyConfigGetResponse) GetDatalogRules() []string {
 func (x *PolicyConfigGetResponse) GetGatewayPolicy() *GatewayPolicy {
 	if x != nil {
 		return x.GatewayPolicy
+	}
+	return nil
+}
+
+func (x *PolicyConfigGetResponse) GetPolicyEpoch() uint64 {
+	if x != nil {
+		return x.PolicyEpoch
+	}
+	return 0
+}
+
+func (x *PolicyConfigGetResponse) GetPolicyDigest() []byte {
+	if x != nil {
+		return x.PolicyDigest
+	}
+	return nil
+}
+
+func (x *PolicyConfigGetResponse) GetSigningKeyId() uint32 {
+	if x != nil {
+		return x.SigningKeyId
+	}
+	return 0
+}
+
+func (x *PolicyConfigGetResponse) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+func (x *PolicyConfigGetResponse) GetTransparencyReceipt() *TransparencyReceipt {
+	if x != nil {
+		return x.TransparencyReceipt
+	}
+	return nil
+}
+
+func (x *PolicyConfigGetResponse) GetSignTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.SignTime
 	}
 	return nil
 }
@@ -4707,13 +5824,25 @@ type KeysResponse struct {
 	// When the set was signed; receivers reject responses outside a short
 	// freshness window so a captured set cannot be replayed.
 	SignTime *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=sign_time,json=signTime,proto3" json:"sign_time,omitempty"`
-	// One ed25519 signature per entry of public_keys, by that key, over the
-	// deterministic encoding of this message with signatures cleared. A
-	// receiver trusting any key still valid on the control plane can verify
-	// the whole set (see api.VerifyKeysResponse).
-	Signatures    [][]byte `protobuf:"bytes,3,rep,name=signatures,proto3" json:"signatures,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Legacy per-key ed25519 signatures over {public_keys, sign_time} for
+	// backward compatibility with shipped Go/JS/Python clients.
+	Signatures                [][]byte                     `protobuf:"bytes,3,rep,name=signatures,proto3" json:"signatures,omitempty"`
+	QuorumEpoch               uint64                       `protobuf:"varint,4,opt,name=quorum_epoch,json=quorumEpoch,proto3" json:"quorum_epoch,omitempty"`
+	RootKeys                  []*RootKeyEntry              `protobuf:"bytes,5,rep,name=root_keys,json=rootKeys,proto3" json:"root_keys,omitempty"`
+	IntermediateCerts         []*IntermediateIssuerCert    `protobuf:"bytes,6,rep,name=intermediate_certs,json=intermediateCerts,proto3" json:"intermediate_certs,omitempty"`
+	RevokedIntermediateKeyIds []uint32                     `protobuf:"varint,7,rep,packed,name=revoked_intermediate_key_ids,json=revokedIntermediateKeyIds,proto3" json:"revoked_intermediate_key_ids,omitempty"`
+	DomainAttestation         *MultiDomainAttestationProof `protobuf:"bytes,8,opt,name=domain_attestation,json=domainAttestation,proto3" json:"domain_attestation,omitempty"`
+	// Post-signature transparency receipt; excluded from threshold_signature (field 13).
+	TransparencyReceipt   *TransparencyReceipt     `protobuf:"bytes,9,opt,name=transparency_receipt,json=transparencyReceipt,proto3" json:"transparency_receipt,omitempty"`
+	Roughtime             *RoughtimeAnchor         `protobuf:"bytes,10,opt,name=roughtime,proto3" json:"roughtime,omitempty"`
+	TrustedThirdPartyKeys []*ThirdPartyVerifierKey `protobuf:"bytes,11,rep,name=trusted_third_party_keys,json=trustedThirdPartyKeys,proto3" json:"trusted_third_party_keys,omitempty"`
+	ThresholdSigningKeyId uint32                   `protobuf:"varint,12,opt,name=threshold_signing_key_id,json=thresholdSigningKeyId,proto3" json:"threshold_signing_key_id,omitempty"`
+	// Tier-0 threshold signature over domain-separated KeysResponsePayloadV2
+	// covering all fields except signatures (3), transparency_receipt (9), and
+	// threshold_signature (13).
+	ThresholdSignature []byte `protobuf:"bytes,13,opt,name=threshold_signature,json=thresholdSignature,proto3" json:"threshold_signature,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *KeysResponse) Reset() {
@@ -4767,6 +5896,76 @@ func (x *KeysResponse) GetSignatures() [][]byte {
 	return nil
 }
 
+func (x *KeysResponse) GetQuorumEpoch() uint64 {
+	if x != nil {
+		return x.QuorumEpoch
+	}
+	return 0
+}
+
+func (x *KeysResponse) GetRootKeys() []*RootKeyEntry {
+	if x != nil {
+		return x.RootKeys
+	}
+	return nil
+}
+
+func (x *KeysResponse) GetIntermediateCerts() []*IntermediateIssuerCert {
+	if x != nil {
+		return x.IntermediateCerts
+	}
+	return nil
+}
+
+func (x *KeysResponse) GetRevokedIntermediateKeyIds() []uint32 {
+	if x != nil {
+		return x.RevokedIntermediateKeyIds
+	}
+	return nil
+}
+
+func (x *KeysResponse) GetDomainAttestation() *MultiDomainAttestationProof {
+	if x != nil {
+		return x.DomainAttestation
+	}
+	return nil
+}
+
+func (x *KeysResponse) GetTransparencyReceipt() *TransparencyReceipt {
+	if x != nil {
+		return x.TransparencyReceipt
+	}
+	return nil
+}
+
+func (x *KeysResponse) GetRoughtime() *RoughtimeAnchor {
+	if x != nil {
+		return x.Roughtime
+	}
+	return nil
+}
+
+func (x *KeysResponse) GetTrustedThirdPartyKeys() []*ThirdPartyVerifierKey {
+	if x != nil {
+		return x.TrustedThirdPartyKeys
+	}
+	return nil
+}
+
+func (x *KeysResponse) GetThresholdSigningKeyId() uint32 {
+	if x != nil {
+		return x.ThresholdSigningKeyId
+	}
+	return 0
+}
+
+func (x *KeysResponse) GetThresholdSignature() []byte {
+	if x != nil {
+		return x.ThresholdSignature
+	}
+	return nil
+}
+
 type TokenRefreshRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Signature with the node key over the UTF-8 bytes of
@@ -4789,9 +5988,12 @@ type TokenRefreshRequest struct {
 	// control plane verifies the JWT, confirms that iss|sub matches the
 	// stored enrollment's identity, and renews the stored claims and session
 	// expiry in place before minting the refreshed biscuit.
-	Jwt           string `protobuf:"bytes,4,opt,name=jwt,proto3" json:"jwt,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Jwt              string            `protobuf:"bytes,4,opt,name=jwt,proto3" json:"jwt,omitempty"`
+	HardwareEvidence *HardwareEvidence `protobuf:"bytes,5,opt,name=hardware_evidence,json=hardwareEvidence,proto3" json:"hardware_evidence,omitempty"`
+	QuorumMinEpoch   uint64            `protobuf:"varint,6,opt,name=quorum_min_epoch,json=quorumMinEpoch,proto3" json:"quorum_min_epoch,omitempty"`
+	CloneGen         []byte            `protobuf:"bytes,7,opt,name=clone_gen,json=cloneGen,proto3" json:"clone_gen,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *TokenRefreshRequest) Reset() {
@@ -4852,11 +6054,34 @@ func (x *TokenRefreshRequest) GetJwt() string {
 	return ""
 }
 
+func (x *TokenRefreshRequest) GetHardwareEvidence() *HardwareEvidence {
+	if x != nil {
+		return x.HardwareEvidence
+	}
+	return nil
+}
+
+func (x *TokenRefreshRequest) GetQuorumMinEpoch() uint64 {
+	if x != nil {
+		return x.QuorumMinEpoch
+	}
+	return 0
+}
+
+func (x *TokenRefreshRequest) GetCloneGen() []byte {
+	if x != nil {
+		return x.CloneGen
+	}
+	return nil
+}
+
 type TokenRefreshResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	BiscuitToken  []byte                 `protobuf:"bytes,1,opt,name=biscuit_token,json=biscuitToken,proto3" json:"biscuit_token,omitempty"`
 	ExpireTime    *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
 	ErrorMessage  string                 `protobuf:"bytes,3,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	QuorumEpoch   uint64                 `protobuf:"varint,4,opt,name=quorum_epoch,json=quorumEpoch,proto3" json:"quorum_epoch,omitempty"`
+	Roughtime     *RoughtimeAnchor       `protobuf:"bytes,5,opt,name=roughtime,proto3" json:"roughtime,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4910,6 +6135,20 @@ func (x *TokenRefreshResponse) GetErrorMessage() string {
 		return x.ErrorMessage
 	}
 	return ""
+}
+
+func (x *TokenRefreshResponse) GetQuorumEpoch() uint64 {
+	if x != nil {
+		return x.QuorumEpoch
+	}
+	return 0
+}
+
+func (x *TokenRefreshResponse) GetRoughtime() *RoughtimeAnchor {
+	if x != nil {
+		return x.Roughtime
+	}
+	return nil
 }
 
 // NodeCatalogReport is the body of POST /nodes/catalog: a node's
@@ -5663,9 +6902,17 @@ type EnrolledNode struct {
 	AutonomousRecovery bool                   `protobuf:"varint,10,opt,name=autonomous_recovery,json=autonomousRecovery,proto3" json:"autonomous_recovery,omitempty"`
 	// The node was enrolled by an ephemeral token and is forgotten soon after
 	// it falls silent.
-	Ephemeral     bool `protobuf:"varint,11,opt,name=ephemeral,proto3" json:"ephemeral,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Ephemeral        bool                   `protobuf:"varint,11,opt,name=ephemeral,proto3" json:"ephemeral,omitempty"`
+	HwTier           HardwareTier           `protobuf:"varint,12,opt,name=hw_tier,json=hwTier,proto3,enum=agentmesh.v1.HardwareTier" json:"hw_tier,omitempty"`
+	HwFamily         string                 `protobuf:"bytes,13,opt,name=hw_family,json=hwFamily,proto3" json:"hw_family,omitempty"`
+	HwKeyHash        []byte                 `protobuf:"bytes,14,opt,name=hw_key_hash,json=hwKeyHash,proto3" json:"hw_key_hash,omitempty"`
+	TupleDigest      []byte                 `protobuf:"bytes,15,opt,name=tuple_digest,json=tupleDigest,proto3" json:"tuple_digest,omitempty"`
+	HwAttestedTime   *timestamppb.Timestamp `protobuf:"bytes,16,opt,name=hw_attested_time,json=hwAttestedTime,proto3" json:"hw_attested_time,omitempty"`
+	HwCapMask        uint64                 `protobuf:"varint,17,opt,name=hw_cap_mask,json=hwCapMask,proto3" json:"hw_cap_mask,omitempty"`
+	AuditorTierFloor HardwareTier           `protobuf:"varint,18,opt,name=auditor_tier_floor,json=auditorTierFloor,proto3,enum=agentmesh.v1.HardwareTier" json:"auditor_tier_floor,omitempty"`
+	QuarantineState  QuarantineState        `protobuf:"varint,19,opt,name=quarantine_state,json=quarantineState,proto3,enum=agentmesh.v1.QuarantineState" json:"quarantine_state,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *EnrolledNode) Reset() {
@@ -5773,6 +7020,62 @@ func (x *EnrolledNode) GetEphemeral() bool {
 		return x.Ephemeral
 	}
 	return false
+}
+
+func (x *EnrolledNode) GetHwTier() HardwareTier {
+	if x != nil {
+		return x.HwTier
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
+func (x *EnrolledNode) GetHwFamily() string {
+	if x != nil {
+		return x.HwFamily
+	}
+	return ""
+}
+
+func (x *EnrolledNode) GetHwKeyHash() []byte {
+	if x != nil {
+		return x.HwKeyHash
+	}
+	return nil
+}
+
+func (x *EnrolledNode) GetTupleDigest() []byte {
+	if x != nil {
+		return x.TupleDigest
+	}
+	return nil
+}
+
+func (x *EnrolledNode) GetHwAttestedTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.HwAttestedTime
+	}
+	return nil
+}
+
+func (x *EnrolledNode) GetHwCapMask() uint64 {
+	if x != nil {
+		return x.HwCapMask
+	}
+	return 0
+}
+
+func (x *EnrolledNode) GetAuditorTierFloor() HardwareTier {
+	if x != nil {
+		return x.AuditorTierFloor
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
+func (x *EnrolledNode) GetQuarantineState() QuarantineState {
+	if x != nil {
+		return x.QuarantineState
+	}
+	return QuarantineState_QUARANTINE_STATE_UNSPECIFIED
 }
 
 // RouterLease is a router's current registration with the control plane.
@@ -6239,17 +7542,25 @@ func (x *IdentityEvidenceResponse) GetCheckTime() *timestamppb.Timestamp {
 }
 
 type PeerEvidenceResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	PeerId        string                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
-	Biscuit       []byte                 `protobuf:"bytes,2,opt,name=biscuit,proto3" json:"biscuit,omitempty"`
-	VerifyingKey  []byte                 `protobuf:"bytes,3,opt,name=verifying_key,json=verifyingKey,proto3" json:"verifying_key,omitempty"` // Ed25519 SPKI DER, member of the trusted set
-	Roles         []string               `protobuf:"bytes,4,rep,name=roles,proto3" json:"roles,omitempty"`
-	Labels        map[string]string      `protobuf:"bytes,5,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	ExpireTime    *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
-	RevocationIds []string               `protobuf:"bytes,7,rep,name=revocation_ids,json=revocationIds,proto3" json:"revocation_ids,omitempty"` // hex
-	CheckTime     *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=check_time,json=checkTime,proto3" json:"check_time,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	PeerId         string                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
+	Biscuit        []byte                 `protobuf:"bytes,2,opt,name=biscuit,proto3" json:"biscuit,omitempty"`
+	VerifyingKey   []byte                 `protobuf:"bytes,3,opt,name=verifying_key,json=verifyingKey,proto3" json:"verifying_key,omitempty"` // Ed25519 SPKI DER, member of the trusted set
+	Roles          []string               `protobuf:"bytes,4,rep,name=roles,proto3" json:"roles,omitempty"`
+	Labels         map[string]string      `protobuf:"bytes,5,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	ExpireTime     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	RevocationIds  []string               `protobuf:"bytes,7,rep,name=revocation_ids,json=revocationIds,proto3" json:"revocation_ids,omitempty"` // hex
+	CheckTime      *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=check_time,json=checkTime,proto3" json:"check_time,omitempty"`
+	HwTier         HardwareTier           `protobuf:"varint,9,opt,name=hw_tier,json=hwTier,proto3,enum=agentmesh.v1.HardwareTier" json:"hw_tier,omitempty"`
+	HwFamily       string                 `protobuf:"bytes,10,opt,name=hw_family,json=hwFamily,proto3" json:"hw_family,omitempty"`
+	HwKeyHash      []byte                 `protobuf:"bytes,11,opt,name=hw_key_hash,json=hwKeyHash,proto3" json:"hw_key_hash,omitempty"`
+	TupleDigest    []byte                 `protobuf:"bytes,12,opt,name=tuple_digest,json=tupleDigest,proto3" json:"tuple_digest,omitempty"`
+	HwCapMask      uint64                 `protobuf:"varint,13,opt,name=hw_cap_mask,json=hwCapMask,proto3" json:"hw_cap_mask,omitempty"`
+	FreshQuote     *HardwareEvidence      `protobuf:"bytes,14,opt,name=fresh_quote,json=freshQuote,proto3" json:"fresh_quote,omitempty"`
+	ChallengeNonce []byte                 `protobuf:"bytes,15,opt,name=challenge_nonce,json=challengeNonce,proto3" json:"challenge_nonce,omitempty"`
+	LiveTaintQuote []byte                 `protobuf:"bytes,16,opt,name=live_taint_quote,json=liveTaintQuote,proto3" json:"live_taint_quote,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PeerEvidenceResponse) Reset() {
@@ -6334,6 +7645,62 @@ func (x *PeerEvidenceResponse) GetRevocationIds() []string {
 func (x *PeerEvidenceResponse) GetCheckTime() *timestamppb.Timestamp {
 	if x != nil {
 		return x.CheckTime
+	}
+	return nil
+}
+
+func (x *PeerEvidenceResponse) GetHwTier() HardwareTier {
+	if x != nil {
+		return x.HwTier
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
+func (x *PeerEvidenceResponse) GetHwFamily() string {
+	if x != nil {
+		return x.HwFamily
+	}
+	return ""
+}
+
+func (x *PeerEvidenceResponse) GetHwKeyHash() []byte {
+	if x != nil {
+		return x.HwKeyHash
+	}
+	return nil
+}
+
+func (x *PeerEvidenceResponse) GetTupleDigest() []byte {
+	if x != nil {
+		return x.TupleDigest
+	}
+	return nil
+}
+
+func (x *PeerEvidenceResponse) GetHwCapMask() uint64 {
+	if x != nil {
+		return x.HwCapMask
+	}
+	return 0
+}
+
+func (x *PeerEvidenceResponse) GetFreshQuote() *HardwareEvidence {
+	if x != nil {
+		return x.FreshQuote
+	}
+	return nil
+}
+
+func (x *PeerEvidenceResponse) GetChallengeNonce() []byte {
+	if x != nil {
+		return x.ChallengeNonce
+	}
+	return nil
+}
+
+func (x *PeerEvidenceResponse) GetLiveTaintQuote() []byte {
+	if x != nil {
+		return x.LiveTaintQuote
 	}
 	return nil
 }
@@ -6580,7 +7947,15 @@ type TaskAuthorizationRule struct {
 	// Optional shorter expiration for this task hop. Effective token expiry is
 	// the minimum across the authority block's expiration() fact and every
 	// appended block's expire_time.
-	ExpireTime    *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	ExpireTime *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	// Monotonic union of accumulated runtime taint labels across blocks 1..k.
+	TaintLabels []string `protobuf:"bytes,5,rep,name=taint_labels,json=taintLabels,proto3" json:"taint_labels,omitempty"`
+	// Monotonic union of prohibited FlowRoles evaluated before allowed_services.
+	DeniedRoles []FlowRole `protobuf:"varint,6,rep,packed,name=denied_roles,json=deniedRoles,proto3,enum=agentmesh.v1.FlowRole" json:"denied_roles,omitempty"`
+	// Per-task MCP manifest SHA-256 pins intersected with policy pins.
+	PinnedToolManifests map[string][]byte `protobuf:"bytes,7,rep,name=pinned_tool_manifests,json=pinnedToolManifests,proto3" json:"pinned_tool_manifests,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Optional OS/enclave taint domain identifier (e.g. cgroup v2 inode).
+	TaintDomainId uint64 `protobuf:"varint,8,opt,name=taint_domain_id,json=taintDomainId,proto3" json:"taint_domain_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6641,6 +8016,34 @@ func (x *TaskAuthorizationRule) GetExpireTime() *timestamppb.Timestamp {
 		return x.ExpireTime
 	}
 	return nil
+}
+
+func (x *TaskAuthorizationRule) GetTaintLabels() []string {
+	if x != nil {
+		return x.TaintLabels
+	}
+	return nil
+}
+
+func (x *TaskAuthorizationRule) GetDeniedRoles() []FlowRole {
+	if x != nil {
+		return x.DeniedRoles
+	}
+	return nil
+}
+
+func (x *TaskAuthorizationRule) GetPinnedToolManifests() map[string][]byte {
+	if x != nil {
+		return x.PinnedToolManifests
+	}
+	return nil
+}
+
+func (x *TaskAuthorizationRule) GetTaintDomainId() uint64 {
+	if x != nil {
+		return x.TaintDomainId
+	}
+	return 0
 }
 
 type TaskRule struct {
@@ -6817,8 +8220,13 @@ type TokenExchangeRequest struct {
 	// "mesh:token-exchange:<peer_id>:<challenge_unix_ms>".
 	ChallengeUnixMs    int64  `protobuf:"varint,4,opt,name=challenge_unix_ms,json=challengeUnixMs,proto3" json:"challenge_unix_ms,omitempty"`
 	ChallengeSignature []byte `protobuf:"bytes,5,opt,name=challenge_signature,json=challengeSignature,proto3" json:"challenge_signature,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Optional hardware attestation for the delegated subject; absent fails
+	// closed to HARDWARE_TIER_4_SOFTWARE_ONLY.
+	SubjectHardwareEvidence *HardwareEvidence `protobuf:"bytes,6,opt,name=subject_hardware_evidence,json=subjectHardwareEvidence,proto3" json:"subject_hardware_evidence,omitempty"`
+	// Optional fresh hardware quote for the carrying actor node.
+	ActorHardwareEvidence *HardwareEvidence `protobuf:"bytes,7,opt,name=actor_hardware_evidence,json=actorHardwareEvidence,proto3" json:"actor_hardware_evidence,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *TokenExchangeRequest) Reset() {
@@ -6882,6 +8290,20 @@ func (x *TokenExchangeRequest) GetChallengeUnixMs() int64 {
 func (x *TokenExchangeRequest) GetChallengeSignature() []byte {
 	if x != nil {
 		return x.ChallengeSignature
+	}
+	return nil
+}
+
+func (x *TokenExchangeRequest) GetSubjectHardwareEvidence() *HardwareEvidence {
+	if x != nil {
+		return x.SubjectHardwareEvidence
+	}
+	return nil
+}
+
+func (x *TokenExchangeRequest) GetActorHardwareEvidence() *HardwareEvidence {
+	if x != nil {
+		return x.ActorHardwareEvidence
 	}
 	return nil
 }
@@ -6973,8 +8395,13 @@ type STSTokenRequest struct {
 	// "mesh:sts-token:<peer_id>:<challenge_unix_ms>".
 	ChallengeUnixMs    int64  `protobuf:"varint,4,opt,name=challenge_unix_ms,json=challengeUnixMs,proto3" json:"challenge_unix_ms,omitempty"`
 	ChallengeSignature []byte `protobuf:"bytes,5,opt,name=challenge_signature,json=challengeSignature,proto3" json:"challenge_signature,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Optional 32-byte SHA-256 of the exact approved egress payload for
+	// single-payload tp_declassify verification.
+	PayloadSha256 []byte `protobuf:"bytes,6,opt,name=payload_sha256,json=payloadSha256,proto3" json:"payload_sha256,omitempty"`
+	// Optional SPDM hardware-enforced live taint quote.
+	LiveTaintQuote []byte `protobuf:"bytes,7,opt,name=live_taint_quote,json=liveTaintQuote,proto3" json:"live_taint_quote,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *STSTokenRequest) Reset() {
@@ -7038,6 +8465,20 @@ func (x *STSTokenRequest) GetChallengeUnixMs() int64 {
 func (x *STSTokenRequest) GetChallengeSignature() []byte {
 	if x != nil {
 		return x.ChallengeSignature
+	}
+	return nil
+}
+
+func (x *STSTokenRequest) GetPayloadSha256() []byte {
+	if x != nil {
+		return x.PayloadSha256
+	}
+	return nil
+}
+
+func (x *STSTokenRequest) GetLiveTaintQuote() []byte {
+	if x != nil {
+		return x.LiveTaintQuote
 	}
 	return nil
 }
@@ -7118,20 +8559,85 @@ func (x *STSTokenResponse) GetTaskName() string {
 	return ""
 }
 
+type PeerTierDowngrade struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	PeerId string                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
+	// Must be a non-UNSPECIFIED HardwareTier; receivers reject UNSPECIFIED (0).
+	DowngradedHwTier HardwareTier `protobuf:"varint,2,opt,name=downgraded_hw_tier,json=downgradedHwTier,proto3,enum=agentmesh.v1.HardwareTier" json:"downgraded_hw_tier,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *PeerTierDowngrade) Reset() {
+	*x = PeerTierDowngrade{}
+	mi := &file_api_agentmesh_proto_msgTypes[84]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PeerTierDowngrade) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PeerTierDowngrade) ProtoMessage() {}
+
+func (x *PeerTierDowngrade) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[84]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PeerTierDowngrade.ProtoReflect.Descriptor instead.
+func (*PeerTierDowngrade) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{84}
+}
+
+func (x *PeerTierDowngrade) GetPeerId() string {
+	if x != nil {
+		return x.PeerId
+	}
+	return ""
+}
+
+func (x *PeerTierDowngrade) GetDowngradedHwTier() HardwareTier {
+	if x != nil {
+		return x.DowngradedHwTier
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
 // RevocationsResponse answers GET /revocations on the control plane: the set of
-// revoked Biscuit authority revocation IDs (hex-encoded RevocationIds()[0]) and
-// banned peer IDs.
+// revoked Biscuit authority revocation IDs (hex-encoded RevocationIds()[0]),
+// banned peer IDs, hardware key hashes, subject digests, and tier downgrades.
 type RevocationsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RevocationIds []string               `protobuf:"bytes,1,rep,name=revocation_ids,json=revocationIds,proto3" json:"revocation_ids,omitempty"`
-	BannedPeerIds []string               `protobuf:"bytes,2,rep,name=banned_peer_ids,json=bannedPeerIds,proto3" json:"banned_peer_ids,omitempty"`
+	state                     protoimpl.MessageState `protogen:"open.v1"`
+	RevocationIds             []string               `protobuf:"bytes,1,rep,name=revocation_ids,json=revocationIds,proto3" json:"revocation_ids,omitempty"`
+	BannedPeerIds             []string               `protobuf:"bytes,2,rep,name=banned_peer_ids,json=bannedPeerIds,proto3" json:"banned_peer_ids,omitempty"`
+	RevokedHwKeyHashes        [][]byte               `protobuf:"bytes,3,rep,name=revoked_hw_key_hashes,json=revokedHwKeyHashes,proto3" json:"revoked_hw_key_hashes,omitempty"`
+	RevokedSubjectDigests     [][]byte               `protobuf:"bytes,4,rep,name=revoked_subject_digests,json=revokedSubjectDigests,proto3" json:"revoked_subject_digests,omitempty"`
+	RevokedIntermediateKeyIds []uint32               `protobuf:"varint,5,rep,packed,name=revoked_intermediate_key_ids,json=revokedIntermediateKeyIds,proto3" json:"revoked_intermediate_key_ids,omitempty"`
+	// Deterministically sorted by peer_id (replaces protobuf map for cross-language signing).
+	DowngradedPeerTiers []*PeerTierDowngrade `protobuf:"bytes,6,rep,name=downgraded_peer_tiers,json=downgradedPeerTiers,proto3" json:"downgraded_peer_tiers,omitempty"`
+	QuorumEpoch         uint64               `protobuf:"varint,7,opt,name=quorum_epoch,json=quorumEpoch,proto3" json:"quorum_epoch,omitempty"`
+	RevocationHeadSeq   uint64               `protobuf:"varint,8,opt,name=revocation_head_seq,json=revocationHeadSeq,proto3" json:"revocation_head_seq,omitempty"`
+	RevocationHeadHash  []byte               `protobuf:"bytes,9,opt,name=revocation_head_hash,json=revocationHeadHash,proto3" json:"revocation_head_hash,omitempty"`
+	SigningKeyId        uint32               `protobuf:"varint,10,opt,name=signing_key_id,json=signingKeyId,proto3" json:"signing_key_id,omitempty"`
+	Signature           []byte               `protobuf:"bytes,11,opt,name=signature,proto3" json:"signature,omitempty"`
+	// Signing timestamp for freshness checks against replayed revocation snapshots.
+	SignTime      *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=sign_time,json=signTime,proto3" json:"sign_time,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RevocationsResponse) Reset() {
 	*x = RevocationsResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[84]
+	mi := &file_api_agentmesh_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7143,7 +8649,7 @@ func (x *RevocationsResponse) String() string {
 func (*RevocationsResponse) ProtoMessage() {}
 
 func (x *RevocationsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[84]
+	mi := &file_api_agentmesh_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7156,7 +8662,7 @@ func (x *RevocationsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevocationsResponse.ProtoReflect.Descriptor instead.
 func (*RevocationsResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{84}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{85}
 }
 
 func (x *RevocationsResponse) GetRevocationIds() []string {
@@ -7169,6 +8675,2520 @@ func (x *RevocationsResponse) GetRevocationIds() []string {
 func (x *RevocationsResponse) GetBannedPeerIds() []string {
 	if x != nil {
 		return x.BannedPeerIds
+	}
+	return nil
+}
+
+func (x *RevocationsResponse) GetRevokedHwKeyHashes() [][]byte {
+	if x != nil {
+		return x.RevokedHwKeyHashes
+	}
+	return nil
+}
+
+func (x *RevocationsResponse) GetRevokedSubjectDigests() [][]byte {
+	if x != nil {
+		return x.RevokedSubjectDigests
+	}
+	return nil
+}
+
+func (x *RevocationsResponse) GetRevokedIntermediateKeyIds() []uint32 {
+	if x != nil {
+		return x.RevokedIntermediateKeyIds
+	}
+	return nil
+}
+
+func (x *RevocationsResponse) GetDowngradedPeerTiers() []*PeerTierDowngrade {
+	if x != nil {
+		return x.DowngradedPeerTiers
+	}
+	return nil
+}
+
+func (x *RevocationsResponse) GetQuorumEpoch() uint64 {
+	if x != nil {
+		return x.QuorumEpoch
+	}
+	return 0
+}
+
+func (x *RevocationsResponse) GetRevocationHeadSeq() uint64 {
+	if x != nil {
+		return x.RevocationHeadSeq
+	}
+	return 0
+}
+
+func (x *RevocationsResponse) GetRevocationHeadHash() []byte {
+	if x != nil {
+		return x.RevocationHeadHash
+	}
+	return nil
+}
+
+func (x *RevocationsResponse) GetSigningKeyId() uint32 {
+	if x != nil {
+		return x.SigningKeyId
+	}
+	return 0
+}
+
+func (x *RevocationsResponse) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+func (x *RevocationsResponse) GetSignTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.SignTime
+	}
+	return nil
+}
+
+// Cryptographic hardware attestation evidence presented at enrollment,
+// refresh, or live challenge (never copied verbatim into wire Biscuits).
+type HardwareEvidence struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	BindingNonce   []byte                 `protobuf:"bytes,1,opt,name=binding_nonce,json=bindingNonce,proto3" json:"binding_nonce,omitempty"`
+	HwPublicKey    []byte                 `protobuf:"bytes,2,opt,name=hw_public_key,json=hwPublicKey,proto3" json:"hw_public_key,omitempty"`
+	HwKeyAlgorithm string                 `protobuf:"bytes,3,opt,name=hw_key_algorithm,json=hwKeyAlgorithm,proto3" json:"hw_key_algorithm,omitempty"`
+	TupleDigest    []byte                 `protobuf:"bytes,4,opt,name=tuple_digest,json=tupleDigest,proto3" json:"tuple_digest,omitempty"`
+	// Types that are valid to be assigned to Evidence:
+	//
+	//	*HardwareEvidence_SevSnp
+	//	*HardwareEvidence_Tdx
+	//	*HardwareEvidence_Nitro
+	//	*HardwareEvidence_OpenDice
+	//	*HardwareEvidence_Tpm2
+	//	*HardwareEvidence_Fido2
+	//	*HardwareEvidence_Piv
+	//	*HardwareEvidence_MobileKey
+	Evidence      isHardwareEvidence_Evidence `protobuf_oneof:"evidence"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HardwareEvidence) Reset() {
+	*x = HardwareEvidence{}
+	mi := &file_api_agentmesh_proto_msgTypes[86]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HardwareEvidence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HardwareEvidence) ProtoMessage() {}
+
+func (x *HardwareEvidence) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[86]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HardwareEvidence.ProtoReflect.Descriptor instead.
+func (*HardwareEvidence) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{86}
+}
+
+func (x *HardwareEvidence) GetBindingNonce() []byte {
+	if x != nil {
+		return x.BindingNonce
+	}
+	return nil
+}
+
+func (x *HardwareEvidence) GetHwPublicKey() []byte {
+	if x != nil {
+		return x.HwPublicKey
+	}
+	return nil
+}
+
+func (x *HardwareEvidence) GetHwKeyAlgorithm() string {
+	if x != nil {
+		return x.HwKeyAlgorithm
+	}
+	return ""
+}
+
+func (x *HardwareEvidence) GetTupleDigest() []byte {
+	if x != nil {
+		return x.TupleDigest
+	}
+	return nil
+}
+
+func (x *HardwareEvidence) GetEvidence() isHardwareEvidence_Evidence {
+	if x != nil {
+		return x.Evidence
+	}
+	return nil
+}
+
+func (x *HardwareEvidence) GetSevSnp() *SEVSNPEvidence {
+	if x != nil {
+		if x, ok := x.Evidence.(*HardwareEvidence_SevSnp); ok {
+			return x.SevSnp
+		}
+	}
+	return nil
+}
+
+func (x *HardwareEvidence) GetTdx() *TDXEvidence {
+	if x != nil {
+		if x, ok := x.Evidence.(*HardwareEvidence_Tdx); ok {
+			return x.Tdx
+		}
+	}
+	return nil
+}
+
+func (x *HardwareEvidence) GetNitro() *NitroEvidence {
+	if x != nil {
+		if x, ok := x.Evidence.(*HardwareEvidence_Nitro); ok {
+			return x.Nitro
+		}
+	}
+	return nil
+}
+
+func (x *HardwareEvidence) GetOpenDice() *OpenDICEEvidence {
+	if x != nil {
+		if x, ok := x.Evidence.(*HardwareEvidence_OpenDice); ok {
+			return x.OpenDice
+		}
+	}
+	return nil
+}
+
+func (x *HardwareEvidence) GetTpm2() *TPM2Evidence {
+	if x != nil {
+		if x, ok := x.Evidence.(*HardwareEvidence_Tpm2); ok {
+			return x.Tpm2
+		}
+	}
+	return nil
+}
+
+func (x *HardwareEvidence) GetFido2() *FIDO2Evidence {
+	if x != nil {
+		if x, ok := x.Evidence.(*HardwareEvidence_Fido2); ok {
+			return x.Fido2
+		}
+	}
+	return nil
+}
+
+func (x *HardwareEvidence) GetPiv() *PIVEvidence {
+	if x != nil {
+		if x, ok := x.Evidence.(*HardwareEvidence_Piv); ok {
+			return x.Piv
+		}
+	}
+	return nil
+}
+
+func (x *HardwareEvidence) GetMobileKey() *MobileKeyAttestation {
+	if x != nil {
+		if x, ok := x.Evidence.(*HardwareEvidence_MobileKey); ok {
+			return x.MobileKey
+		}
+	}
+	return nil
+}
+
+type isHardwareEvidence_Evidence interface {
+	isHardwareEvidence_Evidence()
+}
+
+type HardwareEvidence_SevSnp struct {
+	SevSnp *SEVSNPEvidence `protobuf:"bytes,10,opt,name=sev_snp,json=sevSnp,proto3,oneof"`
+}
+
+type HardwareEvidence_Tdx struct {
+	Tdx *TDXEvidence `protobuf:"bytes,11,opt,name=tdx,proto3,oneof"`
+}
+
+type HardwareEvidence_Nitro struct {
+	Nitro *NitroEvidence `protobuf:"bytes,12,opt,name=nitro,proto3,oneof"`
+}
+
+type HardwareEvidence_OpenDice struct {
+	OpenDice *OpenDICEEvidence `protobuf:"bytes,13,opt,name=open_dice,json=openDice,proto3,oneof"`
+}
+
+type HardwareEvidence_Tpm2 struct {
+	Tpm2 *TPM2Evidence `protobuf:"bytes,14,opt,name=tpm2,proto3,oneof"`
+}
+
+type HardwareEvidence_Fido2 struct {
+	Fido2 *FIDO2Evidence `protobuf:"bytes,15,opt,name=fido2,proto3,oneof"`
+}
+
+type HardwareEvidence_Piv struct {
+	Piv *PIVEvidence `protobuf:"bytes,16,opt,name=piv,proto3,oneof"`
+}
+
+type HardwareEvidence_MobileKey struct {
+	MobileKey *MobileKeyAttestation `protobuf:"bytes,17,opt,name=mobile_key,json=mobileKey,proto3,oneof"`
+}
+
+func (*HardwareEvidence_SevSnp) isHardwareEvidence_Evidence() {}
+
+func (*HardwareEvidence_Tdx) isHardwareEvidence_Evidence() {}
+
+func (*HardwareEvidence_Nitro) isHardwareEvidence_Evidence() {}
+
+func (*HardwareEvidence_OpenDice) isHardwareEvidence_Evidence() {}
+
+func (*HardwareEvidence_Tpm2) isHardwareEvidence_Evidence() {}
+
+func (*HardwareEvidence_Fido2) isHardwareEvidence_Evidence() {}
+
+func (*HardwareEvidence_Piv) isHardwareEvidence_Evidence() {}
+
+func (*HardwareEvidence_MobileKey) isHardwareEvidence_Evidence() {}
+
+type SEVSNPEvidence struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	AttestationReport []byte                 `protobuf:"bytes,1,opt,name=attestation_report,json=attestationReport,proto3" json:"attestation_report,omitempty"`
+	VcekCertChain     [][]byte               `protobuf:"bytes,2,rep,name=vcek_cert_chain,json=vcekCertChain,proto3" json:"vcek_cert_chain,omitempty"`
+	// Explicit presence prevents proto3 zero value from silently asserting VMPL0.
+	// Verifiers MUST derive/cross-check VMPL directly from attestation_report offset 0x30.
+	Vmpl          *uint32 `protobuf:"varint,3,opt,name=vmpl,proto3,oneof" json:"vmpl,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SEVSNPEvidence) Reset() {
+	*x = SEVSNPEvidence{}
+	mi := &file_api_agentmesh_proto_msgTypes[87]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SEVSNPEvidence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SEVSNPEvidence) ProtoMessage() {}
+
+func (x *SEVSNPEvidence) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[87]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SEVSNPEvidence.ProtoReflect.Descriptor instead.
+func (*SEVSNPEvidence) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{87}
+}
+
+func (x *SEVSNPEvidence) GetAttestationReport() []byte {
+	if x != nil {
+		return x.AttestationReport
+	}
+	return nil
+}
+
+func (x *SEVSNPEvidence) GetVcekCertChain() [][]byte {
+	if x != nil {
+		return x.VcekCertChain
+	}
+	return nil
+}
+
+func (x *SEVSNPEvidence) GetVmpl() uint32 {
+	if x != nil && x.Vmpl != nil {
+		return *x.Vmpl
+	}
+	return 0
+}
+
+type TDXEvidence struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Quote          []byte                 `protobuf:"bytes,1,opt,name=quote,proto3" json:"quote,omitempty"`
+	CollateralJson []byte                 `protobuf:"bytes,2,opt,name=collateral_json,json=collateralJson,proto3" json:"collateral_json,omitempty"`
+	SplitL1Mode    bool                   `protobuf:"varint,3,opt,name=split_l1_mode,json=splitL1Mode,proto3" json:"split_l1_mode,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *TDXEvidence) Reset() {
+	*x = TDXEvidence{}
+	mi := &file_api_agentmesh_proto_msgTypes[88]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TDXEvidence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TDXEvidence) ProtoMessage() {}
+
+func (x *TDXEvidence) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[88]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TDXEvidence.ProtoReflect.Descriptor instead.
+func (*TDXEvidence) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{88}
+}
+
+func (x *TDXEvidence) GetQuote() []byte {
+	if x != nil {
+		return x.Quote
+	}
+	return nil
+}
+
+func (x *TDXEvidence) GetCollateralJson() []byte {
+	if x != nil {
+		return x.CollateralJson
+	}
+	return nil
+}
+
+func (x *TDXEvidence) GetSplitL1Mode() bool {
+	if x != nil {
+		return x.SplitL1Mode
+	}
+	return false
+}
+
+type NitroEvidence struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	CoseSign1Doc  []byte                 `protobuf:"bytes,1,opt,name=cose_sign1_doc,json=coseSign1Doc,proto3" json:"cose_sign1_doc,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NitroEvidence) Reset() {
+	*x = NitroEvidence{}
+	mi := &file_api_agentmesh_proto_msgTypes[89]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NitroEvidence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NitroEvidence) ProtoMessage() {}
+
+func (x *NitroEvidence) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[89]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NitroEvidence.ProtoReflect.Descriptor instead.
+func (*NitroEvidence) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{89}
+}
+
+func (x *NitroEvidence) GetCoseSign1Doc() []byte {
+	if x != nil {
+		return x.CoseSign1Doc
+	}
+	return nil
+}
+
+type OpenDICEEvidence struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	BccCbor       []byte                 `protobuf:"bytes,1,opt,name=bcc_cbor,json=bccCbor,proto3" json:"bcc_cbor,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OpenDICEEvidence) Reset() {
+	*x = OpenDICEEvidence{}
+	mi := &file_api_agentmesh_proto_msgTypes[90]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OpenDICEEvidence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OpenDICEEvidence) ProtoMessage() {}
+
+func (x *OpenDICEEvidence) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[90]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OpenDICEEvidence.ProtoReflect.Descriptor instead.
+func (*OpenDICEEvidence) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{90}
+}
+
+func (x *OpenDICEEvidence) GetBccCbor() []byte {
+	if x != nil {
+		return x.BccCbor
+	}
+	return nil
+}
+
+type TPM2Evidence struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	AkPub          []byte                 `protobuf:"bytes,1,opt,name=ak_pub,json=akPub,proto3" json:"ak_pub,omitempty"`
+	QuoteAttest    []byte                 `protobuf:"bytes,2,opt,name=quote_attest,json=quoteAttest,proto3" json:"quote_attest,omitempty"`
+	QuoteSignature []byte                 `protobuf:"bytes,3,opt,name=quote_signature,json=quoteSignature,proto3" json:"quote_signature,omitempty"`
+	EkCertChain    [][]byte               `protobuf:"bytes,4,rep,name=ek_cert_chain,json=ekCertChain,proto3" json:"ek_cert_chain,omitempty"`
+	PcrsCbor       []byte                 `protobuf:"bytes,5,opt,name=pcrs_cbor,json=pcrsCbor,proto3" json:"pcrs_cbor,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *TPM2Evidence) Reset() {
+	*x = TPM2Evidence{}
+	mi := &file_api_agentmesh_proto_msgTypes[91]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TPM2Evidence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TPM2Evidence) ProtoMessage() {}
+
+func (x *TPM2Evidence) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[91]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TPM2Evidence.ProtoReflect.Descriptor instead.
+func (*TPM2Evidence) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{91}
+}
+
+func (x *TPM2Evidence) GetAkPub() []byte {
+	if x != nil {
+		return x.AkPub
+	}
+	return nil
+}
+
+func (x *TPM2Evidence) GetQuoteAttest() []byte {
+	if x != nil {
+		return x.QuoteAttest
+	}
+	return nil
+}
+
+func (x *TPM2Evidence) GetQuoteSignature() []byte {
+	if x != nil {
+		return x.QuoteSignature
+	}
+	return nil
+}
+
+func (x *TPM2Evidence) GetEkCertChain() [][]byte {
+	if x != nil {
+		return x.EkCertChain
+	}
+	return nil
+}
+
+func (x *TPM2Evidence) GetPcrsCbor() []byte {
+	if x != nil {
+		return x.PcrsCbor
+	}
+	return nil
+}
+
+type FIDO2Evidence struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// WebAuthn attestationObject; batch cert is verified during enrollment but
+	// NEVER hashed as a revocation key (revocation hashes unique PK_hw).
+	AttestationObject []byte `protobuf:"bytes,1,opt,name=attestation_object,json=attestationObject,proto3" json:"attestation_object,omitempty"`
+	ClientDataJson    []byte `protobuf:"bytes,2,opt,name=client_data_json,json=clientDataJson,proto3" json:"client_data_json,omitempty"`
+	CredentialId      []byte `protobuf:"bytes,3,opt,name=credential_id,json=credentialId,proto3" json:"credential_id,omitempty"`
+	UserVerified      bool   `protobuf:"varint,4,opt,name=user_verified,json=userVerified,proto3" json:"user_verified,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *FIDO2Evidence) Reset() {
+	*x = FIDO2Evidence{}
+	mi := &file_api_agentmesh_proto_msgTypes[92]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FIDO2Evidence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FIDO2Evidence) ProtoMessage() {}
+
+func (x *FIDO2Evidence) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[92]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FIDO2Evidence.ProtoReflect.Descriptor instead.
+func (*FIDO2Evidence) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{92}
+}
+
+func (x *FIDO2Evidence) GetAttestationObject() []byte {
+	if x != nil {
+		return x.AttestationObject
+	}
+	return nil
+}
+
+func (x *FIDO2Evidence) GetClientDataJson() []byte {
+	if x != nil {
+		return x.ClientDataJson
+	}
+	return nil
+}
+
+func (x *FIDO2Evidence) GetCredentialId() []byte {
+	if x != nil {
+		return x.CredentialId
+	}
+	return nil
+}
+
+func (x *FIDO2Evidence) GetUserVerified() bool {
+	if x != nil {
+		return x.UserVerified
+	}
+	return false
+}
+
+type PIVEvidence struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	CertChainDer        [][]byte               `protobuf:"bytes,1,rep,name=cert_chain_der,json=certChainDer,proto3" json:"cert_chain_der,omitempty"`
+	PopSignature        []byte                 `protobuf:"bytes,2,opt,name=pop_signature,json=popSignature,proto3" json:"pop_signature,omitempty"`
+	PerDeviceUniqueCert bool                   `protobuf:"varint,3,opt,name=per_device_unique_cert,json=perDeviceUniqueCert,proto3" json:"per_device_unique_cert,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *PIVEvidence) Reset() {
+	*x = PIVEvidence{}
+	mi := &file_api_agentmesh_proto_msgTypes[93]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PIVEvidence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PIVEvidence) ProtoMessage() {}
+
+func (x *PIVEvidence) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[93]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PIVEvidence.ProtoReflect.Descriptor instead.
+func (*PIVEvidence) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{93}
+}
+
+func (x *PIVEvidence) GetCertChainDer() [][]byte {
+	if x != nil {
+		return x.CertChainDer
+	}
+	return nil
+}
+
+func (x *PIVEvidence) GetPopSignature() []byte {
+	if x != nil {
+		return x.PopSignature
+	}
+	return nil
+}
+
+func (x *PIVEvidence) GetPerDeviceUniqueCert() bool {
+	if x != nil {
+		return x.PerDeviceUniqueCert
+	}
+	return false
+}
+
+type MobileKeyAttestation struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Platform        string                 `protobuf:"bytes,1,opt,name=platform,proto3" json:"platform,omitempty"` // "apple_se" | "android_strongbox"
+	CertChainDer    [][]byte               `protobuf:"bytes,2,rep,name=cert_chain_der,json=certChainDer,proto3" json:"cert_chain_der,omitempty"`
+	AttestationBlob []byte                 `protobuf:"bytes,3,opt,name=attestation_blob,json=attestationBlob,proto3" json:"attestation_blob,omitempty"`
+	PopSignature    []byte                 `protobuf:"bytes,4,opt,name=pop_signature,json=popSignature,proto3" json:"pop_signature,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *MobileKeyAttestation) Reset() {
+	*x = MobileKeyAttestation{}
+	mi := &file_api_agentmesh_proto_msgTypes[94]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MobileKeyAttestation) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MobileKeyAttestation) ProtoMessage() {}
+
+func (x *MobileKeyAttestation) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[94]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MobileKeyAttestation.ProtoReflect.Descriptor instead.
+func (*MobileKeyAttestation) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{94}
+}
+
+func (x *MobileKeyAttestation) GetPlatform() string {
+	if x != nil {
+		return x.Platform
+	}
+	return ""
+}
+
+func (x *MobileKeyAttestation) GetCertChainDer() [][]byte {
+	if x != nil {
+		return x.CertChainDer
+	}
+	return nil
+}
+
+func (x *MobileKeyAttestation) GetAttestationBlob() []byte {
+	if x != nil {
+		return x.AttestationBlob
+	}
+	return nil
+}
+
+func (x *MobileKeyAttestation) GetPopSignature() []byte {
+	if x != nil {
+		return x.PopSignature
+	}
+	return nil
+}
+
+type RootKeyEntry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RootKeyId     uint32                 `protobuf:"varint,1,opt,name=root_key_id,json=rootKeyId,proto3" json:"root_key_id,omitempty"`
+	Algorithm     string                 `protobuf:"bytes,2,opt,name=algorithm,proto3" json:"algorithm,omitempty"` // "ed25519" | "secp256r1"
+	PublicKey     []byte                 `protobuf:"bytes,3,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	NotBeforeTime *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=not_before_time,json=notBeforeTime,proto3" json:"not_before_time,omitempty"`
+	ExpireTime    *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RootKeyEntry) Reset() {
+	*x = RootKeyEntry{}
+	mi := &file_api_agentmesh_proto_msgTypes[95]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RootKeyEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RootKeyEntry) ProtoMessage() {}
+
+func (x *RootKeyEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[95]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RootKeyEntry.ProtoReflect.Descriptor instead.
+func (*RootKeyEntry) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{95}
+}
+
+func (x *RootKeyEntry) GetRootKeyId() uint32 {
+	if x != nil {
+		return x.RootKeyId
+	}
+	return 0
+}
+
+func (x *RootKeyEntry) GetAlgorithm() string {
+	if x != nil {
+		return x.Algorithm
+	}
+	return ""
+}
+
+func (x *RootKeyEntry) GetPublicKey() []byte {
+	if x != nil {
+		return x.PublicKey
+	}
+	return nil
+}
+
+func (x *RootKeyEntry) GetNotBeforeTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.NotBeforeTime
+	}
+	return nil
+}
+
+func (x *RootKeyEntry) GetExpireTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpireTime
+	}
+	return nil
+}
+
+type IssuerScopeConstraints struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	AllowedRoles   []string               `protobuf:"bytes,1,rep,name=allowed_roles,json=allowedRoles,proto3" json:"allowed_roles,omitempty"`
+	ForbiddenRoles []string               `protobuf:"bytes,2,rep,name=forbidden_roles,json=forbiddenRoles,proto3" json:"forbidden_roles,omitempty"`
+	MaxTokenTtl    *durationpb.Duration   `protobuf:"bytes,3,opt,name=max_token_ttl,json=maxTokenTtl,proto3" json:"max_token_ttl,omitempty"`
+	// Strongest HardwareTier this intermediate issuer may attest
+	// (minted_rank >= HardwareTierRank(max_assured_hw_tier)).
+	// HARDWARE_TIER_UNSPECIFIED (0) fails closed to HARDWARE_TIER_4_SOFTWARE_ONLY.
+	MaxAssuredHwTier     HardwareTier `protobuf:"varint,4,opt,name=max_assured_hw_tier,json=maxAssuredHwTier,proto3,enum=agentmesh.v1.HardwareTier" json:"max_assured_hw_tier,omitempty"`
+	AllowedLabelPatterns []string     `protobuf:"bytes,5,rep,name=allowed_label_patterns,json=allowedLabelPatterns,proto3" json:"allowed_label_patterns,omitempty"`
+	AllowedHwCapsMask    uint64       `protobuf:"varint,6,opt,name=allowed_hw_caps_mask,json=allowedHwCapsMask,proto3" json:"allowed_hw_caps_mask,omitempty"`
+	AllowDeclassifierKey bool         `protobuf:"varint,7,opt,name=allow_declassifier_key,json=allowDeclassifierKey,proto3" json:"allow_declassifier_key,omitempty"`
+	AllowStratumClaim    bool         `protobuf:"varint,8,opt,name=allow_stratum_claim,json=allowStratumClaim,proto3" json:"allow_stratum_claim,omitempty"`
+	AllowedClaimIssuers  []string     `protobuf:"bytes,9,rep,name=allowed_claim_issuers,json=allowedClaimIssuers,proto3" json:"allowed_claim_issuers,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
+}
+
+func (x *IssuerScopeConstraints) Reset() {
+	*x = IssuerScopeConstraints{}
+	mi := &file_api_agentmesh_proto_msgTypes[96]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IssuerScopeConstraints) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IssuerScopeConstraints) ProtoMessage() {}
+
+func (x *IssuerScopeConstraints) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[96]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IssuerScopeConstraints.ProtoReflect.Descriptor instead.
+func (*IssuerScopeConstraints) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{96}
+}
+
+func (x *IssuerScopeConstraints) GetAllowedRoles() []string {
+	if x != nil {
+		return x.AllowedRoles
+	}
+	return nil
+}
+
+func (x *IssuerScopeConstraints) GetForbiddenRoles() []string {
+	if x != nil {
+		return x.ForbiddenRoles
+	}
+	return nil
+}
+
+func (x *IssuerScopeConstraints) GetMaxTokenTtl() *durationpb.Duration {
+	if x != nil {
+		return x.MaxTokenTtl
+	}
+	return nil
+}
+
+func (x *IssuerScopeConstraints) GetMaxAssuredHwTier() HardwareTier {
+	if x != nil {
+		return x.MaxAssuredHwTier
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
+func (x *IssuerScopeConstraints) GetAllowedLabelPatterns() []string {
+	if x != nil {
+		return x.AllowedLabelPatterns
+	}
+	return nil
+}
+
+func (x *IssuerScopeConstraints) GetAllowedHwCapsMask() uint64 {
+	if x != nil {
+		return x.AllowedHwCapsMask
+	}
+	return 0
+}
+
+func (x *IssuerScopeConstraints) GetAllowDeclassifierKey() bool {
+	if x != nil {
+		return x.AllowDeclassifierKey
+	}
+	return false
+}
+
+func (x *IssuerScopeConstraints) GetAllowStratumClaim() bool {
+	if x != nil {
+		return x.AllowStratumClaim
+	}
+	return false
+}
+
+func (x *IssuerScopeConstraints) GetAllowedClaimIssuers() []string {
+	if x != nil {
+		return x.AllowedClaimIssuers
+	}
+	return nil
+}
+
+type IntermediateIssuerCert struct {
+	state           protoimpl.MessageState  `protogen:"open.v1"`
+	KeyId           uint32                  `protobuf:"varint,1,opt,name=key_id,json=keyId,proto3" json:"key_id,omitempty"`
+	Algorithm       string                  `protobuf:"bytes,2,opt,name=algorithm,proto3" json:"algorithm,omitempty"` // "ed25519" | "secp256r1"
+	PublicKey       []byte                  `protobuf:"bytes,3,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	Scope           *IssuerScopeConstraints `protobuf:"bytes,4,opt,name=scope,proto3" json:"scope,omitempty"`
+	NotBeforeTime   *timestamppb.Timestamp  `protobuf:"bytes,5,opt,name=not_before_time,json=notBeforeTime,proto3" json:"not_before_time,omitempty"`
+	ExpireTime      *timestamppb.Timestamp  `protobuf:"bytes,6,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	ParentRootKeyId uint32                  `protobuf:"varint,7,opt,name=parent_root_key_id,json=parentRootKeyId,proto3" json:"parent_root_key_id,omitempty"`
+	ParentSignature []byte                  `protobuf:"bytes,8,opt,name=parent_signature,json=parentSignature,proto3" json:"parent_signature,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *IntermediateIssuerCert) Reset() {
+	*x = IntermediateIssuerCert{}
+	mi := &file_api_agentmesh_proto_msgTypes[97]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IntermediateIssuerCert) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IntermediateIssuerCert) ProtoMessage() {}
+
+func (x *IntermediateIssuerCert) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[97]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IntermediateIssuerCert.ProtoReflect.Descriptor instead.
+func (*IntermediateIssuerCert) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{97}
+}
+
+func (x *IntermediateIssuerCert) GetKeyId() uint32 {
+	if x != nil {
+		return x.KeyId
+	}
+	return 0
+}
+
+func (x *IntermediateIssuerCert) GetAlgorithm() string {
+	if x != nil {
+		return x.Algorithm
+	}
+	return ""
+}
+
+func (x *IntermediateIssuerCert) GetPublicKey() []byte {
+	if x != nil {
+		return x.PublicKey
+	}
+	return nil
+}
+
+func (x *IntermediateIssuerCert) GetScope() *IssuerScopeConstraints {
+	if x != nil {
+		return x.Scope
+	}
+	return nil
+}
+
+func (x *IntermediateIssuerCert) GetNotBeforeTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.NotBeforeTime
+	}
+	return nil
+}
+
+func (x *IntermediateIssuerCert) GetExpireTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpireTime
+	}
+	return nil
+}
+
+func (x *IntermediateIssuerCert) GetParentRootKeyId() uint32 {
+	if x != nil {
+		return x.ParentRootKeyId
+	}
+	return 0
+}
+
+func (x *IntermediateIssuerCert) GetParentSignature() []byte {
+	if x != nil {
+		return x.ParentSignature
+	}
+	return nil
+}
+
+type ThirdPartyVerifierKey struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	KeyId          string                 `protobuf:"bytes,1,opt,name=key_id,json=keyId,proto3" json:"key_id,omitempty"`
+	Algorithm      string                 `protobuf:"bytes,2,opt,name=algorithm,proto3" json:"algorithm,omitempty"` // "secp256r1" | "ed25519"
+	PublicKey      []byte                 `protobuf:"bytes,3,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	Purpose        string                 `protobuf:"bytes,4,opt,name=purpose,proto3" json:"purpose,omitempty"` // "auditor_verdict" | "declassify" | "step_up_attest" | "rot_attest"
+	ExpireTime     *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	HwFamily       string                 `protobuf:"bytes,6,opt,name=hw_family,json=hwFamily,proto3" json:"hw_family,omitempty"`
+	OperatorDomain string                 `protobuf:"bytes,7,opt,name=operator_domain,json=operatorDomain,proto3" json:"operator_domain,omitempty"`
+	ApproverHwTier HardwareTier           `protobuf:"varint,8,opt,name=approver_hw_tier,json=approverHwTier,proto3,enum=agentmesh.v1.HardwareTier" json:"approver_hw_tier,omitempty"`
+	NotBeforeTime  *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=not_before_time,json=notBeforeTime,proto3" json:"not_before_time,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ThirdPartyVerifierKey) Reset() {
+	*x = ThirdPartyVerifierKey{}
+	mi := &file_api_agentmesh_proto_msgTypes[98]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ThirdPartyVerifierKey) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ThirdPartyVerifierKey) ProtoMessage() {}
+
+func (x *ThirdPartyVerifierKey) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[98]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ThirdPartyVerifierKey.ProtoReflect.Descriptor instead.
+func (*ThirdPartyVerifierKey) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{98}
+}
+
+func (x *ThirdPartyVerifierKey) GetKeyId() string {
+	if x != nil {
+		return x.KeyId
+	}
+	return ""
+}
+
+func (x *ThirdPartyVerifierKey) GetAlgorithm() string {
+	if x != nil {
+		return x.Algorithm
+	}
+	return ""
+}
+
+func (x *ThirdPartyVerifierKey) GetPublicKey() []byte {
+	if x != nil {
+		return x.PublicKey
+	}
+	return nil
+}
+
+func (x *ThirdPartyVerifierKey) GetPurpose() string {
+	if x != nil {
+		return x.Purpose
+	}
+	return ""
+}
+
+func (x *ThirdPartyVerifierKey) GetExpireTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpireTime
+	}
+	return nil
+}
+
+func (x *ThirdPartyVerifierKey) GetHwFamily() string {
+	if x != nil {
+		return x.HwFamily
+	}
+	return ""
+}
+
+func (x *ThirdPartyVerifierKey) GetOperatorDomain() string {
+	if x != nil {
+		return x.OperatorDomain
+	}
+	return ""
+}
+
+func (x *ThirdPartyVerifierKey) GetApproverHwTier() HardwareTier {
+	if x != nil {
+		return x.ApproverHwTier
+	}
+	return HardwareTier_HARDWARE_TIER_UNSPECIFIED
+}
+
+func (x *ThirdPartyVerifierKey) GetNotBeforeTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.NotBeforeTime
+	}
+	return nil
+}
+
+type MultiDomainAttestationProof struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	QuorumEpoch         uint64                 `protobuf:"varint,1,opt,name=quorum_epoch,json=quorumEpoch,proto3" json:"quorum_epoch,omitempty"`
+	HwFamilies          []string               `protobuf:"bytes,2,rep,name=hw_families,json=hwFamilies,proto3" json:"hw_families,omitempty"`
+	OperatorDomains     []string               `protobuf:"bytes,3,rep,name=operator_domains,json=operatorDomains,proto3" json:"operator_domains,omitempty"`
+	ReplicaQuoteDigests [][]byte               `protobuf:"bytes,4,rep,name=replica_quote_digests,json=replicaQuoteDigests,proto3" json:"replica_quote_digests,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *MultiDomainAttestationProof) Reset() {
+	*x = MultiDomainAttestationProof{}
+	mi := &file_api_agentmesh_proto_msgTypes[99]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MultiDomainAttestationProof) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MultiDomainAttestationProof) ProtoMessage() {}
+
+func (x *MultiDomainAttestationProof) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[99]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MultiDomainAttestationProof.ProtoReflect.Descriptor instead.
+func (*MultiDomainAttestationProof) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{99}
+}
+
+func (x *MultiDomainAttestationProof) GetQuorumEpoch() uint64 {
+	if x != nil {
+		return x.QuorumEpoch
+	}
+	return 0
+}
+
+func (x *MultiDomainAttestationProof) GetHwFamilies() []string {
+	if x != nil {
+		return x.HwFamilies
+	}
+	return nil
+}
+
+func (x *MultiDomainAttestationProof) GetOperatorDomains() []string {
+	if x != nil {
+		return x.OperatorDomains
+	}
+	return nil
+}
+
+func (x *MultiDomainAttestationProof) GetReplicaQuoteDigests() [][]byte {
+	if x != nil {
+		return x.ReplicaQuoteDigests
+	}
+	return nil
+}
+
+type TransparencyReceipt struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	LogId              string                 `protobuf:"bytes,1,opt,name=log_id,json=logId,proto3" json:"log_id,omitempty"`
+	TreeSize           uint64                 `protobuf:"varint,2,opt,name=tree_size,json=treeSize,proto3" json:"tree_size,omitempty"`
+	RootHash           []byte                 `protobuf:"bytes,3,opt,name=root_hash,json=rootHash,proto3" json:"root_hash,omitempty"`
+	LeafIndex          uint64                 `protobuf:"varint,4,opt,name=leaf_index,json=leafIndex,proto3" json:"leaf_index,omitempty"`
+	InclusionProof     [][]byte               `protobuf:"bytes,5,rep,name=inclusion_proof,json=inclusionProof,proto3" json:"inclusion_proof,omitempty"`
+	WitnessCosignature []byte                 `protobuf:"bytes,6,opt,name=witness_cosignature,json=witnessCosignature,proto3" json:"witness_cosignature,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *TransparencyReceipt) Reset() {
+	*x = TransparencyReceipt{}
+	mi := &file_api_agentmesh_proto_msgTypes[100]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TransparencyReceipt) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TransparencyReceipt) ProtoMessage() {}
+
+func (x *TransparencyReceipt) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[100]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TransparencyReceipt.ProtoReflect.Descriptor instead.
+func (*TransparencyReceipt) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{100}
+}
+
+func (x *TransparencyReceipt) GetLogId() string {
+	if x != nil {
+		return x.LogId
+	}
+	return ""
+}
+
+func (x *TransparencyReceipt) GetTreeSize() uint64 {
+	if x != nil {
+		return x.TreeSize
+	}
+	return 0
+}
+
+func (x *TransparencyReceipt) GetRootHash() []byte {
+	if x != nil {
+		return x.RootHash
+	}
+	return nil
+}
+
+func (x *TransparencyReceipt) GetLeafIndex() uint64 {
+	if x != nil {
+		return x.LeafIndex
+	}
+	return 0
+}
+
+func (x *TransparencyReceipt) GetInclusionProof() [][]byte {
+	if x != nil {
+		return x.InclusionProof
+	}
+	return nil
+}
+
+func (x *TransparencyReceipt) GetWitnessCosignature() []byte {
+	if x != nil {
+		return x.WitnessCosignature
+	}
+	return nil
+}
+
+type RoughtimeAnchor struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	MidpointTime   *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=midpoint_time,json=midpointTime,proto3" json:"midpoint_time,omitempty"`
+	Radius         *durationpb.Duration   `protobuf:"bytes,2,opt,name=radius,proto3" json:"radius,omitempty"`
+	SignedResponse []byte                 `protobuf:"bytes,3,opt,name=signed_response,json=signedResponse,proto3" json:"signed_response,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *RoughtimeAnchor) Reset() {
+	*x = RoughtimeAnchor{}
+	mi := &file_api_agentmesh_proto_msgTypes[101]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RoughtimeAnchor) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RoughtimeAnchor) ProtoMessage() {}
+
+func (x *RoughtimeAnchor) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[101]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RoughtimeAnchor.ProtoReflect.Descriptor instead.
+func (*RoughtimeAnchor) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{101}
+}
+
+func (x *RoughtimeAnchor) GetMidpointTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.MidpointTime
+	}
+	return nil
+}
+
+func (x *RoughtimeAnchor) GetRadius() *durationpb.Duration {
+	if x != nil {
+		return x.Radius
+	}
+	return nil
+}
+
+func (x *RoughtimeAnchor) GetSignedResponse() []byte {
+	if x != nil {
+		return x.SignedResponse
+	}
+	return nil
+}
+
+type SignedProviderRecord struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Key             []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	ProviderPeerId  string                 `protobuf:"bytes,2,opt,name=provider_peer_id,json=providerPeerId,proto3" json:"provider_peer_id,omitempty"`
+	Service         string                 `protobuf:"bytes,3,opt,name=service,proto3" json:"service,omitempty"`
+	Addrs           []string               `protobuf:"bytes,4,rep,name=addrs,proto3" json:"addrs,omitempty"`
+	Ingress         *ServiceIngress        `protobuf:"bytes,5,opt,name=ingress,proto3" json:"ingress,omitempty"`
+	ProviderBiscuit []byte                 `protobuf:"bytes,6,opt,name=provider_biscuit,json=providerBiscuit,proto3" json:"provider_biscuit,omitempty"`
+	SeqNo           uint64                 `protobuf:"varint,7,opt,name=seq_no,json=seqNo,proto3" json:"seq_no,omitempty"`
+	Epoch           uint64                 `protobuf:"varint,8,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	ExpireTime      *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	Signature       []byte                 `protobuf:"bytes,10,opt,name=signature,proto3" json:"signature,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *SignedProviderRecord) Reset() {
+	*x = SignedProviderRecord{}
+	mi := &file_api_agentmesh_proto_msgTypes[102]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SignedProviderRecord) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SignedProviderRecord) ProtoMessage() {}
+
+func (x *SignedProviderRecord) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[102]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SignedProviderRecord.ProtoReflect.Descriptor instead.
+func (*SignedProviderRecord) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{102}
+}
+
+func (x *SignedProviderRecord) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *SignedProviderRecord) GetProviderPeerId() string {
+	if x != nil {
+		return x.ProviderPeerId
+	}
+	return ""
+}
+
+func (x *SignedProviderRecord) GetService() string {
+	if x != nil {
+		return x.Service
+	}
+	return ""
+}
+
+func (x *SignedProviderRecord) GetAddrs() []string {
+	if x != nil {
+		return x.Addrs
+	}
+	return nil
+}
+
+func (x *SignedProviderRecord) GetIngress() *ServiceIngress {
+	if x != nil {
+		return x.Ingress
+	}
+	return nil
+}
+
+func (x *SignedProviderRecord) GetProviderBiscuit() []byte {
+	if x != nil {
+		return x.ProviderBiscuit
+	}
+	return nil
+}
+
+func (x *SignedProviderRecord) GetSeqNo() uint64 {
+	if x != nil {
+		return x.SeqNo
+	}
+	return 0
+}
+
+func (x *SignedProviderRecord) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *SignedProviderRecord) GetExpireTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpireTime
+	}
+	return nil
+}
+
+func (x *SignedProviderRecord) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+type SignedWithdrawal struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Key            []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
+	ProviderPeerId string                 `protobuf:"bytes,2,opt,name=provider_peer_id,json=providerPeerId,proto3" json:"provider_peer_id,omitempty"`
+	SeqNo          uint64                 `protobuf:"varint,3,opt,name=seq_no,json=seqNo,proto3" json:"seq_no,omitempty"`
+	Epoch          uint64                 `protobuf:"varint,4,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	WithdrawTime   *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=withdraw_time,json=withdrawTime,proto3" json:"withdraw_time,omitempty"`
+	Signature      []byte                 `protobuf:"bytes,6,opt,name=signature,proto3" json:"signature,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *SignedWithdrawal) Reset() {
+	*x = SignedWithdrawal{}
+	mi := &file_api_agentmesh_proto_msgTypes[103]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SignedWithdrawal) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SignedWithdrawal) ProtoMessage() {}
+
+func (x *SignedWithdrawal) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[103]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SignedWithdrawal.ProtoReflect.Descriptor instead.
+func (*SignedWithdrawal) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{103}
+}
+
+func (x *SignedWithdrawal) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *SignedWithdrawal) GetProviderPeerId() string {
+	if x != nil {
+		return x.ProviderPeerId
+	}
+	return ""
+}
+
+func (x *SignedWithdrawal) GetSeqNo() uint64 {
+	if x != nil {
+		return x.SeqNo
+	}
+	return 0
+}
+
+func (x *SignedWithdrawal) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *SignedWithdrawal) GetWithdrawTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.WithdrawTime
+	}
+	return nil
+}
+
+func (x *SignedWithdrawal) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+type DirectoryPlacementReceipt struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	RouterPeerId        string                 `protobuf:"bytes,1,opt,name=router_peer_id,json=routerPeerId,proto3" json:"router_peer_id,omitempty"`
+	Key                 []byte                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	ProviderPeerId      string                 `protobuf:"bytes,3,opt,name=provider_peer_id,json=providerPeerId,proto3" json:"provider_peer_id,omitempty"`
+	RecordSeqNo         uint64                 `protobuf:"varint,4,opt,name=record_seq_no,json=recordSeqNo,proto3" json:"record_seq_no,omitempty"`
+	Epoch               uint64                 `protobuf:"varint,5,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	AcceptTime          *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=accept_time,json=acceptTime,proto3" json:"accept_time,omitempty"`
+	Signature           []byte                 `protobuf:"bytes,7,opt,name=signature,proto3" json:"signature,omitempty"`
+	RecordDigest        []byte                 `protobuf:"bytes,8,opt,name=record_digest,json=recordDigest,proto3" json:"record_digest,omitempty"`                        // 32-byte SHA-256 of canonical deterministic SignedProviderRecord
+	EffectiveExpireTime *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=effective_expire_time,json=effectiveExpireTime,proto3" json:"effective_expire_time,omitempty"` // min(accept_time + record_ttl, record.expire_time, biscuit_expiry)
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *DirectoryPlacementReceipt) Reset() {
+	*x = DirectoryPlacementReceipt{}
+	mi := &file_api_agentmesh_proto_msgTypes[104]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DirectoryPlacementReceipt) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DirectoryPlacementReceipt) ProtoMessage() {}
+
+func (x *DirectoryPlacementReceipt) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[104]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DirectoryPlacementReceipt.ProtoReflect.Descriptor instead.
+func (*DirectoryPlacementReceipt) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{104}
+}
+
+func (x *DirectoryPlacementReceipt) GetRouterPeerId() string {
+	if x != nil {
+		return x.RouterPeerId
+	}
+	return ""
+}
+
+func (x *DirectoryPlacementReceipt) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *DirectoryPlacementReceipt) GetProviderPeerId() string {
+	if x != nil {
+		return x.ProviderPeerId
+	}
+	return ""
+}
+
+func (x *DirectoryPlacementReceipt) GetRecordSeqNo() uint64 {
+	if x != nil {
+		return x.RecordSeqNo
+	}
+	return 0
+}
+
+func (x *DirectoryPlacementReceipt) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *DirectoryPlacementReceipt) GetAcceptTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.AcceptTime
+	}
+	return nil
+}
+
+func (x *DirectoryPlacementReceipt) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+func (x *DirectoryPlacementReceipt) GetRecordDigest() []byte {
+	if x != nil {
+		return x.RecordDigest
+	}
+	return nil
+}
+
+func (x *DirectoryPlacementReceipt) GetEffectiveExpireTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.EffectiveExpireTime
+	}
+	return nil
+}
+
+type SignedDirectoryAnswer struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	RouterPeerId       string                 `protobuf:"bytes,1,opt,name=router_peer_id,json=routerPeerId,proto3" json:"router_peer_id,omitempty"`
+	Key                []byte                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	CallerNonce        []byte                 `protobuf:"bytes,3,opt,name=caller_nonce,json=callerNonce,proto3" json:"caller_nonce,omitempty"`
+	Epoch              uint64                 `protobuf:"varint,4,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	RecordSetDigest    []byte                 `protobuf:"bytes,5,opt,name=record_set_digest,json=recordSetDigest,proto3" json:"record_set_digest,omitempty"`
+	RevocationHeadSeq  uint64                 `protobuf:"varint,6,opt,name=revocation_head_seq,json=revocationHeadSeq,proto3" json:"revocation_head_seq,omitempty"`
+	RevocationHeadHash []byte                 `protobuf:"bytes,7,opt,name=revocation_head_hash,json=revocationHeadHash,proto3" json:"revocation_head_hash,omitempty"`
+	AnswerTime         *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=answer_time,json=answerTime,proto3" json:"answer_time,omitempty"`
+	Signature          []byte                 `protobuf:"bytes,9,opt,name=signature,proto3" json:"signature,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *SignedDirectoryAnswer) Reset() {
+	*x = SignedDirectoryAnswer{}
+	mi := &file_api_agentmesh_proto_msgTypes[105]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SignedDirectoryAnswer) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SignedDirectoryAnswer) ProtoMessage() {}
+
+func (x *SignedDirectoryAnswer) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[105]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SignedDirectoryAnswer.ProtoReflect.Descriptor instead.
+func (*SignedDirectoryAnswer) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{105}
+}
+
+func (x *SignedDirectoryAnswer) GetRouterPeerId() string {
+	if x != nil {
+		return x.RouterPeerId
+	}
+	return ""
+}
+
+func (x *SignedDirectoryAnswer) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *SignedDirectoryAnswer) GetCallerNonce() []byte {
+	if x != nil {
+		return x.CallerNonce
+	}
+	return nil
+}
+
+func (x *SignedDirectoryAnswer) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *SignedDirectoryAnswer) GetRecordSetDigest() []byte {
+	if x != nil {
+		return x.RecordSetDigest
+	}
+	return nil
+}
+
+func (x *SignedDirectoryAnswer) GetRevocationHeadSeq() uint64 {
+	if x != nil {
+		return x.RevocationHeadSeq
+	}
+	return 0
+}
+
+func (x *SignedDirectoryAnswer) GetRevocationHeadHash() []byte {
+	if x != nil {
+		return x.RevocationHeadHash
+	}
+	return nil
+}
+
+func (x *SignedDirectoryAnswer) GetAnswerTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.AnswerTime
+	}
+	return nil
+}
+
+func (x *SignedDirectoryAnswer) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+type EventWatermarkReceipt struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RouterPeerId  string                 `protobuf:"bytes,1,opt,name=router_peer_id,json=routerPeerId,proto3" json:"router_peer_id,omitempty"`
+	QuorumEpoch   uint64                 `protobuf:"varint,2,opt,name=quorum_epoch,json=quorumEpoch,proto3" json:"quorum_epoch,omitempty"`
+	SeqNo         uint64                 `protobuf:"varint,3,opt,name=seq_no,json=seqNo,proto3" json:"seq_no,omitempty"`
+	EventHash     []byte                 `protobuf:"bytes,4,opt,name=event_hash,json=eventHash,proto3" json:"event_hash,omitempty"`
+	AckTime       *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=ack_time,json=ackTime,proto3" json:"ack_time,omitempty"`
+	Signature     []byte                 `protobuf:"bytes,6,opt,name=signature,proto3" json:"signature,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EventWatermarkReceipt) Reset() {
+	*x = EventWatermarkReceipt{}
+	mi := &file_api_agentmesh_proto_msgTypes[106]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EventWatermarkReceipt) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EventWatermarkReceipt) ProtoMessage() {}
+
+func (x *EventWatermarkReceipt) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[106]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EventWatermarkReceipt.ProtoReflect.Descriptor instead.
+func (*EventWatermarkReceipt) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{106}
+}
+
+func (x *EventWatermarkReceipt) GetRouterPeerId() string {
+	if x != nil {
+		return x.RouterPeerId
+	}
+	return ""
+}
+
+func (x *EventWatermarkReceipt) GetQuorumEpoch() uint64 {
+	if x != nil {
+		return x.QuorumEpoch
+	}
+	return 0
+}
+
+func (x *EventWatermarkReceipt) GetSeqNo() uint64 {
+	if x != nil {
+		return x.SeqNo
+	}
+	return 0
+}
+
+func (x *EventWatermarkReceipt) GetEventHash() []byte {
+	if x != nil {
+		return x.EventHash
+	}
+	return nil
+}
+
+func (x *EventWatermarkReceipt) GetAckTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.AckTime
+	}
+	return nil
+}
+
+func (x *EventWatermarkReceipt) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+type SuppressionEvidence struct {
+	state               protoimpl.MessageState     `protogen:"open.v1"`
+	Kind                SuppressionEvidence_Kind   `protobuf:"varint,1,opt,name=kind,proto3,enum=agentmesh.v1.SuppressionEvidence_Kind" json:"kind,omitempty"`
+	AccusedRouterPeerId string                     `protobuf:"bytes,2,opt,name=accused_router_peer_id,json=accusedRouterPeerId,proto3" json:"accused_router_peer_id,omitempty"`
+	PlacementReceipt    *DirectoryPlacementReceipt `protobuf:"bytes,3,opt,name=placement_receipt,json=placementReceipt,proto3" json:"placement_receipt,omitempty"`
+	AnswerA             *SignedDirectoryAnswer     `protobuf:"bytes,4,opt,name=answer_a,json=answerA,proto3" json:"answer_a,omitempty"`
+	AnswerB             *SignedDirectoryAnswer     `protobuf:"bytes,5,opt,name=answer_b,json=answerB,proto3" json:"answer_b,omitempty"`
+	PriorWatermark      *EventWatermarkReceipt     `protobuf:"bytes,6,opt,name=prior_watermark,json=priorWatermark,proto3" json:"prior_watermark,omitempty"`
+	ReporterSignature   []byte                     `protobuf:"bytes,7,opt,name=reporter_signature,json=reporterSignature,proto3" json:"reporter_signature,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *SuppressionEvidence) Reset() {
+	*x = SuppressionEvidence{}
+	mi := &file_api_agentmesh_proto_msgTypes[107]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SuppressionEvidence) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SuppressionEvidence) ProtoMessage() {}
+
+func (x *SuppressionEvidence) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[107]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SuppressionEvidence.ProtoReflect.Descriptor instead.
+func (*SuppressionEvidence) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{107}
+}
+
+func (x *SuppressionEvidence) GetKind() SuppressionEvidence_Kind {
+	if x != nil {
+		return x.Kind
+	}
+	return SuppressionEvidence_KIND_UNSPECIFIED
+}
+
+func (x *SuppressionEvidence) GetAccusedRouterPeerId() string {
+	if x != nil {
+		return x.AccusedRouterPeerId
+	}
+	return ""
+}
+
+func (x *SuppressionEvidence) GetPlacementReceipt() *DirectoryPlacementReceipt {
+	if x != nil {
+		return x.PlacementReceipt
+	}
+	return nil
+}
+
+func (x *SuppressionEvidence) GetAnswerA() *SignedDirectoryAnswer {
+	if x != nil {
+		return x.AnswerA
+	}
+	return nil
+}
+
+func (x *SuppressionEvidence) GetAnswerB() *SignedDirectoryAnswer {
+	if x != nil {
+		return x.AnswerB
+	}
+	return nil
+}
+
+func (x *SuppressionEvidence) GetPriorWatermark() *EventWatermarkReceipt {
+	if x != nil {
+		return x.PriorWatermark
+	}
+	return nil
+}
+
+func (x *SuppressionEvidence) GetReporterSignature() []byte {
+	if x != nil {
+		return x.ReporterSignature
+	}
+	return nil
+}
+
+type Cosignature struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	PeerId        string                 `protobuf:"bytes,1,opt,name=peer_id,json=peerId,proto3" json:"peer_id,omitempty"`
+	Signature     []byte                 `protobuf:"bytes,2,opt,name=signature,proto3" json:"signature,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Cosignature) Reset() {
+	*x = Cosignature{}
+	mi := &file_api_agentmesh_proto_msgTypes[108]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Cosignature) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Cosignature) ProtoMessage() {}
+
+func (x *Cosignature) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[108]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Cosignature.ProtoReflect.Descriptor instead.
+func (*Cosignature) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{108}
+}
+
+func (x *Cosignature) GetPeerId() string {
+	if x != nil {
+		return x.PeerId
+	}
+	return ""
+}
+
+func (x *Cosignature) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+type PartitionSubEpochCert struct {
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	BaseQuorumEpoch    uint64                 `protobuf:"varint,1,opt,name=base_quorum_epoch,json=baseQuorumEpoch,proto3" json:"base_quorum_epoch,omitempty"`
+	SubEpoch           uint32                 `protobuf:"varint,2,opt,name=sub_epoch,json=subEpoch,proto3" json:"sub_epoch,omitempty"`
+	SubEpochSalt       []byte                 `protobuf:"bytes,3,opt,name=sub_epoch_salt,json=subEpochSalt,proto3" json:"sub_epoch_salt,omitempty"`
+	VrfOutput          []byte                 `protobuf:"bytes,4,opt,name=vrf_output,json=vrfOutput,proto3" json:"vrf_output,omitempty"`
+	VrfProof           []byte                 `protobuf:"bytes,5,opt,name=vrf_proof,json=vrfProof,proto3" json:"vrf_proof,omitempty"`
+	LeaderPeerId       string                 `protobuf:"bytes,6,opt,name=leader_peer_id,json=leaderPeerId,proto3" json:"leader_peer_id,omitempty"`
+	PartitionStartTime *timestamppb.Timestamp `protobuf:"bytes,7,opt,name=partition_start_time,json=partitionStartTime,proto3" json:"partition_start_time,omitempty"`
+	ExpireTime         *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	Cosignatures       []*Cosignature         `protobuf:"bytes,9,rep,name=cosignatures,proto3" json:"cosignatures,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *PartitionSubEpochCert) Reset() {
+	*x = PartitionSubEpochCert{}
+	mi := &file_api_agentmesh_proto_msgTypes[109]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PartitionSubEpochCert) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PartitionSubEpochCert) ProtoMessage() {}
+
+func (x *PartitionSubEpochCert) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[109]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PartitionSubEpochCert.ProtoReflect.Descriptor instead.
+func (*PartitionSubEpochCert) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{109}
+}
+
+func (x *PartitionSubEpochCert) GetBaseQuorumEpoch() uint64 {
+	if x != nil {
+		return x.BaseQuorumEpoch
+	}
+	return 0
+}
+
+func (x *PartitionSubEpochCert) GetSubEpoch() uint32 {
+	if x != nil {
+		return x.SubEpoch
+	}
+	return 0
+}
+
+func (x *PartitionSubEpochCert) GetSubEpochSalt() []byte {
+	if x != nil {
+		return x.SubEpochSalt
+	}
+	return nil
+}
+
+func (x *PartitionSubEpochCert) GetVrfOutput() []byte {
+	if x != nil {
+		return x.VrfOutput
+	}
+	return nil
+}
+
+func (x *PartitionSubEpochCert) GetVrfProof() []byte {
+	if x != nil {
+		return x.VrfProof
+	}
+	return nil
+}
+
+func (x *PartitionSubEpochCert) GetLeaderPeerId() string {
+	if x != nil {
+		return x.LeaderPeerId
+	}
+	return ""
+}
+
+func (x *PartitionSubEpochCert) GetPartitionStartTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.PartitionStartTime
+	}
+	return nil
+}
+
+func (x *PartitionSubEpochCert) GetExpireTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpireTime
+	}
+	return nil
+}
+
+func (x *PartitionSubEpochCert) GetCosignatures() []*Cosignature {
+	if x != nil {
+		return x.Cosignatures
+	}
+	return nil
+}
+
+type PartitionQuarantineNotice struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	TargetPeerId    string                 `protobuf:"bytes,1,opt,name=target_peer_id,json=targetPeerId,proto3" json:"target_peer_id,omitempty"`
+	TargetHwKeyHash []byte                 `protobuf:"bytes,2,opt,name=target_hw_key_hash,json=targetHwKeyHash,proto3" json:"target_hw_key_hash,omitempty"`
+	BaseQuorumEpoch uint64                 `protobuf:"varint,3,opt,name=base_quorum_epoch,json=baseQuorumEpoch,proto3" json:"base_quorum_epoch,omitempty"`
+	SubEpoch        uint32                 `protobuf:"varint,4,opt,name=sub_epoch,json=subEpoch,proto3" json:"sub_epoch,omitempty"`
+	NoticeTime      *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=notice_time,json=noticeTime,proto3" json:"notice_time,omitempty"`
+	Cosignatures    []*Cosignature         `protobuf:"bytes,6,rep,name=cosignatures,proto3" json:"cosignatures,omitempty"`
+	// 32-byte sub_epoch_salt binding this notice to one PartitionSubEpochCert branch.
+	SubEpochSalt  []byte `protobuf:"bytes,7,opt,name=sub_epoch_salt,json=subEpochSalt,proto3" json:"sub_epoch_salt,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PartitionQuarantineNotice) Reset() {
+	*x = PartitionQuarantineNotice{}
+	mi := &file_api_agentmesh_proto_msgTypes[110]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PartitionQuarantineNotice) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PartitionQuarantineNotice) ProtoMessage() {}
+
+func (x *PartitionQuarantineNotice) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[110]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PartitionQuarantineNotice.ProtoReflect.Descriptor instead.
+func (*PartitionQuarantineNotice) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{110}
+}
+
+func (x *PartitionQuarantineNotice) GetTargetPeerId() string {
+	if x != nil {
+		return x.TargetPeerId
+	}
+	return ""
+}
+
+func (x *PartitionQuarantineNotice) GetTargetHwKeyHash() []byte {
+	if x != nil {
+		return x.TargetHwKeyHash
+	}
+	return nil
+}
+
+func (x *PartitionQuarantineNotice) GetBaseQuorumEpoch() uint64 {
+	if x != nil {
+		return x.BaseQuorumEpoch
+	}
+	return 0
+}
+
+func (x *PartitionQuarantineNotice) GetSubEpoch() uint32 {
+	if x != nil {
+		return x.SubEpoch
+	}
+	return 0
+}
+
+func (x *PartitionQuarantineNotice) GetNoticeTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.NoticeTime
+	}
+	return nil
+}
+
+func (x *PartitionQuarantineNotice) GetCosignatures() []*Cosignature {
+	if x != nil {
+		return x.Cosignatures
+	}
+	return nil
+}
+
+func (x *PartitionQuarantineNotice) GetSubEpochSalt() []byte {
+	if x != nil {
+		return x.SubEpochSalt
+	}
+	return nil
+}
+
+type WebAuthnAdminApproval struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	AdminId           string                 `protobuf:"bytes,1,opt,name=admin_id,json=adminId,proto3" json:"admin_id,omitempty"`
+	AuthenticatorData []byte                 `protobuf:"bytes,2,opt,name=authenticator_data,json=authenticatorData,proto3" json:"authenticator_data,omitempty"`
+	ClientDataJson    []byte                 `protobuf:"bytes,3,opt,name=client_data_json,json=clientDataJson,proto3" json:"client_data_json,omitempty"`
+	Signature         []byte                 `protobuf:"bytes,4,opt,name=signature,proto3" json:"signature,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *WebAuthnAdminApproval) Reset() {
+	*x = WebAuthnAdminApproval{}
+	mi := &file_api_agentmesh_proto_msgTypes[111]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WebAuthnAdminApproval) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WebAuthnAdminApproval) ProtoMessage() {}
+
+func (x *WebAuthnAdminApproval) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[111]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WebAuthnAdminApproval.ProtoReflect.Descriptor instead.
+func (*WebAuthnAdminApproval) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{111}
+}
+
+func (x *WebAuthnAdminApproval) GetAdminId() string {
+	if x != nil {
+		return x.AdminId
+	}
+	return ""
+}
+
+func (x *WebAuthnAdminApproval) GetAuthenticatorData() []byte {
+	if x != nil {
+		return x.AuthenticatorData
+	}
+	return nil
+}
+
+func (x *WebAuthnAdminApproval) GetClientDataJson() []byte {
+	if x != nil {
+		return x.ClientDataJson
+	}
+	return nil
+}
+
+func (x *WebAuthnAdminApproval) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+type AdminApprovalBundle struct {
+	state         protoimpl.MessageState   `protogen:"open.v1"`
+	ActionDigest  []byte                   `protobuf:"bytes,1,opt,name=action_digest,json=actionDigest,proto3" json:"action_digest,omitempty"`
+	ExpireTime    *timestamppb.Timestamp   `protobuf:"bytes,2,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	Approvals     []*WebAuthnAdminApproval `protobuf:"bytes,3,rep,name=approvals,proto3" json:"approvals,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AdminApprovalBundle) Reset() {
+	*x = AdminApprovalBundle{}
+	mi := &file_api_agentmesh_proto_msgTypes[112]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AdminApprovalBundle) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AdminApprovalBundle) ProtoMessage() {}
+
+func (x *AdminApprovalBundle) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[112]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AdminApprovalBundle.ProtoReflect.Descriptor instead.
+func (*AdminApprovalBundle) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{112}
+}
+
+func (x *AdminApprovalBundle) GetActionDigest() []byte {
+	if x != nil {
+		return x.ActionDigest
+	}
+	return nil
+}
+
+func (x *AdminApprovalBundle) GetExpireTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpireTime
+	}
+	return nil
+}
+
+func (x *AdminApprovalBundle) GetApprovals() []*WebAuthnAdminApproval {
+	if x != nil {
+		return x.Approvals
+	}
+	return nil
+}
+
+type RestoreReseedRequest struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	CloneNonceHw     []byte                 `protobuf:"bytes,1,opt,name=clone_nonce_hw,json=cloneNonceHw,proto3" json:"clone_nonce_hw,omitempty"`
+	Vmgenid          []byte                 `protobuf:"bytes,2,opt,name=vmgenid,proto3" json:"vmgenid,omitempty"`
+	OldPeerId        string                 `protobuf:"bytes,3,opt,name=old_peer_id,json=oldPeerId,proto3" json:"old_peer_id,omitempty"`
+	EntropyEpoch     uint64                 `protobuf:"varint,4,opt,name=entropy_epoch,json=entropyEpoch,proto3" json:"entropy_epoch,omitempty"`
+	HardwareEvidence *HardwareEvidence      `protobuf:"bytes,5,opt,name=hardware_evidence,json=hardwareEvidence,proto3" json:"hardware_evidence,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *RestoreReseedRequest) Reset() {
+	*x = RestoreReseedRequest{}
+	mi := &file_api_agentmesh_proto_msgTypes[113]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RestoreReseedRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RestoreReseedRequest) ProtoMessage() {}
+
+func (x *RestoreReseedRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[113]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RestoreReseedRequest.ProtoReflect.Descriptor instead.
+func (*RestoreReseedRequest) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{113}
+}
+
+func (x *RestoreReseedRequest) GetCloneNonceHw() []byte {
+	if x != nil {
+		return x.CloneNonceHw
+	}
+	return nil
+}
+
+func (x *RestoreReseedRequest) GetVmgenid() []byte {
+	if x != nil {
+		return x.Vmgenid
+	}
+	return nil
+}
+
+func (x *RestoreReseedRequest) GetOldPeerId() string {
+	if x != nil {
+		return x.OldPeerId
+	}
+	return ""
+}
+
+func (x *RestoreReseedRequest) GetEntropyEpoch() uint64 {
+	if x != nil {
+		return x.EntropyEpoch
+	}
+	return 0
+}
+
+func (x *RestoreReseedRequest) GetHardwareEvidence() *HardwareEvidence {
+	if x != nil {
+		return x.HardwareEvidence
+	}
+	return nil
+}
+
+type RestoreReseedResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	QuorumEntropy   []byte                 `protobuf:"bytes,1,opt,name=quorum_entropy,json=quorumEntropy,proto3" json:"quorum_entropy,omitempty"`
+	QuorumMinEpoch  uint64                 `protobuf:"varint,2,opt,name=quorum_min_epoch,json=quorumMinEpoch,proto3" json:"quorum_min_epoch,omitempty"`
+	CloneDetected   bool                   `protobuf:"varint,3,opt,name=clone_detected,json=cloneDetected,proto3" json:"clone_detected,omitempty"`
+	FreshBiscuit    []byte                 `protobuf:"bytes,4,opt,name=fresh_biscuit,json=freshBiscuit,proto3" json:"fresh_biscuit,omitempty"`
+	Roughtime       *RoughtimeAnchor       `protobuf:"bytes,5,opt,name=roughtime,proto3" json:"roughtime,omitempty"`
+	SigningKeyId    uint32                 `protobuf:"varint,6,opt,name=signing_key_id,json=signingKeyId,proto3" json:"signing_key_id,omitempty"`
+	QuorumSignature []byte                 `protobuf:"bytes,7,opt,name=quorum_signature,json=quorumSignature,proto3" json:"quorum_signature,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *RestoreReseedResponse) Reset() {
+	*x = RestoreReseedResponse{}
+	mi := &file_api_agentmesh_proto_msgTypes[114]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RestoreReseedResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RestoreReseedResponse) ProtoMessage() {}
+
+func (x *RestoreReseedResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_agentmesh_proto_msgTypes[114]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RestoreReseedResponse.ProtoReflect.Descriptor instead.
+func (*RestoreReseedResponse) Descriptor() ([]byte, []int) {
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{114}
+}
+
+func (x *RestoreReseedResponse) GetQuorumEntropy() []byte {
+	if x != nil {
+		return x.QuorumEntropy
+	}
+	return nil
+}
+
+func (x *RestoreReseedResponse) GetQuorumMinEpoch() uint64 {
+	if x != nil {
+		return x.QuorumMinEpoch
+	}
+	return 0
+}
+
+func (x *RestoreReseedResponse) GetCloneDetected() bool {
+	if x != nil {
+		return x.CloneDetected
+	}
+	return false
+}
+
+func (x *RestoreReseedResponse) GetFreshBiscuit() []byte {
+	if x != nil {
+		return x.FreshBiscuit
+	}
+	return nil
+}
+
+func (x *RestoreReseedResponse) GetRoughtime() *RoughtimeAnchor {
+	if x != nil {
+		return x.Roughtime
+	}
+	return nil
+}
+
+func (x *RestoreReseedResponse) GetSigningKeyId() uint32 {
+	if x != nil {
+		return x.SigningKeyId
+	}
+	return 0
+}
+
+func (x *RestoreReseedResponse) GetQuorumSignature() []byte {
+	if x != nil {
+		return x.QuorumSignature
 	}
 	return nil
 }
@@ -7196,7 +11216,7 @@ type GatewayPolicy struct {
 
 func (x *GatewayPolicy) Reset() {
 	*x = GatewayPolicy{}
-	mi := &file_api_agentmesh_proto_msgTypes[85]
+	mi := &file_api_agentmesh_proto_msgTypes[115]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7208,7 +11228,7 @@ func (x *GatewayPolicy) String() string {
 func (*GatewayPolicy) ProtoMessage() {}
 
 func (x *GatewayPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[85]
+	mi := &file_api_agentmesh_proto_msgTypes[115]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7221,7 +11241,7 @@ func (x *GatewayPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GatewayPolicy.ProtoReflect.Descriptor instead.
 func (*GatewayPolicy) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{85}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{115}
 }
 
 func (x *GatewayPolicy) GetLockedMode() GatewayMode {
@@ -7284,7 +11304,7 @@ type GatewayProviderStatus struct {
 
 func (x *GatewayProviderStatus) Reset() {
 	*x = GatewayProviderStatus{}
-	mi := &file_api_agentmesh_proto_msgTypes[86]
+	mi := &file_api_agentmesh_proto_msgTypes[116]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7296,7 +11316,7 @@ func (x *GatewayProviderStatus) String() string {
 func (*GatewayProviderStatus) ProtoMessage() {}
 
 func (x *GatewayProviderStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[86]
+	mi := &file_api_agentmesh_proto_msgTypes[116]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7309,7 +11329,7 @@ func (x *GatewayProviderStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GatewayProviderStatus.ProtoReflect.Descriptor instead.
 func (*GatewayProviderStatus) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{86}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{116}
 }
 
 func (x *GatewayProviderStatus) GetName() string {
@@ -7377,7 +11397,7 @@ type GatewayWrapSessionInfo struct {
 
 func (x *GatewayWrapSessionInfo) Reset() {
 	*x = GatewayWrapSessionInfo{}
-	mi := &file_api_agentmesh_proto_msgTypes[87]
+	mi := &file_api_agentmesh_proto_msgTypes[117]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7389,7 +11409,7 @@ func (x *GatewayWrapSessionInfo) String() string {
 func (*GatewayWrapSessionInfo) ProtoMessage() {}
 
 func (x *GatewayWrapSessionInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[87]
+	mi := &file_api_agentmesh_proto_msgTypes[117]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7402,7 +11422,7 @@ func (x *GatewayWrapSessionInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GatewayWrapSessionInfo.ProtoReflect.Descriptor instead.
 func (*GatewayWrapSessionInfo) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{87}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{117}
 }
 
 func (x *GatewayWrapSessionInfo) GetSessionId() string {
@@ -7487,7 +11507,7 @@ type GatewayStatusResponse struct {
 
 func (x *GatewayStatusResponse) Reset() {
 	*x = GatewayStatusResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[88]
+	mi := &file_api_agentmesh_proto_msgTypes[118]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7499,7 +11519,7 @@ func (x *GatewayStatusResponse) String() string {
 func (*GatewayStatusResponse) ProtoMessage() {}
 
 func (x *GatewayStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[88]
+	mi := &file_api_agentmesh_proto_msgTypes[118]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7512,7 +11532,7 @@ func (x *GatewayStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GatewayStatusResponse.ProtoReflect.Descriptor instead.
 func (*GatewayStatusResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{88}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{118}
 }
 
 func (x *GatewayStatusResponse) GetMode() GatewayMode {
@@ -7656,7 +11676,7 @@ type SetGatewayRouteRequest struct {
 
 func (x *SetGatewayRouteRequest) Reset() {
 	*x = SetGatewayRouteRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[89]
+	mi := &file_api_agentmesh_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7668,7 +11688,7 @@ func (x *SetGatewayRouteRequest) String() string {
 func (*SetGatewayRouteRequest) ProtoMessage() {}
 
 func (x *SetGatewayRouteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[89]
+	mi := &file_api_agentmesh_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7681,7 +11701,7 @@ func (x *SetGatewayRouteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetGatewayRouteRequest.ProtoReflect.Descriptor instead.
 func (*SetGatewayRouteRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{89}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{119}
 }
 
 func (x *SetGatewayRouteRequest) GetMode() GatewayMode {
@@ -7740,7 +11760,7 @@ type GatewayMeshAttachRequest struct {
 
 func (x *GatewayMeshAttachRequest) Reset() {
 	*x = GatewayMeshAttachRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[90]
+	mi := &file_api_agentmesh_proto_msgTypes[120]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7752,7 +11772,7 @@ func (x *GatewayMeshAttachRequest) String() string {
 func (*GatewayMeshAttachRequest) ProtoMessage() {}
 
 func (x *GatewayMeshAttachRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[90]
+	mi := &file_api_agentmesh_proto_msgTypes[120]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7765,7 +11785,7 @@ func (x *GatewayMeshAttachRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GatewayMeshAttachRequest.ProtoReflect.Descriptor instead.
 func (*GatewayMeshAttachRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{90}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{120}
 }
 
 func (x *GatewayMeshAttachRequest) GetControlPlaneUrl() string {
@@ -7827,7 +11847,7 @@ type GatewayUsageBucket struct {
 
 func (x *GatewayUsageBucket) Reset() {
 	*x = GatewayUsageBucket{}
-	mi := &file_api_agentmesh_proto_msgTypes[91]
+	mi := &file_api_agentmesh_proto_msgTypes[121]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7839,7 +11859,7 @@ func (x *GatewayUsageBucket) String() string {
 func (*GatewayUsageBucket) ProtoMessage() {}
 
 func (x *GatewayUsageBucket) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[91]
+	mi := &file_api_agentmesh_proto_msgTypes[121]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7852,7 +11872,7 @@ func (x *GatewayUsageBucket) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GatewayUsageBucket.ProtoReflect.Descriptor instead.
 func (*GatewayUsageBucket) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{91}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{121}
 }
 
 func (x *GatewayUsageBucket) GetKey() string {
@@ -7981,7 +12001,7 @@ type GatewayStatsResponse struct {
 
 func (x *GatewayStatsResponse) Reset() {
 	*x = GatewayStatsResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[92]
+	mi := &file_api_agentmesh_proto_msgTypes[122]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7993,7 +12013,7 @@ func (x *GatewayStatsResponse) String() string {
 func (*GatewayStatsResponse) ProtoMessage() {}
 
 func (x *GatewayStatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[92]
+	mi := &file_api_agentmesh_proto_msgTypes[122]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8006,7 +12026,7 @@ func (x *GatewayStatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GatewayStatsResponse.ProtoReflect.Descriptor instead.
 func (*GatewayStatsResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{92}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{122}
 }
 
 func (x *GatewayStatsResponse) GetStartTime() *timestamppb.Timestamp {
@@ -8070,7 +12090,7 @@ type CreateWrapSessionRequest struct {
 
 func (x *CreateWrapSessionRequest) Reset() {
 	*x = CreateWrapSessionRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[93]
+	mi := &file_api_agentmesh_proto_msgTypes[123]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8082,7 +12102,7 @@ func (x *CreateWrapSessionRequest) String() string {
 func (*CreateWrapSessionRequest) ProtoMessage() {}
 
 func (x *CreateWrapSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[93]
+	mi := &file_api_agentmesh_proto_msgTypes[123]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8095,7 +12115,7 @@ func (x *CreateWrapSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateWrapSessionRequest.ProtoReflect.Descriptor instead.
 func (*CreateWrapSessionRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{93}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{123}
 }
 
 func (x *CreateWrapSessionRequest) GetClient() string {
@@ -8174,7 +12194,7 @@ type CreateWrapSessionResponse struct {
 
 func (x *CreateWrapSessionResponse) Reset() {
 	*x = CreateWrapSessionResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[94]
+	mi := &file_api_agentmesh_proto_msgTypes[124]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8186,7 +12206,7 @@ func (x *CreateWrapSessionResponse) String() string {
 func (*CreateWrapSessionResponse) ProtoMessage() {}
 
 func (x *CreateWrapSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[94]
+	mi := &file_api_agentmesh_proto_msgTypes[124]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8199,7 +12219,7 @@ func (x *CreateWrapSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateWrapSessionResponse.ProtoReflect.Descriptor instead.
 func (*CreateWrapSessionResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{94}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{124}
 }
 
 func (x *CreateWrapSessionResponse) GetSessionId() string {
@@ -8246,7 +12266,7 @@ type BindWrapSessionPIDRequest struct {
 
 func (x *BindWrapSessionPIDRequest) Reset() {
 	*x = BindWrapSessionPIDRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[95]
+	mi := &file_api_agentmesh_proto_msgTypes[125]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8258,7 +12278,7 @@ func (x *BindWrapSessionPIDRequest) String() string {
 func (*BindWrapSessionPIDRequest) ProtoMessage() {}
 
 func (x *BindWrapSessionPIDRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[95]
+	mi := &file_api_agentmesh_proto_msgTypes[125]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8271,7 +12291,7 @@ func (x *BindWrapSessionPIDRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BindWrapSessionPIDRequest.ProtoReflect.Descriptor instead.
 func (*BindWrapSessionPIDRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{95}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{125}
 }
 
 func (x *BindWrapSessionPIDRequest) GetPid() int32 {
@@ -8291,7 +12311,7 @@ type GatewayVisibleModelsResponse struct {
 
 func (x *GatewayVisibleModelsResponse) Reset() {
 	*x = GatewayVisibleModelsResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[96]
+	mi := &file_api_agentmesh_proto_msgTypes[126]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8303,7 +12323,7 @@ func (x *GatewayVisibleModelsResponse) String() string {
 func (*GatewayVisibleModelsResponse) ProtoMessage() {}
 
 func (x *GatewayVisibleModelsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[96]
+	mi := &file_api_agentmesh_proto_msgTypes[126]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8316,7 +12336,7 @@ func (x *GatewayVisibleModelsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GatewayVisibleModelsResponse.ProtoReflect.Descriptor instead.
 func (*GatewayVisibleModelsResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{96}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{126}
 }
 
 func (x *GatewayVisibleModelsResponse) GetMode() GatewayMode {
@@ -8362,7 +12382,7 @@ type GatewayRecentEvent struct {
 
 func (x *GatewayRecentEvent) Reset() {
 	*x = GatewayRecentEvent{}
-	mi := &file_api_agentmesh_proto_msgTypes[97]
+	mi := &file_api_agentmesh_proto_msgTypes[127]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8374,7 +12394,7 @@ func (x *GatewayRecentEvent) String() string {
 func (*GatewayRecentEvent) ProtoMessage() {}
 
 func (x *GatewayRecentEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[97]
+	mi := &file_api_agentmesh_proto_msgTypes[127]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8387,7 +12407,7 @@ func (x *GatewayRecentEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GatewayRecentEvent.ProtoReflect.Descriptor instead.
 func (*GatewayRecentEvent) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{97}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{127}
 }
 
 func (x *GatewayRecentEvent) GetEventTime() *timestamppb.Timestamp {
@@ -8546,7 +12566,7 @@ type GatewayRecentEventsResponse struct {
 
 func (x *GatewayRecentEventsResponse) Reset() {
 	*x = GatewayRecentEventsResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[98]
+	mi := &file_api_agentmesh_proto_msgTypes[128]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8558,7 +12578,7 @@ func (x *GatewayRecentEventsResponse) String() string {
 func (*GatewayRecentEventsResponse) ProtoMessage() {}
 
 func (x *GatewayRecentEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[98]
+	mi := &file_api_agentmesh_proto_msgTypes[128]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8571,7 +12591,7 @@ func (x *GatewayRecentEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GatewayRecentEventsResponse.ProtoReflect.Descriptor instead.
 func (*GatewayRecentEventsResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{98}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{128}
 }
 
 func (x *GatewayRecentEventsResponse) GetEvents() []*GatewayRecentEvent {
@@ -8592,7 +12612,7 @@ type GatewayUISessionResponse struct {
 
 func (x *GatewayUISessionResponse) Reset() {
 	*x = GatewayUISessionResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[99]
+	mi := &file_api_agentmesh_proto_msgTypes[129]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8604,7 +12624,7 @@ func (x *GatewayUISessionResponse) String() string {
 func (*GatewayUISessionResponse) ProtoMessage() {}
 
 func (x *GatewayUISessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[99]
+	mi := &file_api_agentmesh_proto_msgTypes[129]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8617,7 +12637,7 @@ func (x *GatewayUISessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GatewayUISessionResponse.ProtoReflect.Descriptor instead.
 func (*GatewayUISessionResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{99}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{129}
 }
 
 func (x *GatewayUISessionResponse) GetToken() string {
@@ -8655,7 +12675,7 @@ type ACPOperatorSessionSummary struct {
 
 func (x *ACPOperatorSessionSummary) Reset() {
 	*x = ACPOperatorSessionSummary{}
-	mi := &file_api_agentmesh_proto_msgTypes[100]
+	mi := &file_api_agentmesh_proto_msgTypes[130]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8667,7 +12687,7 @@ func (x *ACPOperatorSessionSummary) String() string {
 func (*ACPOperatorSessionSummary) ProtoMessage() {}
 
 func (x *ACPOperatorSessionSummary) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[100]
+	mi := &file_api_agentmesh_proto_msgTypes[130]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8680,7 +12700,7 @@ func (x *ACPOperatorSessionSummary) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ACPOperatorSessionSummary.ProtoReflect.Descriptor instead.
 func (*ACPOperatorSessionSummary) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{100}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{130}
 }
 
 func (x *ACPOperatorSessionSummary) GetSessionId() string {
@@ -8738,7 +12758,7 @@ type ACPOperatorServiceInfo struct {
 
 func (x *ACPOperatorServiceInfo) Reset() {
 	*x = ACPOperatorServiceInfo{}
-	mi := &file_api_agentmesh_proto_msgTypes[101]
+	mi := &file_api_agentmesh_proto_msgTypes[131]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8750,7 +12770,7 @@ func (x *ACPOperatorServiceInfo) String() string {
 func (*ACPOperatorServiceInfo) ProtoMessage() {}
 
 func (x *ACPOperatorServiceInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[101]
+	mi := &file_api_agentmesh_proto_msgTypes[131]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8763,7 +12783,7 @@ func (x *ACPOperatorServiceInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ACPOperatorServiceInfo.ProtoReflect.Descriptor instead.
 func (*ACPOperatorServiceInfo) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{101}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{131}
 }
 
 func (x *ACPOperatorServiceInfo) GetServiceName() string {
@@ -8817,7 +12837,7 @@ type ACPServeRequest struct {
 
 func (x *ACPServeRequest) Reset() {
 	*x = ACPServeRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[102]
+	mi := &file_api_agentmesh_proto_msgTypes[132]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8829,7 +12849,7 @@ func (x *ACPServeRequest) String() string {
 func (*ACPServeRequest) ProtoMessage() {}
 
 func (x *ACPServeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[102]
+	mi := &file_api_agentmesh_proto_msgTypes[132]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8842,7 +12862,7 @@ func (x *ACPServeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ACPServeRequest.ProtoReflect.Descriptor instead.
 func (*ACPServeRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{102}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{132}
 }
 
 func (x *ACPServeRequest) GetServiceName() string {
@@ -8912,7 +12932,7 @@ type ACPServeResponse struct {
 
 func (x *ACPServeResponse) Reset() {
 	*x = ACPServeResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[103]
+	mi := &file_api_agentmesh_proto_msgTypes[133]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8924,7 +12944,7 @@ func (x *ACPServeResponse) String() string {
 func (*ACPServeResponse) ProtoMessage() {}
 
 func (x *ACPServeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[103]
+	mi := &file_api_agentmesh_proto_msgTypes[133]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8937,7 +12957,7 @@ func (x *ACPServeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ACPServeResponse.ProtoReflect.Descriptor instead.
 func (*ACPServeResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{103}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{133}
 }
 
 func (x *ACPServeResponse) GetServiceName() string {
@@ -8974,7 +12994,7 @@ type ACPPairRequest struct {
 
 func (x *ACPPairRequest) Reset() {
 	*x = ACPPairRequest{}
-	mi := &file_api_agentmesh_proto_msgTypes[104]
+	mi := &file_api_agentmesh_proto_msgTypes[134]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8986,7 +13006,7 @@ func (x *ACPPairRequest) String() string {
 func (*ACPPairRequest) ProtoMessage() {}
 
 func (x *ACPPairRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[104]
+	mi := &file_api_agentmesh_proto_msgTypes[134]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8999,7 +13019,7 @@ func (x *ACPPairRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ACPPairRequest.ProtoReflect.Descriptor instead.
 func (*ACPPairRequest) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{104}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{134}
 }
 
 func (x *ACPPairRequest) GetServiceName() string {
@@ -9052,7 +13072,7 @@ type ACPPairResponse struct {
 
 func (x *ACPPairResponse) Reset() {
 	*x = ACPPairResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[105]
+	mi := &file_api_agentmesh_proto_msgTypes[135]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9064,7 +13084,7 @@ func (x *ACPPairResponse) String() string {
 func (*ACPPairResponse) ProtoMessage() {}
 
 func (x *ACPPairResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[105]
+	mi := &file_api_agentmesh_proto_msgTypes[135]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9077,7 +13097,7 @@ func (x *ACPPairResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ACPPairResponse.ProtoReflect.Descriptor instead.
 func (*ACPPairResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{105}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{135}
 }
 
 func (x *ACPPairResponse) GetServiceName() string {
@@ -9139,7 +13159,7 @@ type ACPStatusResponse struct {
 
 func (x *ACPStatusResponse) Reset() {
 	*x = ACPStatusResponse{}
-	mi := &file_api_agentmesh_proto_msgTypes[106]
+	mi := &file_api_agentmesh_proto_msgTypes[136]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -9151,7 +13171,7 @@ func (x *ACPStatusResponse) String() string {
 func (*ACPStatusResponse) ProtoMessage() {}
 
 func (x *ACPStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_agentmesh_proto_msgTypes[106]
+	mi := &file_api_agentmesh_proto_msgTypes[136]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -9164,7 +13184,7 @@ func (x *ACPStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ACPStatusResponse.ProtoReflect.Descriptor instead.
 func (*ACPStatusResponse) Descriptor() ([]byte, []int) {
-	return file_api_agentmesh_proto_rawDescGZIP(), []int{106}
+	return file_api_agentmesh_proto_rawDescGZIP(), []int{136}
 }
 
 func (x *ACPStatusResponse) GetEnabled() bool {
@@ -9185,14 +13205,24 @@ var File_api_agentmesh_proto protoreflect.FileDescriptor
 
 const file_api_agentmesh_proto_rawDesc = "" +
 	"\n" +
-	"\x13api/agentmesh.proto\x12\fagentmesh.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"L\n" +
+	"\x13api/agentmesh.proto\x12\fagentmesh.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xc7\x02\n" +
 	"\tAuthFrame\x12\x18\n" +
 	"\abiscuit\x18\x01 \x01(\fR\abiscuit\x12%\n" +
-	"\x0etarget_service\x18\x02 \x01(\tR\rtargetService\"X\n" +
+	"\x0etarget_service\x18\x02 \x01(\tR\rtargetService\x12!\n" +
+	"\ftuple_digest\x18\x03 \x01(\fR\vtupleDigest\x12R\n" +
+	"\x15execution_tuple_quote\x18\x04 \x01(\v2\x1e.agentmesh.v1.HardwareEvidenceR\x13executionTupleQuote\x12.\n" +
+	"\x13channel_binding_sig\x18\x05 \x01(\fR\x11channelBindingSig\x12(\n" +
+	"\x10quorum_min_epoch\x18\x06 \x01(\x04R\x0equorumMinEpoch\x12(\n" +
+	"\x10live_taint_quote\x18\a \x01(\fR\x0eliveTaintQuote\"\xd3\x02\n" +
 	"\fAuthResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12\x18\n" +
-	"\abiscuit\x18\x03 \x01(\fR\abiscuit\"\xc5\x01\n" +
+	"\abiscuit\x18\x03 \x01(\fR\abiscuit\x12!\n" +
+	"\ftuple_digest\x18\x04 \x01(\fR\vtupleDigest\x12R\n" +
+	"\x15execution_tuple_quote\x18\x05 \x01(\v2\x1e.agentmesh.v1.HardwareEvidenceR\x13executionTupleQuote\x12.\n" +
+	"\x13channel_binding_sig\x18\x06 \x01(\fR\x11channelBindingSig\x12(\n" +
+	"\x10quorum_min_epoch\x18\a \x01(\x04R\x0equorumMinEpoch\x12(\n" +
+	"\x10live_taint_quote\x18\b \x01(\fR\x0eliveTaintQuote\"\xc5\x01\n" +
 	"\fRouterGoAway\x129\n" +
 	"\x06reason\x18\x01 \x01(\x0e2!.agentmesh.v1.RouterGoAway.ReasonR\x06reason\x12:\n" +
 	"\vretry_after\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\n" +
@@ -9201,19 +13231,39 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x12REASON_UNSPECIFIED\x10\x00\x12\f\n" +
 	"\bDRAINING\x10\x01\x12\x0e\n" +
 	"\n" +
-	"OVERLOADED\x10\x02\"\x8e\x02\n" +
+	"OVERLOADED\x10\x02\"\x98\b\n" +
 	"\tMeshEvent\x120\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x1c.agentmesh.v1.MeshEvent.TypeR\x04type\x12\x17\n" +
 	"\apeer_id\x18\x02 \x01(\tR\x06peerId\x129\n" +
 	"\n" +
 	"event_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\teventTime\x12$\n" +
 	"\x0enew_public_key\x18\x04 \x01(\fR\fnewPublicKey\x12\x1c\n" +
-	"\tsignature\x18\x05 \x01(\fR\tsignature\"7\n" +
+	"\tsignature\x18\x05 \x01(\fR\tsignature\x12!\n" +
+	"\fquorum_epoch\x18\x06 \x01(\x04R\vquorumEpoch\x12$\n" +
+	"\x0esigning_key_id\x18\a \x01(\rR\fsigningKeyId\x12\x15\n" +
+	"\x06seq_no\x18\b \x01(\x04R\x05seqNo\x12T\n" +
+	"\x14transparency_receipt\x18\t \x01(\v2!.agentmesh.v1.TransparencyReceiptR\x13transparencyReceipt\x12\x18\n" +
+	"\apayload\x18\n" +
+	" \x01(\fR\apayload\x12;\n" +
+	"\troughtime\x18\v \x01(\v2\x1d.agentmesh.v1.RoughtimeAnchorR\troughtime\x12+\n" +
+	"\x11revocation_digest\x18\f \x01(\fR\x10revocationDigest\x12-\n" +
+	"\x13revoked_hw_key_hash\x18\r \x01(\fR\x10revokedHwKeyHash\x12H\n" +
+	"\x12downgraded_hw_tier\x18\x0e \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\x10downgradedHwTier\x12&\n" +
+	"\x0fprev_event_hash\x18\x0f \x01(\fR\rprevEventHash\x12P\n" +
+	"\x16revocation_expire_time\x18\x10 \x01(\v2\x1a.google.protobuf.TimestampR\x14revocationExpireTime\x12=\n" +
+	"\x1brevoked_intermediate_key_id\x18\x11 \x01(\rR\x18revokedIntermediateKeyId\"\xd4\x01\n" +
 	"\x04Type\x12\n" +
 	"\n" +
 	"\x06BANNED\x10\x00\x12\x10\n" +
 	"\fKEY_ROTATION\x10\x01\x12\x11\n" +
-	"\rPOLICY_UPDATE\x10\x02\"\xd9\x02\n" +
+	"\rPOLICY_UPDATE\x10\x02\x12\x14\n" +
+	"\x10EPOCH_CHECKPOINT\x10\x03\x12\x18\n" +
+	"\x14INTERMEDIATE_REVOKED\x10\x04\x12\x15\n" +
+	"\x11QUARANTINE_COMMIT\x10\x05\x12\x12\n" +
+	"\x0eHW_KEY_REVOKED\x10\x06\x12\x16\n" +
+	"\x12HW_TIER_DOWNGRADED\x10\a\x12\x13\n" +
+	"\x0fSUBJECT_REVOKED\x10\b\x12\x13\n" +
+	"\x0fBISCUIT_REVOKED\x10\t\"\xed\x03\n" +
 	"\rEnrollRequest\x12\x10\n" +
 	"\x03jwt\x18\x01 \x01(\tR\x03jwt\x12\x17\n" +
 	"\apeer_id\x18\x02 \x01(\tR\x06peerId\x12\x1d\n" +
@@ -9222,17 +13272,24 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x0erequested_role\x18\x04 \x01(\tR\rrequestedRole\x12?\n" +
 	"\x06labels\x18\x05 \x03(\v2'.agentmesh.v1.EnrollRequest.LabelsEntryR\x06labels\x12*\n" +
 	"\x11challenge_unix_ms\x18\x06 \x01(\x03R\x0fchallengeUnixMs\x12/\n" +
-	"\x13challenge_signature\x18\a \x01(\fR\x12challengeSignature\x1a9\n" +
+	"\x13challenge_signature\x18\a \x01(\fR\x12challengeSignature\x12K\n" +
+	"\x11hardware_evidence\x18\b \x01(\v2\x1e.agentmesh.v1.HardwareEvidenceR\x10hardwareEvidence\x12(\n" +
+	"\x10quorum_min_epoch\x18\t \x01(\x04R\x0equorumMinEpoch\x12\x1b\n" +
+	"\tclone_gen\x18\n" +
+	" \x01(\fR\bcloneGen\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xfb\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9f\x03\n" +
 	"\x0eEnrollResponse\x12#\n" +
 	"\rbiscuit_token\x18\x01 \x01(\fR\fbiscuitToken\x12#\n" +
 	"\rerror_message\x18\x02 \x01(\tR\ferrorMessage\x127\n" +
 	"\x18control_plane_public_key\x18\x03 \x01(\fR\x15controlPlanePublicKey\x12)\n" +
 	"\x10router_addresses\x18\x04 \x03(\tR\x0frouterAddresses\x12;\n" +
 	"\vexpire_time\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"expireTime\"\x82\x03\n" +
+	"expireTime\x12!\n" +
+	"\fquorum_epoch\x18\x06 \x01(\x04R\vquorumEpoch\x12;\n" +
+	"\troughtime\x18\a \x01(\v2\x1d.agentmesh.v1.RoughtimeAnchorR\troughtime\x12B\n" +
+	"\x0finitial_key_set\x18\b \x01(\v2\x1a.agentmesh.v1.KeysResponseR\rinitialKeySet\"\x96\x04\n" +
 	"\x16BootstrapEnrollRequest\x12'\n" +
 	"\x0fbootstrap_token\x18\x01 \x01(\tR\x0ebootstrapToken\x12\x17\n" +
 	"\apeer_id\x18\x02 \x01(\tR\x06peerId\x12\x1d\n" +
@@ -9241,10 +13298,14 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x0erequested_role\x18\x04 \x01(\tR\rrequestedRole\x12H\n" +
 	"\x06labels\x18\x05 \x03(\v20.agentmesh.v1.BootstrapEnrollRequest.LabelsEntryR\x06labels\x12*\n" +
 	"\x11challenge_unix_ms\x18\x06 \x01(\x03R\x0fchallengeUnixMs\x12/\n" +
-	"\x13challenge_signature\x18\a \x01(\fR\x12challengeSignature\x1a9\n" +
+	"\x13challenge_signature\x18\a \x01(\fR\x12challengeSignature\x12K\n" +
+	"\x11hardware_evidence\x18\b \x01(\v2\x1e.agentmesh.v1.HardwareEvidenceR\x10hardwareEvidence\x12(\n" +
+	"\x10quorum_min_epoch\x18\t \x01(\x04R\x0equorumMinEpoch\x12\x1b\n" +
+	"\tclone_gen\x18\n" +
+	" \x01(\fR\bcloneGen\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf0\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x94\x04\n" +
 	"\x17BootstrapEnrollResponse\x126\n" +
 	"\x06status\x18\x01 \x01(\x0e2\x1e.agentmesh.v1.EnrollmentStatusR\x06status\x12#\n" +
 	"\rbiscuit_token\x18\x02 \x01(\fR\fbiscuitToken\x122\n" +
@@ -9253,15 +13314,25 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x18control_plane_public_key\x18\x05 \x01(\fR\x15controlPlanePublicKey\x12)\n" +
 	"\x10router_addresses\x18\x06 \x03(\tR\x0frouterAddresses\x12;\n" +
 	"\vexpire_time\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"expireTime\"b\n" +
+	"expireTime\x12!\n" +
+	"\fquorum_epoch\x18\b \x01(\x04R\vquorumEpoch\x12;\n" +
+	"\troughtime\x18\t \x01(\v2\x1d.agentmesh.v1.RoughtimeAnchorR\troughtime\x12B\n" +
+	"\x0finitial_key_set\x18\n" +
+	" \x01(\v2\x1a.agentmesh.v1.KeysResponseR\rinitialKeySet\"b\n" +
 	"\x0eServiceIngress\x12:\n" +
 	"\tauth_mode\x18\x01 \x01(\x0e2\x1d.agentmesh.v1.IngressAuthModeR\bauthMode\x12\x14\n" +
-	"\x05allow\x18\x02 \x03(\tR\x05allow\"\xaa\x01\n" +
+	"\x05allow\x18\x02 \x03(\tR\x05allow\"\xb6\x03\n" +
 	"\vServiceInfo\x12-\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x19.agentmesh.v1.ServiceTypeR\x04type\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
 	"\vdescription\x18\x03 \x01(\tR\vdescription\x126\n" +
-	"\aingress\x18\x04 \x01(\v2\x1c.agentmesh.v1.ServiceIngressR\aingress\"\x9b\x01\n" +
+	"\aingress\x18\x04 \x01(\v2\x1c.agentmesh.v1.ServiceIngressR\aingress\x125\n" +
+	"\n" +
+	"flow_roles\x18\x05 \x03(\x0e2\x16.agentmesh.v1.FlowRoleR\tflowRoles\x120\n" +
+	"\x14tool_manifest_sha256\x18\x06 \x01(\fR\x12toolManifestSha256\x12!\n" +
+	"\ftaint_labels\x18\a \x03(\tR\vtaintLabels\x12G\n" +
+	"\x12min_caller_hw_tier\x18\b \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\x0fminCallerHwTier\x125\n" +
+	"\x17required_caller_hw_caps\x18\t \x01(\x04R\x14requiredCallerHwCaps\"\x9b\x01\n" +
 	"\x0eCommandBackend\x12\x18\n" +
 	"\acommand\x18\x01 \x03(\tR\acommand\x127\n" +
 	"\x03env\x18\x02 \x03(\v2%.agentmesh.v1.CommandBackend.EnvEntryR\x03env\x1a6\n" +
@@ -9278,7 +13349,7 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12&\n" +
 	"\x0flocal_proxy_url\x18\x02 \x01(\tR\rlocalProxyUrl\x12\x19\n" +
 	"\bsrv_name\x18\x03 \x01(\tR\asrvName\x12'\n" +
-	"\x0fsrv_description\x18\x04 \x01(\tR\x0esrvDescription\"\xbc\x02\n" +
+	"\x0fsrv_description\x18\x04 \x01(\tR\x0esrvDescription\"\x81\x06\n" +
 	"\x18ControlPlaneInfoResponse\x12\x1f\n" +
 	"\voidc_issuer\x18\x01 \x01(\tR\n" +
 	"oidcIssuer\x12\x1b\n" +
@@ -9287,43 +13358,72 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x10router_addresses\x18\x04 \x03(\tR\x0frouterAddresses\x12&\n" +
 	"\x0fbanned_peer_ids\x18\x05 \x03(\tR\rbannedPeerIds\x122\n" +
 	"\arouters\x18\x06 \x03(\v2\x18.agentmesh.v1.RouterInfoR\arouters\x12?\n" +
-	"\tdirectory\x18\a \x01(\v2!.agentmesh.v1.DirectoryParametersR\tdirectory\"\xbb\x01\n" +
+	"\tdirectory\x18\a \x01(\v2!.agentmesh.v1.DirectoryParametersR\tdirectory\x12!\n" +
+	"\fquorum_epoch\x18\b \x01(\x04R\vquorumEpoch\x12.\n" +
+	"\x13kademlia_epoch_salt\x18\t \x01(\fR\x11kademliaEpochSalt\x12$\n" +
+	"\x0esigning_key_id\x18\n" +
+	" \x01(\rR\fsigningKeyId\x12\x1c\n" +
+	"\tsignature\x18\v \x01(\fR\tsignature\x12.\n" +
+	"\x13revocation_head_seq\x18\f \x01(\x04R\x11revocationHeadSeq\x120\n" +
+	"\x14revocation_head_hash\x18\r \x01(\fR\x12revocationHeadHash\x12;\n" +
+	"\troughtime\x18\x0e \x01(\v2\x1d.agentmesh.v1.RoughtimeAnchorR\troughtime\x12T\n" +
+	"\x14transparency_receipt\x18\x0f \x01(\v2!.agentmesh.v1.TransparencyReceiptR\x13transparencyReceipt\x127\n" +
+	"\tsign_time\x18\x10 \x01(\v2\x1a.google.protobuf.TimestampR\bsignTime\"\xa0\x04\n" +
 	"\x13DirectoryParameters\x12 \n" +
 	"\vreplication\x18\x01 \x01(\x05R\vreplication\x12H\n" +
 	"\x12reprovide_interval\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\x11reprovideInterval\x128\n" +
 	"\n" +
-	"record_ttl\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\trecordTtl\"\xa7\x02\n" +
+	"record_ttl\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\trecordTtl\x12\x19\n" +
+	"\bquorum_w\x18\x04 \x01(\rR\aquorumW\x12\x19\n" +
+	"\bquorum_r\x18\x05 \x01(\rR\aquorumR\x12)\n" +
+	"\x11max_per_hw_family\x18\x06 \x01(\rR\x0emaxPerHwFamily\x12(\n" +
+	"\x10max_per_operator\x18\a \x01(\rR\x0emaxPerOperator\x12\x1f\n" +
+	"\vmin_domains\x18\b \x01(\rR\n" +
+	"minDomains\x12M\n" +
+	"\x15max_partition_horizon\x18\t \x01(\v2\x19.google.protobuf.DurationR\x13maxPartitionHorizon\x124\n" +
+	"\x16min_partition_stratum0\x18\n" +
+	" \x01(\rR\x14minPartitionStratum0\x122\n" +
+	"\x15min_partition_domains\x18\v \x01(\rR\x13minPartitionDomains\"\xa7\x02\n" +
 	"\x10DirectoryRequest\x12:\n" +
 	"\aprovide\x18\x01 \x01(\v2\x1e.agentmesh.v1.DirectoryProvideH\x00R\aprovide\x12M\n" +
 	"\x0efind_providers\x18\x02 \x01(\v2$.agentmesh.v1.DirectoryFindProvidersH\x00R\rfindProviders\x12>\n" +
 	"\tfind_peer\x18\x03 \x01(\v2\x1f.agentmesh.v1.DirectoryFindPeerH\x00R\bfindPeer\x12=\n" +
 	"\bwithdraw\x18\x04 \x01(\v2\x1f.agentmesh.v1.DirectoryWithdrawH\x00R\bwithdrawB\t\n" +
-	"\arequest\"\xec\x01\n" +
+	"\arequest\"\xb5\x02\n" +
 	"\x10DirectoryProvide\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
 	"\x05addrs\x18\x02 \x03(\tR\x05addrs\x12\x1a\n" +
 	"\bprovider\x18\x03 \x01(\tR\bprovider\x12\x18\n" +
 	"\aservice\x18\x04 \x01(\tR\aservice\x126\n" +
 	"\aingress\x18\x05 \x01(\v2\x1c.agentmesh.v1.ServiceIngressR\aingress\x12B\n" +
-	"\tdocuments\x18\x06 \x01(\v2$.agentmesh.v1.SignedIngressDocumentsR\tdocuments\"A\n" +
+	"\tdocuments\x18\x06 \x01(\v2$.agentmesh.v1.SignedIngressDocumentsR\tdocuments\x12G\n" +
+	"\rsigned_record\x18\a \x01(\v2\".agentmesh.v1.SignedProviderRecordR\fsignedRecord\"\x8e\x01\n" +
 	"\x11DirectoryWithdraw\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x1a\n" +
-	"\bprovider\x18\x02 \x01(\tR\bprovider\"@\n" +
+	"\bprovider\x18\x02 \x01(\tR\bprovider\x12K\n" +
+	"\x11signed_withdrawal\x18\x03 \x01(\v2\x1e.agentmesh.v1.SignedWithdrawalR\x10signedWithdrawal\"y\n" +
 	"\x16DirectoryFindProviders\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
-	"\x05limit\x18\x02 \x01(\rR\x05limit\",\n" +
+	"\x05limit\x18\x02 \x01(\rR\x05limit\x12!\n" +
+	"\fcaller_nonce\x18\x03 \x01(\fR\vcallerNonce\x12\x14\n" +
+	"\x05epoch\x18\x04 \x01(\x04R\x05epoch\"e\n" +
 	"\x11DirectoryFindPeer\x12\x17\n" +
-	"\apeer_id\x18\x01 \x01(\tR\x06peerId\"\x8f\x01\n" +
+	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12!\n" +
+	"\fcaller_nonce\x18\x02 \x01(\fR\vcallerNonce\x12\x14\n" +
+	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\"\xaf\x02\n" +
 	"\x11DirectoryResponse\x126\n" +
 	"\tproviders\x18\x01 \x03(\v2\x18.agentmesh.v1.PeerRecordR\tproviders\x12,\n" +
 	"\x04peer\x18\x02 \x01(\v2\x18.agentmesh.v1.PeerRecordR\x04peer\x12\x14\n" +
-	"\x05error\x18\x03 \x01(\tR\x05error\"\xb7\x01\n" +
+	"\x05error\x18\x03 \x01(\tR\x05error\x12T\n" +
+	"\x11placement_receipt\x18\x04 \x01(\v2'.agentmesh.v1.DirectoryPlacementReceiptR\x10placementReceipt\x12H\n" +
+	"\rsigned_answer\x18\x05 \x01(\v2#.agentmesh.v1.SignedDirectoryAnswerR\fsignedAnswer\"\x80\x02\n" +
 	"\n" +
 	"PeerRecord\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12\x14\n" +
 	"\x05addrs\x18\x02 \x03(\tR\x05addrs\x126\n" +
 	"\aingress\x18\x03 \x01(\v2\x1c.agentmesh.v1.ServiceIngressR\aingress\x12B\n" +
-	"\tdocuments\x18\x04 \x01(\v2$.agentmesh.v1.SignedIngressDocumentsR\tdocuments\"\x8f\x02\n" +
+	"\tdocuments\x18\x04 \x01(\v2$.agentmesh.v1.SignedIngressDocumentsR\tdocuments\x12G\n" +
+	"\rsigned_record\x18\x05 \x01(\v2\".agentmesh.v1.SignedProviderRecordR\fsignedRecord\"\x8f\x02\n" +
 	"\x0fIngressDocument\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12!\n" +
 	"\fcontent_type\x18\x02 \x01(\tR\vcontentType\x12\x12\n" +
@@ -9341,7 +13441,7 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"expireTime\"Y\n" +
 	"\x16SignedIngressDocuments\x12\x18\n" +
 	"\apayload\x18\x01 \x01(\fR\apayload\x12%\n" +
-	"\x0epeer_signature\x18\x02 \x01(\fR\rpeerSignature\"\xaa\x02\n" +
+	"\x0epeer_signature\x18\x02 \x01(\fR\rpeerSignature\"\xcc\x04\n" +
 	"\n" +
 	"RouterInfo\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12\x1c\n" +
@@ -9350,10 +13450,18 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\vconnections\x18\x04 \x01(\x05R\vconnections\x12)\n" +
 	"\x10connection_limit\x18\x05 \x01(\x05R\x0fconnectionLimit\x12\x1f\n" +
 	"\vingress_url\x18\x06 \x01(\tR\n" +
-	"ingressUrl\x1a9\n" +
+	"ingressUrl\x123\n" +
+	"\ahw_tier\x18\a \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\x06hwTier\x12\x1b\n" +
+	"\thw_family\x18\b \x01(\tR\bhwFamily\x126\n" +
+	"\astratum\x18\t \x01(\x0e2\x1c.agentmesh.v1.NetworkStratumR\astratum\x12\x1e\n" +
+	"\vhw_key_hash\x18\n" +
+	" \x01(\fR\thwKeyHash\x12'\n" +
+	"\x0foperator_domain\x18\v \x01(\tR\x0eoperatorDomain\x12-\n" +
+	"\x13vrf_public_key_p256\x18\f \x01(\fR\x10vrfPublicKeyP256\x12\x1e\n" +
+	"\vhw_cap_mask\x18\r \x01(\x04R\thwCapMask\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xa1\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd9\x04\n" +
 	"\x12RouterLeaseRequest\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12\x1c\n" +
 	"\taddresses\x18\x02 \x03(\tR\taddresses\x12\x18\n" +
@@ -9367,12 +13475,16 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x10connection_limit\x18\n" +
 	" \x01(\x05R\x0fconnectionLimit\x12\x1f\n" +
 	"\vingress_url\x18\v \x01(\tR\n" +
-	"ingressUrl\"\x82\x01\n" +
+	"ingressUrl\x12*\n" +
+	"\x11redact_peer_graph\x18\f \x01(\bR\x0fredactPeerGraph\x12I\n" +
+	"\x11requested_stratum\x18\r \x01(\x0e2\x1c.agentmesh.v1.NetworkStratumR\x10requestedStratum\x12?\n" +
+	"\vfresh_quote\x18\x0e \x01(\v2\x1e.agentmesh.v1.HardwareEvidenceR\n" +
+	"freshQuote\"\x82\x01\n" +
 	"\x13RouterLeaseResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12;\n" +
 	"\vexpire_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"expireTime\"\x95\x03\n" +
+	"expireTime\"\x80\a\n" +
 	"\n" +
 	"PolicyRole\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12'\n" +
@@ -9383,14 +13495,23 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x04http\x18\x06 \x03(\v2\x17.agentmesh.v1.HTTPGrantR\x04http\x12'\n" +
 	"\x0fallowed_publish\x18\a \x03(\tR\x0eallowedPublish\x12C\n" +
 	"\x0fallowed_ingress\x18\b \x03(\v2\x1a.agentmesh.v1.IngressGrantR\x0eallowedIngress\x126\n" +
-	"\x17allow_ingress_documents\x18\t \x01(\bR\x15allowIngressDocuments\"w\n" +
+	"\x17allow_ingress_documents\x18\t \x01(\bR\x15allowIngressDocuments\x12:\n" +
+	"\vmin_hw_tier\x18\n" +
+	" \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\tminHwTier\x12E\n" +
+	"\x11min_actor_hw_tier\x18\v \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\x0eminActorHwTier\x124\n" +
+	"\x17require_hw_pop_on_https\x18\f \x01(\bR\x13requireHwPopOnHttps\x12P\n" +
+	"\x17require_fresh_check_ttl\x18\r \x01(\v2\x19.google.protobuf.DurationR\x14requireFreshCheckTtl\x12(\n" +
+	"\x10required_hw_caps\x18\x0e \x01(\x04R\x0erequiredHwCaps\x123\n" +
+	"\x16required_actor_hw_caps\x18\x0f \x01(\x04R\x13requiredActorHwCaps\x12E\n" +
+	"\x1fallowed_declassifier_key_hashes\x18\x10 \x03(\fR\x1callowedDeclassifierKeyHashes\x128\n" +
+	"\x18partition_reseed_allowed\x18\x11 \x01(\bR\x16partitionReseedAllowed\"w\n" +
 	"\fIngressGrant\x12\x1a\n" +
 	"\bservices\x18\x01 \x03(\tR\bservices\x12K\n" +
 	"\x12allowed_auth_modes\x18\x02 \x03(\x0e2\x1d.agentmesh.v1.IngressAuthModeR\x10allowedAuthModes\"U\n" +
 	"\tHTTPGrant\x12\x18\n" +
 	"\aservice\x18\x01 \x01(\tR\aservice\x12\x18\n" +
 	"\amethods\x18\x02 \x03(\tR\amethods\x12\x14\n" +
-	"\x05paths\x18\x03 \x03(\tR\x05paths\"\xd6\x04\n" +
+	"\x05paths\x18\x03 \x03(\tR\x05paths\"\x96\a\n" +
 	"\x11EgressDestination\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
@@ -9412,7 +13533,14 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\n" +
 	"transforms\x18\f \x03(\v2\x1d.agentmesh.v1.EgressTransformR\n" +
 	"transforms\x12P\n" +
-	"\x11ingress_documents\x18\r \x03(\v2#.agentmesh.v1.EgressIngressDocumentR\x10ingressDocuments\"\xab\x02\n" +
+	"\x11ingress_documents\x18\r \x03(\v2#.agentmesh.v1.EgressIngressDocumentR\x10ingressDocuments\x12:\n" +
+	"\vmin_hw_tier\x18\x0e \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\tminHwTier\x12G\n" +
+	"\x12min_server_hw_tier\x18\x0f \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\x0fminServerHwTier\x125\n" +
+	"\n" +
+	"flow_roles\x18\x10 \x03(\x0e2\x16.agentmesh.v1.FlowRoleR\tflowRoles\x12!\n" +
+	"\ftaint_labels\x18\x11 \x03(\tR\vtaintLabels\x12(\n" +
+	"\x10required_hw_caps\x18\x12 \x01(\x04R\x0erequiredHwCaps\x125\n" +
+	"\x17required_server_hw_caps\x18\x13 \x01(\x04R\x14requiredServerHwCaps\"\xab\x02\n" +
 	"\x14HTTPMessageSignature\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05label\x18\x02 \x01(\tR\x05label\x124\n" +
@@ -9514,11 +13642,15 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\brole_arn\x18\x01 \x01(\tR\aroleArn\x12%\n" +
 	"\x0esession_policy\x18\x02 \x01(\tR\rsessionPolicy\"*\n" +
 	"\x10PlatformIdentity\x12\x16\n" +
-	"\x06scopes\x18\x01 \x03(\tR\x06scopes\"\xb9\x01\n" +
+	"\x06scopes\x18\x01 \x03(\tR\x06scopes\"\x83\x03\n" +
 	"\rPolicyBinding\x12\x12\n" +
 	"\x04role\x18\x01 \x01(\tR\x04role\x12\x18\n" +
 	"\amembers\x18\x02 \x03(\tR\amembers\x12?\n" +
-	"\x06claims\x18\x03 \x03(\v2'.agentmesh.v1.PolicyBinding.ClaimsEntryR\x06claims\x1a9\n" +
+	"\x06claims\x18\x03 \x03(\v2'.agentmesh.v1.PolicyBinding.ClaimsEntryR\x06claims\x12:\n" +
+	"\vmin_hw_tier\x18\x04 \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\tminHwTier\x12.\n" +
+	"\x13allowed_hw_families\x18\x05 \x03(\tR\x11allowedHwFamilies\x122\n" +
+	"\x15allowed_tuple_digests\x18\x06 \x03(\fR\x13allowedTupleDigests\x12(\n" +
+	"\x10required_hw_caps\x18\a \x01(\x04R\x0erequiredHwCaps\x1a9\n" +
 	"\vClaimsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9d\x02\n" +
@@ -9528,33 +13660,55 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x06egress\x18\x03 \x03(\v2\x1f.agentmesh.v1.EgressDestinationR\x06egress\x12'\n" +
 	"\x0fattested_claims\x18\x04 \x03(\tR\x0eattestedClaims\x12B\n" +
 	"\x0egateway_policy\x18\x05 \x01(\v2\x1b.agentmesh.v1.GatewayPolicyR\rgatewayPolicy\"\x18\n" +
-	"\x16PolicyConfigGetRequest\"\x82\x01\n" +
+	"\x16PolicyConfigGetRequest\"\x9d\x03\n" +
 	"\x17PolicyConfigGetResponse\x12#\n" +
 	"\rdatalog_rules\x18\x01 \x03(\tR\fdatalogRules\x12B\n" +
-	"\x0egateway_policy\x18\x02 \x01(\v2\x1b.agentmesh.v1.GatewayPolicyR\rgatewayPolicy\"L\n" +
+	"\x0egateway_policy\x18\x02 \x01(\v2\x1b.agentmesh.v1.GatewayPolicyR\rgatewayPolicy\x12!\n" +
+	"\fpolicy_epoch\x18\x03 \x01(\x04R\vpolicyEpoch\x12#\n" +
+	"\rpolicy_digest\x18\x04 \x01(\fR\fpolicyDigest\x12$\n" +
+	"\x0esigning_key_id\x18\x05 \x01(\rR\fsigningKeyId\x12\x1c\n" +
+	"\tsignature\x18\x06 \x01(\fR\tsignature\x12T\n" +
+	"\x14transparency_receipt\x18\a \x01(\v2!.agentmesh.v1.TransparencyReceiptR\x13transparencyReceipt\x127\n" +
+	"\tsign_time\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\bsignTime\"L\n" +
 	"\x1aPolicyConfigUpdateResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\"\x1a\n" +
 	"\x18EgressAssignmentsRequest\"T\n" +
 	"\x19EgressAssignmentsResponse\x127\n" +
-	"\x06egress\x18\x01 \x03(\v2\x1f.agentmesh.v1.EgressDestinationR\x06egress\"\x88\x01\n" +
+	"\x06egress\x18\x01 \x03(\v2\x1f.agentmesh.v1.EgressDestinationR\x06egress\"\xaf\x06\n" +
 	"\fKeysResponse\x12\x1f\n" +
 	"\vpublic_keys\x18\x01 \x03(\fR\n" +
 	"publicKeys\x127\n" +
 	"\tsign_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\bsignTime\x12\x1e\n" +
 	"\n" +
 	"signatures\x18\x03 \x03(\fR\n" +
-	"signatures\"\x9d\x01\n" +
+	"signatures\x12!\n" +
+	"\fquorum_epoch\x18\x04 \x01(\x04R\vquorumEpoch\x127\n" +
+	"\troot_keys\x18\x05 \x03(\v2\x1a.agentmesh.v1.RootKeyEntryR\brootKeys\x12S\n" +
+	"\x12intermediate_certs\x18\x06 \x03(\v2$.agentmesh.v1.IntermediateIssuerCertR\x11intermediateCerts\x12?\n" +
+	"\x1crevoked_intermediate_key_ids\x18\a \x03(\rR\x19revokedIntermediateKeyIds\x12X\n" +
+	"\x12domain_attestation\x18\b \x01(\v2).agentmesh.v1.MultiDomainAttestationProofR\x11domainAttestation\x12T\n" +
+	"\x14transparency_receipt\x18\t \x01(\v2!.agentmesh.v1.TransparencyReceiptR\x13transparencyReceipt\x12;\n" +
+	"\troughtime\x18\n" +
+	" \x01(\v2\x1d.agentmesh.v1.RoughtimeAnchorR\troughtime\x12\\\n" +
+	"\x18trusted_third_party_keys\x18\v \x03(\v2#.agentmesh.v1.ThirdPartyVerifierKeyR\x15trustedThirdPartyKeys\x127\n" +
+	"\x18threshold_signing_key_id\x18\f \x01(\rR\x15thresholdSigningKeyId\x12/\n" +
+	"\x13threshold_signature\x18\r \x01(\fR\x12thresholdSignature\"\xb1\x02\n" +
 	"\x13TokenRefreshRequest\x12/\n" +
 	"\x13challenge_signature\x18\x01 \x01(\fR\x12challengeSignature\x12*\n" +
 	"\x11challenge_unix_ms\x18\x02 \x01(\x03R\x0fchallengeUnixMs\x12\x17\n" +
 	"\apeer_id\x18\x03 \x01(\tR\x06peerId\x12\x10\n" +
-	"\x03jwt\x18\x04 \x01(\tR\x03jwt\"\x9d\x01\n" +
+	"\x03jwt\x18\x04 \x01(\tR\x03jwt\x12K\n" +
+	"\x11hardware_evidence\x18\x05 \x01(\v2\x1e.agentmesh.v1.HardwareEvidenceR\x10hardwareEvidence\x12(\n" +
+	"\x10quorum_min_epoch\x18\x06 \x01(\x04R\x0equorumMinEpoch\x12\x1b\n" +
+	"\tclone_gen\x18\a \x01(\fR\bcloneGen\"\xfd\x01\n" +
 	"\x14TokenRefreshResponse\x12#\n" +
 	"\rbiscuit_token\x18\x01 \x01(\fR\fbiscuitToken\x12;\n" +
 	"\vexpire_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"expireTime\x12#\n" +
-	"\rerror_message\x18\x03 \x01(\tR\ferrorMessage\"J\n" +
+	"\rerror_message\x18\x03 \x01(\tR\ferrorMessage\x12!\n" +
+	"\fquorum_epoch\x18\x04 \x01(\x04R\vquorumEpoch\x12;\n" +
+	"\troughtime\x18\x05 \x01(\v2\x1d.agentmesh.v1.RoughtimeAnchorR\troughtime\"J\n" +
 	"\x11NodeCatalogReport\x125\n" +
 	"\bservices\x18\x01 \x03(\v2\x19.agentmesh.v1.ServiceInfoR\bservices\"-\n" +
 	"\x12TokenRevokeRequest\x12\x17\n" +
@@ -9619,7 +13773,7 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x05email\x18\x03 \x01(\tR\x05email\x12\x12\n" +
 	"\x04role\x18\x04 \x01(\tR\x04role\x12;\n" +
 	"\vcreate_time\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"createTime\"\xfc\x03\n" +
+	"createTime\"\x8b\a\n" +
 	"\fEnrolledNode\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12\x12\n" +
 	"\x04role\x18\x02 \x01(\tR\x04role\x12'\n" +
@@ -9635,7 +13789,15 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x06banned\x18\t \x01(\bR\x06banned\x12/\n" +
 	"\x13autonomous_recovery\x18\n" +
 	" \x01(\bR\x12autonomousRecovery\x12\x1c\n" +
-	"\tephemeral\x18\v \x01(\bR\tephemeral\x1a9\n" +
+	"\tephemeral\x18\v \x01(\bR\tephemeral\x123\n" +
+	"\ahw_tier\x18\f \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\x06hwTier\x12\x1b\n" +
+	"\thw_family\x18\r \x01(\tR\bhwFamily\x12\x1e\n" +
+	"\vhw_key_hash\x18\x0e \x01(\fR\thwKeyHash\x12!\n" +
+	"\ftuple_digest\x18\x0f \x01(\fR\vtupleDigest\x12D\n" +
+	"\x10hw_attested_time\x18\x10 \x01(\v2\x1a.google.protobuf.TimestampR\x0ehwAttestedTime\x12\x1e\n" +
+	"\vhw_cap_mask\x18\x11 \x01(\x04R\thwCapMask\x12H\n" +
+	"\x12auditor_tier_floor\x18\x12 \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\x10auditorTierFloor\x12H\n" +
+	"\x10quarantine_state\x18\x13 \x01(\x0e2\x1d.agentmesh.v1.QuarantineStateR\x0fquarantineState\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xae\x02\n" +
@@ -9680,7 +13842,7 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x11control_plane_url\x18\x04 \x01(\tR\x0fcontrolPlaneUrl\x12;\n" +
 	"\x1atrusted_control_plane_keys\x18\x05 \x03(\fR\x17trustedControlPlaneKeys\x129\n" +
 	"\n" +
-	"check_time\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tcheckTime\"\xa6\x03\n" +
+	"check_time\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tcheckTime\"\xef\x05\n" +
 	"\x14PeerEvidenceResponse\x12\x17\n" +
 	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12\x18\n" +
 	"\abiscuit\x18\x02 \x01(\fR\abiscuit\x12#\n" +
@@ -9691,7 +13853,17 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"expireTime\x12%\n" +
 	"\x0erevocation_ids\x18\a \x03(\tR\rrevocationIds\x129\n" +
 	"\n" +
-	"check_time\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tcheckTime\x1a9\n" +
+	"check_time\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tcheckTime\x123\n" +
+	"\ahw_tier\x18\t \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\x06hwTier\x12\x1b\n" +
+	"\thw_family\x18\n" +
+	" \x01(\tR\bhwFamily\x12\x1e\n" +
+	"\vhw_key_hash\x18\v \x01(\fR\thwKeyHash\x12!\n" +
+	"\ftuple_digest\x18\f \x01(\fR\vtupleDigest\x12\x1e\n" +
+	"\vhw_cap_mask\x18\r \x01(\x04R\thwCapMask\x12?\n" +
+	"\vfresh_quote\x18\x0e \x01(\v2\x1e.agentmesh.v1.HardwareEvidenceR\n" +
+	"freshQuote\x12'\n" +
+	"\x0fchallenge_nonce\x18\x0f \x01(\fR\x0echallengeNonce\x12(\n" +
+	"\x10live_taint_quote\x18\x10 \x01(\fR\x0eliveTaintQuote\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xee\x02\n" +
@@ -9712,13 +13884,20 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x06issuer\x18\x01 \x01(\tR\x06issuer\x12\x1b\n" +
 	"\tclient_id\x18\x02 \x01(\tR\bclientId\x12\x1a\n" +
 	"\baudience\x18\x03 \x01(\tR\baudience\x12#\n" +
-	"\rrefresh_token\x18\x04 \x01(\tR\frefreshToken\"\xb9\x01\n" +
+	"\rrefresh_token\x18\x04 \x01(\tR\frefreshToken\"\xf9\x03\n" +
 	"\x15TaskAuthorizationRule\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12!\n" +
 	"\fdisplay_name\x18\x02 \x01(\tR\vdisplayName\x12,\n" +
 	"\x05rules\x18\x03 \x03(\v2\x16.agentmesh.v1.TaskRuleR\x05rules\x12;\n" +
 	"\vexpire_time\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"expireTime\"\xbf\x01\n" +
+	"expireTime\x12!\n" +
+	"\ftaint_labels\x18\x05 \x03(\tR\vtaintLabels\x129\n" +
+	"\fdenied_roles\x18\x06 \x03(\x0e2\x16.agentmesh.v1.FlowRoleR\vdeniedRoles\x12p\n" +
+	"\x15pinned_tool_manifests\x18\a \x03(\v2<.agentmesh.v1.TaskAuthorizationRule.PinnedToolManifestsEntryR\x13pinnedToolManifests\x12&\n" +
+	"\x0ftaint_domain_id\x18\b \x01(\x04R\rtaintDomainId\x1aF\n" +
+	"\x18PinnedToolManifestsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value:\x028\x01\"\xbf\x01\n" +
 	"\bTaskRule\x12 \n" +
 	"\vdescription\x18\x01 \x01(\tR\vdescription\x12)\n" +
 	"\x10allowed_services\x18\x02 \x03(\tR\x0fallowedServices\x129\n" +
@@ -9728,35 +13907,273 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\rallowed_tools\x18\x01 \x03(\tR\fallowedTools\x12'\n" +
 	"\x0fallowed_methods\x18\x02 \x03(\tR\x0eallowedMethods\x12#\n" +
 	"\rallowed_paths\x18\x03 \x03(\tR\fallowedPaths\x12/\n" +
-	"\x13allowed_permissions\x18\x04 \x03(\tR\x12allowedPermissions\"\xee\x01\n" +
+	"\x13allowed_permissions\x18\x04 \x03(\tR\x12allowedPermissions\"\xa2\x03\n" +
 	"\x14TokenExchangeRequest\x12#\n" +
 	"\rsubject_token\x18\x01 \x01(\tR\fsubjectToken\x12@\n" +
 	"\ttask_rule\x18\x02 \x01(\v2#.agentmesh.v1.TaskAuthorizationRuleR\btaskRule\x12\x12\n" +
 	"\x04seal\x18\x03 \x01(\bR\x04seal\x12*\n" +
 	"\x11challenge_unix_ms\x18\x04 \x01(\x03R\x0fchallengeUnixMs\x12/\n" +
-	"\x13challenge_signature\x18\x05 \x01(\fR\x12challengeSignature\"\xa9\x01\n" +
+	"\x13challenge_signature\x18\x05 \x01(\fR\x12challengeSignature\x12Z\n" +
+	"\x19subject_hardware_evidence\x18\x06 \x01(\v2\x1e.agentmesh.v1.HardwareEvidenceR\x17subjectHardwareEvidence\x12V\n" +
+	"\x17actor_hardware_evidence\x18\a \x01(\v2\x1e.agentmesh.v1.HardwareEvidenceR\x15actorHardwareEvidence\"\xa9\x01\n" +
 	"\x15TokenExchangeResponse\x12#\n" +
 	"\rbiscuit_token\x18\x01 \x01(\fR\fbiscuitToken\x12;\n" +
 	"\vexpire_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"expireTime\x12\x14\n" +
 	"\x05roles\x18\x03 \x03(\tR\x05roles\x12\x18\n" +
-	"\asubject\x18\x04 \x01(\tR\asubject\"\xc6\x01\n" +
+	"\asubject\x18\x04 \x01(\tR\asubject\"\x97\x02\n" +
 	"\x0fSTSTokenRequest\x12\x18\n" +
 	"\abiscuit\x18\x01 \x01(\fR\abiscuit\x12 \n" +
 	"\vdestination\x18\x02 \x01(\tR\vdestination\x12\x1a\n" +
 	"\baudience\x18\x03 \x01(\tR\baudience\x12*\n" +
 	"\x11challenge_unix_ms\x18\x04 \x01(\x03R\x0fchallengeUnixMs\x12/\n" +
-	"\x13challenge_signature\x18\x05 \x01(\fR\x12challengeSignature\"\xae\x01\n" +
+	"\x13challenge_signature\x18\x05 \x01(\fR\x12challengeSignature\x12%\n" +
+	"\x0epayload_sha256\x18\x06 \x01(\fR\rpayloadSha256\x12(\n" +
+	"\x10live_taint_quote\x18\a \x01(\fR\x0eliveTaintQuote\"\xae\x01\n" +
 	"\x10STSTokenResponse\x12\x10\n" +
 	"\x03jwt\x18\x01 \x01(\tR\x03jwt\x12;\n" +
 	"\vexpire_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"expireTime\x12\x18\n" +
 	"\asubject\x18\x03 \x01(\tR\asubject\x12\x14\n" +
 	"\x05roles\x18\x04 \x03(\tR\x05roles\x12\x1b\n" +
-	"\ttask_name\x18\x05 \x01(\tR\btaskName\"d\n" +
+	"\ttask_name\x18\x05 \x01(\tR\btaskName\"v\n" +
+	"\x11PeerTierDowngrade\x12\x17\n" +
+	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12H\n" +
+	"\x12downgraded_hw_tier\x18\x02 \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\x10downgradedHwTier\"\xe7\x04\n" +
 	"\x13RevocationsResponse\x12%\n" +
 	"\x0erevocation_ids\x18\x01 \x03(\tR\rrevocationIds\x12&\n" +
-	"\x0fbanned_peer_ids\x18\x02 \x03(\tR\rbannedPeerIds\"\xf2\x03\n" +
+	"\x0fbanned_peer_ids\x18\x02 \x03(\tR\rbannedPeerIds\x121\n" +
+	"\x15revoked_hw_key_hashes\x18\x03 \x03(\fR\x12revokedHwKeyHashes\x126\n" +
+	"\x17revoked_subject_digests\x18\x04 \x03(\fR\x15revokedSubjectDigests\x12?\n" +
+	"\x1crevoked_intermediate_key_ids\x18\x05 \x03(\rR\x19revokedIntermediateKeyIds\x12S\n" +
+	"\x15downgraded_peer_tiers\x18\x06 \x03(\v2\x1f.agentmesh.v1.PeerTierDowngradeR\x13downgradedPeerTiers\x12!\n" +
+	"\fquorum_epoch\x18\a \x01(\x04R\vquorumEpoch\x12.\n" +
+	"\x13revocation_head_seq\x18\b \x01(\x04R\x11revocationHeadSeq\x120\n" +
+	"\x14revocation_head_hash\x18\t \x01(\fR\x12revocationHeadHash\x12$\n" +
+	"\x0esigning_key_id\x18\n" +
+	" \x01(\rR\fsigningKeyId\x12\x1c\n" +
+	"\tsignature\x18\v \x01(\fR\tsignature\x127\n" +
+	"\tsign_time\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\bsignTime\"\xeb\x04\n" +
+	"\x10HardwareEvidence\x12#\n" +
+	"\rbinding_nonce\x18\x01 \x01(\fR\fbindingNonce\x12\"\n" +
+	"\rhw_public_key\x18\x02 \x01(\fR\vhwPublicKey\x12(\n" +
+	"\x10hw_key_algorithm\x18\x03 \x01(\tR\x0ehwKeyAlgorithm\x12!\n" +
+	"\ftuple_digest\x18\x04 \x01(\fR\vtupleDigest\x127\n" +
+	"\asev_snp\x18\n" +
+	" \x01(\v2\x1c.agentmesh.v1.SEVSNPEvidenceH\x00R\x06sevSnp\x12-\n" +
+	"\x03tdx\x18\v \x01(\v2\x19.agentmesh.v1.TDXEvidenceH\x00R\x03tdx\x123\n" +
+	"\x05nitro\x18\f \x01(\v2\x1b.agentmesh.v1.NitroEvidenceH\x00R\x05nitro\x12=\n" +
+	"\topen_dice\x18\r \x01(\v2\x1e.agentmesh.v1.OpenDICEEvidenceH\x00R\bopenDice\x120\n" +
+	"\x04tpm2\x18\x0e \x01(\v2\x1a.agentmesh.v1.TPM2EvidenceH\x00R\x04tpm2\x123\n" +
+	"\x05fido2\x18\x0f \x01(\v2\x1b.agentmesh.v1.FIDO2EvidenceH\x00R\x05fido2\x12-\n" +
+	"\x03piv\x18\x10 \x01(\v2\x19.agentmesh.v1.PIVEvidenceH\x00R\x03piv\x12C\n" +
+	"\n" +
+	"mobile_key\x18\x11 \x01(\v2\".agentmesh.v1.MobileKeyAttestationH\x00R\tmobileKeyB\n" +
+	"\n" +
+	"\bevidence\"\x89\x01\n" +
+	"\x0eSEVSNPEvidence\x12-\n" +
+	"\x12attestation_report\x18\x01 \x01(\fR\x11attestationReport\x12&\n" +
+	"\x0fvcek_cert_chain\x18\x02 \x03(\fR\rvcekCertChain\x12\x17\n" +
+	"\x04vmpl\x18\x03 \x01(\rH\x00R\x04vmpl\x88\x01\x01B\a\n" +
+	"\x05_vmpl\"p\n" +
+	"\vTDXEvidence\x12\x14\n" +
+	"\x05quote\x18\x01 \x01(\fR\x05quote\x12'\n" +
+	"\x0fcollateral_json\x18\x02 \x01(\fR\x0ecollateralJson\x12\"\n" +
+	"\rsplit_l1_mode\x18\x03 \x01(\bR\vsplitL1Mode\"5\n" +
+	"\rNitroEvidence\x12$\n" +
+	"\x0ecose_sign1_doc\x18\x01 \x01(\fR\fcoseSign1Doc\"-\n" +
+	"\x10OpenDICEEvidence\x12\x19\n" +
+	"\bbcc_cbor\x18\x01 \x01(\fR\abccCbor\"\xb2\x01\n" +
+	"\fTPM2Evidence\x12\x15\n" +
+	"\x06ak_pub\x18\x01 \x01(\fR\x05akPub\x12!\n" +
+	"\fquote_attest\x18\x02 \x01(\fR\vquoteAttest\x12'\n" +
+	"\x0fquote_signature\x18\x03 \x01(\fR\x0equoteSignature\x12\"\n" +
+	"\rek_cert_chain\x18\x04 \x03(\fR\vekCertChain\x12\x1b\n" +
+	"\tpcrs_cbor\x18\x05 \x01(\fR\bpcrsCbor\"\xb2\x01\n" +
+	"\rFIDO2Evidence\x12-\n" +
+	"\x12attestation_object\x18\x01 \x01(\fR\x11attestationObject\x12(\n" +
+	"\x10client_data_json\x18\x02 \x01(\fR\x0eclientDataJson\x12#\n" +
+	"\rcredential_id\x18\x03 \x01(\fR\fcredentialId\x12#\n" +
+	"\ruser_verified\x18\x04 \x01(\bR\fuserVerified\"\x8d\x01\n" +
+	"\vPIVEvidence\x12$\n" +
+	"\x0ecert_chain_der\x18\x01 \x03(\fR\fcertChainDer\x12#\n" +
+	"\rpop_signature\x18\x02 \x01(\fR\fpopSignature\x123\n" +
+	"\x16per_device_unique_cert\x18\x03 \x01(\bR\x13perDeviceUniqueCert\"\xa8\x01\n" +
+	"\x14MobileKeyAttestation\x12\x1a\n" +
+	"\bplatform\x18\x01 \x01(\tR\bplatform\x12$\n" +
+	"\x0ecert_chain_der\x18\x02 \x03(\fR\fcertChainDer\x12)\n" +
+	"\x10attestation_blob\x18\x03 \x01(\fR\x0fattestationBlob\x12#\n" +
+	"\rpop_signature\x18\x04 \x01(\fR\fpopSignature\"\xec\x01\n" +
+	"\fRootKeyEntry\x12\x1e\n" +
+	"\vroot_key_id\x18\x01 \x01(\rR\trootKeyId\x12\x1c\n" +
+	"\talgorithm\x18\x02 \x01(\tR\talgorithm\x12\x1d\n" +
+	"\n" +
+	"public_key\x18\x03 \x01(\fR\tpublicKey\x12B\n" +
+	"\x0fnot_before_time\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\rnotBeforeTime\x12;\n" +
+	"\vexpire_time\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"expireTime\"\xf1\x03\n" +
+	"\x16IssuerScopeConstraints\x12#\n" +
+	"\rallowed_roles\x18\x01 \x03(\tR\fallowedRoles\x12'\n" +
+	"\x0fforbidden_roles\x18\x02 \x03(\tR\x0eforbiddenRoles\x12=\n" +
+	"\rmax_token_ttl\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\vmaxTokenTtl\x12I\n" +
+	"\x13max_assured_hw_tier\x18\x04 \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\x10maxAssuredHwTier\x124\n" +
+	"\x16allowed_label_patterns\x18\x05 \x03(\tR\x14allowedLabelPatterns\x12/\n" +
+	"\x14allowed_hw_caps_mask\x18\x06 \x01(\x04R\x11allowedHwCapsMask\x124\n" +
+	"\x16allow_declassifier_key\x18\a \x01(\bR\x14allowDeclassifierKey\x12.\n" +
+	"\x13allow_stratum_claim\x18\b \x01(\bR\x11allowStratumClaim\x122\n" +
+	"\x15allowed_claim_issuers\x18\t \x03(\tR\x13allowedClaimIssuers\"\x81\x03\n" +
+	"\x16IntermediateIssuerCert\x12\x15\n" +
+	"\x06key_id\x18\x01 \x01(\rR\x05keyId\x12\x1c\n" +
+	"\talgorithm\x18\x02 \x01(\tR\talgorithm\x12\x1d\n" +
+	"\n" +
+	"public_key\x18\x03 \x01(\fR\tpublicKey\x12:\n" +
+	"\x05scope\x18\x04 \x01(\v2$.agentmesh.v1.IssuerScopeConstraintsR\x05scope\x12B\n" +
+	"\x0fnot_before_time\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\rnotBeforeTime\x12;\n" +
+	"\vexpire_time\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"expireTime\x12+\n" +
+	"\x12parent_root_key_id\x18\a \x01(\rR\x0fparentRootKeyId\x12)\n" +
+	"\x10parent_signature\x18\b \x01(\fR\x0fparentSignature\"\x92\x03\n" +
+	"\x15ThirdPartyVerifierKey\x12\x15\n" +
+	"\x06key_id\x18\x01 \x01(\tR\x05keyId\x12\x1c\n" +
+	"\talgorithm\x18\x02 \x01(\tR\talgorithm\x12\x1d\n" +
+	"\n" +
+	"public_key\x18\x03 \x01(\fR\tpublicKey\x12\x18\n" +
+	"\apurpose\x18\x04 \x01(\tR\apurpose\x12;\n" +
+	"\vexpire_time\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"expireTime\x12\x1b\n" +
+	"\thw_family\x18\x06 \x01(\tR\bhwFamily\x12'\n" +
+	"\x0foperator_domain\x18\a \x01(\tR\x0eoperatorDomain\x12D\n" +
+	"\x10approver_hw_tier\x18\b \x01(\x0e2\x1a.agentmesh.v1.HardwareTierR\x0eapproverHwTier\x12B\n" +
+	"\x0fnot_before_time\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\rnotBeforeTime\"\xc0\x01\n" +
+	"\x1bMultiDomainAttestationProof\x12!\n" +
+	"\fquorum_epoch\x18\x01 \x01(\x04R\vquorumEpoch\x12\x1f\n" +
+	"\vhw_families\x18\x02 \x03(\tR\n" +
+	"hwFamilies\x12)\n" +
+	"\x10operator_domains\x18\x03 \x03(\tR\x0foperatorDomains\x122\n" +
+	"\x15replica_quote_digests\x18\x04 \x03(\fR\x13replicaQuoteDigests\"\xdf\x01\n" +
+	"\x13TransparencyReceipt\x12\x15\n" +
+	"\x06log_id\x18\x01 \x01(\tR\x05logId\x12\x1b\n" +
+	"\ttree_size\x18\x02 \x01(\x04R\btreeSize\x12\x1b\n" +
+	"\troot_hash\x18\x03 \x01(\fR\brootHash\x12\x1d\n" +
+	"\n" +
+	"leaf_index\x18\x04 \x01(\x04R\tleafIndex\x12'\n" +
+	"\x0finclusion_proof\x18\x05 \x03(\fR\x0einclusionProof\x12/\n" +
+	"\x13witness_cosignature\x18\x06 \x01(\fR\x12witnessCosignature\"\xae\x01\n" +
+	"\x0fRoughtimeAnchor\x12?\n" +
+	"\rmidpoint_time\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\fmidpointTime\x121\n" +
+	"\x06radius\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\x06radius\x12'\n" +
+	"\x0fsigned_response\x18\x03 \x01(\fR\x0esignedResponse\"\xed\x02\n" +
+	"\x14SignedProviderRecord\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\x12(\n" +
+	"\x10provider_peer_id\x18\x02 \x01(\tR\x0eproviderPeerId\x12\x18\n" +
+	"\aservice\x18\x03 \x01(\tR\aservice\x12\x14\n" +
+	"\x05addrs\x18\x04 \x03(\tR\x05addrs\x126\n" +
+	"\aingress\x18\x05 \x01(\v2\x1c.agentmesh.v1.ServiceIngressR\aingress\x12)\n" +
+	"\x10provider_biscuit\x18\x06 \x01(\fR\x0fproviderBiscuit\x12\x15\n" +
+	"\x06seq_no\x18\a \x01(\x04R\x05seqNo\x12\x14\n" +
+	"\x05epoch\x18\b \x01(\x04R\x05epoch\x12;\n" +
+	"\vexpire_time\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"expireTime\x12\x1c\n" +
+	"\tsignature\x18\n" +
+	" \x01(\fR\tsignature\"\xda\x01\n" +
+	"\x10SignedWithdrawal\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\fR\x03key\x12(\n" +
+	"\x10provider_peer_id\x18\x02 \x01(\tR\x0eproviderPeerId\x12\x15\n" +
+	"\x06seq_no\x18\x03 \x01(\x04R\x05seqNo\x12\x14\n" +
+	"\x05epoch\x18\x04 \x01(\x04R\x05epoch\x12?\n" +
+	"\rwithdraw_time\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\fwithdrawTime\x12\x1c\n" +
+	"\tsignature\x18\x06 \x01(\fR\tsignature\"\x87\x03\n" +
+	"\x19DirectoryPlacementReceipt\x12$\n" +
+	"\x0erouter_peer_id\x18\x01 \x01(\tR\frouterPeerId\x12\x10\n" +
+	"\x03key\x18\x02 \x01(\fR\x03key\x12(\n" +
+	"\x10provider_peer_id\x18\x03 \x01(\tR\x0eproviderPeerId\x12\"\n" +
+	"\rrecord_seq_no\x18\x04 \x01(\x04R\vrecordSeqNo\x12\x14\n" +
+	"\x05epoch\x18\x05 \x01(\x04R\x05epoch\x12;\n" +
+	"\vaccept_time\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"acceptTime\x12\x1c\n" +
+	"\tsignature\x18\a \x01(\fR\tsignature\x12#\n" +
+	"\rrecord_digest\x18\b \x01(\fR\frecordDigest\x12N\n" +
+	"\x15effective_expire_time\x18\t \x01(\v2\x1a.google.protobuf.TimestampR\x13effectiveExpireTime\"\xf1\x02\n" +
+	"\x15SignedDirectoryAnswer\x12$\n" +
+	"\x0erouter_peer_id\x18\x01 \x01(\tR\frouterPeerId\x12\x10\n" +
+	"\x03key\x18\x02 \x01(\fR\x03key\x12!\n" +
+	"\fcaller_nonce\x18\x03 \x01(\fR\vcallerNonce\x12\x14\n" +
+	"\x05epoch\x18\x04 \x01(\x04R\x05epoch\x12*\n" +
+	"\x11record_set_digest\x18\x05 \x01(\fR\x0frecordSetDigest\x12.\n" +
+	"\x13revocation_head_seq\x18\x06 \x01(\x04R\x11revocationHeadSeq\x120\n" +
+	"\x14revocation_head_hash\x18\a \x01(\fR\x12revocationHeadHash\x12;\n" +
+	"\vanswer_time\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"answerTime\x12\x1c\n" +
+	"\tsignature\x18\t \x01(\fR\tsignature\"\xeb\x01\n" +
+	"\x15EventWatermarkReceipt\x12$\n" +
+	"\x0erouter_peer_id\x18\x01 \x01(\tR\frouterPeerId\x12!\n" +
+	"\fquorum_epoch\x18\x02 \x01(\x04R\vquorumEpoch\x12\x15\n" +
+	"\x06seq_no\x18\x03 \x01(\x04R\x05seqNo\x12\x1d\n" +
+	"\n" +
+	"event_hash\x18\x04 \x01(\fR\teventHash\x125\n" +
+	"\back_time\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\aackTime\x12\x1c\n" +
+	"\tsignature\x18\x06 \x01(\fR\tsignature\"\xba\x04\n" +
+	"\x13SuppressionEvidence\x12:\n" +
+	"\x04kind\x18\x01 \x01(\x0e2&.agentmesh.v1.SuppressionEvidence.KindR\x04kind\x123\n" +
+	"\x16accused_router_peer_id\x18\x02 \x01(\tR\x13accusedRouterPeerId\x12T\n" +
+	"\x11placement_receipt\x18\x03 \x01(\v2'.agentmesh.v1.DirectoryPlacementReceiptR\x10placementReceipt\x12>\n" +
+	"\banswer_a\x18\x04 \x01(\v2#.agentmesh.v1.SignedDirectoryAnswerR\aanswerA\x12>\n" +
+	"\banswer_b\x18\x05 \x01(\v2#.agentmesh.v1.SignedDirectoryAnswerR\aanswerB\x12L\n" +
+	"\x0fprior_watermark\x18\x06 \x01(\v2#.agentmesh.v1.EventWatermarkReceiptR\x0epriorWatermark\x12-\n" +
+	"\x12reporter_signature\x18\a \x01(\fR\x11reporterSignature\"_\n" +
+	"\x04Kind\x12\x14\n" +
+	"\x10KIND_UNSPECIFIED\x10\x00\x12\x13\n" +
+	"\x0fRECORD_OMISSION\x10\x01\x12\x1a\n" +
+	"\x16REVOCATION_SUPPRESSION\x10\x02\x12\x10\n" +
+	"\fEQUIVOCATION\x10\x03\"D\n" +
+	"\vCosignature\x12\x17\n" +
+	"\apeer_id\x18\x01 \x01(\tR\x06peerId\x12\x1c\n" +
+	"\tsignature\x18\x02 \x01(\fR\tsignature\"\xb2\x03\n" +
+	"\x15PartitionSubEpochCert\x12*\n" +
+	"\x11base_quorum_epoch\x18\x01 \x01(\x04R\x0fbaseQuorumEpoch\x12\x1b\n" +
+	"\tsub_epoch\x18\x02 \x01(\rR\bsubEpoch\x12$\n" +
+	"\x0esub_epoch_salt\x18\x03 \x01(\fR\fsubEpochSalt\x12\x1d\n" +
+	"\n" +
+	"vrf_output\x18\x04 \x01(\fR\tvrfOutput\x12\x1b\n" +
+	"\tvrf_proof\x18\x05 \x01(\fR\bvrfProof\x12$\n" +
+	"\x0eleader_peer_id\x18\x06 \x01(\tR\fleaderPeerId\x12L\n" +
+	"\x14partition_start_time\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\x12partitionStartTime\x12;\n" +
+	"\vexpire_time\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"expireTime\x12=\n" +
+	"\fcosignatures\x18\t \x03(\v2\x19.agentmesh.v1.CosignatureR\fcosignatures\"\xd9\x02\n" +
+	"\x19PartitionQuarantineNotice\x12$\n" +
+	"\x0etarget_peer_id\x18\x01 \x01(\tR\ftargetPeerId\x12+\n" +
+	"\x12target_hw_key_hash\x18\x02 \x01(\fR\x0ftargetHwKeyHash\x12*\n" +
+	"\x11base_quorum_epoch\x18\x03 \x01(\x04R\x0fbaseQuorumEpoch\x12\x1b\n" +
+	"\tsub_epoch\x18\x04 \x01(\rR\bsubEpoch\x12;\n" +
+	"\vnotice_time\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"noticeTime\x12=\n" +
+	"\fcosignatures\x18\x06 \x03(\v2\x19.agentmesh.v1.CosignatureR\fcosignatures\x12$\n" +
+	"\x0esub_epoch_salt\x18\a \x01(\fR\fsubEpochSalt\"\xa9\x01\n" +
+	"\x15WebAuthnAdminApproval\x12\x19\n" +
+	"\badmin_id\x18\x01 \x01(\tR\aadminId\x12-\n" +
+	"\x12authenticator_data\x18\x02 \x01(\fR\x11authenticatorData\x12(\n" +
+	"\x10client_data_json\x18\x03 \x01(\fR\x0eclientDataJson\x12\x1c\n" +
+	"\tsignature\x18\x04 \x01(\fR\tsignature\"\xba\x01\n" +
+	"\x13AdminApprovalBundle\x12#\n" +
+	"\raction_digest\x18\x01 \x01(\fR\factionDigest\x12;\n" +
+	"\vexpire_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"expireTime\x12A\n" +
+	"\tapprovals\x18\x03 \x03(\v2#.agentmesh.v1.WebAuthnAdminApprovalR\tapprovals\"\xe8\x01\n" +
+	"\x14RestoreReseedRequest\x12$\n" +
+	"\x0eclone_nonce_hw\x18\x01 \x01(\fR\fcloneNonceHw\x12\x18\n" +
+	"\avmgenid\x18\x02 \x01(\fR\avmgenid\x12\x1e\n" +
+	"\vold_peer_id\x18\x03 \x01(\tR\toldPeerId\x12#\n" +
+	"\rentropy_epoch\x18\x04 \x01(\x04R\fentropyEpoch\x12K\n" +
+	"\x11hardware_evidence\x18\x05 \x01(\v2\x1e.agentmesh.v1.HardwareEvidenceR\x10hardwareEvidence\"\xc2\x02\n" +
+	"\x15RestoreReseedResponse\x12%\n" +
+	"\x0equorum_entropy\x18\x01 \x01(\fR\rquorumEntropy\x12(\n" +
+	"\x10quorum_min_epoch\x18\x02 \x01(\x04R\x0equorumMinEpoch\x12%\n" +
+	"\x0eclone_detected\x18\x03 \x01(\bR\rcloneDetected\x12#\n" +
+	"\rfresh_biscuit\x18\x04 \x01(\fR\ffreshBiscuit\x12;\n" +
+	"\troughtime\x18\x05 \x01(\v2\x1d.agentmesh.v1.RoughtimeAnchorR\troughtime\x12$\n" +
+	"\x0esigning_key_id\x18\x06 \x01(\rR\fsigningKeyId\x12)\n" +
+	"\x10quorum_signature\x18\a \x01(\fR\x0fquorumSignature\"\xf2\x03\n" +
 	"\rGatewayPolicy\x12:\n" +
 	"\vlocked_mode\x18\x01 \x01(\x0e2\x19.agentmesh.v1.GatewayModeR\n" +
 	"lockedMode\x12k\n" +
@@ -9995,7 +14412,31 @@ const file_api_agentmesh_proto_rawDesc = "" +
 	"\x0fEGRESS_MODE_TCP\x10\x01*\\\n" +
 	"\x12ResponseInspection\x12 \n" +
 	"\x1cRESPONSE_INSPECTION_BUFFERED\x10\x00\x12$\n" +
-	" RESPONSE_INSPECTION_REQUEST_ONLY\x10\x01*\x8c\x01\n" +
+	" RESPONSE_INSPECTION_REQUEST_ONLY\x10\x01*\xe2\x01\n" +
+	"\fHardwareTier\x12\x1d\n" +
+	"\x19HARDWARE_TIER_UNSPECIFIED\x10\x00\x12%\n" +
+	"!HARDWARE_TIER_0_SILICON_INTERLOCK\x10\x01\x12!\n" +
+	"\x1dHARDWARE_TIER_1_SPLIT_ENCLAVE\x10\x02\x12\"\n" +
+	"\x1eHARDWARE_TIER_2_SINGLE_ENCLAVE\x10\x03\x12\"\n" +
+	"\x1eHARDWARE_TIER_3_HW_ROOTED_HOST\x10\x04\x12!\n" +
+	"\x1dHARDWARE_TIER_4_SOFTWARE_ONLY\x10\x05*\x89\x01\n" +
+	"\x0eNetworkStratum\x12\x1f\n" +
+	"\x1bNETWORK_STRATUM_UNSPECIFIED\x10\x00\x12\x1a\n" +
+	"\x16NETWORK_STRATUM_0_CORE\x10\x01\x12\x1a\n" +
+	"\x16NETWORK_STRATUM_1_EDGE\x10\x02\x12\x1e\n" +
+	"\x1aNETWORK_STRATUM_2_ENDPOINT\x10\x03*\xbf\x01\n" +
+	"\bFlowRole\x12\x19\n" +
+	"\x15FLOW_ROLE_UNSPECIFIED\x10\x00\x12\x1e\n" +
+	"\x1aFLOW_ROLE_INTERNAL_CONTROL\x10\x01\x12\x1a\n" +
+	"\x16FLOW_ROLE_PRIVATE_DATA\x10\x02\x12\x1d\n" +
+	"\x19FLOW_ROLE_UNTRUSTED_INPUT\x10\x03\x12\x1d\n" +
+	"\x19FLOW_ROLE_EXTERNAL_EGRESS\x10\x04\x12\x1e\n" +
+	"\x1aFLOW_ROLE_PRIVILEGED_WRITE\x10\x05*\x91\x01\n" +
+	"\x0fQuarantineState\x12 \n" +
+	"\x1cQUARANTINE_STATE_UNSPECIFIED\x10\x00\x12\x1b\n" +
+	"\x17QUARANTINE_STATE_ACTIVE\x10\x01\x12\x1d\n" +
+	"\x19QUARANTINE_STATE_DEGRADED\x10\x02\x12 \n" +
+	"\x1cQUARANTINE_STATE_QUARANTINED\x10\x03*\x8c\x01\n" +
 	"\vGatewayMode\x12\x1c\n" +
 	"\x18GATEWAY_MODE_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13GATEWAY_MODE_PUBLIC\x10\x01\x12\x15\n" +
@@ -10019,311 +14460,445 @@ func file_api_agentmesh_proto_rawDescGZIP() []byte {
 	return file_api_agentmesh_proto_rawDescData
 }
 
-var file_api_agentmesh_proto_enumTypes = make([]protoimpl.EnumInfo, 11)
-var file_api_agentmesh_proto_msgTypes = make([]protoimpl.MessageInfo, 124)
+var file_api_agentmesh_proto_enumTypes = make([]protoimpl.EnumInfo, 16)
+var file_api_agentmesh_proto_msgTypes = make([]protoimpl.MessageInfo, 155)
 var file_api_agentmesh_proto_goTypes = []any{
 	(EnrollmentStatus)(0),                 // 0: agentmesh.v1.EnrollmentStatus
 	(ServiceType)(0),                      // 1: agentmesh.v1.ServiceType
 	(IngressAuthMode)(0),                  // 2: agentmesh.v1.IngressAuthMode
 	(EgressMode)(0),                       // 3: agentmesh.v1.EgressMode
 	(ResponseInspection)(0),               // 4: agentmesh.v1.ResponseInspection
-	(GatewayMode)(0),                      // 5: agentmesh.v1.GatewayMode
-	(RoutePreference)(0),                  // 6: agentmesh.v1.RoutePreference
-	(RouterGoAway_Reason)(0),              // 7: agentmesh.v1.RouterGoAway.Reason
-	(MeshEvent_Type)(0),                   // 8: agentmesh.v1.MeshEvent.Type
-	(ExtProcProcessingMode_HeaderMode)(0), // 9: agentmesh.v1.ExtProcProcessingMode.HeaderMode
-	(ExtProcProcessingMode_BodyMode)(0),   // 10: agentmesh.v1.ExtProcProcessingMode.BodyMode
-	(*AuthFrame)(nil),                     // 11: agentmesh.v1.AuthFrame
-	(*AuthResponse)(nil),                  // 12: agentmesh.v1.AuthResponse
-	(*RouterGoAway)(nil),                  // 13: agentmesh.v1.RouterGoAway
-	(*MeshEvent)(nil),                     // 14: agentmesh.v1.MeshEvent
-	(*EnrollRequest)(nil),                 // 15: agentmesh.v1.EnrollRequest
-	(*EnrollResponse)(nil),                // 16: agentmesh.v1.EnrollResponse
-	(*BootstrapEnrollRequest)(nil),        // 17: agentmesh.v1.BootstrapEnrollRequest
-	(*BootstrapEnrollResponse)(nil),       // 18: agentmesh.v1.BootstrapEnrollResponse
-	(*ServiceIngress)(nil),                // 19: agentmesh.v1.ServiceIngress
-	(*ServiceInfo)(nil),                   // 20: agentmesh.v1.ServiceInfo
-	(*CommandBackend)(nil),                // 21: agentmesh.v1.CommandBackend
-	(*RegisterServiceRequest)(nil),        // 22: agentmesh.v1.RegisterServiceRequest
-	(*DiscoveredProvider)(nil),            // 23: agentmesh.v1.DiscoveredProvider
-	(*ControlPlaneInfoResponse)(nil),      // 24: agentmesh.v1.ControlPlaneInfoResponse
-	(*DirectoryParameters)(nil),           // 25: agentmesh.v1.DirectoryParameters
-	(*DirectoryRequest)(nil),              // 26: agentmesh.v1.DirectoryRequest
-	(*DirectoryProvide)(nil),              // 27: agentmesh.v1.DirectoryProvide
-	(*DirectoryWithdraw)(nil),             // 28: agentmesh.v1.DirectoryWithdraw
-	(*DirectoryFindProviders)(nil),        // 29: agentmesh.v1.DirectoryFindProviders
-	(*DirectoryFindPeer)(nil),             // 30: agentmesh.v1.DirectoryFindPeer
-	(*DirectoryResponse)(nil),             // 31: agentmesh.v1.DirectoryResponse
-	(*PeerRecord)(nil),                    // 32: agentmesh.v1.PeerRecord
-	(*IngressDocument)(nil),               // 33: agentmesh.v1.IngressDocument
-	(*IngressDocumentBundle)(nil),         // 34: agentmesh.v1.IngressDocumentBundle
-	(*SignedIngressDocuments)(nil),        // 35: agentmesh.v1.SignedIngressDocuments
-	(*RouterInfo)(nil),                    // 36: agentmesh.v1.RouterInfo
-	(*RouterLeaseRequest)(nil),            // 37: agentmesh.v1.RouterLeaseRequest
-	(*RouterLeaseResponse)(nil),           // 38: agentmesh.v1.RouterLeaseResponse
-	(*PolicyRole)(nil),                    // 39: agentmesh.v1.PolicyRole
-	(*IngressGrant)(nil),                  // 40: agentmesh.v1.IngressGrant
-	(*HTTPGrant)(nil),                     // 41: agentmesh.v1.HTTPGrant
-	(*EgressDestination)(nil),             // 42: agentmesh.v1.EgressDestination
-	(*HTTPMessageSignature)(nil),          // 43: agentmesh.v1.HTTPMessageSignature
-	(*EgressTransform)(nil),               // 44: agentmesh.v1.EgressTransform
-	(*EgressTransformMatch)(nil),          // 45: agentmesh.v1.EgressTransformMatch
-	(*EgressJSONMutation)(nil),            // 46: agentmesh.v1.EgressJSONMutation
-	(*EgressIngressDocument)(nil),         // 47: agentmesh.v1.EgressIngressDocument
-	(*Inspection)(nil),                    // 48: agentmesh.v1.Inspection
-	(*Inspector)(nil),                     // 49: agentmesh.v1.Inspector
-	(*ModelArmor)(nil),                    // 50: agentmesh.v1.ModelArmor
-	(*ExtProc)(nil),                       // 51: agentmesh.v1.ExtProc
-	(*ExtProcProcessingMode)(nil),         // 52: agentmesh.v1.ExtProcProcessingMode
-	(*CredentialBroker)(nil),              // 53: agentmesh.v1.CredentialBroker
-	(*OIDCFederation)(nil),                // 54: agentmesh.v1.OIDCFederation
-	(*AWSAssumeRole)(nil),                 // 55: agentmesh.v1.AWSAssumeRole
-	(*PlatformIdentity)(nil),              // 56: agentmesh.v1.PlatformIdentity
-	(*PolicyBinding)(nil),                 // 57: agentmesh.v1.PolicyBinding
-	(*PolicyConfig)(nil),                  // 58: agentmesh.v1.PolicyConfig
-	(*PolicyConfigGetRequest)(nil),        // 59: agentmesh.v1.PolicyConfigGetRequest
-	(*PolicyConfigGetResponse)(nil),       // 60: agentmesh.v1.PolicyConfigGetResponse
-	(*PolicyConfigUpdateResponse)(nil),    // 61: agentmesh.v1.PolicyConfigUpdateResponse
-	(*EgressAssignmentsRequest)(nil),      // 62: agentmesh.v1.EgressAssignmentsRequest
-	(*EgressAssignmentsResponse)(nil),     // 63: agentmesh.v1.EgressAssignmentsResponse
-	(*KeysResponse)(nil),                  // 64: agentmesh.v1.KeysResponse
-	(*TokenRefreshRequest)(nil),           // 65: agentmesh.v1.TokenRefreshRequest
-	(*TokenRefreshResponse)(nil),          // 66: agentmesh.v1.TokenRefreshResponse
-	(*NodeCatalogReport)(nil),             // 67: agentmesh.v1.NodeCatalogReport
-	(*TokenRevokeRequest)(nil),            // 68: agentmesh.v1.TokenRevokeRequest
-	(*TokenRevokeResponse)(nil),           // 69: agentmesh.v1.TokenRevokeResponse
-	(*BootstrapTokenCreateRequest)(nil),   // 70: agentmesh.v1.BootstrapTokenCreateRequest
-	(*BootstrapTokenCreateResponse)(nil),  // 71: agentmesh.v1.BootstrapTokenCreateResponse
-	(*BootstrapToken)(nil),                // 72: agentmesh.v1.BootstrapToken
-	(*BootstrapTokenListResponse)(nil),    // 73: agentmesh.v1.BootstrapTokenListResponse
-	(*EnrollmentRequest)(nil),             // 74: agentmesh.v1.EnrollmentRequest
-	(*EnrollmentRequestListResponse)(nil), // 75: agentmesh.v1.EnrollmentRequestListResponse
-	(*User)(nil),                          // 76: agentmesh.v1.User
-	(*EnrolledNode)(nil),                  // 77: agentmesh.v1.EnrolledNode
-	(*RouterLease)(nil),                   // 78: agentmesh.v1.RouterLease
-	(*NodeServices)(nil),                  // 79: agentmesh.v1.NodeServices
-	(*AdminStatusResponse)(nil),           // 80: agentmesh.v1.AdminStatusResponse
-	(*UserStatusResponse)(nil),            // 81: agentmesh.v1.UserStatusResponse
-	(*NodeListResponse)(nil),              // 82: agentmesh.v1.NodeListResponse
-	(*IdentityEvidenceResponse)(nil),      // 83: agentmesh.v1.IdentityEvidenceResponse
-	(*PeerEvidenceResponse)(nil),          // 84: agentmesh.v1.PeerEvidenceResponse
-	(*MemberCredential)(nil),              // 85: agentmesh.v1.MemberCredential
-	(*TrustedSigningKey)(nil),             // 86: agentmesh.v1.TrustedSigningKey
-	(*OIDCSession)(nil),                   // 87: agentmesh.v1.OIDCSession
-	(*TaskAuthorizationRule)(nil),         // 88: agentmesh.v1.TaskAuthorizationRule
-	(*TaskRule)(nil),                      // 89: agentmesh.v1.TaskRule
-	(*TaskOperation)(nil),                 // 90: agentmesh.v1.TaskOperation
-	(*TokenExchangeRequest)(nil),          // 91: agentmesh.v1.TokenExchangeRequest
-	(*TokenExchangeResponse)(nil),         // 92: agentmesh.v1.TokenExchangeResponse
-	(*STSTokenRequest)(nil),               // 93: agentmesh.v1.STSTokenRequest
-	(*STSTokenResponse)(nil),              // 94: agentmesh.v1.STSTokenResponse
-	(*RevocationsResponse)(nil),           // 95: agentmesh.v1.RevocationsResponse
-	(*GatewayPolicy)(nil),                 // 96: agentmesh.v1.GatewayPolicy
-	(*GatewayProviderStatus)(nil),         // 97: agentmesh.v1.GatewayProviderStatus
-	(*GatewayWrapSessionInfo)(nil),        // 98: agentmesh.v1.GatewayWrapSessionInfo
-	(*GatewayStatusResponse)(nil),         // 99: agentmesh.v1.GatewayStatusResponse
-	(*SetGatewayRouteRequest)(nil),        // 100: agentmesh.v1.SetGatewayRouteRequest
-	(*GatewayMeshAttachRequest)(nil),      // 101: agentmesh.v1.GatewayMeshAttachRequest
-	(*GatewayUsageBucket)(nil),            // 102: agentmesh.v1.GatewayUsageBucket
-	(*GatewayStatsResponse)(nil),          // 103: agentmesh.v1.GatewayStatsResponse
-	(*CreateWrapSessionRequest)(nil),      // 104: agentmesh.v1.CreateWrapSessionRequest
-	(*CreateWrapSessionResponse)(nil),     // 105: agentmesh.v1.CreateWrapSessionResponse
-	(*BindWrapSessionPIDRequest)(nil),     // 106: agentmesh.v1.BindWrapSessionPIDRequest
-	(*GatewayVisibleModelsResponse)(nil),  // 107: agentmesh.v1.GatewayVisibleModelsResponse
-	(*GatewayRecentEvent)(nil),            // 108: agentmesh.v1.GatewayRecentEvent
-	(*GatewayRecentEventsResponse)(nil),   // 109: agentmesh.v1.GatewayRecentEventsResponse
-	(*GatewayUISessionResponse)(nil),      // 110: agentmesh.v1.GatewayUISessionResponse
-	(*ACPOperatorSessionSummary)(nil),     // 111: agentmesh.v1.ACPOperatorSessionSummary
-	(*ACPOperatorServiceInfo)(nil),        // 112: agentmesh.v1.ACPOperatorServiceInfo
-	(*ACPServeRequest)(nil),               // 113: agentmesh.v1.ACPServeRequest
-	(*ACPServeResponse)(nil),              // 114: agentmesh.v1.ACPServeResponse
-	(*ACPPairRequest)(nil),                // 115: agentmesh.v1.ACPPairRequest
-	(*ACPPairResponse)(nil),               // 116: agentmesh.v1.ACPPairResponse
-	(*ACPStatusResponse)(nil),             // 117: agentmesh.v1.ACPStatusResponse
-	nil,                                   // 118: agentmesh.v1.EnrollRequest.LabelsEntry
-	nil,                                   // 119: agentmesh.v1.BootstrapEnrollRequest.LabelsEntry
-	nil,                                   // 120: agentmesh.v1.CommandBackend.EnvEntry
-	nil,                                   // 121: agentmesh.v1.IngressDocument.HeadersEntry
-	nil,                                   // 122: agentmesh.v1.RouterInfo.LabelsEntry
-	nil,                                   // 123: agentmesh.v1.EgressTransform.SetHeadersEntry
-	nil,                                   // 124: agentmesh.v1.EgressTransform.DefaultHeadersEntry
-	nil,                                   // 125: agentmesh.v1.EgressTransformMatch.JsonEqualsEntry
-	nil,                                   // 126: agentmesh.v1.EgressIngressDocument.HeadersEntry
-	nil,                                   // 127: agentmesh.v1.PolicyBinding.ClaimsEntry
-	nil,                                   // 128: agentmesh.v1.EnrollmentRequest.LabelsEntry
-	nil,                                   // 129: agentmesh.v1.EnrolledNode.LabelsEntry
-	nil,                                   // 130: agentmesh.v1.AdminStatusResponse.NodeCatalogEntry
-	nil,                                   // 131: agentmesh.v1.PeerEvidenceResponse.LabelsEntry
-	nil,                                   // 132: agentmesh.v1.GatewayPolicy.MandatoryEgressFloorEntry
-	nil,                                   // 133: agentmesh.v1.GatewayProviderStatus.LabelsEntry
-	nil,                                   // 134: agentmesh.v1.GatewayStatsResponse.ByTrustZoneEntry
-	(*durationpb.Duration)(nil),           // 135: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil),         // 136: google.protobuf.Timestamp
+	(HardwareTier)(0),                     // 5: agentmesh.v1.HardwareTier
+	(NetworkStratum)(0),                   // 6: agentmesh.v1.NetworkStratum
+	(FlowRole)(0),                         // 7: agentmesh.v1.FlowRole
+	(QuarantineState)(0),                  // 8: agentmesh.v1.QuarantineState
+	(GatewayMode)(0),                      // 9: agentmesh.v1.GatewayMode
+	(RoutePreference)(0),                  // 10: agentmesh.v1.RoutePreference
+	(RouterGoAway_Reason)(0),              // 11: agentmesh.v1.RouterGoAway.Reason
+	(MeshEvent_Type)(0),                   // 12: agentmesh.v1.MeshEvent.Type
+	(ExtProcProcessingMode_HeaderMode)(0), // 13: agentmesh.v1.ExtProcProcessingMode.HeaderMode
+	(ExtProcProcessingMode_BodyMode)(0),   // 14: agentmesh.v1.ExtProcProcessingMode.BodyMode
+	(SuppressionEvidence_Kind)(0),         // 15: agentmesh.v1.SuppressionEvidence.Kind
+	(*AuthFrame)(nil),                     // 16: agentmesh.v1.AuthFrame
+	(*AuthResponse)(nil),                  // 17: agentmesh.v1.AuthResponse
+	(*RouterGoAway)(nil),                  // 18: agentmesh.v1.RouterGoAway
+	(*MeshEvent)(nil),                     // 19: agentmesh.v1.MeshEvent
+	(*EnrollRequest)(nil),                 // 20: agentmesh.v1.EnrollRequest
+	(*EnrollResponse)(nil),                // 21: agentmesh.v1.EnrollResponse
+	(*BootstrapEnrollRequest)(nil),        // 22: agentmesh.v1.BootstrapEnrollRequest
+	(*BootstrapEnrollResponse)(nil),       // 23: agentmesh.v1.BootstrapEnrollResponse
+	(*ServiceIngress)(nil),                // 24: agentmesh.v1.ServiceIngress
+	(*ServiceInfo)(nil),                   // 25: agentmesh.v1.ServiceInfo
+	(*CommandBackend)(nil),                // 26: agentmesh.v1.CommandBackend
+	(*RegisterServiceRequest)(nil),        // 27: agentmesh.v1.RegisterServiceRequest
+	(*DiscoveredProvider)(nil),            // 28: agentmesh.v1.DiscoveredProvider
+	(*ControlPlaneInfoResponse)(nil),      // 29: agentmesh.v1.ControlPlaneInfoResponse
+	(*DirectoryParameters)(nil),           // 30: agentmesh.v1.DirectoryParameters
+	(*DirectoryRequest)(nil),              // 31: agentmesh.v1.DirectoryRequest
+	(*DirectoryProvide)(nil),              // 32: agentmesh.v1.DirectoryProvide
+	(*DirectoryWithdraw)(nil),             // 33: agentmesh.v1.DirectoryWithdraw
+	(*DirectoryFindProviders)(nil),        // 34: agentmesh.v1.DirectoryFindProviders
+	(*DirectoryFindPeer)(nil),             // 35: agentmesh.v1.DirectoryFindPeer
+	(*DirectoryResponse)(nil),             // 36: agentmesh.v1.DirectoryResponse
+	(*PeerRecord)(nil),                    // 37: agentmesh.v1.PeerRecord
+	(*IngressDocument)(nil),               // 38: agentmesh.v1.IngressDocument
+	(*IngressDocumentBundle)(nil),         // 39: agentmesh.v1.IngressDocumentBundle
+	(*SignedIngressDocuments)(nil),        // 40: agentmesh.v1.SignedIngressDocuments
+	(*RouterInfo)(nil),                    // 41: agentmesh.v1.RouterInfo
+	(*RouterLeaseRequest)(nil),            // 42: agentmesh.v1.RouterLeaseRequest
+	(*RouterLeaseResponse)(nil),           // 43: agentmesh.v1.RouterLeaseResponse
+	(*PolicyRole)(nil),                    // 44: agentmesh.v1.PolicyRole
+	(*IngressGrant)(nil),                  // 45: agentmesh.v1.IngressGrant
+	(*HTTPGrant)(nil),                     // 46: agentmesh.v1.HTTPGrant
+	(*EgressDestination)(nil),             // 47: agentmesh.v1.EgressDestination
+	(*HTTPMessageSignature)(nil),          // 48: agentmesh.v1.HTTPMessageSignature
+	(*EgressTransform)(nil),               // 49: agentmesh.v1.EgressTransform
+	(*EgressTransformMatch)(nil),          // 50: agentmesh.v1.EgressTransformMatch
+	(*EgressJSONMutation)(nil),            // 51: agentmesh.v1.EgressJSONMutation
+	(*EgressIngressDocument)(nil),         // 52: agentmesh.v1.EgressIngressDocument
+	(*Inspection)(nil),                    // 53: agentmesh.v1.Inspection
+	(*Inspector)(nil),                     // 54: agentmesh.v1.Inspector
+	(*ModelArmor)(nil),                    // 55: agentmesh.v1.ModelArmor
+	(*ExtProc)(nil),                       // 56: agentmesh.v1.ExtProc
+	(*ExtProcProcessingMode)(nil),         // 57: agentmesh.v1.ExtProcProcessingMode
+	(*CredentialBroker)(nil),              // 58: agentmesh.v1.CredentialBroker
+	(*OIDCFederation)(nil),                // 59: agentmesh.v1.OIDCFederation
+	(*AWSAssumeRole)(nil),                 // 60: agentmesh.v1.AWSAssumeRole
+	(*PlatformIdentity)(nil),              // 61: agentmesh.v1.PlatformIdentity
+	(*PolicyBinding)(nil),                 // 62: agentmesh.v1.PolicyBinding
+	(*PolicyConfig)(nil),                  // 63: agentmesh.v1.PolicyConfig
+	(*PolicyConfigGetRequest)(nil),        // 64: agentmesh.v1.PolicyConfigGetRequest
+	(*PolicyConfigGetResponse)(nil),       // 65: agentmesh.v1.PolicyConfigGetResponse
+	(*PolicyConfigUpdateResponse)(nil),    // 66: agentmesh.v1.PolicyConfigUpdateResponse
+	(*EgressAssignmentsRequest)(nil),      // 67: agentmesh.v1.EgressAssignmentsRequest
+	(*EgressAssignmentsResponse)(nil),     // 68: agentmesh.v1.EgressAssignmentsResponse
+	(*KeysResponse)(nil),                  // 69: agentmesh.v1.KeysResponse
+	(*TokenRefreshRequest)(nil),           // 70: agentmesh.v1.TokenRefreshRequest
+	(*TokenRefreshResponse)(nil),          // 71: agentmesh.v1.TokenRefreshResponse
+	(*NodeCatalogReport)(nil),             // 72: agentmesh.v1.NodeCatalogReport
+	(*TokenRevokeRequest)(nil),            // 73: agentmesh.v1.TokenRevokeRequest
+	(*TokenRevokeResponse)(nil),           // 74: agentmesh.v1.TokenRevokeResponse
+	(*BootstrapTokenCreateRequest)(nil),   // 75: agentmesh.v1.BootstrapTokenCreateRequest
+	(*BootstrapTokenCreateResponse)(nil),  // 76: agentmesh.v1.BootstrapTokenCreateResponse
+	(*BootstrapToken)(nil),                // 77: agentmesh.v1.BootstrapToken
+	(*BootstrapTokenListResponse)(nil),    // 78: agentmesh.v1.BootstrapTokenListResponse
+	(*EnrollmentRequest)(nil),             // 79: agentmesh.v1.EnrollmentRequest
+	(*EnrollmentRequestListResponse)(nil), // 80: agentmesh.v1.EnrollmentRequestListResponse
+	(*User)(nil),                          // 81: agentmesh.v1.User
+	(*EnrolledNode)(nil),                  // 82: agentmesh.v1.EnrolledNode
+	(*RouterLease)(nil),                   // 83: agentmesh.v1.RouterLease
+	(*NodeServices)(nil),                  // 84: agentmesh.v1.NodeServices
+	(*AdminStatusResponse)(nil),           // 85: agentmesh.v1.AdminStatusResponse
+	(*UserStatusResponse)(nil),            // 86: agentmesh.v1.UserStatusResponse
+	(*NodeListResponse)(nil),              // 87: agentmesh.v1.NodeListResponse
+	(*IdentityEvidenceResponse)(nil),      // 88: agentmesh.v1.IdentityEvidenceResponse
+	(*PeerEvidenceResponse)(nil),          // 89: agentmesh.v1.PeerEvidenceResponse
+	(*MemberCredential)(nil),              // 90: agentmesh.v1.MemberCredential
+	(*TrustedSigningKey)(nil),             // 91: agentmesh.v1.TrustedSigningKey
+	(*OIDCSession)(nil),                   // 92: agentmesh.v1.OIDCSession
+	(*TaskAuthorizationRule)(nil),         // 93: agentmesh.v1.TaskAuthorizationRule
+	(*TaskRule)(nil),                      // 94: agentmesh.v1.TaskRule
+	(*TaskOperation)(nil),                 // 95: agentmesh.v1.TaskOperation
+	(*TokenExchangeRequest)(nil),          // 96: agentmesh.v1.TokenExchangeRequest
+	(*TokenExchangeResponse)(nil),         // 97: agentmesh.v1.TokenExchangeResponse
+	(*STSTokenRequest)(nil),               // 98: agentmesh.v1.STSTokenRequest
+	(*STSTokenResponse)(nil),              // 99: agentmesh.v1.STSTokenResponse
+	(*PeerTierDowngrade)(nil),             // 100: agentmesh.v1.PeerTierDowngrade
+	(*RevocationsResponse)(nil),           // 101: agentmesh.v1.RevocationsResponse
+	(*HardwareEvidence)(nil),              // 102: agentmesh.v1.HardwareEvidence
+	(*SEVSNPEvidence)(nil),                // 103: agentmesh.v1.SEVSNPEvidence
+	(*TDXEvidence)(nil),                   // 104: agentmesh.v1.TDXEvidence
+	(*NitroEvidence)(nil),                 // 105: agentmesh.v1.NitroEvidence
+	(*OpenDICEEvidence)(nil),              // 106: agentmesh.v1.OpenDICEEvidence
+	(*TPM2Evidence)(nil),                  // 107: agentmesh.v1.TPM2Evidence
+	(*FIDO2Evidence)(nil),                 // 108: agentmesh.v1.FIDO2Evidence
+	(*PIVEvidence)(nil),                   // 109: agentmesh.v1.PIVEvidence
+	(*MobileKeyAttestation)(nil),          // 110: agentmesh.v1.MobileKeyAttestation
+	(*RootKeyEntry)(nil),                  // 111: agentmesh.v1.RootKeyEntry
+	(*IssuerScopeConstraints)(nil),        // 112: agentmesh.v1.IssuerScopeConstraints
+	(*IntermediateIssuerCert)(nil),        // 113: agentmesh.v1.IntermediateIssuerCert
+	(*ThirdPartyVerifierKey)(nil),         // 114: agentmesh.v1.ThirdPartyVerifierKey
+	(*MultiDomainAttestationProof)(nil),   // 115: agentmesh.v1.MultiDomainAttestationProof
+	(*TransparencyReceipt)(nil),           // 116: agentmesh.v1.TransparencyReceipt
+	(*RoughtimeAnchor)(nil),               // 117: agentmesh.v1.RoughtimeAnchor
+	(*SignedProviderRecord)(nil),          // 118: agentmesh.v1.SignedProviderRecord
+	(*SignedWithdrawal)(nil),              // 119: agentmesh.v1.SignedWithdrawal
+	(*DirectoryPlacementReceipt)(nil),     // 120: agentmesh.v1.DirectoryPlacementReceipt
+	(*SignedDirectoryAnswer)(nil),         // 121: agentmesh.v1.SignedDirectoryAnswer
+	(*EventWatermarkReceipt)(nil),         // 122: agentmesh.v1.EventWatermarkReceipt
+	(*SuppressionEvidence)(nil),           // 123: agentmesh.v1.SuppressionEvidence
+	(*Cosignature)(nil),                   // 124: agentmesh.v1.Cosignature
+	(*PartitionSubEpochCert)(nil),         // 125: agentmesh.v1.PartitionSubEpochCert
+	(*PartitionQuarantineNotice)(nil),     // 126: agentmesh.v1.PartitionQuarantineNotice
+	(*WebAuthnAdminApproval)(nil),         // 127: agentmesh.v1.WebAuthnAdminApproval
+	(*AdminApprovalBundle)(nil),           // 128: agentmesh.v1.AdminApprovalBundle
+	(*RestoreReseedRequest)(nil),          // 129: agentmesh.v1.RestoreReseedRequest
+	(*RestoreReseedResponse)(nil),         // 130: agentmesh.v1.RestoreReseedResponse
+	(*GatewayPolicy)(nil),                 // 131: agentmesh.v1.GatewayPolicy
+	(*GatewayProviderStatus)(nil),         // 132: agentmesh.v1.GatewayProviderStatus
+	(*GatewayWrapSessionInfo)(nil),        // 133: agentmesh.v1.GatewayWrapSessionInfo
+	(*GatewayStatusResponse)(nil),         // 134: agentmesh.v1.GatewayStatusResponse
+	(*SetGatewayRouteRequest)(nil),        // 135: agentmesh.v1.SetGatewayRouteRequest
+	(*GatewayMeshAttachRequest)(nil),      // 136: agentmesh.v1.GatewayMeshAttachRequest
+	(*GatewayUsageBucket)(nil),            // 137: agentmesh.v1.GatewayUsageBucket
+	(*GatewayStatsResponse)(nil),          // 138: agentmesh.v1.GatewayStatsResponse
+	(*CreateWrapSessionRequest)(nil),      // 139: agentmesh.v1.CreateWrapSessionRequest
+	(*CreateWrapSessionResponse)(nil),     // 140: agentmesh.v1.CreateWrapSessionResponse
+	(*BindWrapSessionPIDRequest)(nil),     // 141: agentmesh.v1.BindWrapSessionPIDRequest
+	(*GatewayVisibleModelsResponse)(nil),  // 142: agentmesh.v1.GatewayVisibleModelsResponse
+	(*GatewayRecentEvent)(nil),            // 143: agentmesh.v1.GatewayRecentEvent
+	(*GatewayRecentEventsResponse)(nil),   // 144: agentmesh.v1.GatewayRecentEventsResponse
+	(*GatewayUISessionResponse)(nil),      // 145: agentmesh.v1.GatewayUISessionResponse
+	(*ACPOperatorSessionSummary)(nil),     // 146: agentmesh.v1.ACPOperatorSessionSummary
+	(*ACPOperatorServiceInfo)(nil),        // 147: agentmesh.v1.ACPOperatorServiceInfo
+	(*ACPServeRequest)(nil),               // 148: agentmesh.v1.ACPServeRequest
+	(*ACPServeResponse)(nil),              // 149: agentmesh.v1.ACPServeResponse
+	(*ACPPairRequest)(nil),                // 150: agentmesh.v1.ACPPairRequest
+	(*ACPPairResponse)(nil),               // 151: agentmesh.v1.ACPPairResponse
+	(*ACPStatusResponse)(nil),             // 152: agentmesh.v1.ACPStatusResponse
+	nil,                                   // 153: agentmesh.v1.EnrollRequest.LabelsEntry
+	nil,                                   // 154: agentmesh.v1.BootstrapEnrollRequest.LabelsEntry
+	nil,                                   // 155: agentmesh.v1.CommandBackend.EnvEntry
+	nil,                                   // 156: agentmesh.v1.IngressDocument.HeadersEntry
+	nil,                                   // 157: agentmesh.v1.RouterInfo.LabelsEntry
+	nil,                                   // 158: agentmesh.v1.EgressTransform.SetHeadersEntry
+	nil,                                   // 159: agentmesh.v1.EgressTransform.DefaultHeadersEntry
+	nil,                                   // 160: agentmesh.v1.EgressTransformMatch.JsonEqualsEntry
+	nil,                                   // 161: agentmesh.v1.EgressIngressDocument.HeadersEntry
+	nil,                                   // 162: agentmesh.v1.PolicyBinding.ClaimsEntry
+	nil,                                   // 163: agentmesh.v1.EnrollmentRequest.LabelsEntry
+	nil,                                   // 164: agentmesh.v1.EnrolledNode.LabelsEntry
+	nil,                                   // 165: agentmesh.v1.AdminStatusResponse.NodeCatalogEntry
+	nil,                                   // 166: agentmesh.v1.PeerEvidenceResponse.LabelsEntry
+	nil,                                   // 167: agentmesh.v1.TaskAuthorizationRule.PinnedToolManifestsEntry
+	nil,                                   // 168: agentmesh.v1.GatewayPolicy.MandatoryEgressFloorEntry
+	nil,                                   // 169: agentmesh.v1.GatewayProviderStatus.LabelsEntry
+	nil,                                   // 170: agentmesh.v1.GatewayStatsResponse.ByTrustZoneEntry
+	(*durationpb.Duration)(nil),           // 171: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil),         // 172: google.protobuf.Timestamp
 }
 var file_api_agentmesh_proto_depIdxs = []int32{
-	7,   // 0: agentmesh.v1.RouterGoAway.reason:type_name -> agentmesh.v1.RouterGoAway.Reason
-	135, // 1: agentmesh.v1.RouterGoAway.retry_after:type_name -> google.protobuf.Duration
-	8,   // 2: agentmesh.v1.MeshEvent.type:type_name -> agentmesh.v1.MeshEvent.Type
-	136, // 3: agentmesh.v1.MeshEvent.event_time:type_name -> google.protobuf.Timestamp
-	118, // 4: agentmesh.v1.EnrollRequest.labels:type_name -> agentmesh.v1.EnrollRequest.LabelsEntry
-	136, // 5: agentmesh.v1.EnrollResponse.expire_time:type_name -> google.protobuf.Timestamp
-	119, // 6: agentmesh.v1.BootstrapEnrollRequest.labels:type_name -> agentmesh.v1.BootstrapEnrollRequest.LabelsEntry
-	0,   // 7: agentmesh.v1.BootstrapEnrollResponse.status:type_name -> agentmesh.v1.EnrollmentStatus
-	136, // 8: agentmesh.v1.BootstrapEnrollResponse.expire_time:type_name -> google.protobuf.Timestamp
-	2,   // 9: agentmesh.v1.ServiceIngress.auth_mode:type_name -> agentmesh.v1.IngressAuthMode
-	1,   // 10: agentmesh.v1.ServiceInfo.type:type_name -> agentmesh.v1.ServiceType
-	19,  // 11: agentmesh.v1.ServiceInfo.ingress:type_name -> agentmesh.v1.ServiceIngress
-	120, // 12: agentmesh.v1.CommandBackend.env:type_name -> agentmesh.v1.CommandBackend.EnvEntry
-	20,  // 13: agentmesh.v1.RegisterServiceRequest.service:type_name -> agentmesh.v1.ServiceInfo
-	21,  // 14: agentmesh.v1.RegisterServiceRequest.command:type_name -> agentmesh.v1.CommandBackend
-	36,  // 15: agentmesh.v1.ControlPlaneInfoResponse.routers:type_name -> agentmesh.v1.RouterInfo
-	25,  // 16: agentmesh.v1.ControlPlaneInfoResponse.directory:type_name -> agentmesh.v1.DirectoryParameters
-	135, // 17: agentmesh.v1.DirectoryParameters.reprovide_interval:type_name -> google.protobuf.Duration
-	135, // 18: agentmesh.v1.DirectoryParameters.record_ttl:type_name -> google.protobuf.Duration
-	27,  // 19: agentmesh.v1.DirectoryRequest.provide:type_name -> agentmesh.v1.DirectoryProvide
-	29,  // 20: agentmesh.v1.DirectoryRequest.find_providers:type_name -> agentmesh.v1.DirectoryFindProviders
-	30,  // 21: agentmesh.v1.DirectoryRequest.find_peer:type_name -> agentmesh.v1.DirectoryFindPeer
-	28,  // 22: agentmesh.v1.DirectoryRequest.withdraw:type_name -> agentmesh.v1.DirectoryWithdraw
-	19,  // 23: agentmesh.v1.DirectoryProvide.ingress:type_name -> agentmesh.v1.ServiceIngress
-	35,  // 24: agentmesh.v1.DirectoryProvide.documents:type_name -> agentmesh.v1.SignedIngressDocuments
-	32,  // 25: agentmesh.v1.DirectoryResponse.providers:type_name -> agentmesh.v1.PeerRecord
-	32,  // 26: agentmesh.v1.DirectoryResponse.peer:type_name -> agentmesh.v1.PeerRecord
-	19,  // 27: agentmesh.v1.PeerRecord.ingress:type_name -> agentmesh.v1.ServiceIngress
-	35,  // 28: agentmesh.v1.PeerRecord.documents:type_name -> agentmesh.v1.SignedIngressDocuments
-	121, // 29: agentmesh.v1.IngressDocument.headers:type_name -> agentmesh.v1.IngressDocument.HeadersEntry
-	33,  // 30: agentmesh.v1.IngressDocumentBundle.documents:type_name -> agentmesh.v1.IngressDocument
-	136, // 31: agentmesh.v1.IngressDocumentBundle.sign_time:type_name -> google.protobuf.Timestamp
-	136, // 32: agentmesh.v1.IngressDocumentBundle.expire_time:type_name -> google.protobuf.Timestamp
-	122, // 33: agentmesh.v1.RouterInfo.labels:type_name -> agentmesh.v1.RouterInfo.LabelsEntry
-	135, // 34: agentmesh.v1.RouterLeaseRequest.ttl:type_name -> google.protobuf.Duration
-	136, // 35: agentmesh.v1.RouterLeaseResponse.expire_time:type_name -> google.protobuf.Timestamp
-	41,  // 36: agentmesh.v1.PolicyRole.http:type_name -> agentmesh.v1.HTTPGrant
-	40,  // 37: agentmesh.v1.PolicyRole.allowed_ingress:type_name -> agentmesh.v1.IngressGrant
-	2,   // 38: agentmesh.v1.IngressGrant.allowed_auth_modes:type_name -> agentmesh.v1.IngressAuthMode
-	53,  // 39: agentmesh.v1.EgressDestination.broker:type_name -> agentmesh.v1.CredentialBroker
-	48,  // 40: agentmesh.v1.EgressDestination.inspection:type_name -> agentmesh.v1.Inspection
-	3,   // 41: agentmesh.v1.EgressDestination.mode:type_name -> agentmesh.v1.EgressMode
-	43,  // 42: agentmesh.v1.EgressDestination.signing:type_name -> agentmesh.v1.HTTPMessageSignature
-	44,  // 43: agentmesh.v1.EgressDestination.transforms:type_name -> agentmesh.v1.EgressTransform
-	47,  // 44: agentmesh.v1.EgressDestination.ingress_documents:type_name -> agentmesh.v1.EgressIngressDocument
-	45,  // 45: agentmesh.v1.EgressTransform.match:type_name -> agentmesh.v1.EgressTransformMatch
-	123, // 46: agentmesh.v1.EgressTransform.set_headers:type_name -> agentmesh.v1.EgressTransform.SetHeadersEntry
-	124, // 47: agentmesh.v1.EgressTransform.default_headers:type_name -> agentmesh.v1.EgressTransform.DefaultHeadersEntry
-	46,  // 48: agentmesh.v1.EgressTransform.set_json:type_name -> agentmesh.v1.EgressJSONMutation
-	125, // 49: agentmesh.v1.EgressTransformMatch.json_equals:type_name -> agentmesh.v1.EgressTransformMatch.JsonEqualsEntry
-	126, // 50: agentmesh.v1.EgressIngressDocument.headers:type_name -> agentmesh.v1.EgressIngressDocument.HeadersEntry
-	49,  // 51: agentmesh.v1.Inspection.inspectors:type_name -> agentmesh.v1.Inspector
-	50,  // 52: agentmesh.v1.Inspector.model_armor:type_name -> agentmesh.v1.ModelArmor
-	51,  // 53: agentmesh.v1.Inspector.ext_proc:type_name -> agentmesh.v1.ExtProc
-	4,   // 54: agentmesh.v1.ModelArmor.response:type_name -> agentmesh.v1.ResponseInspection
-	135, // 55: agentmesh.v1.ModelArmor.timeout:type_name -> google.protobuf.Duration
-	52,  // 56: agentmesh.v1.ExtProc.processing_mode:type_name -> agentmesh.v1.ExtProcProcessingMode
-	135, // 57: agentmesh.v1.ExtProc.message_timeout:type_name -> google.protobuf.Duration
-	9,   // 58: agentmesh.v1.ExtProcProcessingMode.request_header_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
-	9,   // 59: agentmesh.v1.ExtProcProcessingMode.response_header_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
-	10,  // 60: agentmesh.v1.ExtProcProcessingMode.request_body_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.BodyMode
-	10,  // 61: agentmesh.v1.ExtProcProcessingMode.response_body_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.BodyMode
-	9,   // 62: agentmesh.v1.ExtProcProcessingMode.request_trailer_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
-	9,   // 63: agentmesh.v1.ExtProcProcessingMode.response_trailer_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
-	54,  // 64: agentmesh.v1.CredentialBroker.oidc_federation:type_name -> agentmesh.v1.OIDCFederation
-	55,  // 65: agentmesh.v1.CredentialBroker.aws_assume_role:type_name -> agentmesh.v1.AWSAssumeRole
-	56,  // 66: agentmesh.v1.CredentialBroker.platform_identity:type_name -> agentmesh.v1.PlatformIdentity
-	127, // 67: agentmesh.v1.PolicyBinding.claims:type_name -> agentmesh.v1.PolicyBinding.ClaimsEntry
-	39,  // 68: agentmesh.v1.PolicyConfig.roles:type_name -> agentmesh.v1.PolicyRole
-	57,  // 69: agentmesh.v1.PolicyConfig.bindings:type_name -> agentmesh.v1.PolicyBinding
-	42,  // 70: agentmesh.v1.PolicyConfig.egress:type_name -> agentmesh.v1.EgressDestination
-	96,  // 71: agentmesh.v1.PolicyConfig.gateway_policy:type_name -> agentmesh.v1.GatewayPolicy
-	96,  // 72: agentmesh.v1.PolicyConfigGetResponse.gateway_policy:type_name -> agentmesh.v1.GatewayPolicy
-	42,  // 73: agentmesh.v1.EgressAssignmentsResponse.egress:type_name -> agentmesh.v1.EgressDestination
-	136, // 74: agentmesh.v1.KeysResponse.sign_time:type_name -> google.protobuf.Timestamp
-	136, // 75: agentmesh.v1.TokenRefreshResponse.expire_time:type_name -> google.protobuf.Timestamp
-	20,  // 76: agentmesh.v1.NodeCatalogReport.services:type_name -> agentmesh.v1.ServiceInfo
-	136, // 77: agentmesh.v1.BootstrapTokenCreateResponse.expire_time:type_name -> google.protobuf.Timestamp
-	136, // 78: agentmesh.v1.BootstrapToken.create_time:type_name -> google.protobuf.Timestamp
-	136, // 79: agentmesh.v1.BootstrapToken.expire_time:type_name -> google.protobuf.Timestamp
-	136, // 80: agentmesh.v1.BootstrapToken.revoke_time:type_name -> google.protobuf.Timestamp
-	72,  // 81: agentmesh.v1.BootstrapTokenListResponse.tokens:type_name -> agentmesh.v1.BootstrapToken
-	0,   // 82: agentmesh.v1.EnrollmentRequest.status:type_name -> agentmesh.v1.EnrollmentStatus
-	128, // 83: agentmesh.v1.EnrollmentRequest.labels:type_name -> agentmesh.v1.EnrollmentRequest.LabelsEntry
-	136, // 84: agentmesh.v1.EnrollmentRequest.create_time:type_name -> google.protobuf.Timestamp
-	136, // 85: agentmesh.v1.EnrollmentRequest.resolve_time:type_name -> google.protobuf.Timestamp
-	74,  // 86: agentmesh.v1.EnrollmentRequestListResponse.requests:type_name -> agentmesh.v1.EnrollmentRequest
-	136, // 87: agentmesh.v1.User.create_time:type_name -> google.protobuf.Timestamp
-	129, // 88: agentmesh.v1.EnrolledNode.labels:type_name -> agentmesh.v1.EnrolledNode.LabelsEntry
-	136, // 89: agentmesh.v1.EnrolledNode.enroll_time:type_name -> google.protobuf.Timestamp
-	136, // 90: agentmesh.v1.EnrolledNode.expire_time:type_name -> google.protobuf.Timestamp
-	136, // 91: agentmesh.v1.RouterLease.last_renewal_time:type_name -> google.protobuf.Timestamp
-	136, // 92: agentmesh.v1.RouterLease.expire_time:type_name -> google.protobuf.Timestamp
-	20,  // 93: agentmesh.v1.NodeServices.services:type_name -> agentmesh.v1.ServiceInfo
-	136, // 94: agentmesh.v1.NodeServices.report_time:type_name -> google.protobuf.Timestamp
-	76,  // 95: agentmesh.v1.AdminStatusResponse.users:type_name -> agentmesh.v1.User
-	78,  // 96: agentmesh.v1.AdminStatusResponse.active_routers:type_name -> agentmesh.v1.RouterLease
-	77,  // 97: agentmesh.v1.AdminStatusResponse.enrolled_nodes:type_name -> agentmesh.v1.EnrolledNode
-	74,  // 98: agentmesh.v1.AdminStatusResponse.enrollment_requests:type_name -> agentmesh.v1.EnrollmentRequest
-	72,  // 99: agentmesh.v1.AdminStatusResponse.bootstrap_tokens:type_name -> agentmesh.v1.BootstrapToken
-	58,  // 100: agentmesh.v1.AdminStatusResponse.policy:type_name -> agentmesh.v1.PolicyConfig
-	130, // 101: agentmesh.v1.AdminStatusResponse.node_catalog:type_name -> agentmesh.v1.AdminStatusResponse.NodeCatalogEntry
-	76,  // 102: agentmesh.v1.UserStatusResponse.user:type_name -> agentmesh.v1.User
-	77,  // 103: agentmesh.v1.UserStatusResponse.enrolled_nodes:type_name -> agentmesh.v1.EnrolledNode
-	72,  // 104: agentmesh.v1.UserStatusResponse.bootstrap_tokens:type_name -> agentmesh.v1.BootstrapToken
-	78,  // 105: agentmesh.v1.UserStatusResponse.active_routers:type_name -> agentmesh.v1.RouterLease
-	58,  // 106: agentmesh.v1.UserStatusResponse.policy:type_name -> agentmesh.v1.PolicyConfig
-	77,  // 107: agentmesh.v1.NodeListResponse.nodes:type_name -> agentmesh.v1.EnrolledNode
-	136, // 108: agentmesh.v1.IdentityEvidenceResponse.biscuit_expire_time:type_name -> google.protobuf.Timestamp
-	136, // 109: agentmesh.v1.IdentityEvidenceResponse.check_time:type_name -> google.protobuf.Timestamp
-	131, // 110: agentmesh.v1.PeerEvidenceResponse.labels:type_name -> agentmesh.v1.PeerEvidenceResponse.LabelsEntry
-	136, // 111: agentmesh.v1.PeerEvidenceResponse.expire_time:type_name -> google.protobuf.Timestamp
-	136, // 112: agentmesh.v1.PeerEvidenceResponse.check_time:type_name -> google.protobuf.Timestamp
-	136, // 113: agentmesh.v1.MemberCredential.expire_time:type_name -> google.protobuf.Timestamp
-	86,  // 114: agentmesh.v1.MemberCredential.trusted_keys:type_name -> agentmesh.v1.TrustedSigningKey
-	87,  // 115: agentmesh.v1.MemberCredential.oidc_session:type_name -> agentmesh.v1.OIDCSession
-	136, // 116: agentmesh.v1.TrustedSigningKey.receive_time:type_name -> google.protobuf.Timestamp
-	89,  // 117: agentmesh.v1.TaskAuthorizationRule.rules:type_name -> agentmesh.v1.TaskRule
-	136, // 118: agentmesh.v1.TaskAuthorizationRule.expire_time:type_name -> google.protobuf.Timestamp
-	90,  // 119: agentmesh.v1.TaskRule.operation:type_name -> agentmesh.v1.TaskOperation
-	88,  // 120: agentmesh.v1.TokenExchangeRequest.task_rule:type_name -> agentmesh.v1.TaskAuthorizationRule
-	136, // 121: agentmesh.v1.TokenExchangeResponse.expire_time:type_name -> google.protobuf.Timestamp
-	136, // 122: agentmesh.v1.STSTokenResponse.expire_time:type_name -> google.protobuf.Timestamp
-	5,   // 123: agentmesh.v1.GatewayPolicy.locked_mode:type_name -> agentmesh.v1.GatewayMode
-	132, // 124: agentmesh.v1.GatewayPolicy.mandatory_egress_floor:type_name -> agentmesh.v1.GatewayPolicy.MandatoryEgressFloorEntry
-	135, // 125: agentmesh.v1.GatewayPolicy.max_session_ttl:type_name -> google.protobuf.Duration
-	133, // 126: agentmesh.v1.GatewayProviderStatus.labels:type_name -> agentmesh.v1.GatewayProviderStatus.LabelsEntry
-	5,   // 127: agentmesh.v1.GatewayWrapSessionInfo.mode:type_name -> agentmesh.v1.GatewayMode
-	136, // 128: agentmesh.v1.GatewayWrapSessionInfo.create_time:type_name -> google.protobuf.Timestamp
-	136, // 129: agentmesh.v1.GatewayWrapSessionInfo.expire_time:type_name -> google.protobuf.Timestamp
-	5,   // 130: agentmesh.v1.GatewayStatusResponse.mode:type_name -> agentmesh.v1.GatewayMode
-	6,   // 131: agentmesh.v1.GatewayStatusResponse.preference:type_name -> agentmesh.v1.RoutePreference
-	96,  // 132: agentmesh.v1.GatewayStatusResponse.effective_policy:type_name -> agentmesh.v1.GatewayPolicy
-	97,  // 133: agentmesh.v1.GatewayStatusResponse.providers:type_name -> agentmesh.v1.GatewayProviderStatus
-	98,  // 134: agentmesh.v1.GatewayStatusResponse.sessions:type_name -> agentmesh.v1.GatewayWrapSessionInfo
-	5,   // 135: agentmesh.v1.SetGatewayRouteRequest.mode:type_name -> agentmesh.v1.GatewayMode
-	6,   // 136: agentmesh.v1.SetGatewayRouteRequest.preference:type_name -> agentmesh.v1.RoutePreference
-	5,   // 137: agentmesh.v1.GatewayMeshAttachRequest.initial_mode:type_name -> agentmesh.v1.GatewayMode
-	87,  // 138: agentmesh.v1.GatewayMeshAttachRequest.oidc_session:type_name -> agentmesh.v1.OIDCSession
-	136, // 139: agentmesh.v1.GatewayStatsResponse.start_time:type_name -> google.protobuf.Timestamp
-	136, // 140: agentmesh.v1.GatewayStatsResponse.end_time:type_name -> google.protobuf.Timestamp
-	102, // 141: agentmesh.v1.GatewayStatsResponse.totals:type_name -> agentmesh.v1.GatewayUsageBucket
-	102, // 142: agentmesh.v1.GatewayStatsResponse.buckets:type_name -> agentmesh.v1.GatewayUsageBucket
-	134, // 143: agentmesh.v1.GatewayStatsResponse.by_trust_zone:type_name -> agentmesh.v1.GatewayStatsResponse.ByTrustZoneEntry
-	5,   // 144: agentmesh.v1.CreateWrapSessionRequest.mode:type_name -> agentmesh.v1.GatewayMode
-	5,   // 145: agentmesh.v1.CreateWrapSessionResponse.effective_mode:type_name -> agentmesh.v1.GatewayMode
-	136, // 146: agentmesh.v1.CreateWrapSessionResponse.expire_time:type_name -> google.protobuf.Timestamp
-	5,   // 147: agentmesh.v1.GatewayVisibleModelsResponse.mode:type_name -> agentmesh.v1.GatewayMode
-	136, // 148: agentmesh.v1.GatewayRecentEvent.event_time:type_name -> google.protobuf.Timestamp
-	108, // 149: agentmesh.v1.GatewayRecentEventsResponse.events:type_name -> agentmesh.v1.GatewayRecentEvent
-	136, // 150: agentmesh.v1.GatewayUISessionResponse.expire_time:type_name -> google.protobuf.Timestamp
-	111, // 151: agentmesh.v1.ACPOperatorServiceInfo.sessions:type_name -> agentmesh.v1.ACPOperatorSessionSummary
-	5,   // 152: agentmesh.v1.ACPServeRequest.gateway_mode:type_name -> agentmesh.v1.GatewayMode
-	112, // 153: agentmesh.v1.ACPServeResponse.info:type_name -> agentmesh.v1.ACPOperatorServiceInfo
-	136, // 154: agentmesh.v1.ACPPairResponse.expire_time:type_name -> google.protobuf.Timestamp
-	112, // 155: agentmesh.v1.ACPStatusResponse.services:type_name -> agentmesh.v1.ACPOperatorServiceInfo
-	79,  // 156: agentmesh.v1.AdminStatusResponse.NodeCatalogEntry.value:type_name -> agentmesh.v1.NodeServices
-	102, // 157: agentmesh.v1.GatewayStatsResponse.ByTrustZoneEntry.value:type_name -> agentmesh.v1.GatewayUsageBucket
-	158, // [158:158] is the sub-list for method output_type
-	158, // [158:158] is the sub-list for method input_type
-	158, // [158:158] is the sub-list for extension type_name
-	158, // [158:158] is the sub-list for extension extendee
-	0,   // [0:158] is the sub-list for field type_name
+	102, // 0: agentmesh.v1.AuthFrame.execution_tuple_quote:type_name -> agentmesh.v1.HardwareEvidence
+	102, // 1: agentmesh.v1.AuthResponse.execution_tuple_quote:type_name -> agentmesh.v1.HardwareEvidence
+	11,  // 2: agentmesh.v1.RouterGoAway.reason:type_name -> agentmesh.v1.RouterGoAway.Reason
+	171, // 3: agentmesh.v1.RouterGoAway.retry_after:type_name -> google.protobuf.Duration
+	12,  // 4: agentmesh.v1.MeshEvent.type:type_name -> agentmesh.v1.MeshEvent.Type
+	172, // 5: agentmesh.v1.MeshEvent.event_time:type_name -> google.protobuf.Timestamp
+	116, // 6: agentmesh.v1.MeshEvent.transparency_receipt:type_name -> agentmesh.v1.TransparencyReceipt
+	117, // 7: agentmesh.v1.MeshEvent.roughtime:type_name -> agentmesh.v1.RoughtimeAnchor
+	5,   // 8: agentmesh.v1.MeshEvent.downgraded_hw_tier:type_name -> agentmesh.v1.HardwareTier
+	172, // 9: agentmesh.v1.MeshEvent.revocation_expire_time:type_name -> google.protobuf.Timestamp
+	153, // 10: agentmesh.v1.EnrollRequest.labels:type_name -> agentmesh.v1.EnrollRequest.LabelsEntry
+	102, // 11: agentmesh.v1.EnrollRequest.hardware_evidence:type_name -> agentmesh.v1.HardwareEvidence
+	172, // 12: agentmesh.v1.EnrollResponse.expire_time:type_name -> google.protobuf.Timestamp
+	117, // 13: agentmesh.v1.EnrollResponse.roughtime:type_name -> agentmesh.v1.RoughtimeAnchor
+	69,  // 14: agentmesh.v1.EnrollResponse.initial_key_set:type_name -> agentmesh.v1.KeysResponse
+	154, // 15: agentmesh.v1.BootstrapEnrollRequest.labels:type_name -> agentmesh.v1.BootstrapEnrollRequest.LabelsEntry
+	102, // 16: agentmesh.v1.BootstrapEnrollRequest.hardware_evidence:type_name -> agentmesh.v1.HardwareEvidence
+	0,   // 17: agentmesh.v1.BootstrapEnrollResponse.status:type_name -> agentmesh.v1.EnrollmentStatus
+	172, // 18: agentmesh.v1.BootstrapEnrollResponse.expire_time:type_name -> google.protobuf.Timestamp
+	117, // 19: agentmesh.v1.BootstrapEnrollResponse.roughtime:type_name -> agentmesh.v1.RoughtimeAnchor
+	69,  // 20: agentmesh.v1.BootstrapEnrollResponse.initial_key_set:type_name -> agentmesh.v1.KeysResponse
+	2,   // 21: agentmesh.v1.ServiceIngress.auth_mode:type_name -> agentmesh.v1.IngressAuthMode
+	1,   // 22: agentmesh.v1.ServiceInfo.type:type_name -> agentmesh.v1.ServiceType
+	24,  // 23: agentmesh.v1.ServiceInfo.ingress:type_name -> agentmesh.v1.ServiceIngress
+	7,   // 24: agentmesh.v1.ServiceInfo.flow_roles:type_name -> agentmesh.v1.FlowRole
+	5,   // 25: agentmesh.v1.ServiceInfo.min_caller_hw_tier:type_name -> agentmesh.v1.HardwareTier
+	155, // 26: agentmesh.v1.CommandBackend.env:type_name -> agentmesh.v1.CommandBackend.EnvEntry
+	25,  // 27: agentmesh.v1.RegisterServiceRequest.service:type_name -> agentmesh.v1.ServiceInfo
+	26,  // 28: agentmesh.v1.RegisterServiceRequest.command:type_name -> agentmesh.v1.CommandBackend
+	41,  // 29: agentmesh.v1.ControlPlaneInfoResponse.routers:type_name -> agentmesh.v1.RouterInfo
+	30,  // 30: agentmesh.v1.ControlPlaneInfoResponse.directory:type_name -> agentmesh.v1.DirectoryParameters
+	117, // 31: agentmesh.v1.ControlPlaneInfoResponse.roughtime:type_name -> agentmesh.v1.RoughtimeAnchor
+	116, // 32: agentmesh.v1.ControlPlaneInfoResponse.transparency_receipt:type_name -> agentmesh.v1.TransparencyReceipt
+	172, // 33: agentmesh.v1.ControlPlaneInfoResponse.sign_time:type_name -> google.protobuf.Timestamp
+	171, // 34: agentmesh.v1.DirectoryParameters.reprovide_interval:type_name -> google.protobuf.Duration
+	171, // 35: agentmesh.v1.DirectoryParameters.record_ttl:type_name -> google.protobuf.Duration
+	171, // 36: agentmesh.v1.DirectoryParameters.max_partition_horizon:type_name -> google.protobuf.Duration
+	32,  // 37: agentmesh.v1.DirectoryRequest.provide:type_name -> agentmesh.v1.DirectoryProvide
+	34,  // 38: agentmesh.v1.DirectoryRequest.find_providers:type_name -> agentmesh.v1.DirectoryFindProviders
+	35,  // 39: agentmesh.v1.DirectoryRequest.find_peer:type_name -> agentmesh.v1.DirectoryFindPeer
+	33,  // 40: agentmesh.v1.DirectoryRequest.withdraw:type_name -> agentmesh.v1.DirectoryWithdraw
+	24,  // 41: agentmesh.v1.DirectoryProvide.ingress:type_name -> agentmesh.v1.ServiceIngress
+	40,  // 42: agentmesh.v1.DirectoryProvide.documents:type_name -> agentmesh.v1.SignedIngressDocuments
+	118, // 43: agentmesh.v1.DirectoryProvide.signed_record:type_name -> agentmesh.v1.SignedProviderRecord
+	119, // 44: agentmesh.v1.DirectoryWithdraw.signed_withdrawal:type_name -> agentmesh.v1.SignedWithdrawal
+	37,  // 45: agentmesh.v1.DirectoryResponse.providers:type_name -> agentmesh.v1.PeerRecord
+	37,  // 46: agentmesh.v1.DirectoryResponse.peer:type_name -> agentmesh.v1.PeerRecord
+	120, // 47: agentmesh.v1.DirectoryResponse.placement_receipt:type_name -> agentmesh.v1.DirectoryPlacementReceipt
+	121, // 48: agentmesh.v1.DirectoryResponse.signed_answer:type_name -> agentmesh.v1.SignedDirectoryAnswer
+	24,  // 49: agentmesh.v1.PeerRecord.ingress:type_name -> agentmesh.v1.ServiceIngress
+	40,  // 50: agentmesh.v1.PeerRecord.documents:type_name -> agentmesh.v1.SignedIngressDocuments
+	118, // 51: agentmesh.v1.PeerRecord.signed_record:type_name -> agentmesh.v1.SignedProviderRecord
+	156, // 52: agentmesh.v1.IngressDocument.headers:type_name -> agentmesh.v1.IngressDocument.HeadersEntry
+	38,  // 53: agentmesh.v1.IngressDocumentBundle.documents:type_name -> agentmesh.v1.IngressDocument
+	172, // 54: agentmesh.v1.IngressDocumentBundle.sign_time:type_name -> google.protobuf.Timestamp
+	172, // 55: agentmesh.v1.IngressDocumentBundle.expire_time:type_name -> google.protobuf.Timestamp
+	157, // 56: agentmesh.v1.RouterInfo.labels:type_name -> agentmesh.v1.RouterInfo.LabelsEntry
+	5,   // 57: agentmesh.v1.RouterInfo.hw_tier:type_name -> agentmesh.v1.HardwareTier
+	6,   // 58: agentmesh.v1.RouterInfo.stratum:type_name -> agentmesh.v1.NetworkStratum
+	171, // 59: agentmesh.v1.RouterLeaseRequest.ttl:type_name -> google.protobuf.Duration
+	6,   // 60: agentmesh.v1.RouterLeaseRequest.requested_stratum:type_name -> agentmesh.v1.NetworkStratum
+	102, // 61: agentmesh.v1.RouterLeaseRequest.fresh_quote:type_name -> agentmesh.v1.HardwareEvidence
+	172, // 62: agentmesh.v1.RouterLeaseResponse.expire_time:type_name -> google.protobuf.Timestamp
+	46,  // 63: agentmesh.v1.PolicyRole.http:type_name -> agentmesh.v1.HTTPGrant
+	45,  // 64: agentmesh.v1.PolicyRole.allowed_ingress:type_name -> agentmesh.v1.IngressGrant
+	5,   // 65: agentmesh.v1.PolicyRole.min_hw_tier:type_name -> agentmesh.v1.HardwareTier
+	5,   // 66: agentmesh.v1.PolicyRole.min_actor_hw_tier:type_name -> agentmesh.v1.HardwareTier
+	171, // 67: agentmesh.v1.PolicyRole.require_fresh_check_ttl:type_name -> google.protobuf.Duration
+	2,   // 68: agentmesh.v1.IngressGrant.allowed_auth_modes:type_name -> agentmesh.v1.IngressAuthMode
+	58,  // 69: agentmesh.v1.EgressDestination.broker:type_name -> agentmesh.v1.CredentialBroker
+	53,  // 70: agentmesh.v1.EgressDestination.inspection:type_name -> agentmesh.v1.Inspection
+	3,   // 71: agentmesh.v1.EgressDestination.mode:type_name -> agentmesh.v1.EgressMode
+	48,  // 72: agentmesh.v1.EgressDestination.signing:type_name -> agentmesh.v1.HTTPMessageSignature
+	49,  // 73: agentmesh.v1.EgressDestination.transforms:type_name -> agentmesh.v1.EgressTransform
+	52,  // 74: agentmesh.v1.EgressDestination.ingress_documents:type_name -> agentmesh.v1.EgressIngressDocument
+	5,   // 75: agentmesh.v1.EgressDestination.min_hw_tier:type_name -> agentmesh.v1.HardwareTier
+	5,   // 76: agentmesh.v1.EgressDestination.min_server_hw_tier:type_name -> agentmesh.v1.HardwareTier
+	7,   // 77: agentmesh.v1.EgressDestination.flow_roles:type_name -> agentmesh.v1.FlowRole
+	50,  // 78: agentmesh.v1.EgressTransform.match:type_name -> agentmesh.v1.EgressTransformMatch
+	158, // 79: agentmesh.v1.EgressTransform.set_headers:type_name -> agentmesh.v1.EgressTransform.SetHeadersEntry
+	159, // 80: agentmesh.v1.EgressTransform.default_headers:type_name -> agentmesh.v1.EgressTransform.DefaultHeadersEntry
+	51,  // 81: agentmesh.v1.EgressTransform.set_json:type_name -> agentmesh.v1.EgressJSONMutation
+	160, // 82: agentmesh.v1.EgressTransformMatch.json_equals:type_name -> agentmesh.v1.EgressTransformMatch.JsonEqualsEntry
+	161, // 83: agentmesh.v1.EgressIngressDocument.headers:type_name -> agentmesh.v1.EgressIngressDocument.HeadersEntry
+	54,  // 84: agentmesh.v1.Inspection.inspectors:type_name -> agentmesh.v1.Inspector
+	55,  // 85: agentmesh.v1.Inspector.model_armor:type_name -> agentmesh.v1.ModelArmor
+	56,  // 86: agentmesh.v1.Inspector.ext_proc:type_name -> agentmesh.v1.ExtProc
+	4,   // 87: agentmesh.v1.ModelArmor.response:type_name -> agentmesh.v1.ResponseInspection
+	171, // 88: agentmesh.v1.ModelArmor.timeout:type_name -> google.protobuf.Duration
+	57,  // 89: agentmesh.v1.ExtProc.processing_mode:type_name -> agentmesh.v1.ExtProcProcessingMode
+	171, // 90: agentmesh.v1.ExtProc.message_timeout:type_name -> google.protobuf.Duration
+	13,  // 91: agentmesh.v1.ExtProcProcessingMode.request_header_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
+	13,  // 92: agentmesh.v1.ExtProcProcessingMode.response_header_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
+	14,  // 93: agentmesh.v1.ExtProcProcessingMode.request_body_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.BodyMode
+	14,  // 94: agentmesh.v1.ExtProcProcessingMode.response_body_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.BodyMode
+	13,  // 95: agentmesh.v1.ExtProcProcessingMode.request_trailer_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
+	13,  // 96: agentmesh.v1.ExtProcProcessingMode.response_trailer_mode:type_name -> agentmesh.v1.ExtProcProcessingMode.HeaderMode
+	59,  // 97: agentmesh.v1.CredentialBroker.oidc_federation:type_name -> agentmesh.v1.OIDCFederation
+	60,  // 98: agentmesh.v1.CredentialBroker.aws_assume_role:type_name -> agentmesh.v1.AWSAssumeRole
+	61,  // 99: agentmesh.v1.CredentialBroker.platform_identity:type_name -> agentmesh.v1.PlatformIdentity
+	162, // 100: agentmesh.v1.PolicyBinding.claims:type_name -> agentmesh.v1.PolicyBinding.ClaimsEntry
+	5,   // 101: agentmesh.v1.PolicyBinding.min_hw_tier:type_name -> agentmesh.v1.HardwareTier
+	44,  // 102: agentmesh.v1.PolicyConfig.roles:type_name -> agentmesh.v1.PolicyRole
+	62,  // 103: agentmesh.v1.PolicyConfig.bindings:type_name -> agentmesh.v1.PolicyBinding
+	47,  // 104: agentmesh.v1.PolicyConfig.egress:type_name -> agentmesh.v1.EgressDestination
+	131, // 105: agentmesh.v1.PolicyConfig.gateway_policy:type_name -> agentmesh.v1.GatewayPolicy
+	131, // 106: agentmesh.v1.PolicyConfigGetResponse.gateway_policy:type_name -> agentmesh.v1.GatewayPolicy
+	116, // 107: agentmesh.v1.PolicyConfigGetResponse.transparency_receipt:type_name -> agentmesh.v1.TransparencyReceipt
+	172, // 108: agentmesh.v1.PolicyConfigGetResponse.sign_time:type_name -> google.protobuf.Timestamp
+	47,  // 109: agentmesh.v1.EgressAssignmentsResponse.egress:type_name -> agentmesh.v1.EgressDestination
+	172, // 110: agentmesh.v1.KeysResponse.sign_time:type_name -> google.protobuf.Timestamp
+	111, // 111: agentmesh.v1.KeysResponse.root_keys:type_name -> agentmesh.v1.RootKeyEntry
+	113, // 112: agentmesh.v1.KeysResponse.intermediate_certs:type_name -> agentmesh.v1.IntermediateIssuerCert
+	115, // 113: agentmesh.v1.KeysResponse.domain_attestation:type_name -> agentmesh.v1.MultiDomainAttestationProof
+	116, // 114: agentmesh.v1.KeysResponse.transparency_receipt:type_name -> agentmesh.v1.TransparencyReceipt
+	117, // 115: agentmesh.v1.KeysResponse.roughtime:type_name -> agentmesh.v1.RoughtimeAnchor
+	114, // 116: agentmesh.v1.KeysResponse.trusted_third_party_keys:type_name -> agentmesh.v1.ThirdPartyVerifierKey
+	102, // 117: agentmesh.v1.TokenRefreshRequest.hardware_evidence:type_name -> agentmesh.v1.HardwareEvidence
+	172, // 118: agentmesh.v1.TokenRefreshResponse.expire_time:type_name -> google.protobuf.Timestamp
+	117, // 119: agentmesh.v1.TokenRefreshResponse.roughtime:type_name -> agentmesh.v1.RoughtimeAnchor
+	25,  // 120: agentmesh.v1.NodeCatalogReport.services:type_name -> agentmesh.v1.ServiceInfo
+	172, // 121: agentmesh.v1.BootstrapTokenCreateResponse.expire_time:type_name -> google.protobuf.Timestamp
+	172, // 122: agentmesh.v1.BootstrapToken.create_time:type_name -> google.protobuf.Timestamp
+	172, // 123: agentmesh.v1.BootstrapToken.expire_time:type_name -> google.protobuf.Timestamp
+	172, // 124: agentmesh.v1.BootstrapToken.revoke_time:type_name -> google.protobuf.Timestamp
+	77,  // 125: agentmesh.v1.BootstrapTokenListResponse.tokens:type_name -> agentmesh.v1.BootstrapToken
+	0,   // 126: agentmesh.v1.EnrollmentRequest.status:type_name -> agentmesh.v1.EnrollmentStatus
+	163, // 127: agentmesh.v1.EnrollmentRequest.labels:type_name -> agentmesh.v1.EnrollmentRequest.LabelsEntry
+	172, // 128: agentmesh.v1.EnrollmentRequest.create_time:type_name -> google.protobuf.Timestamp
+	172, // 129: agentmesh.v1.EnrollmentRequest.resolve_time:type_name -> google.protobuf.Timestamp
+	79,  // 130: agentmesh.v1.EnrollmentRequestListResponse.requests:type_name -> agentmesh.v1.EnrollmentRequest
+	172, // 131: agentmesh.v1.User.create_time:type_name -> google.protobuf.Timestamp
+	164, // 132: agentmesh.v1.EnrolledNode.labels:type_name -> agentmesh.v1.EnrolledNode.LabelsEntry
+	172, // 133: agentmesh.v1.EnrolledNode.enroll_time:type_name -> google.protobuf.Timestamp
+	172, // 134: agentmesh.v1.EnrolledNode.expire_time:type_name -> google.protobuf.Timestamp
+	5,   // 135: agentmesh.v1.EnrolledNode.hw_tier:type_name -> agentmesh.v1.HardwareTier
+	172, // 136: agentmesh.v1.EnrolledNode.hw_attested_time:type_name -> google.protobuf.Timestamp
+	5,   // 137: agentmesh.v1.EnrolledNode.auditor_tier_floor:type_name -> agentmesh.v1.HardwareTier
+	8,   // 138: agentmesh.v1.EnrolledNode.quarantine_state:type_name -> agentmesh.v1.QuarantineState
+	172, // 139: agentmesh.v1.RouterLease.last_renewal_time:type_name -> google.protobuf.Timestamp
+	172, // 140: agentmesh.v1.RouterLease.expire_time:type_name -> google.protobuf.Timestamp
+	25,  // 141: agentmesh.v1.NodeServices.services:type_name -> agentmesh.v1.ServiceInfo
+	172, // 142: agentmesh.v1.NodeServices.report_time:type_name -> google.protobuf.Timestamp
+	81,  // 143: agentmesh.v1.AdminStatusResponse.users:type_name -> agentmesh.v1.User
+	83,  // 144: agentmesh.v1.AdminStatusResponse.active_routers:type_name -> agentmesh.v1.RouterLease
+	82,  // 145: agentmesh.v1.AdminStatusResponse.enrolled_nodes:type_name -> agentmesh.v1.EnrolledNode
+	79,  // 146: agentmesh.v1.AdminStatusResponse.enrollment_requests:type_name -> agentmesh.v1.EnrollmentRequest
+	77,  // 147: agentmesh.v1.AdminStatusResponse.bootstrap_tokens:type_name -> agentmesh.v1.BootstrapToken
+	63,  // 148: agentmesh.v1.AdminStatusResponse.policy:type_name -> agentmesh.v1.PolicyConfig
+	165, // 149: agentmesh.v1.AdminStatusResponse.node_catalog:type_name -> agentmesh.v1.AdminStatusResponse.NodeCatalogEntry
+	81,  // 150: agentmesh.v1.UserStatusResponse.user:type_name -> agentmesh.v1.User
+	82,  // 151: agentmesh.v1.UserStatusResponse.enrolled_nodes:type_name -> agentmesh.v1.EnrolledNode
+	77,  // 152: agentmesh.v1.UserStatusResponse.bootstrap_tokens:type_name -> agentmesh.v1.BootstrapToken
+	83,  // 153: agentmesh.v1.UserStatusResponse.active_routers:type_name -> agentmesh.v1.RouterLease
+	63,  // 154: agentmesh.v1.UserStatusResponse.policy:type_name -> agentmesh.v1.PolicyConfig
+	82,  // 155: agentmesh.v1.NodeListResponse.nodes:type_name -> agentmesh.v1.EnrolledNode
+	172, // 156: agentmesh.v1.IdentityEvidenceResponse.biscuit_expire_time:type_name -> google.protobuf.Timestamp
+	172, // 157: agentmesh.v1.IdentityEvidenceResponse.check_time:type_name -> google.protobuf.Timestamp
+	166, // 158: agentmesh.v1.PeerEvidenceResponse.labels:type_name -> agentmesh.v1.PeerEvidenceResponse.LabelsEntry
+	172, // 159: agentmesh.v1.PeerEvidenceResponse.expire_time:type_name -> google.protobuf.Timestamp
+	172, // 160: agentmesh.v1.PeerEvidenceResponse.check_time:type_name -> google.protobuf.Timestamp
+	5,   // 161: agentmesh.v1.PeerEvidenceResponse.hw_tier:type_name -> agentmesh.v1.HardwareTier
+	102, // 162: agentmesh.v1.PeerEvidenceResponse.fresh_quote:type_name -> agentmesh.v1.HardwareEvidence
+	172, // 163: agentmesh.v1.MemberCredential.expire_time:type_name -> google.protobuf.Timestamp
+	91,  // 164: agentmesh.v1.MemberCredential.trusted_keys:type_name -> agentmesh.v1.TrustedSigningKey
+	92,  // 165: agentmesh.v1.MemberCredential.oidc_session:type_name -> agentmesh.v1.OIDCSession
+	172, // 166: agentmesh.v1.TrustedSigningKey.receive_time:type_name -> google.protobuf.Timestamp
+	94,  // 167: agentmesh.v1.TaskAuthorizationRule.rules:type_name -> agentmesh.v1.TaskRule
+	172, // 168: agentmesh.v1.TaskAuthorizationRule.expire_time:type_name -> google.protobuf.Timestamp
+	7,   // 169: agentmesh.v1.TaskAuthorizationRule.denied_roles:type_name -> agentmesh.v1.FlowRole
+	167, // 170: agentmesh.v1.TaskAuthorizationRule.pinned_tool_manifests:type_name -> agentmesh.v1.TaskAuthorizationRule.PinnedToolManifestsEntry
+	95,  // 171: agentmesh.v1.TaskRule.operation:type_name -> agentmesh.v1.TaskOperation
+	93,  // 172: agentmesh.v1.TokenExchangeRequest.task_rule:type_name -> agentmesh.v1.TaskAuthorizationRule
+	102, // 173: agentmesh.v1.TokenExchangeRequest.subject_hardware_evidence:type_name -> agentmesh.v1.HardwareEvidence
+	102, // 174: agentmesh.v1.TokenExchangeRequest.actor_hardware_evidence:type_name -> agentmesh.v1.HardwareEvidence
+	172, // 175: agentmesh.v1.TokenExchangeResponse.expire_time:type_name -> google.protobuf.Timestamp
+	172, // 176: agentmesh.v1.STSTokenResponse.expire_time:type_name -> google.protobuf.Timestamp
+	5,   // 177: agentmesh.v1.PeerTierDowngrade.downgraded_hw_tier:type_name -> agentmesh.v1.HardwareTier
+	100, // 178: agentmesh.v1.RevocationsResponse.downgraded_peer_tiers:type_name -> agentmesh.v1.PeerTierDowngrade
+	172, // 179: agentmesh.v1.RevocationsResponse.sign_time:type_name -> google.protobuf.Timestamp
+	103, // 180: agentmesh.v1.HardwareEvidence.sev_snp:type_name -> agentmesh.v1.SEVSNPEvidence
+	104, // 181: agentmesh.v1.HardwareEvidence.tdx:type_name -> agentmesh.v1.TDXEvidence
+	105, // 182: agentmesh.v1.HardwareEvidence.nitro:type_name -> agentmesh.v1.NitroEvidence
+	106, // 183: agentmesh.v1.HardwareEvidence.open_dice:type_name -> agentmesh.v1.OpenDICEEvidence
+	107, // 184: agentmesh.v1.HardwareEvidence.tpm2:type_name -> agentmesh.v1.TPM2Evidence
+	108, // 185: agentmesh.v1.HardwareEvidence.fido2:type_name -> agentmesh.v1.FIDO2Evidence
+	109, // 186: agentmesh.v1.HardwareEvidence.piv:type_name -> agentmesh.v1.PIVEvidence
+	110, // 187: agentmesh.v1.HardwareEvidence.mobile_key:type_name -> agentmesh.v1.MobileKeyAttestation
+	172, // 188: agentmesh.v1.RootKeyEntry.not_before_time:type_name -> google.protobuf.Timestamp
+	172, // 189: agentmesh.v1.RootKeyEntry.expire_time:type_name -> google.protobuf.Timestamp
+	171, // 190: agentmesh.v1.IssuerScopeConstraints.max_token_ttl:type_name -> google.protobuf.Duration
+	5,   // 191: agentmesh.v1.IssuerScopeConstraints.max_assured_hw_tier:type_name -> agentmesh.v1.HardwareTier
+	112, // 192: agentmesh.v1.IntermediateIssuerCert.scope:type_name -> agentmesh.v1.IssuerScopeConstraints
+	172, // 193: agentmesh.v1.IntermediateIssuerCert.not_before_time:type_name -> google.protobuf.Timestamp
+	172, // 194: agentmesh.v1.IntermediateIssuerCert.expire_time:type_name -> google.protobuf.Timestamp
+	172, // 195: agentmesh.v1.ThirdPartyVerifierKey.expire_time:type_name -> google.protobuf.Timestamp
+	5,   // 196: agentmesh.v1.ThirdPartyVerifierKey.approver_hw_tier:type_name -> agentmesh.v1.HardwareTier
+	172, // 197: agentmesh.v1.ThirdPartyVerifierKey.not_before_time:type_name -> google.protobuf.Timestamp
+	172, // 198: agentmesh.v1.RoughtimeAnchor.midpoint_time:type_name -> google.protobuf.Timestamp
+	171, // 199: agentmesh.v1.RoughtimeAnchor.radius:type_name -> google.protobuf.Duration
+	24,  // 200: agentmesh.v1.SignedProviderRecord.ingress:type_name -> agentmesh.v1.ServiceIngress
+	172, // 201: agentmesh.v1.SignedProviderRecord.expire_time:type_name -> google.protobuf.Timestamp
+	172, // 202: agentmesh.v1.SignedWithdrawal.withdraw_time:type_name -> google.protobuf.Timestamp
+	172, // 203: agentmesh.v1.DirectoryPlacementReceipt.accept_time:type_name -> google.protobuf.Timestamp
+	172, // 204: agentmesh.v1.DirectoryPlacementReceipt.effective_expire_time:type_name -> google.protobuf.Timestamp
+	172, // 205: agentmesh.v1.SignedDirectoryAnswer.answer_time:type_name -> google.protobuf.Timestamp
+	172, // 206: agentmesh.v1.EventWatermarkReceipt.ack_time:type_name -> google.protobuf.Timestamp
+	15,  // 207: agentmesh.v1.SuppressionEvidence.kind:type_name -> agentmesh.v1.SuppressionEvidence.Kind
+	120, // 208: agentmesh.v1.SuppressionEvidence.placement_receipt:type_name -> agentmesh.v1.DirectoryPlacementReceipt
+	121, // 209: agentmesh.v1.SuppressionEvidence.answer_a:type_name -> agentmesh.v1.SignedDirectoryAnswer
+	121, // 210: agentmesh.v1.SuppressionEvidence.answer_b:type_name -> agentmesh.v1.SignedDirectoryAnswer
+	122, // 211: agentmesh.v1.SuppressionEvidence.prior_watermark:type_name -> agentmesh.v1.EventWatermarkReceipt
+	172, // 212: agentmesh.v1.PartitionSubEpochCert.partition_start_time:type_name -> google.protobuf.Timestamp
+	172, // 213: agentmesh.v1.PartitionSubEpochCert.expire_time:type_name -> google.protobuf.Timestamp
+	124, // 214: agentmesh.v1.PartitionSubEpochCert.cosignatures:type_name -> agentmesh.v1.Cosignature
+	172, // 215: agentmesh.v1.PartitionQuarantineNotice.notice_time:type_name -> google.protobuf.Timestamp
+	124, // 216: agentmesh.v1.PartitionQuarantineNotice.cosignatures:type_name -> agentmesh.v1.Cosignature
+	172, // 217: agentmesh.v1.AdminApprovalBundle.expire_time:type_name -> google.protobuf.Timestamp
+	127, // 218: agentmesh.v1.AdminApprovalBundle.approvals:type_name -> agentmesh.v1.WebAuthnAdminApproval
+	102, // 219: agentmesh.v1.RestoreReseedRequest.hardware_evidence:type_name -> agentmesh.v1.HardwareEvidence
+	117, // 220: agentmesh.v1.RestoreReseedResponse.roughtime:type_name -> agentmesh.v1.RoughtimeAnchor
+	9,   // 221: agentmesh.v1.GatewayPolicy.locked_mode:type_name -> agentmesh.v1.GatewayMode
+	168, // 222: agentmesh.v1.GatewayPolicy.mandatory_egress_floor:type_name -> agentmesh.v1.GatewayPolicy.MandatoryEgressFloorEntry
+	171, // 223: agentmesh.v1.GatewayPolicy.max_session_ttl:type_name -> google.protobuf.Duration
+	169, // 224: agentmesh.v1.GatewayProviderStatus.labels:type_name -> agentmesh.v1.GatewayProviderStatus.LabelsEntry
+	9,   // 225: agentmesh.v1.GatewayWrapSessionInfo.mode:type_name -> agentmesh.v1.GatewayMode
+	172, // 226: agentmesh.v1.GatewayWrapSessionInfo.create_time:type_name -> google.protobuf.Timestamp
+	172, // 227: agentmesh.v1.GatewayWrapSessionInfo.expire_time:type_name -> google.protobuf.Timestamp
+	9,   // 228: agentmesh.v1.GatewayStatusResponse.mode:type_name -> agentmesh.v1.GatewayMode
+	10,  // 229: agentmesh.v1.GatewayStatusResponse.preference:type_name -> agentmesh.v1.RoutePreference
+	131, // 230: agentmesh.v1.GatewayStatusResponse.effective_policy:type_name -> agentmesh.v1.GatewayPolicy
+	132, // 231: agentmesh.v1.GatewayStatusResponse.providers:type_name -> agentmesh.v1.GatewayProviderStatus
+	133, // 232: agentmesh.v1.GatewayStatusResponse.sessions:type_name -> agentmesh.v1.GatewayWrapSessionInfo
+	9,   // 233: agentmesh.v1.SetGatewayRouteRequest.mode:type_name -> agentmesh.v1.GatewayMode
+	10,  // 234: agentmesh.v1.SetGatewayRouteRequest.preference:type_name -> agentmesh.v1.RoutePreference
+	9,   // 235: agentmesh.v1.GatewayMeshAttachRequest.initial_mode:type_name -> agentmesh.v1.GatewayMode
+	92,  // 236: agentmesh.v1.GatewayMeshAttachRequest.oidc_session:type_name -> agentmesh.v1.OIDCSession
+	172, // 237: agentmesh.v1.GatewayStatsResponse.start_time:type_name -> google.protobuf.Timestamp
+	172, // 238: agentmesh.v1.GatewayStatsResponse.end_time:type_name -> google.protobuf.Timestamp
+	137, // 239: agentmesh.v1.GatewayStatsResponse.totals:type_name -> agentmesh.v1.GatewayUsageBucket
+	137, // 240: agentmesh.v1.GatewayStatsResponse.buckets:type_name -> agentmesh.v1.GatewayUsageBucket
+	170, // 241: agentmesh.v1.GatewayStatsResponse.by_trust_zone:type_name -> agentmesh.v1.GatewayStatsResponse.ByTrustZoneEntry
+	9,   // 242: agentmesh.v1.CreateWrapSessionRequest.mode:type_name -> agentmesh.v1.GatewayMode
+	9,   // 243: agentmesh.v1.CreateWrapSessionResponse.effective_mode:type_name -> agentmesh.v1.GatewayMode
+	172, // 244: agentmesh.v1.CreateWrapSessionResponse.expire_time:type_name -> google.protobuf.Timestamp
+	9,   // 245: agentmesh.v1.GatewayVisibleModelsResponse.mode:type_name -> agentmesh.v1.GatewayMode
+	172, // 246: agentmesh.v1.GatewayRecentEvent.event_time:type_name -> google.protobuf.Timestamp
+	143, // 247: agentmesh.v1.GatewayRecentEventsResponse.events:type_name -> agentmesh.v1.GatewayRecentEvent
+	172, // 248: agentmesh.v1.GatewayUISessionResponse.expire_time:type_name -> google.protobuf.Timestamp
+	146, // 249: agentmesh.v1.ACPOperatorServiceInfo.sessions:type_name -> agentmesh.v1.ACPOperatorSessionSummary
+	9,   // 250: agentmesh.v1.ACPServeRequest.gateway_mode:type_name -> agentmesh.v1.GatewayMode
+	147, // 251: agentmesh.v1.ACPServeResponse.info:type_name -> agentmesh.v1.ACPOperatorServiceInfo
+	172, // 252: agentmesh.v1.ACPPairResponse.expire_time:type_name -> google.protobuf.Timestamp
+	147, // 253: agentmesh.v1.ACPStatusResponse.services:type_name -> agentmesh.v1.ACPOperatorServiceInfo
+	84,  // 254: agentmesh.v1.AdminStatusResponse.NodeCatalogEntry.value:type_name -> agentmesh.v1.NodeServices
+	137, // 255: agentmesh.v1.GatewayStatsResponse.ByTrustZoneEntry.value:type_name -> agentmesh.v1.GatewayUsageBucket
+	256, // [256:256] is the sub-list for method output_type
+	256, // [256:256] is the sub-list for method input_type
+	256, // [256:256] is the sub-list for extension type_name
+	256, // [256:256] is the sub-list for extension extendee
+	0,   // [0:256] is the sub-list for field type_name
 }
 
 func init() { file_api_agentmesh_proto_init() }
@@ -10351,13 +14926,24 @@ func file_api_agentmesh_proto_init() {
 		(*CredentialBroker_AwsAssumeRole)(nil),
 		(*CredentialBroker_PlatformIdentity)(nil),
 	}
+	file_api_agentmesh_proto_msgTypes[86].OneofWrappers = []any{
+		(*HardwareEvidence_SevSnp)(nil),
+		(*HardwareEvidence_Tdx)(nil),
+		(*HardwareEvidence_Nitro)(nil),
+		(*HardwareEvidence_OpenDice)(nil),
+		(*HardwareEvidence_Tpm2)(nil),
+		(*HardwareEvidence_Fido2)(nil),
+		(*HardwareEvidence_Piv)(nil),
+		(*HardwareEvidence_MobileKey)(nil),
+	}
+	file_api_agentmesh_proto_msgTypes[87].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_agentmesh_proto_rawDesc), len(file_api_agentmesh_proto_rawDesc)),
-			NumEnums:      11,
-			NumMessages:   124,
+			NumEnums:      16,
+			NumMessages:   155,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

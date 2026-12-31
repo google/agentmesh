@@ -19,9 +19,11 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2"
+	"github.com/eclipse-biscuit/biscuit-go/v2/parser"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -187,6 +189,34 @@ func ValidateEgressDestination(d *EgressDestination, roleNames map[string]bool) 
 			return fmt.Errorf("egress %q: served_by %q is neither a role in this policy nor a key=value label", d.GetName(), sel)
 		}
 	}
+	if err := ValidateHardwareTier(d.GetMinHwTier()); err != nil {
+		return fmt.Errorf("egress %q: min_hw_tier: %w", d.GetName(), err)
+	}
+	if err := ValidateHardwareTier(d.GetMinServerHwTier()); err != nil {
+		return fmt.Errorf("egress %q: min_server_hw_tier: %w", d.GetName(), err)
+	}
+	if err := ValidateHardwareCapMask(d.GetRequiredHwCaps()); err != nil {
+		return fmt.Errorf("egress %q: required_hw_caps: %w", d.GetName(), err)
+	}
+	if err := ValidateHardwareCapMask(d.GetRequiredServerHwCaps()); err != nil {
+		return fmt.Errorf("egress %q: required_server_hw_caps: %w", d.GetName(), err)
+	}
+	if len(d.GetFlowRoles()) > MaxEntriesPerTARList {
+		return fmt.Errorf("egress %q: flow_roles count %d exceeds max %d", d.GetName(), len(d.GetFlowRoles()), MaxEntriesPerTARList)
+	}
+	for i, fr := range d.GetFlowRoles() {
+		if err := ValidateFlowRole(fr); err != nil {
+			return fmt.Errorf("egress %q: flow_roles[%d]: %w", d.GetName(), i, err)
+		}
+	}
+	if len(d.GetTaintLabels()) > MaxEntriesPerTARList {
+		return fmt.Errorf("egress %q: taint_labels count %d exceeds max %d", d.GetName(), len(d.GetTaintLabels()), MaxEntriesPerTARList)
+	}
+	for i, lbl := range d.GetTaintLabels() {
+		if err := ValidateTaintLabel(lbl); err != nil {
+			return fmt.Errorf("egress %q: taint_labels[%d]: %w", d.GetName(), i, err)
+		}
+	}
 	return nil
 }
 
@@ -290,6 +320,25 @@ func EgressServedBy(d *EgressDestination, roles []string, labels map[string]stri
 	return false
 }
 
+// EgressServedByWithHardware reports whether a node with these roles, labels,
+// and verified hardware posture is selected and eligible to serve d.
+func EgressServedByWithHardware(d *EgressDestination, roles []string, labels map[string]string, serverTier HardwareTier, serverCaps uint64) bool {
+	if !EgressServedBy(d, roles, labels) {
+		return false
+	}
+	if d.GetMinServerHwTier() != HardwareTier_HARDWARE_TIER_UNSPECIFIED {
+		if !HardwareTierMeetsMin(HardwareTierRank(serverTier), d.GetMinServerHwTier()) {
+			return false
+		}
+	}
+	if d.GetRequiredServerHwCaps() != 0 {
+		if !HardwareCapMaskSatisfies(serverCaps, d.GetRequiredServerHwCaps()) {
+			return false
+		}
+	}
+	return true
+}
+
 // WithEgressPublish returns policyRoles with the egress destinations a node
 // with these roles and labels serves added to what it may publish: served_by
 // is who may serve a destination, and the record the node announces for it
@@ -297,13 +346,19 @@ func EgressServedBy(d *EgressDestination, roles []string, labels map[string]stri
 // changed in place; a role the policy does not define gets an entry that
 // grants publishing alone.
 func WithEgressPublish(policyRoles []*PolicyRole, egress []*EgressDestination, roles []string, labels map[string]string) []*PolicyRole {
+	return WithEgressPublishWithHardware(policyRoles, egress, roles, labels, HardwareTier_HARDWARE_TIER_4_SOFTWARE_ONLY, 0)
+}
+
+// WithEgressPublishWithHardware is WithEgressPublish gated on the serving
+// node's verified hardware tier and capability mask.
+func WithEgressPublishWithHardware(policyRoles []*PolicyRole, egress []*EgressDestination, roles []string, labels map[string]string, serverTier HardwareTier, serverCaps uint64) []*PolicyRole {
 	var served []string
 	publishDocs := false
 	for _, d := range egress {
 		if d == nil || ValidateEgressName(d.GetName()) != nil {
 			continue
 		}
-		if EgressServedBy(d, roles, labels) {
+		if EgressServedByWithHardware(d, roles, labels, serverTier, serverCaps) {
 			served = append(served, ServiceTypeStringEgress+"://"+d.GetName())
 			if EgressPublishesDocuments(d) {
 				publishDocs = true
@@ -336,14 +391,25 @@ func WithEgressPublish(policyRoles []*PolicyRole, egress []*EgressDestination, r
 
 // BuildEgressServingRules grants each destination to the nodes that serve it:
 // granted_service_exact("egress", name) and granted_publish_exact("egress", name)
-// <- role(r) or <- label(k, v) for every served_by entry. Destinations with
-// signing.publish_public_key or ingress_documents also derive
+// <- role(r) or <- label(k, v) for every served_by entry (gated on
+// min_server_hw_tier and required_server_hw_caps when configured), and emits
+// caller hw_policy_violation rules for min_hw_tier and required_hw_caps.
+// Destinations with signing.publish_public_key or ingress_documents also derive
 // granted_ingress_documents(true) so serving nodes may publish signed
 // read-only documents in the mesh directory.
 func BuildEgressServingRules(egress []*EgressDestination) []PolicyRule {
 	var rules []PolicyRule
+	addTextRule := func(text string) {
+		if r, err := parser.FromStringRule(text); err == nil {
+			rules = append(rules, PolicyRule{Rule: r, Text: text})
+		}
+	}
 	for _, d := range egress {
 		if d == nil || ValidateEgressName(d.GetName()) != nil {
+			continue
+		}
+		if ValidateHardwareTier(d.GetMinHwTier()) != nil || ValidateHardwareTier(d.GetMinServerHwTier()) != nil ||
+			ValidateHardwareCapMask(d.GetRequiredHwCaps()) != nil || ValidateHardwareCapMask(d.GetRequiredServerHwCaps()) != nil {
 			continue
 		}
 		destination := []biscuit.Term{biscuit.String(ServiceTypeStringEgress), biscuit.String(d.GetName())}
@@ -354,6 +420,14 @@ func BuildEgressServingRules(egress []*EgressDestination) []PolicyRule {
 		if EgressPublishesDocuments(d) {
 			heads = append(heads, MarkerFact(FactGrantedIngressDocuments).Predicate)
 		}
+		var serverHWSuffix strings.Builder
+		if d.GetMinServerHwTier() != HardwareTier_HARDWARE_TIER_UNSPECIFIED {
+			fmt.Fprintf(&serverHWSuffix, ", %s($sr), $sr <= %d", FactEffectiveHWRank, HardwareTierRank(d.GetMinServerHwTier()))
+		}
+		if d.GetRequiredServerHwCaps() != 0 {
+			fmt.Fprintf(&serverHWSuffix, ", %s($sc), ($sc & %d) == %d", FactEffectiveHWCapsMask, d.GetRequiredServerHwCaps(), d.GetRequiredServerHwCaps())
+		}
+		hasServerHW := serverHWSuffix.Len() > 0
 		for _, sel := range d.GetServedBy() {
 			var body biscuit.Predicate
 			if key, value, isLabel := strings.Cut(sel, "="); isLabel {
@@ -368,9 +442,40 @@ func BuildEgressServingRules(egress []*EgressDestination) []PolicyRule {
 				body = biscuit.Predicate{Name: FactRole, IDs: []biscuit.Term{biscuit.String(sel)}}
 			}
 			for _, head := range heads {
-				r := biscuit.Rule{Head: head, Body: []biscuit.Predicate{body}}
-				rules = append(rules, PolicyRule{Rule: r, Text: renderRule(r)})
+				if !hasServerHW {
+					r := biscuit.Rule{Head: head, Body: []biscuit.Predicate{body}}
+					rules = append(rules, PolicyRule{Rule: r, Text: renderRule(r)})
+					continue
+				}
+				addTextRule(fmt.Sprintf("%s <- %s%s", head.String(), body.String(), serverHWSuffix.String()))
 			}
+		}
+
+		// Server hardware floor and capability rejection rules on publish("egress", name)
+		// so pre-minted Block-0 granted_publish_* facts are overridden when policy
+		// tightens or a serving node is dynamically downgraded via auditor_tier_floor.
+		pubPred := fmt.Sprintf(`%s(%s, %s)`, FactPublish, strconv.Quote(ServiceTypeStringEgress), strconv.Quote(d.GetName()))
+		if d.GetMinServerHwTier() != HardwareTier_HARDWARE_TIER_UNSPECIFIED {
+			addTextRule(fmt.Sprintf(`%s(%s) <- %s, %s($r), $r > %d`,
+				FactHWPolicyViolation, strconv.Quote("egress:"+d.GetName()+":min_server_hw_tier"), pubPred, FactEffectiveHWRank, HardwareTierRank(d.GetMinServerHwTier())))
+		}
+		if d.GetRequiredServerHwCaps() != 0 {
+			addTextRule(fmt.Sprintf(`%s(%s) <- %s, %s($m), ($m & %d) != %d`,
+				FactHWPolicyViolation, strconv.Quote("egress:"+d.GetName()+":required_server_hw_caps"), pubPred, FactEffectiveHWCapsMask, d.GetRequiredServerHwCaps(), d.GetRequiredServerHwCaps()))
+		}
+
+		// Caller hardware floor and capability rules for egress://<name>.
+		svcPred := fmt.Sprintf(`%s(%s, %s)`, FactService, strconv.Quote(ServiceTypeStringEgress), strconv.Quote(d.GetName()))
+		if d.GetMinHwTier() != HardwareTier_HARDWARE_TIER_UNSPECIFIED {
+			addTextRule(fmt.Sprintf(`%s(%s) <- %s, %s($r), $r > %d`,
+				FactHWPolicyViolation, strconv.Quote("egress:"+d.GetName()+":min_hw_tier"), svcPred, FactEffectiveHWRank, HardwareTierRank(d.GetMinHwTier())))
+		}
+		if d.GetRequiredHwCaps() != 0 {
+			addTextRule(fmt.Sprintf(`%s(%s) <- %s, %s($m), ($m & %d) != %d`,
+				FactHWPolicyViolation, strconv.Quote("egress:"+d.GetName()+":required_hw_caps"), svcPred, FactEffectiveHWCapsMask, d.GetRequiredHwCaps(), d.GetRequiredHwCaps()))
+		}
+		if HardwareTierRequiresHWPoP(d.GetMinHwTier()) {
+			addTextRule(fmt.Sprintf(`%s(true) <- %s`, FactRequireHWPoP, svcPred))
 		}
 	}
 	return rules

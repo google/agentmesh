@@ -13,14 +13,34 @@ ENROLLMENT_STATUS_APPROVED: EnrollmentStatus
 ENROLLMENT_STATUS_PENDING: EnrollmentStatus
 ENROLLMENT_STATUS_REJECTED: EnrollmentStatus
 ENROLLMENT_STATUS_UNSPECIFIED: EnrollmentStatus
+FLOW_ROLE_EXTERNAL_EGRESS: FlowRole
+FLOW_ROLE_INTERNAL_CONTROL: FlowRole
+FLOW_ROLE_PRIVATE_DATA: FlowRole
+FLOW_ROLE_PRIVILEGED_WRITE: FlowRole
+FLOW_ROLE_UNSPECIFIED: FlowRole
+FLOW_ROLE_UNTRUSTED_INPUT: FlowRole
 GATEWAY_MODE_BOTH: GatewayMode
 GATEWAY_MODE_MESH: GatewayMode
 GATEWAY_MODE_OFFLINE: GatewayMode
 GATEWAY_MODE_PUBLIC: GatewayMode
 GATEWAY_MODE_UNSPECIFIED: GatewayMode
+HARDWARE_TIER_0_SILICON_INTERLOCK: HardwareTier
+HARDWARE_TIER_1_SPLIT_ENCLAVE: HardwareTier
+HARDWARE_TIER_2_SINGLE_ENCLAVE: HardwareTier
+HARDWARE_TIER_3_HW_ROOTED_HOST: HardwareTier
+HARDWARE_TIER_4_SOFTWARE_ONLY: HardwareTier
+HARDWARE_TIER_UNSPECIFIED: HardwareTier
 INGRESS_AUTH_MODE_EDGE: IngressAuthMode
 INGRESS_AUTH_MODE_PASSTHROUGH: IngressAuthMode
 INGRESS_AUTH_MODE_UNSPECIFIED: IngressAuthMode
+NETWORK_STRATUM_0_CORE: NetworkStratum
+NETWORK_STRATUM_1_EDGE: NetworkStratum
+NETWORK_STRATUM_2_ENDPOINT: NetworkStratum
+NETWORK_STRATUM_UNSPECIFIED: NetworkStratum
+QUARANTINE_STATE_ACTIVE: QuarantineState
+QUARANTINE_STATE_DEGRADED: QuarantineState
+QUARANTINE_STATE_QUARANTINED: QuarantineState
+QUARANTINE_STATE_UNSPECIFIED: QuarantineState
 RESPONSE_INSPECTION_BUFFERED: ResponseInspection
 RESPONSE_INSPECTION_REQUEST_ONLY: ResponseInspection
 ROUTE_PREFERENCE_MESH_FIRST: RoutePreference
@@ -141,6 +161,16 @@ class AWSAssumeRole(_message.Message):
     session_policy: str
     def __init__(self, role_arn: _Optional[str] = ..., session_policy: _Optional[str] = ...) -> None: ...
 
+class AdminApprovalBundle(_message.Message):
+    __slots__ = ["action_digest", "approvals", "expire_time"]
+    ACTION_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    APPROVALS_FIELD_NUMBER: _ClassVar[int]
+    EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    action_digest: bytes
+    approvals: _containers.RepeatedCompositeFieldContainer[WebAuthnAdminApproval]
+    expire_time: _timestamp_pb2.Timestamp
+    def __init__(self, action_digest: _Optional[bytes] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., approvals: _Optional[_Iterable[_Union[WebAuthnAdminApproval, _Mapping]]] = ...) -> None: ...
+
 class AdminStatusResponse(_message.Message):
     __slots__ = ["active_routers", "bootstrap_tokens", "enrolled_nodes", "enrollment_requests", "node_catalog", "policy", "users"]
     class NodeCatalogEntry(_message.Message):
@@ -167,22 +197,42 @@ class AdminStatusResponse(_message.Message):
     def __init__(self, users: _Optional[_Iterable[_Union[User, _Mapping]]] = ..., active_routers: _Optional[_Iterable[_Union[RouterLease, _Mapping]]] = ..., enrolled_nodes: _Optional[_Iterable[_Union[EnrolledNode, _Mapping]]] = ..., enrollment_requests: _Optional[_Iterable[_Union[EnrollmentRequest, _Mapping]]] = ..., bootstrap_tokens: _Optional[_Iterable[_Union[BootstrapToken, _Mapping]]] = ..., policy: _Optional[_Union[PolicyConfig, _Mapping]] = ..., node_catalog: _Optional[_Mapping[str, NodeServices]] = ...) -> None: ...
 
 class AuthFrame(_message.Message):
-    __slots__ = ["biscuit", "target_service"]
+    __slots__ = ["biscuit", "channel_binding_sig", "execution_tuple_quote", "live_taint_quote", "quorum_min_epoch", "target_service", "tuple_digest"]
     BISCUIT_FIELD_NUMBER: _ClassVar[int]
+    CHANNEL_BINDING_SIG_FIELD_NUMBER: _ClassVar[int]
+    EXECUTION_TUPLE_QUOTE_FIELD_NUMBER: _ClassVar[int]
+    LIVE_TAINT_QUOTE_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_MIN_EPOCH_FIELD_NUMBER: _ClassVar[int]
     TARGET_SERVICE_FIELD_NUMBER: _ClassVar[int]
+    TUPLE_DIGEST_FIELD_NUMBER: _ClassVar[int]
     biscuit: bytes
+    channel_binding_sig: bytes
+    execution_tuple_quote: HardwareEvidence
+    live_taint_quote: bytes
+    quorum_min_epoch: int
     target_service: str
-    def __init__(self, biscuit: _Optional[bytes] = ..., target_service: _Optional[str] = ...) -> None: ...
+    tuple_digest: bytes
+    def __init__(self, biscuit: _Optional[bytes] = ..., target_service: _Optional[str] = ..., tuple_digest: _Optional[bytes] = ..., execution_tuple_quote: _Optional[_Union[HardwareEvidence, _Mapping]] = ..., channel_binding_sig: _Optional[bytes] = ..., quorum_min_epoch: _Optional[int] = ..., live_taint_quote: _Optional[bytes] = ...) -> None: ...
 
 class AuthResponse(_message.Message):
-    __slots__ = ["biscuit", "error", "success"]
+    __slots__ = ["biscuit", "channel_binding_sig", "error", "execution_tuple_quote", "live_taint_quote", "quorum_min_epoch", "success", "tuple_digest"]
     BISCUIT_FIELD_NUMBER: _ClassVar[int]
+    CHANNEL_BINDING_SIG_FIELD_NUMBER: _ClassVar[int]
     ERROR_FIELD_NUMBER: _ClassVar[int]
+    EXECUTION_TUPLE_QUOTE_FIELD_NUMBER: _ClassVar[int]
+    LIVE_TAINT_QUOTE_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_MIN_EPOCH_FIELD_NUMBER: _ClassVar[int]
     SUCCESS_FIELD_NUMBER: _ClassVar[int]
+    TUPLE_DIGEST_FIELD_NUMBER: _ClassVar[int]
     biscuit: bytes
+    channel_binding_sig: bytes
     error: str
+    execution_tuple_quote: HardwareEvidence
+    live_taint_quote: bytes
+    quorum_min_epoch: int
     success: bool
-    def __init__(self, success: bool = ..., error: _Optional[str] = ..., biscuit: _Optional[bytes] = ...) -> None: ...
+    tuple_digest: bytes
+    def __init__(self, success: bool = ..., error: _Optional[str] = ..., biscuit: _Optional[bytes] = ..., tuple_digest: _Optional[bytes] = ..., execution_tuple_quote: _Optional[_Union[HardwareEvidence, _Mapping]] = ..., channel_binding_sig: _Optional[bytes] = ..., quorum_min_epoch: _Optional[int] = ..., live_taint_quote: _Optional[bytes] = ...) -> None: ...
 
 class BindWrapSessionPIDRequest(_message.Message):
     __slots__ = ["pid"]
@@ -191,7 +241,7 @@ class BindWrapSessionPIDRequest(_message.Message):
     def __init__(self, pid: _Optional[int] = ...) -> None: ...
 
 class BootstrapEnrollRequest(_message.Message):
-    __slots__ = ["bootstrap_token", "challenge_signature", "challenge_unix_ms", "labels", "peer_id", "public_key", "requested_role"]
+    __slots__ = ["bootstrap_token", "challenge_signature", "challenge_unix_ms", "clone_gen", "hardware_evidence", "labels", "peer_id", "public_key", "quorum_min_epoch", "requested_role"]
     class LabelsEntry(_message.Message):
         __slots__ = ["key", "value"]
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -202,36 +252,48 @@ class BootstrapEnrollRequest(_message.Message):
     BOOTSTRAP_TOKEN_FIELD_NUMBER: _ClassVar[int]
     CHALLENGE_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
     CHALLENGE_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    CLONE_GEN_FIELD_NUMBER: _ClassVar[int]
+    HARDWARE_EVIDENCE_FIELD_NUMBER: _ClassVar[int]
     LABELS_FIELD_NUMBER: _ClassVar[int]
     PEER_ID_FIELD_NUMBER: _ClassVar[int]
     PUBLIC_KEY_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_MIN_EPOCH_FIELD_NUMBER: _ClassVar[int]
     REQUESTED_ROLE_FIELD_NUMBER: _ClassVar[int]
     bootstrap_token: str
     challenge_signature: bytes
     challenge_unix_ms: int
+    clone_gen: bytes
+    hardware_evidence: HardwareEvidence
     labels: _containers.ScalarMap[str, str]
     peer_id: str
     public_key: bytes
+    quorum_min_epoch: int
     requested_role: str
-    def __init__(self, bootstrap_token: _Optional[str] = ..., peer_id: _Optional[str] = ..., public_key: _Optional[bytes] = ..., requested_role: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., challenge_unix_ms: _Optional[int] = ..., challenge_signature: _Optional[bytes] = ...) -> None: ...
+    def __init__(self, bootstrap_token: _Optional[str] = ..., peer_id: _Optional[str] = ..., public_key: _Optional[bytes] = ..., requested_role: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., challenge_unix_ms: _Optional[int] = ..., challenge_signature: _Optional[bytes] = ..., hardware_evidence: _Optional[_Union[HardwareEvidence, _Mapping]] = ..., quorum_min_epoch: _Optional[int] = ..., clone_gen: _Optional[bytes] = ...) -> None: ...
 
 class BootstrapEnrollResponse(_message.Message):
-    __slots__ = ["biscuit_token", "control_plane_public_key", "error_message", "expire_time", "poll_interval_seconds", "router_addresses", "status"]
+    __slots__ = ["biscuit_token", "control_plane_public_key", "error_message", "expire_time", "initial_key_set", "poll_interval_seconds", "quorum_epoch", "roughtime", "router_addresses", "status"]
     BISCUIT_TOKEN_FIELD_NUMBER: _ClassVar[int]
     CONTROL_PLANE_PUBLIC_KEY_FIELD_NUMBER: _ClassVar[int]
     ERROR_MESSAGE_FIELD_NUMBER: _ClassVar[int]
     EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    INITIAL_KEY_SET_FIELD_NUMBER: _ClassVar[int]
     POLL_INTERVAL_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    ROUGHTIME_FIELD_NUMBER: _ClassVar[int]
     ROUTER_ADDRESSES_FIELD_NUMBER: _ClassVar[int]
     STATUS_FIELD_NUMBER: _ClassVar[int]
     biscuit_token: bytes
     control_plane_public_key: bytes
     error_message: str
     expire_time: _timestamp_pb2.Timestamp
+    initial_key_set: KeysResponse
     poll_interval_seconds: int
+    quorum_epoch: int
+    roughtime: RoughtimeAnchor
     router_addresses: _containers.RepeatedScalarFieldContainer[str]
     status: EnrollmentStatus
-    def __init__(self, status: _Optional[_Union[EnrollmentStatus, str]] = ..., biscuit_token: _Optional[bytes] = ..., poll_interval_seconds: _Optional[int] = ..., error_message: _Optional[str] = ..., control_plane_public_key: _Optional[bytes] = ..., router_addresses: _Optional[_Iterable[str]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, status: _Optional[_Union[EnrollmentStatus, str]] = ..., biscuit_token: _Optional[bytes] = ..., poll_interval_seconds: _Optional[int] = ..., error_message: _Optional[str] = ..., control_plane_public_key: _Optional[bytes] = ..., router_addresses: _Optional[_Iterable[str]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., quorum_epoch: _Optional[int] = ..., roughtime: _Optional[_Union[RoughtimeAnchor, _Mapping]] = ..., initial_key_set: _Optional[_Union[KeysResponse, _Mapping]] = ...) -> None: ...
 
 class BootstrapToken(_message.Message):
     __slots__ = ["autonomous_recovery", "create_time", "description", "ephemeral", "expire_time", "id", "max_usages", "owner_id", "revoke_time", "role", "usages_count"]
@@ -313,22 +375,48 @@ class CommandBackend(_message.Message):
     def __init__(self, command: _Optional[_Iterable[str]] = ..., env: _Optional[_Mapping[str, str]] = ...) -> None: ...
 
 class ControlPlaneInfoResponse(_message.Message):
-    __slots__ = ["audience", "banned_peer_ids", "client_id", "directory", "oidc_issuer", "router_addresses", "routers"]
+    __slots__ = ["audience", "banned_peer_ids", "client_id", "directory", "kademlia_epoch_salt", "oidc_issuer", "quorum_epoch", "revocation_head_hash", "revocation_head_seq", "roughtime", "router_addresses", "routers", "sign_time", "signature", "signing_key_id", "transparency_receipt"]
     AUDIENCE_FIELD_NUMBER: _ClassVar[int]
     BANNED_PEER_IDS_FIELD_NUMBER: _ClassVar[int]
     CLIENT_ID_FIELD_NUMBER: _ClassVar[int]
     DIRECTORY_FIELD_NUMBER: _ClassVar[int]
+    KADEMLIA_EPOCH_SALT_FIELD_NUMBER: _ClassVar[int]
     OIDC_ISSUER_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    REVOCATION_HEAD_HASH_FIELD_NUMBER: _ClassVar[int]
+    REVOCATION_HEAD_SEQ_FIELD_NUMBER: _ClassVar[int]
+    ROUGHTIME_FIELD_NUMBER: _ClassVar[int]
     ROUTERS_FIELD_NUMBER: _ClassVar[int]
     ROUTER_ADDRESSES_FIELD_NUMBER: _ClassVar[int]
+    SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    SIGNING_KEY_ID_FIELD_NUMBER: _ClassVar[int]
+    SIGN_TIME_FIELD_NUMBER: _ClassVar[int]
+    TRANSPARENCY_RECEIPT_FIELD_NUMBER: _ClassVar[int]
     audience: str
     banned_peer_ids: _containers.RepeatedScalarFieldContainer[str]
     client_id: str
     directory: DirectoryParameters
+    kademlia_epoch_salt: bytes
     oidc_issuer: str
+    quorum_epoch: int
+    revocation_head_hash: bytes
+    revocation_head_seq: int
+    roughtime: RoughtimeAnchor
     router_addresses: _containers.RepeatedScalarFieldContainer[str]
     routers: _containers.RepeatedCompositeFieldContainer[RouterInfo]
-    def __init__(self, oidc_issuer: _Optional[str] = ..., client_id: _Optional[str] = ..., audience: _Optional[str] = ..., router_addresses: _Optional[_Iterable[str]] = ..., banned_peer_ids: _Optional[_Iterable[str]] = ..., routers: _Optional[_Iterable[_Union[RouterInfo, _Mapping]]] = ..., directory: _Optional[_Union[DirectoryParameters, _Mapping]] = ...) -> None: ...
+    sign_time: _timestamp_pb2.Timestamp
+    signature: bytes
+    signing_key_id: int
+    transparency_receipt: TransparencyReceipt
+    def __init__(self, oidc_issuer: _Optional[str] = ..., client_id: _Optional[str] = ..., audience: _Optional[str] = ..., router_addresses: _Optional[_Iterable[str]] = ..., banned_peer_ids: _Optional[_Iterable[str]] = ..., routers: _Optional[_Iterable[_Union[RouterInfo, _Mapping]]] = ..., directory: _Optional[_Union[DirectoryParameters, _Mapping]] = ..., quorum_epoch: _Optional[int] = ..., kademlia_epoch_salt: _Optional[bytes] = ..., signing_key_id: _Optional[int] = ..., signature: _Optional[bytes] = ..., revocation_head_seq: _Optional[int] = ..., revocation_head_hash: _Optional[bytes] = ..., roughtime: _Optional[_Union[RoughtimeAnchor, _Mapping]] = ..., transparency_receipt: _Optional[_Union[TransparencyReceipt, _Mapping]] = ..., sign_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class Cosignature(_message.Message):
+    __slots__ = ["peer_id", "signature"]
+    PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    peer_id: str
+    signature: bytes
+    def __init__(self, peer_id: _Optional[str] = ..., signature: _Optional[bytes] = ...) -> None: ...
 
 class CreateWrapSessionRequest(_message.Message):
     __slots__ = ["allow_public_override", "client", "cwd", "enable_proxy", "mode", "pid", "pinned_model", "pinned_provider", "restrict_remote_mcp"]
@@ -379,44 +467,92 @@ class CredentialBroker(_message.Message):
     def __init__(self, static_secret: _Optional[str] = ..., oidc_federation: _Optional[_Union[OIDCFederation, _Mapping]] = ..., aws_assume_role: _Optional[_Union[AWSAssumeRole, _Mapping]] = ..., platform_identity: _Optional[_Union[PlatformIdentity, _Mapping]] = ...) -> None: ...
 
 class DirectoryFindPeer(_message.Message):
-    __slots__ = ["peer_id"]
+    __slots__ = ["caller_nonce", "epoch", "peer_id"]
+    CALLER_NONCE_FIELD_NUMBER: _ClassVar[int]
+    EPOCH_FIELD_NUMBER: _ClassVar[int]
     PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    caller_nonce: bytes
+    epoch: int
     peer_id: str
-    def __init__(self, peer_id: _Optional[str] = ...) -> None: ...
+    def __init__(self, peer_id: _Optional[str] = ..., caller_nonce: _Optional[bytes] = ..., epoch: _Optional[int] = ...) -> None: ...
 
 class DirectoryFindProviders(_message.Message):
-    __slots__ = ["key", "limit"]
+    __slots__ = ["caller_nonce", "epoch", "key", "limit"]
+    CALLER_NONCE_FIELD_NUMBER: _ClassVar[int]
+    EPOCH_FIELD_NUMBER: _ClassVar[int]
     KEY_FIELD_NUMBER: _ClassVar[int]
     LIMIT_FIELD_NUMBER: _ClassVar[int]
+    caller_nonce: bytes
+    epoch: int
     key: bytes
     limit: int
-    def __init__(self, key: _Optional[bytes] = ..., limit: _Optional[int] = ...) -> None: ...
+    def __init__(self, key: _Optional[bytes] = ..., limit: _Optional[int] = ..., caller_nonce: _Optional[bytes] = ..., epoch: _Optional[int] = ...) -> None: ...
 
 class DirectoryParameters(_message.Message):
-    __slots__ = ["record_ttl", "replication", "reprovide_interval"]
+    __slots__ = ["max_partition_horizon", "max_per_hw_family", "max_per_operator", "min_domains", "min_partition_domains", "min_partition_stratum0", "quorum_r", "quorum_w", "record_ttl", "replication", "reprovide_interval"]
+    MAX_PARTITION_HORIZON_FIELD_NUMBER: _ClassVar[int]
+    MAX_PER_HW_FAMILY_FIELD_NUMBER: _ClassVar[int]
+    MAX_PER_OPERATOR_FIELD_NUMBER: _ClassVar[int]
+    MIN_DOMAINS_FIELD_NUMBER: _ClassVar[int]
+    MIN_PARTITION_DOMAINS_FIELD_NUMBER: _ClassVar[int]
+    MIN_PARTITION_STRATUM0_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_R_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_W_FIELD_NUMBER: _ClassVar[int]
     RECORD_TTL_FIELD_NUMBER: _ClassVar[int]
     REPLICATION_FIELD_NUMBER: _ClassVar[int]
     REPROVIDE_INTERVAL_FIELD_NUMBER: _ClassVar[int]
+    max_partition_horizon: _duration_pb2.Duration
+    max_per_hw_family: int
+    max_per_operator: int
+    min_domains: int
+    min_partition_domains: int
+    min_partition_stratum0: int
+    quorum_r: int
+    quorum_w: int
     record_ttl: _duration_pb2.Duration
     replication: int
     reprovide_interval: _duration_pb2.Duration
-    def __init__(self, replication: _Optional[int] = ..., reprovide_interval: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., record_ttl: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    def __init__(self, replication: _Optional[int] = ..., reprovide_interval: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., record_ttl: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., quorum_w: _Optional[int] = ..., quorum_r: _Optional[int] = ..., max_per_hw_family: _Optional[int] = ..., max_per_operator: _Optional[int] = ..., min_domains: _Optional[int] = ..., max_partition_horizon: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., min_partition_stratum0: _Optional[int] = ..., min_partition_domains: _Optional[int] = ...) -> None: ...
+
+class DirectoryPlacementReceipt(_message.Message):
+    __slots__ = ["accept_time", "effective_expire_time", "epoch", "key", "provider_peer_id", "record_digest", "record_seq_no", "router_peer_id", "signature"]
+    ACCEPT_TIME_FIELD_NUMBER: _ClassVar[int]
+    EFFECTIVE_EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    EPOCH_FIELD_NUMBER: _ClassVar[int]
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    PROVIDER_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    RECORD_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    RECORD_SEQ_NO_FIELD_NUMBER: _ClassVar[int]
+    ROUTER_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    accept_time: _timestamp_pb2.Timestamp
+    effective_expire_time: _timestamp_pb2.Timestamp
+    epoch: int
+    key: bytes
+    provider_peer_id: str
+    record_digest: bytes
+    record_seq_no: int
+    router_peer_id: str
+    signature: bytes
+    def __init__(self, router_peer_id: _Optional[str] = ..., key: _Optional[bytes] = ..., provider_peer_id: _Optional[str] = ..., record_seq_no: _Optional[int] = ..., epoch: _Optional[int] = ..., accept_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., signature: _Optional[bytes] = ..., record_digest: _Optional[bytes] = ..., effective_expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class DirectoryProvide(_message.Message):
-    __slots__ = ["addrs", "documents", "ingress", "key", "provider", "service"]
+    __slots__ = ["addrs", "documents", "ingress", "key", "provider", "service", "signed_record"]
     ADDRS_FIELD_NUMBER: _ClassVar[int]
     DOCUMENTS_FIELD_NUMBER: _ClassVar[int]
     INGRESS_FIELD_NUMBER: _ClassVar[int]
     KEY_FIELD_NUMBER: _ClassVar[int]
     PROVIDER_FIELD_NUMBER: _ClassVar[int]
     SERVICE_FIELD_NUMBER: _ClassVar[int]
+    SIGNED_RECORD_FIELD_NUMBER: _ClassVar[int]
     addrs: _containers.RepeatedScalarFieldContainer[str]
     documents: SignedIngressDocuments
     ingress: ServiceIngress
     key: bytes
     provider: str
     service: str
-    def __init__(self, key: _Optional[bytes] = ..., addrs: _Optional[_Iterable[str]] = ..., provider: _Optional[str] = ..., service: _Optional[str] = ..., ingress: _Optional[_Union[ServiceIngress, _Mapping]] = ..., documents: _Optional[_Union[SignedIngressDocuments, _Mapping]] = ...) -> None: ...
+    signed_record: SignedProviderRecord
+    def __init__(self, key: _Optional[bytes] = ..., addrs: _Optional[_Iterable[str]] = ..., provider: _Optional[str] = ..., service: _Optional[str] = ..., ingress: _Optional[_Union[ServiceIngress, _Mapping]] = ..., documents: _Optional[_Union[SignedIngressDocuments, _Mapping]] = ..., signed_record: _Optional[_Union[SignedProviderRecord, _Mapping]] = ...) -> None: ...
 
 class DirectoryRequest(_message.Message):
     __slots__ = ["find_peer", "find_providers", "provide", "withdraw"]
@@ -431,22 +567,28 @@ class DirectoryRequest(_message.Message):
     def __init__(self, provide: _Optional[_Union[DirectoryProvide, _Mapping]] = ..., find_providers: _Optional[_Union[DirectoryFindProviders, _Mapping]] = ..., find_peer: _Optional[_Union[DirectoryFindPeer, _Mapping]] = ..., withdraw: _Optional[_Union[DirectoryWithdraw, _Mapping]] = ...) -> None: ...
 
 class DirectoryResponse(_message.Message):
-    __slots__ = ["error", "peer", "providers"]
+    __slots__ = ["error", "peer", "placement_receipt", "providers", "signed_answer"]
     ERROR_FIELD_NUMBER: _ClassVar[int]
     PEER_FIELD_NUMBER: _ClassVar[int]
+    PLACEMENT_RECEIPT_FIELD_NUMBER: _ClassVar[int]
     PROVIDERS_FIELD_NUMBER: _ClassVar[int]
+    SIGNED_ANSWER_FIELD_NUMBER: _ClassVar[int]
     error: str
     peer: PeerRecord
+    placement_receipt: DirectoryPlacementReceipt
     providers: _containers.RepeatedCompositeFieldContainer[PeerRecord]
-    def __init__(self, providers: _Optional[_Iterable[_Union[PeerRecord, _Mapping]]] = ..., peer: _Optional[_Union[PeerRecord, _Mapping]] = ..., error: _Optional[str] = ...) -> None: ...
+    signed_answer: SignedDirectoryAnswer
+    def __init__(self, providers: _Optional[_Iterable[_Union[PeerRecord, _Mapping]]] = ..., peer: _Optional[_Union[PeerRecord, _Mapping]] = ..., error: _Optional[str] = ..., placement_receipt: _Optional[_Union[DirectoryPlacementReceipt, _Mapping]] = ..., signed_answer: _Optional[_Union[SignedDirectoryAnswer, _Mapping]] = ...) -> None: ...
 
 class DirectoryWithdraw(_message.Message):
-    __slots__ = ["key", "provider"]
+    __slots__ = ["key", "provider", "signed_withdrawal"]
     KEY_FIELD_NUMBER: _ClassVar[int]
     PROVIDER_FIELD_NUMBER: _ClassVar[int]
+    SIGNED_WITHDRAWAL_FIELD_NUMBER: _ClassVar[int]
     key: bytes
     provider: str
-    def __init__(self, key: _Optional[bytes] = ..., provider: _Optional[str] = ...) -> None: ...
+    signed_withdrawal: SignedWithdrawal
+    def __init__(self, key: _Optional[bytes] = ..., provider: _Optional[str] = ..., signed_withdrawal: _Optional[_Union[SignedWithdrawal, _Mapping]] = ...) -> None: ...
 
 class DiscoveredProvider(_message.Message):
     __slots__ = ["local_proxy_url", "peer_id", "srv_description", "srv_name"]
@@ -471,34 +613,46 @@ class EgressAssignmentsResponse(_message.Message):
     def __init__(self, egress: _Optional[_Iterable[_Union[EgressDestination, _Mapping]]] = ...) -> None: ...
 
 class EgressDestination(_message.Message):
-    __slots__ = ["broker", "credential", "forward_context", "ingress_documents", "inspection", "mode", "name", "ports", "preserve_host", "served_by", "signing", "target_url", "transforms"]
+    __slots__ = ["broker", "credential", "flow_roles", "forward_context", "ingress_documents", "inspection", "min_hw_tier", "min_server_hw_tier", "mode", "name", "ports", "preserve_host", "required_hw_caps", "required_server_hw_caps", "served_by", "signing", "taint_labels", "target_url", "transforms"]
     BROKER_FIELD_NUMBER: _ClassVar[int]
     CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
+    FLOW_ROLES_FIELD_NUMBER: _ClassVar[int]
     FORWARD_CONTEXT_FIELD_NUMBER: _ClassVar[int]
     INGRESS_DOCUMENTS_FIELD_NUMBER: _ClassVar[int]
     INSPECTION_FIELD_NUMBER: _ClassVar[int]
+    MIN_HW_TIER_FIELD_NUMBER: _ClassVar[int]
+    MIN_SERVER_HW_TIER_FIELD_NUMBER: _ClassVar[int]
     MODE_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     PORTS_FIELD_NUMBER: _ClassVar[int]
     PRESERVE_HOST_FIELD_NUMBER: _ClassVar[int]
+    REQUIRED_HW_CAPS_FIELD_NUMBER: _ClassVar[int]
+    REQUIRED_SERVER_HW_CAPS_FIELD_NUMBER: _ClassVar[int]
     SERVED_BY_FIELD_NUMBER: _ClassVar[int]
     SIGNING_FIELD_NUMBER: _ClassVar[int]
+    TAINT_LABELS_FIELD_NUMBER: _ClassVar[int]
     TARGET_URL_FIELD_NUMBER: _ClassVar[int]
     TRANSFORMS_FIELD_NUMBER: _ClassVar[int]
     broker: CredentialBroker
     credential: str
+    flow_roles: _containers.RepeatedScalarFieldContainer[FlowRole]
     forward_context: bool
     ingress_documents: _containers.RepeatedCompositeFieldContainer[EgressIngressDocument]
     inspection: Inspection
+    min_hw_tier: HardwareTier
+    min_server_hw_tier: HardwareTier
     mode: EgressMode
     name: str
     ports: _containers.RepeatedScalarFieldContainer[int]
     preserve_host: bool
+    required_hw_caps: int
+    required_server_hw_caps: int
     served_by: _containers.RepeatedScalarFieldContainer[str]
     signing: HTTPMessageSignature
+    taint_labels: _containers.RepeatedScalarFieldContainer[str]
     target_url: str
     transforms: _containers.RepeatedCompositeFieldContainer[EgressTransform]
-    def __init__(self, name: _Optional[str] = ..., target_url: _Optional[str] = ..., credential: _Optional[str] = ..., served_by: _Optional[_Iterable[str]] = ..., broker: _Optional[_Union[CredentialBroker, _Mapping]] = ..., inspection: _Optional[_Union[Inspection, _Mapping]] = ..., mode: _Optional[_Union[EgressMode, str]] = ..., ports: _Optional[_Iterable[int]] = ..., preserve_host: bool = ..., forward_context: bool = ..., signing: _Optional[_Union[HTTPMessageSignature, _Mapping]] = ..., transforms: _Optional[_Iterable[_Union[EgressTransform, _Mapping]]] = ..., ingress_documents: _Optional[_Iterable[_Union[EgressIngressDocument, _Mapping]]] = ...) -> None: ...
+    def __init__(self, name: _Optional[str] = ..., target_url: _Optional[str] = ..., credential: _Optional[str] = ..., served_by: _Optional[_Iterable[str]] = ..., broker: _Optional[_Union[CredentialBroker, _Mapping]] = ..., inspection: _Optional[_Union[Inspection, _Mapping]] = ..., mode: _Optional[_Union[EgressMode, str]] = ..., ports: _Optional[_Iterable[int]] = ..., preserve_host: bool = ..., forward_context: bool = ..., signing: _Optional[_Union[HTTPMessageSignature, _Mapping]] = ..., transforms: _Optional[_Iterable[_Union[EgressTransform, _Mapping]]] = ..., ingress_documents: _Optional[_Iterable[_Union[EgressIngressDocument, _Mapping]]] = ..., min_hw_tier: _Optional[_Union[HardwareTier, str]] = ..., min_server_hw_tier: _Optional[_Union[HardwareTier, str]] = ..., flow_roles: _Optional[_Iterable[_Union[FlowRole, str]]] = ..., taint_labels: _Optional[_Iterable[str]] = ..., required_hw_caps: _Optional[int] = ..., required_server_hw_caps: _Optional[int] = ...) -> None: ...
 
 class EgressIngressDocument(_message.Message):
     __slots__ = ["body_template", "content_type", "headers", "path"]
@@ -575,7 +729,7 @@ class EgressTransformMatch(_message.Message):
     def __init__(self, methods: _Optional[_Iterable[str]] = ..., path_prefix: _Optional[str] = ..., json_equals: _Optional[_Mapping[str, str]] = ...) -> None: ...
 
 class EnrollRequest(_message.Message):
-    __slots__ = ["challenge_signature", "challenge_unix_ms", "jwt", "labels", "peer_id", "public_key", "requested_role"]
+    __slots__ = ["challenge_signature", "challenge_unix_ms", "clone_gen", "hardware_evidence", "jwt", "labels", "peer_id", "public_key", "quorum_min_epoch", "requested_role"]
     class LabelsEntry(_message.Message):
         __slots__ = ["key", "value"]
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -585,36 +739,48 @@ class EnrollRequest(_message.Message):
         def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
     CHALLENGE_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
     CHALLENGE_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    CLONE_GEN_FIELD_NUMBER: _ClassVar[int]
+    HARDWARE_EVIDENCE_FIELD_NUMBER: _ClassVar[int]
     JWT_FIELD_NUMBER: _ClassVar[int]
     LABELS_FIELD_NUMBER: _ClassVar[int]
     PEER_ID_FIELD_NUMBER: _ClassVar[int]
     PUBLIC_KEY_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_MIN_EPOCH_FIELD_NUMBER: _ClassVar[int]
     REQUESTED_ROLE_FIELD_NUMBER: _ClassVar[int]
     challenge_signature: bytes
     challenge_unix_ms: int
+    clone_gen: bytes
+    hardware_evidence: HardwareEvidence
     jwt: str
     labels: _containers.ScalarMap[str, str]
     peer_id: str
     public_key: bytes
+    quorum_min_epoch: int
     requested_role: str
-    def __init__(self, jwt: _Optional[str] = ..., peer_id: _Optional[str] = ..., public_key: _Optional[bytes] = ..., requested_role: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., challenge_unix_ms: _Optional[int] = ..., challenge_signature: _Optional[bytes] = ...) -> None: ...
+    def __init__(self, jwt: _Optional[str] = ..., peer_id: _Optional[str] = ..., public_key: _Optional[bytes] = ..., requested_role: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., challenge_unix_ms: _Optional[int] = ..., challenge_signature: _Optional[bytes] = ..., hardware_evidence: _Optional[_Union[HardwareEvidence, _Mapping]] = ..., quorum_min_epoch: _Optional[int] = ..., clone_gen: _Optional[bytes] = ...) -> None: ...
 
 class EnrollResponse(_message.Message):
-    __slots__ = ["biscuit_token", "control_plane_public_key", "error_message", "expire_time", "router_addresses"]
+    __slots__ = ["biscuit_token", "control_plane_public_key", "error_message", "expire_time", "initial_key_set", "quorum_epoch", "roughtime", "router_addresses"]
     BISCUIT_TOKEN_FIELD_NUMBER: _ClassVar[int]
     CONTROL_PLANE_PUBLIC_KEY_FIELD_NUMBER: _ClassVar[int]
     ERROR_MESSAGE_FIELD_NUMBER: _ClassVar[int]
     EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    INITIAL_KEY_SET_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    ROUGHTIME_FIELD_NUMBER: _ClassVar[int]
     ROUTER_ADDRESSES_FIELD_NUMBER: _ClassVar[int]
     biscuit_token: bytes
     control_plane_public_key: bytes
     error_message: str
     expire_time: _timestamp_pb2.Timestamp
+    initial_key_set: KeysResponse
+    quorum_epoch: int
+    roughtime: RoughtimeAnchor
     router_addresses: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, biscuit_token: _Optional[bytes] = ..., error_message: _Optional[str] = ..., control_plane_public_key: _Optional[bytes] = ..., router_addresses: _Optional[_Iterable[str]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, biscuit_token: _Optional[bytes] = ..., error_message: _Optional[str] = ..., control_plane_public_key: _Optional[bytes] = ..., router_addresses: _Optional[_Iterable[str]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., quorum_epoch: _Optional[int] = ..., roughtime: _Optional[_Union[RoughtimeAnchor, _Mapping]] = ..., initial_key_set: _Optional[_Union[KeysResponse, _Mapping]] = ...) -> None: ...
 
 class EnrolledNode(_message.Message):
-    __slots__ = ["autonomous_recovery", "banned", "claims_json", "enroll_time", "enrollment_type", "ephemeral", "expire_time", "labels", "owner_id", "peer_id", "role"]
+    __slots__ = ["auditor_tier_floor", "autonomous_recovery", "banned", "claims_json", "enroll_time", "enrollment_type", "ephemeral", "expire_time", "hw_attested_time", "hw_cap_mask", "hw_family", "hw_key_hash", "hw_tier", "labels", "owner_id", "peer_id", "quarantine_state", "role", "tuple_digest"]
     class LabelsEntry(_message.Message):
         __slots__ = ["key", "value"]
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -622,6 +788,7 @@ class EnrolledNode(_message.Message):
         key: str
         value: str
         def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    AUDITOR_TIER_FLOOR_FIELD_NUMBER: _ClassVar[int]
     AUTONOMOUS_RECOVERY_FIELD_NUMBER: _ClassVar[int]
     BANNED_FIELD_NUMBER: _ClassVar[int]
     CLAIMS_JSON_FIELD_NUMBER: _ClassVar[int]
@@ -629,10 +796,18 @@ class EnrolledNode(_message.Message):
     ENROLL_TIME_FIELD_NUMBER: _ClassVar[int]
     EPHEMERAL_FIELD_NUMBER: _ClassVar[int]
     EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    HW_ATTESTED_TIME_FIELD_NUMBER: _ClassVar[int]
+    HW_CAP_MASK_FIELD_NUMBER: _ClassVar[int]
+    HW_FAMILY_FIELD_NUMBER: _ClassVar[int]
+    HW_KEY_HASH_FIELD_NUMBER: _ClassVar[int]
+    HW_TIER_FIELD_NUMBER: _ClassVar[int]
     LABELS_FIELD_NUMBER: _ClassVar[int]
     OWNER_ID_FIELD_NUMBER: _ClassVar[int]
     PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    QUARANTINE_STATE_FIELD_NUMBER: _ClassVar[int]
     ROLE_FIELD_NUMBER: _ClassVar[int]
+    TUPLE_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    auditor_tier_floor: HardwareTier
     autonomous_recovery: bool
     banned: bool
     claims_json: str
@@ -640,11 +815,18 @@ class EnrolledNode(_message.Message):
     enrollment_type: str
     ephemeral: bool
     expire_time: _timestamp_pb2.Timestamp
+    hw_attested_time: _timestamp_pb2.Timestamp
+    hw_cap_mask: int
+    hw_family: str
+    hw_key_hash: bytes
+    hw_tier: HardwareTier
     labels: _containers.ScalarMap[str, str]
     owner_id: str
     peer_id: str
+    quarantine_state: QuarantineState
     role: str
-    def __init__(self, peer_id: _Optional[str] = ..., role: _Optional[str] = ..., enrollment_type: _Optional[str] = ..., claims_json: _Optional[str] = ..., owner_id: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., enroll_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., banned: bool = ..., autonomous_recovery: bool = ..., ephemeral: bool = ...) -> None: ...
+    tuple_digest: bytes
+    def __init__(self, peer_id: _Optional[str] = ..., role: _Optional[str] = ..., enrollment_type: _Optional[str] = ..., claims_json: _Optional[str] = ..., owner_id: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., enroll_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., banned: bool = ..., autonomous_recovery: bool = ..., ephemeral: bool = ..., hw_tier: _Optional[_Union[HardwareTier, str]] = ..., hw_family: _Optional[str] = ..., hw_key_hash: _Optional[bytes] = ..., tuple_digest: _Optional[bytes] = ..., hw_attested_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., hw_cap_mask: _Optional[int] = ..., auditor_tier_floor: _Optional[_Union[HardwareTier, str]] = ..., quarantine_state: _Optional[_Union[QuarantineState, str]] = ...) -> None: ...
 
 class EnrollmentRequest(_message.Message):
     __slots__ = ["create_time", "id", "labels", "peer_id", "resolve_time", "resolved_by", "status", "token_id"]
@@ -678,6 +860,22 @@ class EnrollmentRequestListResponse(_message.Message):
     REQUESTS_FIELD_NUMBER: _ClassVar[int]
     requests: _containers.RepeatedCompositeFieldContainer[EnrollmentRequest]
     def __init__(self, requests: _Optional[_Iterable[_Union[EnrollmentRequest, _Mapping]]] = ...) -> None: ...
+
+class EventWatermarkReceipt(_message.Message):
+    __slots__ = ["ack_time", "event_hash", "quorum_epoch", "router_peer_id", "seq_no", "signature"]
+    ACK_TIME_FIELD_NUMBER: _ClassVar[int]
+    EVENT_HASH_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    ROUTER_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SEQ_NO_FIELD_NUMBER: _ClassVar[int]
+    SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    ack_time: _timestamp_pb2.Timestamp
+    event_hash: bytes
+    quorum_epoch: int
+    router_peer_id: str
+    seq_no: int
+    signature: bytes
+    def __init__(self, router_peer_id: _Optional[str] = ..., quorum_epoch: _Optional[int] = ..., seq_no: _Optional[int] = ..., event_hash: _Optional[bytes] = ..., ack_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., signature: _Optional[bytes] = ...) -> None: ...
 
 class ExtProc(_message.Message):
     __slots__ = ["allow_mode_override", "ca", "client_certificate", "failure_mode_allow", "max_buffered_bytes", "message_timeout", "processing_mode", "target"]
@@ -726,6 +924,18 @@ class ExtProcProcessingMode(_message.Message):
     response_header_mode: ExtProcProcessingMode.HeaderMode
     response_trailer_mode: ExtProcProcessingMode.HeaderMode
     def __init__(self, request_header_mode: _Optional[_Union[ExtProcProcessingMode.HeaderMode, str]] = ..., response_header_mode: _Optional[_Union[ExtProcProcessingMode.HeaderMode, str]] = ..., request_body_mode: _Optional[_Union[ExtProcProcessingMode.BodyMode, str]] = ..., response_body_mode: _Optional[_Union[ExtProcProcessingMode.BodyMode, str]] = ..., request_trailer_mode: _Optional[_Union[ExtProcProcessingMode.HeaderMode, str]] = ..., response_trailer_mode: _Optional[_Union[ExtProcProcessingMode.HeaderMode, str]] = ...) -> None: ...
+
+class FIDO2Evidence(_message.Message):
+    __slots__ = ["attestation_object", "client_data_json", "credential_id", "user_verified"]
+    ATTESTATION_OBJECT_FIELD_NUMBER: _ClassVar[int]
+    CLIENT_DATA_JSON_FIELD_NUMBER: _ClassVar[int]
+    CREDENTIAL_ID_FIELD_NUMBER: _ClassVar[int]
+    USER_VERIFIED_FIELD_NUMBER: _ClassVar[int]
+    attestation_object: bytes
+    client_data_json: bytes
+    credential_id: bytes
+    user_verified: bool
+    def __init__(self, attestation_object: _Optional[bytes] = ..., client_data_json: _Optional[bytes] = ..., credential_id: _Optional[bytes] = ..., user_verified: bool = ...) -> None: ...
 
 class GatewayMeshAttachRequest(_message.Message):
     __slots__ = ["bootstrap_token", "control_plane_url", "initial_mode", "jwt", "oidc_session"]
@@ -1008,6 +1218,34 @@ class HTTPMessageSignature(_message.Message):
     tag: str
     def __init__(self, key: _Optional[str] = ..., label: _Optional[str] = ..., disable_content_digest: bool = ..., extra_headers: _Optional[_Iterable[str]] = ..., tag: _Optional[str] = ..., publish_public_key: bool = ..., key_directory_url: _Optional[str] = ..., max_body_bytes: _Optional[int] = ...) -> None: ...
 
+class HardwareEvidence(_message.Message):
+    __slots__ = ["binding_nonce", "fido2", "hw_key_algorithm", "hw_public_key", "mobile_key", "nitro", "open_dice", "piv", "sev_snp", "tdx", "tpm2", "tuple_digest"]
+    BINDING_NONCE_FIELD_NUMBER: _ClassVar[int]
+    FIDO2_FIELD_NUMBER: _ClassVar[int]
+    HW_KEY_ALGORITHM_FIELD_NUMBER: _ClassVar[int]
+    HW_PUBLIC_KEY_FIELD_NUMBER: _ClassVar[int]
+    MOBILE_KEY_FIELD_NUMBER: _ClassVar[int]
+    NITRO_FIELD_NUMBER: _ClassVar[int]
+    OPEN_DICE_FIELD_NUMBER: _ClassVar[int]
+    PIV_FIELD_NUMBER: _ClassVar[int]
+    SEV_SNP_FIELD_NUMBER: _ClassVar[int]
+    TDX_FIELD_NUMBER: _ClassVar[int]
+    TPM2_FIELD_NUMBER: _ClassVar[int]
+    TUPLE_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    binding_nonce: bytes
+    fido2: FIDO2Evidence
+    hw_key_algorithm: str
+    hw_public_key: bytes
+    mobile_key: MobileKeyAttestation
+    nitro: NitroEvidence
+    open_dice: OpenDICEEvidence
+    piv: PIVEvidence
+    sev_snp: SEVSNPEvidence
+    tdx: TDXEvidence
+    tpm2: TPM2Evidence
+    tuple_digest: bytes
+    def __init__(self, binding_nonce: _Optional[bytes] = ..., hw_public_key: _Optional[bytes] = ..., hw_key_algorithm: _Optional[str] = ..., tuple_digest: _Optional[bytes] = ..., sev_snp: _Optional[_Union[SEVSNPEvidence, _Mapping]] = ..., tdx: _Optional[_Union[TDXEvidence, _Mapping]] = ..., nitro: _Optional[_Union[NitroEvidence, _Mapping]] = ..., open_dice: _Optional[_Union[OpenDICEEvidence, _Mapping]] = ..., tpm2: _Optional[_Union[TPM2Evidence, _Mapping]] = ..., fido2: _Optional[_Union[FIDO2Evidence, _Mapping]] = ..., piv: _Optional[_Union[PIVEvidence, _Mapping]] = ..., mobile_key: _Optional[_Union[MobileKeyAttestation, _Mapping]] = ...) -> None: ...
+
 class IdentityEvidenceResponse(_message.Message):
     __slots__ = ["biscuit", "biscuit_expire_time", "check_time", "control_plane_url", "peer_id", "trusted_control_plane_keys"]
     BISCUIT_EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
@@ -1079,15 +1317,77 @@ class Inspector(_message.Message):
     model_armor: ModelArmor
     def __init__(self, model_armor: _Optional[_Union[ModelArmor, _Mapping]] = ..., ext_proc: _Optional[_Union[ExtProc, _Mapping]] = ...) -> None: ...
 
+class IntermediateIssuerCert(_message.Message):
+    __slots__ = ["algorithm", "expire_time", "key_id", "not_before_time", "parent_root_key_id", "parent_signature", "public_key", "scope"]
+    ALGORITHM_FIELD_NUMBER: _ClassVar[int]
+    EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    KEY_ID_FIELD_NUMBER: _ClassVar[int]
+    NOT_BEFORE_TIME_FIELD_NUMBER: _ClassVar[int]
+    PARENT_ROOT_KEY_ID_FIELD_NUMBER: _ClassVar[int]
+    PARENT_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    PUBLIC_KEY_FIELD_NUMBER: _ClassVar[int]
+    SCOPE_FIELD_NUMBER: _ClassVar[int]
+    algorithm: str
+    expire_time: _timestamp_pb2.Timestamp
+    key_id: int
+    not_before_time: _timestamp_pb2.Timestamp
+    parent_root_key_id: int
+    parent_signature: bytes
+    public_key: bytes
+    scope: IssuerScopeConstraints
+    def __init__(self, key_id: _Optional[int] = ..., algorithm: _Optional[str] = ..., public_key: _Optional[bytes] = ..., scope: _Optional[_Union[IssuerScopeConstraints, _Mapping]] = ..., not_before_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., parent_root_key_id: _Optional[int] = ..., parent_signature: _Optional[bytes] = ...) -> None: ...
+
+class IssuerScopeConstraints(_message.Message):
+    __slots__ = ["allow_declassifier_key", "allow_stratum_claim", "allowed_claim_issuers", "allowed_hw_caps_mask", "allowed_label_patterns", "allowed_roles", "forbidden_roles", "max_assured_hw_tier", "max_token_ttl"]
+    ALLOWED_CLAIM_ISSUERS_FIELD_NUMBER: _ClassVar[int]
+    ALLOWED_HW_CAPS_MASK_FIELD_NUMBER: _ClassVar[int]
+    ALLOWED_LABEL_PATTERNS_FIELD_NUMBER: _ClassVar[int]
+    ALLOWED_ROLES_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_DECLASSIFIER_KEY_FIELD_NUMBER: _ClassVar[int]
+    ALLOW_STRATUM_CLAIM_FIELD_NUMBER: _ClassVar[int]
+    FORBIDDEN_ROLES_FIELD_NUMBER: _ClassVar[int]
+    MAX_ASSURED_HW_TIER_FIELD_NUMBER: _ClassVar[int]
+    MAX_TOKEN_TTL_FIELD_NUMBER: _ClassVar[int]
+    allow_declassifier_key: bool
+    allow_stratum_claim: bool
+    allowed_claim_issuers: _containers.RepeatedScalarFieldContainer[str]
+    allowed_hw_caps_mask: int
+    allowed_label_patterns: _containers.RepeatedScalarFieldContainer[str]
+    allowed_roles: _containers.RepeatedScalarFieldContainer[str]
+    forbidden_roles: _containers.RepeatedScalarFieldContainer[str]
+    max_assured_hw_tier: HardwareTier
+    max_token_ttl: _duration_pb2.Duration
+    def __init__(self, allowed_roles: _Optional[_Iterable[str]] = ..., forbidden_roles: _Optional[_Iterable[str]] = ..., max_token_ttl: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., max_assured_hw_tier: _Optional[_Union[HardwareTier, str]] = ..., allowed_label_patterns: _Optional[_Iterable[str]] = ..., allowed_hw_caps_mask: _Optional[int] = ..., allow_declassifier_key: bool = ..., allow_stratum_claim: bool = ..., allowed_claim_issuers: _Optional[_Iterable[str]] = ...) -> None: ...
+
 class KeysResponse(_message.Message):
-    __slots__ = ["public_keys", "sign_time", "signatures"]
+    __slots__ = ["domain_attestation", "intermediate_certs", "public_keys", "quorum_epoch", "revoked_intermediate_key_ids", "root_keys", "roughtime", "sign_time", "signatures", "threshold_signature", "threshold_signing_key_id", "transparency_receipt", "trusted_third_party_keys"]
+    DOMAIN_ATTESTATION_FIELD_NUMBER: _ClassVar[int]
+    INTERMEDIATE_CERTS_FIELD_NUMBER: _ClassVar[int]
     PUBLIC_KEYS_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    REVOKED_INTERMEDIATE_KEY_IDS_FIELD_NUMBER: _ClassVar[int]
+    ROOT_KEYS_FIELD_NUMBER: _ClassVar[int]
+    ROUGHTIME_FIELD_NUMBER: _ClassVar[int]
     SIGNATURES_FIELD_NUMBER: _ClassVar[int]
     SIGN_TIME_FIELD_NUMBER: _ClassVar[int]
+    THRESHOLD_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    THRESHOLD_SIGNING_KEY_ID_FIELD_NUMBER: _ClassVar[int]
+    TRANSPARENCY_RECEIPT_FIELD_NUMBER: _ClassVar[int]
+    TRUSTED_THIRD_PARTY_KEYS_FIELD_NUMBER: _ClassVar[int]
+    domain_attestation: MultiDomainAttestationProof
+    intermediate_certs: _containers.RepeatedCompositeFieldContainer[IntermediateIssuerCert]
     public_keys: _containers.RepeatedScalarFieldContainer[bytes]
+    quorum_epoch: int
+    revoked_intermediate_key_ids: _containers.RepeatedScalarFieldContainer[int]
+    root_keys: _containers.RepeatedCompositeFieldContainer[RootKeyEntry]
+    roughtime: RoughtimeAnchor
     sign_time: _timestamp_pb2.Timestamp
     signatures: _containers.RepeatedScalarFieldContainer[bytes]
-    def __init__(self, public_keys: _Optional[_Iterable[bytes]] = ..., sign_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., signatures: _Optional[_Iterable[bytes]] = ...) -> None: ...
+    threshold_signature: bytes
+    threshold_signing_key_id: int
+    transparency_receipt: TransparencyReceipt
+    trusted_third_party_keys: _containers.RepeatedCompositeFieldContainer[ThirdPartyVerifierKey]
+    def __init__(self, public_keys: _Optional[_Iterable[bytes]] = ..., sign_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., signatures: _Optional[_Iterable[bytes]] = ..., quorum_epoch: _Optional[int] = ..., root_keys: _Optional[_Iterable[_Union[RootKeyEntry, _Mapping]]] = ..., intermediate_certs: _Optional[_Iterable[_Union[IntermediateIssuerCert, _Mapping]]] = ..., revoked_intermediate_key_ids: _Optional[_Iterable[int]] = ..., domain_attestation: _Optional[_Union[MultiDomainAttestationProof, _Mapping]] = ..., transparency_receipt: _Optional[_Union[TransparencyReceipt, _Mapping]] = ..., roughtime: _Optional[_Union[RoughtimeAnchor, _Mapping]] = ..., trusted_third_party_keys: _Optional[_Iterable[_Union[ThirdPartyVerifierKey, _Mapping]]] = ..., threshold_signing_key_id: _Optional[int] = ..., threshold_signature: _Optional[bytes] = ...) -> None: ...
 
 class MemberCredential(_message.Message):
     __slots__ = ["biscuit", "control_plane_url", "expire_time", "issued_under_keys", "oidc_session", "router_addresses", "trusted_keys"]
@@ -1108,23 +1408,66 @@ class MemberCredential(_message.Message):
     def __init__(self, control_plane_url: _Optional[str] = ..., biscuit: _Optional[bytes] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., trusted_keys: _Optional[_Iterable[_Union[TrustedSigningKey, _Mapping]]] = ..., issued_under_keys: _Optional[_Iterable[bytes]] = ..., router_addresses: _Optional[_Iterable[str]] = ..., oidc_session: _Optional[_Union[OIDCSession, _Mapping]] = ...) -> None: ...
 
 class MeshEvent(_message.Message):
-    __slots__ = ["event_time", "new_public_key", "peer_id", "signature", "type"]
+    __slots__ = ["downgraded_hw_tier", "event_time", "new_public_key", "payload", "peer_id", "prev_event_hash", "quorum_epoch", "revocation_digest", "revocation_expire_time", "revoked_hw_key_hash", "revoked_intermediate_key_id", "roughtime", "seq_no", "signature", "signing_key_id", "transparency_receipt", "type"]
     class Type(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
         __slots__ = []
     BANNED: MeshEvent.Type
+    BISCUIT_REVOKED: MeshEvent.Type
+    DOWNGRADED_HW_TIER_FIELD_NUMBER: _ClassVar[int]
+    EPOCH_CHECKPOINT: MeshEvent.Type
     EVENT_TIME_FIELD_NUMBER: _ClassVar[int]
+    HW_KEY_REVOKED: MeshEvent.Type
+    HW_TIER_DOWNGRADED: MeshEvent.Type
+    INTERMEDIATE_REVOKED: MeshEvent.Type
     KEY_ROTATION: MeshEvent.Type
     NEW_PUBLIC_KEY_FIELD_NUMBER: _ClassVar[int]
+    PAYLOAD_FIELD_NUMBER: _ClassVar[int]
     PEER_ID_FIELD_NUMBER: _ClassVar[int]
     POLICY_UPDATE: MeshEvent.Type
+    PREV_EVENT_HASH_FIELD_NUMBER: _ClassVar[int]
+    QUARANTINE_COMMIT: MeshEvent.Type
+    QUORUM_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    REVOCATION_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    REVOCATION_EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    REVOKED_HW_KEY_HASH_FIELD_NUMBER: _ClassVar[int]
+    REVOKED_INTERMEDIATE_KEY_ID_FIELD_NUMBER: _ClassVar[int]
+    ROUGHTIME_FIELD_NUMBER: _ClassVar[int]
+    SEQ_NO_FIELD_NUMBER: _ClassVar[int]
     SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    SIGNING_KEY_ID_FIELD_NUMBER: _ClassVar[int]
+    SUBJECT_REVOKED: MeshEvent.Type
+    TRANSPARENCY_RECEIPT_FIELD_NUMBER: _ClassVar[int]
     TYPE_FIELD_NUMBER: _ClassVar[int]
+    downgraded_hw_tier: HardwareTier
     event_time: _timestamp_pb2.Timestamp
     new_public_key: bytes
+    payload: bytes
     peer_id: str
+    prev_event_hash: bytes
+    quorum_epoch: int
+    revocation_digest: bytes
+    revocation_expire_time: _timestamp_pb2.Timestamp
+    revoked_hw_key_hash: bytes
+    revoked_intermediate_key_id: int
+    roughtime: RoughtimeAnchor
+    seq_no: int
     signature: bytes
+    signing_key_id: int
+    transparency_receipt: TransparencyReceipt
     type: MeshEvent.Type
-    def __init__(self, type: _Optional[_Union[MeshEvent.Type, str]] = ..., peer_id: _Optional[str] = ..., event_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., new_public_key: _Optional[bytes] = ..., signature: _Optional[bytes] = ...) -> None: ...
+    def __init__(self, type: _Optional[_Union[MeshEvent.Type, str]] = ..., peer_id: _Optional[str] = ..., event_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., new_public_key: _Optional[bytes] = ..., signature: _Optional[bytes] = ..., quorum_epoch: _Optional[int] = ..., signing_key_id: _Optional[int] = ..., seq_no: _Optional[int] = ..., transparency_receipt: _Optional[_Union[TransparencyReceipt, _Mapping]] = ..., payload: _Optional[bytes] = ..., roughtime: _Optional[_Union[RoughtimeAnchor, _Mapping]] = ..., revocation_digest: _Optional[bytes] = ..., revoked_hw_key_hash: _Optional[bytes] = ..., downgraded_hw_tier: _Optional[_Union[HardwareTier, str]] = ..., prev_event_hash: _Optional[bytes] = ..., revocation_expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., revoked_intermediate_key_id: _Optional[int] = ...) -> None: ...
+
+class MobileKeyAttestation(_message.Message):
+    __slots__ = ["attestation_blob", "cert_chain_der", "platform", "pop_signature"]
+    ATTESTATION_BLOB_FIELD_NUMBER: _ClassVar[int]
+    CERT_CHAIN_DER_FIELD_NUMBER: _ClassVar[int]
+    PLATFORM_FIELD_NUMBER: _ClassVar[int]
+    POP_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    attestation_blob: bytes
+    cert_chain_der: _containers.RepeatedScalarFieldContainer[bytes]
+    platform: str
+    pop_signature: bytes
+    def __init__(self, platform: _Optional[str] = ..., cert_chain_der: _Optional[_Iterable[bytes]] = ..., attestation_blob: _Optional[bytes] = ..., pop_signature: _Optional[bytes] = ...) -> None: ...
 
 class ModelArmor(_message.Message):
     __slots__ = ["fail_open", "response", "template", "timeout"]
@@ -1137,6 +1480,24 @@ class ModelArmor(_message.Message):
     template: str
     timeout: _duration_pb2.Duration
     def __init__(self, template: _Optional[str] = ..., response: _Optional[_Union[ResponseInspection, str]] = ..., fail_open: bool = ..., timeout: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+
+class MultiDomainAttestationProof(_message.Message):
+    __slots__ = ["hw_families", "operator_domains", "quorum_epoch", "replica_quote_digests"]
+    HW_FAMILIES_FIELD_NUMBER: _ClassVar[int]
+    OPERATOR_DOMAINS_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    REPLICA_QUOTE_DIGESTS_FIELD_NUMBER: _ClassVar[int]
+    hw_families: _containers.RepeatedScalarFieldContainer[str]
+    operator_domains: _containers.RepeatedScalarFieldContainer[str]
+    quorum_epoch: int
+    replica_quote_digests: _containers.RepeatedScalarFieldContainer[bytes]
+    def __init__(self, quorum_epoch: _Optional[int] = ..., hw_families: _Optional[_Iterable[str]] = ..., operator_domains: _Optional[_Iterable[str]] = ..., replica_quote_digests: _Optional[_Iterable[bytes]] = ...) -> None: ...
+
+class NitroEvidence(_message.Message):
+    __slots__ = ["cose_sign1_doc"]
+    COSE_SIGN1_DOC_FIELD_NUMBER: _ClassVar[int]
+    cose_sign1_doc: bytes
+    def __init__(self, cose_sign1_doc: _Optional[bytes] = ...) -> None: ...
 
 class NodeCatalogReport(_message.Message):
     __slots__ = ["services"]
@@ -1184,8 +1545,64 @@ class OIDCSession(_message.Message):
     refresh_token: str
     def __init__(self, issuer: _Optional[str] = ..., client_id: _Optional[str] = ..., audience: _Optional[str] = ..., refresh_token: _Optional[str] = ...) -> None: ...
 
+class OpenDICEEvidence(_message.Message):
+    __slots__ = ["bcc_cbor"]
+    BCC_CBOR_FIELD_NUMBER: _ClassVar[int]
+    bcc_cbor: bytes
+    def __init__(self, bcc_cbor: _Optional[bytes] = ...) -> None: ...
+
+class PIVEvidence(_message.Message):
+    __slots__ = ["cert_chain_der", "per_device_unique_cert", "pop_signature"]
+    CERT_CHAIN_DER_FIELD_NUMBER: _ClassVar[int]
+    PER_DEVICE_UNIQUE_CERT_FIELD_NUMBER: _ClassVar[int]
+    POP_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    cert_chain_der: _containers.RepeatedScalarFieldContainer[bytes]
+    per_device_unique_cert: bool
+    pop_signature: bytes
+    def __init__(self, cert_chain_der: _Optional[_Iterable[bytes]] = ..., pop_signature: _Optional[bytes] = ..., per_device_unique_cert: bool = ...) -> None: ...
+
+class PartitionQuarantineNotice(_message.Message):
+    __slots__ = ["base_quorum_epoch", "cosignatures", "notice_time", "sub_epoch", "sub_epoch_salt", "target_hw_key_hash", "target_peer_id"]
+    BASE_QUORUM_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    COSIGNATURES_FIELD_NUMBER: _ClassVar[int]
+    NOTICE_TIME_FIELD_NUMBER: _ClassVar[int]
+    SUB_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    SUB_EPOCH_SALT_FIELD_NUMBER: _ClassVar[int]
+    TARGET_HW_KEY_HASH_FIELD_NUMBER: _ClassVar[int]
+    TARGET_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    base_quorum_epoch: int
+    cosignatures: _containers.RepeatedCompositeFieldContainer[Cosignature]
+    notice_time: _timestamp_pb2.Timestamp
+    sub_epoch: int
+    sub_epoch_salt: bytes
+    target_hw_key_hash: bytes
+    target_peer_id: str
+    def __init__(self, target_peer_id: _Optional[str] = ..., target_hw_key_hash: _Optional[bytes] = ..., base_quorum_epoch: _Optional[int] = ..., sub_epoch: _Optional[int] = ..., notice_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., cosignatures: _Optional[_Iterable[_Union[Cosignature, _Mapping]]] = ..., sub_epoch_salt: _Optional[bytes] = ...) -> None: ...
+
+class PartitionSubEpochCert(_message.Message):
+    __slots__ = ["base_quorum_epoch", "cosignatures", "expire_time", "leader_peer_id", "partition_start_time", "sub_epoch", "sub_epoch_salt", "vrf_output", "vrf_proof"]
+    BASE_QUORUM_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    COSIGNATURES_FIELD_NUMBER: _ClassVar[int]
+    EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    LEADER_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    PARTITION_START_TIME_FIELD_NUMBER: _ClassVar[int]
+    SUB_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    SUB_EPOCH_SALT_FIELD_NUMBER: _ClassVar[int]
+    VRF_OUTPUT_FIELD_NUMBER: _ClassVar[int]
+    VRF_PROOF_FIELD_NUMBER: _ClassVar[int]
+    base_quorum_epoch: int
+    cosignatures: _containers.RepeatedCompositeFieldContainer[Cosignature]
+    expire_time: _timestamp_pb2.Timestamp
+    leader_peer_id: str
+    partition_start_time: _timestamp_pb2.Timestamp
+    sub_epoch: int
+    sub_epoch_salt: bytes
+    vrf_output: bytes
+    vrf_proof: bytes
+    def __init__(self, base_quorum_epoch: _Optional[int] = ..., sub_epoch: _Optional[int] = ..., sub_epoch_salt: _Optional[bytes] = ..., vrf_output: _Optional[bytes] = ..., vrf_proof: _Optional[bytes] = ..., leader_peer_id: _Optional[str] = ..., partition_start_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., cosignatures: _Optional[_Iterable[_Union[Cosignature, _Mapping]]] = ...) -> None: ...
+
 class PeerEvidenceResponse(_message.Message):
-    __slots__ = ["biscuit", "check_time", "expire_time", "labels", "peer_id", "revocation_ids", "roles", "verifying_key"]
+    __slots__ = ["biscuit", "challenge_nonce", "check_time", "expire_time", "fresh_quote", "hw_cap_mask", "hw_family", "hw_key_hash", "hw_tier", "labels", "live_taint_quote", "peer_id", "revocation_ids", "roles", "tuple_digest", "verifying_key"]
     class LabelsEntry(_message.Message):
         __slots__ = ["key", "value"]
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -1194,34 +1611,60 @@ class PeerEvidenceResponse(_message.Message):
         value: str
         def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
     BISCUIT_FIELD_NUMBER: _ClassVar[int]
+    CHALLENGE_NONCE_FIELD_NUMBER: _ClassVar[int]
     CHECK_TIME_FIELD_NUMBER: _ClassVar[int]
     EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    FRESH_QUOTE_FIELD_NUMBER: _ClassVar[int]
+    HW_CAP_MASK_FIELD_NUMBER: _ClassVar[int]
+    HW_FAMILY_FIELD_NUMBER: _ClassVar[int]
+    HW_KEY_HASH_FIELD_NUMBER: _ClassVar[int]
+    HW_TIER_FIELD_NUMBER: _ClassVar[int]
     LABELS_FIELD_NUMBER: _ClassVar[int]
+    LIVE_TAINT_QUOTE_FIELD_NUMBER: _ClassVar[int]
     PEER_ID_FIELD_NUMBER: _ClassVar[int]
     REVOCATION_IDS_FIELD_NUMBER: _ClassVar[int]
     ROLES_FIELD_NUMBER: _ClassVar[int]
+    TUPLE_DIGEST_FIELD_NUMBER: _ClassVar[int]
     VERIFYING_KEY_FIELD_NUMBER: _ClassVar[int]
     biscuit: bytes
+    challenge_nonce: bytes
     check_time: _timestamp_pb2.Timestamp
     expire_time: _timestamp_pb2.Timestamp
+    fresh_quote: HardwareEvidence
+    hw_cap_mask: int
+    hw_family: str
+    hw_key_hash: bytes
+    hw_tier: HardwareTier
     labels: _containers.ScalarMap[str, str]
+    live_taint_quote: bytes
     peer_id: str
     revocation_ids: _containers.RepeatedScalarFieldContainer[str]
     roles: _containers.RepeatedScalarFieldContainer[str]
+    tuple_digest: bytes
     verifying_key: bytes
-    def __init__(self, peer_id: _Optional[str] = ..., biscuit: _Optional[bytes] = ..., verifying_key: _Optional[bytes] = ..., roles: _Optional[_Iterable[str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., revocation_ids: _Optional[_Iterable[str]] = ..., check_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, peer_id: _Optional[str] = ..., biscuit: _Optional[bytes] = ..., verifying_key: _Optional[bytes] = ..., roles: _Optional[_Iterable[str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., revocation_ids: _Optional[_Iterable[str]] = ..., check_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., hw_tier: _Optional[_Union[HardwareTier, str]] = ..., hw_family: _Optional[str] = ..., hw_key_hash: _Optional[bytes] = ..., tuple_digest: _Optional[bytes] = ..., hw_cap_mask: _Optional[int] = ..., fresh_quote: _Optional[_Union[HardwareEvidence, _Mapping]] = ..., challenge_nonce: _Optional[bytes] = ..., live_taint_quote: _Optional[bytes] = ...) -> None: ...
 
 class PeerRecord(_message.Message):
-    __slots__ = ["addrs", "documents", "ingress", "peer_id"]
+    __slots__ = ["addrs", "documents", "ingress", "peer_id", "signed_record"]
     ADDRS_FIELD_NUMBER: _ClassVar[int]
     DOCUMENTS_FIELD_NUMBER: _ClassVar[int]
     INGRESS_FIELD_NUMBER: _ClassVar[int]
     PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SIGNED_RECORD_FIELD_NUMBER: _ClassVar[int]
     addrs: _containers.RepeatedScalarFieldContainer[str]
     documents: SignedIngressDocuments
     ingress: ServiceIngress
     peer_id: str
-    def __init__(self, peer_id: _Optional[str] = ..., addrs: _Optional[_Iterable[str]] = ..., ingress: _Optional[_Union[ServiceIngress, _Mapping]] = ..., documents: _Optional[_Union[SignedIngressDocuments, _Mapping]] = ...) -> None: ...
+    signed_record: SignedProviderRecord
+    def __init__(self, peer_id: _Optional[str] = ..., addrs: _Optional[_Iterable[str]] = ..., ingress: _Optional[_Union[ServiceIngress, _Mapping]] = ..., documents: _Optional[_Union[SignedIngressDocuments, _Mapping]] = ..., signed_record: _Optional[_Union[SignedProviderRecord, _Mapping]] = ...) -> None: ...
+
+class PeerTierDowngrade(_message.Message):
+    __slots__ = ["downgraded_hw_tier", "peer_id"]
+    DOWNGRADED_HW_TIER_FIELD_NUMBER: _ClassVar[int]
+    PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    downgraded_hw_tier: HardwareTier
+    peer_id: str
+    def __init__(self, peer_id: _Optional[str] = ..., downgraded_hw_tier: _Optional[_Union[HardwareTier, str]] = ...) -> None: ...
 
 class PlatformIdentity(_message.Message):
     __slots__ = ["scopes"]
@@ -1230,7 +1673,7 @@ class PlatformIdentity(_message.Message):
     def __init__(self, scopes: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class PolicyBinding(_message.Message):
-    __slots__ = ["claims", "members", "role"]
+    __slots__ = ["allowed_hw_families", "allowed_tuple_digests", "claims", "members", "min_hw_tier", "required_hw_caps", "role"]
     class ClaimsEntry(_message.Message):
         __slots__ = ["key", "value"]
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -1238,13 +1681,21 @@ class PolicyBinding(_message.Message):
         key: str
         value: str
         def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    ALLOWED_HW_FAMILIES_FIELD_NUMBER: _ClassVar[int]
+    ALLOWED_TUPLE_DIGESTS_FIELD_NUMBER: _ClassVar[int]
     CLAIMS_FIELD_NUMBER: _ClassVar[int]
     MEMBERS_FIELD_NUMBER: _ClassVar[int]
+    MIN_HW_TIER_FIELD_NUMBER: _ClassVar[int]
+    REQUIRED_HW_CAPS_FIELD_NUMBER: _ClassVar[int]
     ROLE_FIELD_NUMBER: _ClassVar[int]
+    allowed_hw_families: _containers.RepeatedScalarFieldContainer[str]
+    allowed_tuple_digests: _containers.RepeatedScalarFieldContainer[bytes]
     claims: _containers.ScalarMap[str, str]
     members: _containers.RepeatedScalarFieldContainer[str]
+    min_hw_tier: HardwareTier
+    required_hw_caps: int
     role: str
-    def __init__(self, role: _Optional[str] = ..., members: _Optional[_Iterable[str]] = ..., claims: _Optional[_Mapping[str, str]] = ...) -> None: ...
+    def __init__(self, role: _Optional[str] = ..., members: _Optional[_Iterable[str]] = ..., claims: _Optional[_Mapping[str, str]] = ..., min_hw_tier: _Optional[_Union[HardwareTier, str]] = ..., allowed_hw_families: _Optional[_Iterable[str]] = ..., allowed_tuple_digests: _Optional[_Iterable[bytes]] = ..., required_hw_caps: _Optional[int] = ...) -> None: ...
 
 class PolicyConfig(_message.Message):
     __slots__ = ["attested_claims", "bindings", "egress", "gateway_policy", "roles"]
@@ -1265,12 +1716,24 @@ class PolicyConfigGetRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class PolicyConfigGetResponse(_message.Message):
-    __slots__ = ["datalog_rules", "gateway_policy"]
+    __slots__ = ["datalog_rules", "gateway_policy", "policy_digest", "policy_epoch", "sign_time", "signature", "signing_key_id", "transparency_receipt"]
     DATALOG_RULES_FIELD_NUMBER: _ClassVar[int]
     GATEWAY_POLICY_FIELD_NUMBER: _ClassVar[int]
+    POLICY_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    POLICY_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    SIGNING_KEY_ID_FIELD_NUMBER: _ClassVar[int]
+    SIGN_TIME_FIELD_NUMBER: _ClassVar[int]
+    TRANSPARENCY_RECEIPT_FIELD_NUMBER: _ClassVar[int]
     datalog_rules: _containers.RepeatedScalarFieldContainer[str]
     gateway_policy: GatewayPolicy
-    def __init__(self, datalog_rules: _Optional[_Iterable[str]] = ..., gateway_policy: _Optional[_Union[GatewayPolicy, _Mapping]] = ...) -> None: ...
+    policy_digest: bytes
+    policy_epoch: int
+    sign_time: _timestamp_pb2.Timestamp
+    signature: bytes
+    signing_key_id: int
+    transparency_receipt: TransparencyReceipt
+    def __init__(self, datalog_rules: _Optional[_Iterable[str]] = ..., gateway_policy: _Optional[_Union[GatewayPolicy, _Mapping]] = ..., policy_epoch: _Optional[int] = ..., policy_digest: _Optional[bytes] = ..., signing_key_id: _Optional[int] = ..., signature: _Optional[bytes] = ..., transparency_receipt: _Optional[_Union[TransparencyReceipt, _Mapping]] = ..., sign_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class PolicyConfigUpdateResponse(_message.Message):
     __slots__ = ["error", "success"]
@@ -1281,7 +1744,8 @@ class PolicyConfigUpdateResponse(_message.Message):
     def __init__(self, success: bool = ..., error: _Optional[str] = ...) -> None: ...
 
 class PolicyRole(_message.Message):
-    __slots__ = ["allow_ingress_documents", "allowed_ingress", "allowed_labels", "allowed_publish", "allowed_services", "allowed_targets", "custom_datalog", "http", "name"]
+    __slots__ = ["allow_ingress_documents", "allowed_declassifier_key_hashes", "allowed_ingress", "allowed_labels", "allowed_publish", "allowed_services", "allowed_targets", "custom_datalog", "http", "min_actor_hw_tier", "min_hw_tier", "name", "partition_reseed_allowed", "require_fresh_check_ttl", "require_hw_pop_on_https", "required_actor_hw_caps", "required_hw_caps"]
+    ALLOWED_DECLASSIFIER_KEY_HASHES_FIELD_NUMBER: _ClassVar[int]
     ALLOWED_INGRESS_FIELD_NUMBER: _ClassVar[int]
     ALLOWED_LABELS_FIELD_NUMBER: _ClassVar[int]
     ALLOWED_PUBLISH_FIELD_NUMBER: _ClassVar[int]
@@ -1290,8 +1754,16 @@ class PolicyRole(_message.Message):
     ALLOW_INGRESS_DOCUMENTS_FIELD_NUMBER: _ClassVar[int]
     CUSTOM_DATALOG_FIELD_NUMBER: _ClassVar[int]
     HTTP_FIELD_NUMBER: _ClassVar[int]
+    MIN_ACTOR_HW_TIER_FIELD_NUMBER: _ClassVar[int]
+    MIN_HW_TIER_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
+    PARTITION_RESEED_ALLOWED_FIELD_NUMBER: _ClassVar[int]
+    REQUIRED_ACTOR_HW_CAPS_FIELD_NUMBER: _ClassVar[int]
+    REQUIRED_HW_CAPS_FIELD_NUMBER: _ClassVar[int]
+    REQUIRE_FRESH_CHECK_TTL_FIELD_NUMBER: _ClassVar[int]
+    REQUIRE_HW_POP_ON_HTTPS_FIELD_NUMBER: _ClassVar[int]
     allow_ingress_documents: bool
+    allowed_declassifier_key_hashes: _containers.RepeatedScalarFieldContainer[bytes]
     allowed_ingress: _containers.RepeatedCompositeFieldContainer[IngressGrant]
     allowed_labels: _containers.RepeatedScalarFieldContainer[str]
     allowed_publish: _containers.RepeatedScalarFieldContainer[str]
@@ -1299,8 +1771,15 @@ class PolicyRole(_message.Message):
     allowed_targets: _containers.RepeatedScalarFieldContainer[str]
     custom_datalog: _containers.RepeatedScalarFieldContainer[str]
     http: _containers.RepeatedCompositeFieldContainer[HTTPGrant]
+    min_actor_hw_tier: HardwareTier
+    min_hw_tier: HardwareTier
     name: str
-    def __init__(self, name: _Optional[str] = ..., allowed_targets: _Optional[_Iterable[str]] = ..., allowed_services: _Optional[_Iterable[str]] = ..., custom_datalog: _Optional[_Iterable[str]] = ..., allowed_labels: _Optional[_Iterable[str]] = ..., http: _Optional[_Iterable[_Union[HTTPGrant, _Mapping]]] = ..., allowed_publish: _Optional[_Iterable[str]] = ..., allowed_ingress: _Optional[_Iterable[_Union[IngressGrant, _Mapping]]] = ..., allow_ingress_documents: bool = ...) -> None: ...
+    partition_reseed_allowed: bool
+    require_fresh_check_ttl: _duration_pb2.Duration
+    require_hw_pop_on_https: bool
+    required_actor_hw_caps: int
+    required_hw_caps: int
+    def __init__(self, name: _Optional[str] = ..., allowed_targets: _Optional[_Iterable[str]] = ..., allowed_services: _Optional[_Iterable[str]] = ..., custom_datalog: _Optional[_Iterable[str]] = ..., allowed_labels: _Optional[_Iterable[str]] = ..., http: _Optional[_Iterable[_Union[HTTPGrant, _Mapping]]] = ..., allowed_publish: _Optional[_Iterable[str]] = ..., allowed_ingress: _Optional[_Iterable[_Union[IngressGrant, _Mapping]]] = ..., allow_ingress_documents: bool = ..., min_hw_tier: _Optional[_Union[HardwareTier, str]] = ..., min_actor_hw_tier: _Optional[_Union[HardwareTier, str]] = ..., require_hw_pop_on_https: bool = ..., require_fresh_check_ttl: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., required_hw_caps: _Optional[int] = ..., required_actor_hw_caps: _Optional[int] = ..., allowed_declassifier_key_hashes: _Optional[_Iterable[bytes]] = ..., partition_reseed_allowed: bool = ...) -> None: ...
 
 class RegisterServiceRequest(_message.Message):
     __slots__ = ["command", "service", "target_url"]
@@ -1312,13 +1791,89 @@ class RegisterServiceRequest(_message.Message):
     target_url: str
     def __init__(self, service: _Optional[_Union[ServiceInfo, _Mapping]] = ..., target_url: _Optional[str] = ..., command: _Optional[_Union[CommandBackend, _Mapping]] = ...) -> None: ...
 
+class RestoreReseedRequest(_message.Message):
+    __slots__ = ["clone_nonce_hw", "entropy_epoch", "hardware_evidence", "old_peer_id", "vmgenid"]
+    CLONE_NONCE_HW_FIELD_NUMBER: _ClassVar[int]
+    ENTROPY_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    HARDWARE_EVIDENCE_FIELD_NUMBER: _ClassVar[int]
+    OLD_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    VMGENID_FIELD_NUMBER: _ClassVar[int]
+    clone_nonce_hw: bytes
+    entropy_epoch: int
+    hardware_evidence: HardwareEvidence
+    old_peer_id: str
+    vmgenid: bytes
+    def __init__(self, clone_nonce_hw: _Optional[bytes] = ..., vmgenid: _Optional[bytes] = ..., old_peer_id: _Optional[str] = ..., entropy_epoch: _Optional[int] = ..., hardware_evidence: _Optional[_Union[HardwareEvidence, _Mapping]] = ...) -> None: ...
+
+class RestoreReseedResponse(_message.Message):
+    __slots__ = ["clone_detected", "fresh_biscuit", "quorum_entropy", "quorum_min_epoch", "quorum_signature", "roughtime", "signing_key_id"]
+    CLONE_DETECTED_FIELD_NUMBER: _ClassVar[int]
+    FRESH_BISCUIT_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_ENTROPY_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_MIN_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    ROUGHTIME_FIELD_NUMBER: _ClassVar[int]
+    SIGNING_KEY_ID_FIELD_NUMBER: _ClassVar[int]
+    clone_detected: bool
+    fresh_biscuit: bytes
+    quorum_entropy: bytes
+    quorum_min_epoch: int
+    quorum_signature: bytes
+    roughtime: RoughtimeAnchor
+    signing_key_id: int
+    def __init__(self, quorum_entropy: _Optional[bytes] = ..., quorum_min_epoch: _Optional[int] = ..., clone_detected: bool = ..., fresh_biscuit: _Optional[bytes] = ..., roughtime: _Optional[_Union[RoughtimeAnchor, _Mapping]] = ..., signing_key_id: _Optional[int] = ..., quorum_signature: _Optional[bytes] = ...) -> None: ...
+
 class RevocationsResponse(_message.Message):
-    __slots__ = ["banned_peer_ids", "revocation_ids"]
+    __slots__ = ["banned_peer_ids", "downgraded_peer_tiers", "quorum_epoch", "revocation_head_hash", "revocation_head_seq", "revocation_ids", "revoked_hw_key_hashes", "revoked_intermediate_key_ids", "revoked_subject_digests", "sign_time", "signature", "signing_key_id"]
     BANNED_PEER_IDS_FIELD_NUMBER: _ClassVar[int]
+    DOWNGRADED_PEER_TIERS_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    REVOCATION_HEAD_HASH_FIELD_NUMBER: _ClassVar[int]
+    REVOCATION_HEAD_SEQ_FIELD_NUMBER: _ClassVar[int]
     REVOCATION_IDS_FIELD_NUMBER: _ClassVar[int]
+    REVOKED_HW_KEY_HASHES_FIELD_NUMBER: _ClassVar[int]
+    REVOKED_INTERMEDIATE_KEY_IDS_FIELD_NUMBER: _ClassVar[int]
+    REVOKED_SUBJECT_DIGESTS_FIELD_NUMBER: _ClassVar[int]
+    SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    SIGNING_KEY_ID_FIELD_NUMBER: _ClassVar[int]
+    SIGN_TIME_FIELD_NUMBER: _ClassVar[int]
     banned_peer_ids: _containers.RepeatedScalarFieldContainer[str]
+    downgraded_peer_tiers: _containers.RepeatedCompositeFieldContainer[PeerTierDowngrade]
+    quorum_epoch: int
+    revocation_head_hash: bytes
+    revocation_head_seq: int
     revocation_ids: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, revocation_ids: _Optional[_Iterable[str]] = ..., banned_peer_ids: _Optional[_Iterable[str]] = ...) -> None: ...
+    revoked_hw_key_hashes: _containers.RepeatedScalarFieldContainer[bytes]
+    revoked_intermediate_key_ids: _containers.RepeatedScalarFieldContainer[int]
+    revoked_subject_digests: _containers.RepeatedScalarFieldContainer[bytes]
+    sign_time: _timestamp_pb2.Timestamp
+    signature: bytes
+    signing_key_id: int
+    def __init__(self, revocation_ids: _Optional[_Iterable[str]] = ..., banned_peer_ids: _Optional[_Iterable[str]] = ..., revoked_hw_key_hashes: _Optional[_Iterable[bytes]] = ..., revoked_subject_digests: _Optional[_Iterable[bytes]] = ..., revoked_intermediate_key_ids: _Optional[_Iterable[int]] = ..., downgraded_peer_tiers: _Optional[_Iterable[_Union[PeerTierDowngrade, _Mapping]]] = ..., quorum_epoch: _Optional[int] = ..., revocation_head_seq: _Optional[int] = ..., revocation_head_hash: _Optional[bytes] = ..., signing_key_id: _Optional[int] = ..., signature: _Optional[bytes] = ..., sign_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class RootKeyEntry(_message.Message):
+    __slots__ = ["algorithm", "expire_time", "not_before_time", "public_key", "root_key_id"]
+    ALGORITHM_FIELD_NUMBER: _ClassVar[int]
+    EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    NOT_BEFORE_TIME_FIELD_NUMBER: _ClassVar[int]
+    PUBLIC_KEY_FIELD_NUMBER: _ClassVar[int]
+    ROOT_KEY_ID_FIELD_NUMBER: _ClassVar[int]
+    algorithm: str
+    expire_time: _timestamp_pb2.Timestamp
+    not_before_time: _timestamp_pb2.Timestamp
+    public_key: bytes
+    root_key_id: int
+    def __init__(self, root_key_id: _Optional[int] = ..., algorithm: _Optional[str] = ..., public_key: _Optional[bytes] = ..., not_before_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class RoughtimeAnchor(_message.Message):
+    __slots__ = ["midpoint_time", "radius", "signed_response"]
+    MIDPOINT_TIME_FIELD_NUMBER: _ClassVar[int]
+    RADIUS_FIELD_NUMBER: _ClassVar[int]
+    SIGNED_RESPONSE_FIELD_NUMBER: _ClassVar[int]
+    midpoint_time: _timestamp_pb2.Timestamp
+    radius: _duration_pb2.Duration
+    signed_response: bytes
+    def __init__(self, midpoint_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., radius: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., signed_response: _Optional[bytes] = ...) -> None: ...
 
 class RouterGoAway(_message.Message):
     __slots__ = ["reason", "retry_after"]
@@ -1334,7 +1889,7 @@ class RouterGoAway(_message.Message):
     def __init__(self, reason: _Optional[_Union[RouterGoAway.Reason, str]] = ..., retry_after: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class RouterInfo(_message.Message):
-    __slots__ = ["addresses", "connection_limit", "connections", "ingress_url", "labels", "peer_id"]
+    __slots__ = ["addresses", "connection_limit", "connections", "hw_cap_mask", "hw_family", "hw_key_hash", "hw_tier", "ingress_url", "labels", "operator_domain", "peer_id", "stratum", "vrf_public_key_p256"]
     class LabelsEntry(_message.Message):
         __slots__ = ["key", "value"]
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -1345,16 +1900,30 @@ class RouterInfo(_message.Message):
     ADDRESSES_FIELD_NUMBER: _ClassVar[int]
     CONNECTIONS_FIELD_NUMBER: _ClassVar[int]
     CONNECTION_LIMIT_FIELD_NUMBER: _ClassVar[int]
+    HW_CAP_MASK_FIELD_NUMBER: _ClassVar[int]
+    HW_FAMILY_FIELD_NUMBER: _ClassVar[int]
+    HW_KEY_HASH_FIELD_NUMBER: _ClassVar[int]
+    HW_TIER_FIELD_NUMBER: _ClassVar[int]
     INGRESS_URL_FIELD_NUMBER: _ClassVar[int]
     LABELS_FIELD_NUMBER: _ClassVar[int]
+    OPERATOR_DOMAIN_FIELD_NUMBER: _ClassVar[int]
     PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    STRATUM_FIELD_NUMBER: _ClassVar[int]
+    VRF_PUBLIC_KEY_P256_FIELD_NUMBER: _ClassVar[int]
     addresses: _containers.RepeatedScalarFieldContainer[str]
     connection_limit: int
     connections: int
+    hw_cap_mask: int
+    hw_family: str
+    hw_key_hash: bytes
+    hw_tier: HardwareTier
     ingress_url: str
     labels: _containers.ScalarMap[str, str]
+    operator_domain: str
     peer_id: str
-    def __init__(self, peer_id: _Optional[str] = ..., addresses: _Optional[_Iterable[str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., connections: _Optional[int] = ..., connection_limit: _Optional[int] = ..., ingress_url: _Optional[str] = ...) -> None: ...
+    stratum: NetworkStratum
+    vrf_public_key_p256: bytes
+    def __init__(self, peer_id: _Optional[str] = ..., addresses: _Optional[_Iterable[str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., connections: _Optional[int] = ..., connection_limit: _Optional[int] = ..., ingress_url: _Optional[str] = ..., hw_tier: _Optional[_Union[HardwareTier, str]] = ..., hw_family: _Optional[str] = ..., stratum: _Optional[_Union[NetworkStratum, str]] = ..., hw_key_hash: _Optional[bytes] = ..., operator_domain: _Optional[str] = ..., vrf_public_key_p256: _Optional[bytes] = ..., hw_cap_mask: _Optional[int] = ...) -> None: ...
 
 class RouterLease(_message.Message):
     __slots__ = ["addresses", "connected_peers", "dht_size", "expire_time", "ingress_url", "last_renewal_time", "peer_id"]
@@ -1375,7 +1944,7 @@ class RouterLease(_message.Message):
     def __init__(self, peer_id: _Optional[str] = ..., addresses: _Optional[_Iterable[str]] = ..., last_renewal_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., connected_peers: _Optional[_Iterable[str]] = ..., dht_size: _Optional[int] = ..., ingress_url: _Optional[str] = ...) -> None: ...
 
 class RouterLeaseRequest(_message.Message):
-    __slots__ = ["addresses", "biscuit", "challenge_signature", "challenge_unix_ms", "connected_peers", "connection_limit", "connections", "dht_size", "ingress_url", "peer_id", "ttl"]
+    __slots__ = ["addresses", "biscuit", "challenge_signature", "challenge_unix_ms", "connected_peers", "connection_limit", "connections", "dht_size", "fresh_quote", "ingress_url", "peer_id", "redact_peer_graph", "requested_stratum", "ttl"]
     ADDRESSES_FIELD_NUMBER: _ClassVar[int]
     BISCUIT_FIELD_NUMBER: _ClassVar[int]
     CHALLENGE_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
@@ -1384,8 +1953,11 @@ class RouterLeaseRequest(_message.Message):
     CONNECTIONS_FIELD_NUMBER: _ClassVar[int]
     CONNECTION_LIMIT_FIELD_NUMBER: _ClassVar[int]
     DHT_SIZE_FIELD_NUMBER: _ClassVar[int]
+    FRESH_QUOTE_FIELD_NUMBER: _ClassVar[int]
     INGRESS_URL_FIELD_NUMBER: _ClassVar[int]
     PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    REDACT_PEER_GRAPH_FIELD_NUMBER: _ClassVar[int]
+    REQUESTED_STRATUM_FIELD_NUMBER: _ClassVar[int]
     TTL_FIELD_NUMBER: _ClassVar[int]
     addresses: _containers.RepeatedScalarFieldContainer[str]
     biscuit: bytes
@@ -1395,10 +1967,13 @@ class RouterLeaseRequest(_message.Message):
     connection_limit: int
     connections: int
     dht_size: int
+    fresh_quote: HardwareEvidence
     ingress_url: str
     peer_id: str
+    redact_peer_graph: bool
+    requested_stratum: NetworkStratum
     ttl: _duration_pb2.Duration
-    def __init__(self, peer_id: _Optional[str] = ..., addresses: _Optional[_Iterable[str]] = ..., biscuit: _Optional[bytes] = ..., connected_peers: _Optional[_Iterable[str]] = ..., dht_size: _Optional[int] = ..., challenge_unix_ms: _Optional[int] = ..., challenge_signature: _Optional[bytes] = ..., ttl: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., connections: _Optional[int] = ..., connection_limit: _Optional[int] = ..., ingress_url: _Optional[str] = ...) -> None: ...
+    def __init__(self, peer_id: _Optional[str] = ..., addresses: _Optional[_Iterable[str]] = ..., biscuit: _Optional[bytes] = ..., connected_peers: _Optional[_Iterable[str]] = ..., dht_size: _Optional[int] = ..., challenge_unix_ms: _Optional[int] = ..., challenge_signature: _Optional[bytes] = ..., ttl: _Optional[_Union[_duration_pb2.Duration, _Mapping]] = ..., connections: _Optional[int] = ..., connection_limit: _Optional[int] = ..., ingress_url: _Optional[str] = ..., redact_peer_graph: bool = ..., requested_stratum: _Optional[_Union[NetworkStratum, str]] = ..., fresh_quote: _Optional[_Union[HardwareEvidence, _Mapping]] = ...) -> None: ...
 
 class RouterLeaseResponse(_message.Message):
     __slots__ = ["error", "expire_time", "success"]
@@ -1410,19 +1985,33 @@ class RouterLeaseResponse(_message.Message):
     success: bool
     def __init__(self, success: bool = ..., error: _Optional[str] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
+class SEVSNPEvidence(_message.Message):
+    __slots__ = ["attestation_report", "vcek_cert_chain", "vmpl"]
+    ATTESTATION_REPORT_FIELD_NUMBER: _ClassVar[int]
+    VCEK_CERT_CHAIN_FIELD_NUMBER: _ClassVar[int]
+    VMPL_FIELD_NUMBER: _ClassVar[int]
+    attestation_report: bytes
+    vcek_cert_chain: _containers.RepeatedScalarFieldContainer[bytes]
+    vmpl: int
+    def __init__(self, attestation_report: _Optional[bytes] = ..., vcek_cert_chain: _Optional[_Iterable[bytes]] = ..., vmpl: _Optional[int] = ...) -> None: ...
+
 class STSTokenRequest(_message.Message):
-    __slots__ = ["audience", "biscuit", "challenge_signature", "challenge_unix_ms", "destination"]
+    __slots__ = ["audience", "biscuit", "challenge_signature", "challenge_unix_ms", "destination", "live_taint_quote", "payload_sha256"]
     AUDIENCE_FIELD_NUMBER: _ClassVar[int]
     BISCUIT_FIELD_NUMBER: _ClassVar[int]
     CHALLENGE_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
     CHALLENGE_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
     DESTINATION_FIELD_NUMBER: _ClassVar[int]
+    LIVE_TAINT_QUOTE_FIELD_NUMBER: _ClassVar[int]
+    PAYLOAD_SHA256_FIELD_NUMBER: _ClassVar[int]
     audience: str
     biscuit: bytes
     challenge_signature: bytes
     challenge_unix_ms: int
     destination: str
-    def __init__(self, biscuit: _Optional[bytes] = ..., destination: _Optional[str] = ..., audience: _Optional[str] = ..., challenge_unix_ms: _Optional[int] = ..., challenge_signature: _Optional[bytes] = ...) -> None: ...
+    live_taint_quote: bytes
+    payload_sha256: bytes
+    def __init__(self, biscuit: _Optional[bytes] = ..., destination: _Optional[str] = ..., audience: _Optional[str] = ..., challenge_unix_ms: _Optional[int] = ..., challenge_signature: _Optional[bytes] = ..., payload_sha256: _Optional[bytes] = ..., live_taint_quote: _Optional[bytes] = ...) -> None: ...
 
 class STSTokenResponse(_message.Message):
     __slots__ = ["expire_time", "jwt", "roles", "subject", "task_name"]
@@ -1439,16 +2028,26 @@ class STSTokenResponse(_message.Message):
     def __init__(self, jwt: _Optional[str] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., subject: _Optional[str] = ..., roles: _Optional[_Iterable[str]] = ..., task_name: _Optional[str] = ...) -> None: ...
 
 class ServiceInfo(_message.Message):
-    __slots__ = ["description", "ingress", "name", "type"]
+    __slots__ = ["description", "flow_roles", "ingress", "min_caller_hw_tier", "name", "required_caller_hw_caps", "taint_labels", "tool_manifest_sha256", "type"]
     DESCRIPTION_FIELD_NUMBER: _ClassVar[int]
+    FLOW_ROLES_FIELD_NUMBER: _ClassVar[int]
     INGRESS_FIELD_NUMBER: _ClassVar[int]
+    MIN_CALLER_HW_TIER_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
+    REQUIRED_CALLER_HW_CAPS_FIELD_NUMBER: _ClassVar[int]
+    TAINT_LABELS_FIELD_NUMBER: _ClassVar[int]
+    TOOL_MANIFEST_SHA256_FIELD_NUMBER: _ClassVar[int]
     TYPE_FIELD_NUMBER: _ClassVar[int]
     description: str
+    flow_roles: _containers.RepeatedScalarFieldContainer[FlowRole]
     ingress: ServiceIngress
+    min_caller_hw_tier: HardwareTier
     name: str
+    required_caller_hw_caps: int
+    taint_labels: _containers.RepeatedScalarFieldContainer[str]
+    tool_manifest_sha256: bytes
     type: ServiceType
-    def __init__(self, type: _Optional[_Union[ServiceType, str]] = ..., name: _Optional[str] = ..., description: _Optional[str] = ..., ingress: _Optional[_Union[ServiceIngress, _Mapping]] = ...) -> None: ...
+    def __init__(self, type: _Optional[_Union[ServiceType, str]] = ..., name: _Optional[str] = ..., description: _Optional[str] = ..., ingress: _Optional[_Union[ServiceIngress, _Mapping]] = ..., flow_roles: _Optional[_Iterable[_Union[FlowRole, str]]] = ..., tool_manifest_sha256: _Optional[bytes] = ..., taint_labels: _Optional[_Iterable[str]] = ..., min_caller_hw_tier: _Optional[_Union[HardwareTier, str]] = ..., required_caller_hw_caps: _Optional[int] = ...) -> None: ...
 
 class ServiceIngress(_message.Message):
     __slots__ = ["allow", "auth_mode"]
@@ -1474,6 +2073,28 @@ class SetGatewayRouteRequest(_message.Message):
     session_id: str
     def __init__(self, mode: _Optional[_Union[GatewayMode, str]] = ..., preference: _Optional[_Union[RoutePreference, str]] = ..., session_id: _Optional[str] = ..., active_provider: _Optional[str] = ..., active_model: _Optional[str] = ..., clear_override: bool = ...) -> None: ...
 
+class SignedDirectoryAnswer(_message.Message):
+    __slots__ = ["answer_time", "caller_nonce", "epoch", "key", "record_set_digest", "revocation_head_hash", "revocation_head_seq", "router_peer_id", "signature"]
+    ANSWER_TIME_FIELD_NUMBER: _ClassVar[int]
+    CALLER_NONCE_FIELD_NUMBER: _ClassVar[int]
+    EPOCH_FIELD_NUMBER: _ClassVar[int]
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    RECORD_SET_DIGEST_FIELD_NUMBER: _ClassVar[int]
+    REVOCATION_HEAD_HASH_FIELD_NUMBER: _ClassVar[int]
+    REVOCATION_HEAD_SEQ_FIELD_NUMBER: _ClassVar[int]
+    ROUTER_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    answer_time: _timestamp_pb2.Timestamp
+    caller_nonce: bytes
+    epoch: int
+    key: bytes
+    record_set_digest: bytes
+    revocation_head_hash: bytes
+    revocation_head_seq: int
+    router_peer_id: str
+    signature: bytes
+    def __init__(self, router_peer_id: _Optional[str] = ..., key: _Optional[bytes] = ..., caller_nonce: _Optional[bytes] = ..., epoch: _Optional[int] = ..., record_set_digest: _Optional[bytes] = ..., revocation_head_seq: _Optional[int] = ..., revocation_head_hash: _Optional[bytes] = ..., answer_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., signature: _Optional[bytes] = ...) -> None: ...
+
 class SignedIngressDocuments(_message.Message):
     __slots__ = ["payload", "peer_signature"]
     PAYLOAD_FIELD_NUMBER: _ClassVar[int]
@@ -1482,17 +2103,120 @@ class SignedIngressDocuments(_message.Message):
     peer_signature: bytes
     def __init__(self, payload: _Optional[bytes] = ..., peer_signature: _Optional[bytes] = ...) -> None: ...
 
+class SignedProviderRecord(_message.Message):
+    __slots__ = ["addrs", "epoch", "expire_time", "ingress", "key", "provider_biscuit", "provider_peer_id", "seq_no", "service", "signature"]
+    ADDRS_FIELD_NUMBER: _ClassVar[int]
+    EPOCH_FIELD_NUMBER: _ClassVar[int]
+    EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    INGRESS_FIELD_NUMBER: _ClassVar[int]
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    PROVIDER_BISCUIT_FIELD_NUMBER: _ClassVar[int]
+    PROVIDER_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SEQ_NO_FIELD_NUMBER: _ClassVar[int]
+    SERVICE_FIELD_NUMBER: _ClassVar[int]
+    SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    addrs: _containers.RepeatedScalarFieldContainer[str]
+    epoch: int
+    expire_time: _timestamp_pb2.Timestamp
+    ingress: ServiceIngress
+    key: bytes
+    provider_biscuit: bytes
+    provider_peer_id: str
+    seq_no: int
+    service: str
+    signature: bytes
+    def __init__(self, key: _Optional[bytes] = ..., provider_peer_id: _Optional[str] = ..., service: _Optional[str] = ..., addrs: _Optional[_Iterable[str]] = ..., ingress: _Optional[_Union[ServiceIngress, _Mapping]] = ..., provider_biscuit: _Optional[bytes] = ..., seq_no: _Optional[int] = ..., epoch: _Optional[int] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., signature: _Optional[bytes] = ...) -> None: ...
+
+class SignedWithdrawal(_message.Message):
+    __slots__ = ["epoch", "key", "provider_peer_id", "seq_no", "signature", "withdraw_time"]
+    EPOCH_FIELD_NUMBER: _ClassVar[int]
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    PROVIDER_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    SEQ_NO_FIELD_NUMBER: _ClassVar[int]
+    SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    WITHDRAW_TIME_FIELD_NUMBER: _ClassVar[int]
+    epoch: int
+    key: bytes
+    provider_peer_id: str
+    seq_no: int
+    signature: bytes
+    withdraw_time: _timestamp_pb2.Timestamp
+    def __init__(self, key: _Optional[bytes] = ..., provider_peer_id: _Optional[str] = ..., seq_no: _Optional[int] = ..., epoch: _Optional[int] = ..., withdraw_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., signature: _Optional[bytes] = ...) -> None: ...
+
+class SuppressionEvidence(_message.Message):
+    __slots__ = ["accused_router_peer_id", "answer_a", "answer_b", "kind", "placement_receipt", "prior_watermark", "reporter_signature"]
+    class Kind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+        __slots__ = []
+    ACCUSED_ROUTER_PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    ANSWER_A_FIELD_NUMBER: _ClassVar[int]
+    ANSWER_B_FIELD_NUMBER: _ClassVar[int]
+    EQUIVOCATION: SuppressionEvidence.Kind
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    KIND_UNSPECIFIED: SuppressionEvidence.Kind
+    PLACEMENT_RECEIPT_FIELD_NUMBER: _ClassVar[int]
+    PRIOR_WATERMARK_FIELD_NUMBER: _ClassVar[int]
+    RECORD_OMISSION: SuppressionEvidence.Kind
+    REPORTER_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    REVOCATION_SUPPRESSION: SuppressionEvidence.Kind
+    accused_router_peer_id: str
+    answer_a: SignedDirectoryAnswer
+    answer_b: SignedDirectoryAnswer
+    kind: SuppressionEvidence.Kind
+    placement_receipt: DirectoryPlacementReceipt
+    prior_watermark: EventWatermarkReceipt
+    reporter_signature: bytes
+    def __init__(self, kind: _Optional[_Union[SuppressionEvidence.Kind, str]] = ..., accused_router_peer_id: _Optional[str] = ..., placement_receipt: _Optional[_Union[DirectoryPlacementReceipt, _Mapping]] = ..., answer_a: _Optional[_Union[SignedDirectoryAnswer, _Mapping]] = ..., answer_b: _Optional[_Union[SignedDirectoryAnswer, _Mapping]] = ..., prior_watermark: _Optional[_Union[EventWatermarkReceipt, _Mapping]] = ..., reporter_signature: _Optional[bytes] = ...) -> None: ...
+
+class TDXEvidence(_message.Message):
+    __slots__ = ["collateral_json", "quote", "split_l1_mode"]
+    COLLATERAL_JSON_FIELD_NUMBER: _ClassVar[int]
+    QUOTE_FIELD_NUMBER: _ClassVar[int]
+    SPLIT_L1_MODE_FIELD_NUMBER: _ClassVar[int]
+    collateral_json: bytes
+    quote: bytes
+    split_l1_mode: bool
+    def __init__(self, quote: _Optional[bytes] = ..., collateral_json: _Optional[bytes] = ..., split_l1_mode: bool = ...) -> None: ...
+
+class TPM2Evidence(_message.Message):
+    __slots__ = ["ak_pub", "ek_cert_chain", "pcrs_cbor", "quote_attest", "quote_signature"]
+    AK_PUB_FIELD_NUMBER: _ClassVar[int]
+    EK_CERT_CHAIN_FIELD_NUMBER: _ClassVar[int]
+    PCRS_CBOR_FIELD_NUMBER: _ClassVar[int]
+    QUOTE_ATTEST_FIELD_NUMBER: _ClassVar[int]
+    QUOTE_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    ak_pub: bytes
+    ek_cert_chain: _containers.RepeatedScalarFieldContainer[bytes]
+    pcrs_cbor: bytes
+    quote_attest: bytes
+    quote_signature: bytes
+    def __init__(self, ak_pub: _Optional[bytes] = ..., quote_attest: _Optional[bytes] = ..., quote_signature: _Optional[bytes] = ..., ek_cert_chain: _Optional[_Iterable[bytes]] = ..., pcrs_cbor: _Optional[bytes] = ...) -> None: ...
+
 class TaskAuthorizationRule(_message.Message):
-    __slots__ = ["display_name", "expire_time", "name", "rules"]
+    __slots__ = ["denied_roles", "display_name", "expire_time", "name", "pinned_tool_manifests", "rules", "taint_domain_id", "taint_labels"]
+    class PinnedToolManifestsEntry(_message.Message):
+        __slots__ = ["key", "value"]
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: bytes
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[bytes] = ...) -> None: ...
+    DENIED_ROLES_FIELD_NUMBER: _ClassVar[int]
     DISPLAY_NAME_FIELD_NUMBER: _ClassVar[int]
     EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
+    PINNED_TOOL_MANIFESTS_FIELD_NUMBER: _ClassVar[int]
     RULES_FIELD_NUMBER: _ClassVar[int]
+    TAINT_DOMAIN_ID_FIELD_NUMBER: _ClassVar[int]
+    TAINT_LABELS_FIELD_NUMBER: _ClassVar[int]
+    denied_roles: _containers.RepeatedScalarFieldContainer[FlowRole]
     display_name: str
     expire_time: _timestamp_pb2.Timestamp
     name: str
+    pinned_tool_manifests: _containers.ScalarMap[str, bytes]
     rules: _containers.RepeatedCompositeFieldContainer[TaskRule]
-    def __init__(self, name: _Optional[str] = ..., display_name: _Optional[str] = ..., rules: _Optional[_Iterable[_Union[TaskRule, _Mapping]]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    taint_domain_id: int
+    taint_labels: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, name: _Optional[str] = ..., display_name: _Optional[str] = ..., rules: _Optional[_Iterable[_Union[TaskRule, _Mapping]]] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., taint_labels: _Optional[_Iterable[str]] = ..., denied_roles: _Optional[_Iterable[_Union[FlowRole, str]]] = ..., pinned_tool_manifests: _Optional[_Mapping[str, bytes]] = ..., taint_domain_id: _Optional[int] = ...) -> None: ...
 
 class TaskOperation(_message.Message):
     __slots__ = ["allowed_methods", "allowed_paths", "allowed_permissions", "allowed_tools"]
@@ -1518,19 +2242,45 @@ class TaskRule(_message.Message):
     operation: TaskOperation
     def __init__(self, description: _Optional[str] = ..., allowed_services: _Optional[_Iterable[str]] = ..., operation: _Optional[_Union[TaskOperation, _Mapping]] = ..., allowed_resources: _Optional[_Iterable[str]] = ...) -> None: ...
 
+class ThirdPartyVerifierKey(_message.Message):
+    __slots__ = ["algorithm", "approver_hw_tier", "expire_time", "hw_family", "key_id", "not_before_time", "operator_domain", "public_key", "purpose"]
+    ALGORITHM_FIELD_NUMBER: _ClassVar[int]
+    APPROVER_HW_TIER_FIELD_NUMBER: _ClassVar[int]
+    EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    HW_FAMILY_FIELD_NUMBER: _ClassVar[int]
+    KEY_ID_FIELD_NUMBER: _ClassVar[int]
+    NOT_BEFORE_TIME_FIELD_NUMBER: _ClassVar[int]
+    OPERATOR_DOMAIN_FIELD_NUMBER: _ClassVar[int]
+    PUBLIC_KEY_FIELD_NUMBER: _ClassVar[int]
+    PURPOSE_FIELD_NUMBER: _ClassVar[int]
+    algorithm: str
+    approver_hw_tier: HardwareTier
+    expire_time: _timestamp_pb2.Timestamp
+    hw_family: str
+    key_id: str
+    not_before_time: _timestamp_pb2.Timestamp
+    operator_domain: str
+    public_key: bytes
+    purpose: str
+    def __init__(self, key_id: _Optional[str] = ..., algorithm: _Optional[str] = ..., public_key: _Optional[bytes] = ..., purpose: _Optional[str] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., hw_family: _Optional[str] = ..., operator_domain: _Optional[str] = ..., approver_hw_tier: _Optional[_Union[HardwareTier, str]] = ..., not_before_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
 class TokenExchangeRequest(_message.Message):
-    __slots__ = ["challenge_signature", "challenge_unix_ms", "seal", "subject_token", "task_rule"]
+    __slots__ = ["actor_hardware_evidence", "challenge_signature", "challenge_unix_ms", "seal", "subject_hardware_evidence", "subject_token", "task_rule"]
+    ACTOR_HARDWARE_EVIDENCE_FIELD_NUMBER: _ClassVar[int]
     CHALLENGE_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
     CHALLENGE_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
     SEAL_FIELD_NUMBER: _ClassVar[int]
+    SUBJECT_HARDWARE_EVIDENCE_FIELD_NUMBER: _ClassVar[int]
     SUBJECT_TOKEN_FIELD_NUMBER: _ClassVar[int]
     TASK_RULE_FIELD_NUMBER: _ClassVar[int]
+    actor_hardware_evidence: HardwareEvidence
     challenge_signature: bytes
     challenge_unix_ms: int
     seal: bool
+    subject_hardware_evidence: HardwareEvidence
     subject_token: str
     task_rule: TaskAuthorizationRule
-    def __init__(self, subject_token: _Optional[str] = ..., task_rule: _Optional[_Union[TaskAuthorizationRule, _Mapping]] = ..., seal: bool = ..., challenge_unix_ms: _Optional[int] = ..., challenge_signature: _Optional[bytes] = ...) -> None: ...
+    def __init__(self, subject_token: _Optional[str] = ..., task_rule: _Optional[_Union[TaskAuthorizationRule, _Mapping]] = ..., seal: bool = ..., challenge_unix_ms: _Optional[int] = ..., challenge_signature: _Optional[bytes] = ..., subject_hardware_evidence: _Optional[_Union[HardwareEvidence, _Mapping]] = ..., actor_hardware_evidence: _Optional[_Union[HardwareEvidence, _Mapping]] = ...) -> None: ...
 
 class TokenExchangeResponse(_message.Message):
     __slots__ = ["biscuit_token", "expire_time", "roles", "subject"]
@@ -1545,26 +2295,36 @@ class TokenExchangeResponse(_message.Message):
     def __init__(self, biscuit_token: _Optional[bytes] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., roles: _Optional[_Iterable[str]] = ..., subject: _Optional[str] = ...) -> None: ...
 
 class TokenRefreshRequest(_message.Message):
-    __slots__ = ["challenge_signature", "challenge_unix_ms", "jwt", "peer_id"]
+    __slots__ = ["challenge_signature", "challenge_unix_ms", "clone_gen", "hardware_evidence", "jwt", "peer_id", "quorum_min_epoch"]
     CHALLENGE_SIGNATURE_FIELD_NUMBER: _ClassVar[int]
     CHALLENGE_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    CLONE_GEN_FIELD_NUMBER: _ClassVar[int]
+    HARDWARE_EVIDENCE_FIELD_NUMBER: _ClassVar[int]
     JWT_FIELD_NUMBER: _ClassVar[int]
     PEER_ID_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_MIN_EPOCH_FIELD_NUMBER: _ClassVar[int]
     challenge_signature: bytes
     challenge_unix_ms: int
+    clone_gen: bytes
+    hardware_evidence: HardwareEvidence
     jwt: str
     peer_id: str
-    def __init__(self, challenge_signature: _Optional[bytes] = ..., challenge_unix_ms: _Optional[int] = ..., peer_id: _Optional[str] = ..., jwt: _Optional[str] = ...) -> None: ...
+    quorum_min_epoch: int
+    def __init__(self, challenge_signature: _Optional[bytes] = ..., challenge_unix_ms: _Optional[int] = ..., peer_id: _Optional[str] = ..., jwt: _Optional[str] = ..., hardware_evidence: _Optional[_Union[HardwareEvidence, _Mapping]] = ..., quorum_min_epoch: _Optional[int] = ..., clone_gen: _Optional[bytes] = ...) -> None: ...
 
 class TokenRefreshResponse(_message.Message):
-    __slots__ = ["biscuit_token", "error_message", "expire_time"]
+    __slots__ = ["biscuit_token", "error_message", "expire_time", "quorum_epoch", "roughtime"]
     BISCUIT_TOKEN_FIELD_NUMBER: _ClassVar[int]
     ERROR_MESSAGE_FIELD_NUMBER: _ClassVar[int]
     EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    QUORUM_EPOCH_FIELD_NUMBER: _ClassVar[int]
+    ROUGHTIME_FIELD_NUMBER: _ClassVar[int]
     biscuit_token: bytes
     error_message: str
     expire_time: _timestamp_pb2.Timestamp
-    def __init__(self, biscuit_token: _Optional[bytes] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., error_message: _Optional[str] = ...) -> None: ...
+    quorum_epoch: int
+    roughtime: RoughtimeAnchor
+    def __init__(self, biscuit_token: _Optional[bytes] = ..., expire_time: _Optional[_Union[_timestamp_pb2.Timestamp, _Mapping]] = ..., error_message: _Optional[str] = ..., quorum_epoch: _Optional[int] = ..., roughtime: _Optional[_Union[RoughtimeAnchor, _Mapping]] = ...) -> None: ...
 
 class TokenRevokeRequest(_message.Message):
     __slots__ = ["peer_id"]
@@ -1579,6 +2339,22 @@ class TokenRevokeResponse(_message.Message):
     error: str
     success: bool
     def __init__(self, success: bool = ..., error: _Optional[str] = ...) -> None: ...
+
+class TransparencyReceipt(_message.Message):
+    __slots__ = ["inclusion_proof", "leaf_index", "log_id", "root_hash", "tree_size", "witness_cosignature"]
+    INCLUSION_PROOF_FIELD_NUMBER: _ClassVar[int]
+    LEAF_INDEX_FIELD_NUMBER: _ClassVar[int]
+    LOG_ID_FIELD_NUMBER: _ClassVar[int]
+    ROOT_HASH_FIELD_NUMBER: _ClassVar[int]
+    TREE_SIZE_FIELD_NUMBER: _ClassVar[int]
+    WITNESS_COSIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    inclusion_proof: _containers.RepeatedScalarFieldContainer[bytes]
+    leaf_index: int
+    log_id: str
+    root_hash: bytes
+    tree_size: int
+    witness_cosignature: bytes
+    def __init__(self, log_id: _Optional[str] = ..., tree_size: _Optional[int] = ..., root_hash: _Optional[bytes] = ..., leaf_index: _Optional[int] = ..., inclusion_proof: _Optional[_Iterable[bytes]] = ..., witness_cosignature: _Optional[bytes] = ...) -> None: ...
 
 class TrustedSigningKey(_message.Message):
     __slots__ = ["public_key", "receive_time"]
@@ -1616,6 +2392,18 @@ class UserStatusResponse(_message.Message):
     user: User
     def __init__(self, user: _Optional[_Union[User, _Mapping]] = ..., enrolled_nodes: _Optional[_Iterable[_Union[EnrolledNode, _Mapping]]] = ..., bootstrap_tokens: _Optional[_Iterable[_Union[BootstrapToken, _Mapping]]] = ..., active_routers: _Optional[_Iterable[_Union[RouterLease, _Mapping]]] = ..., policy: _Optional[_Union[PolicyConfig, _Mapping]] = ...) -> None: ...
 
+class WebAuthnAdminApproval(_message.Message):
+    __slots__ = ["admin_id", "authenticator_data", "client_data_json", "signature"]
+    ADMIN_ID_FIELD_NUMBER: _ClassVar[int]
+    AUTHENTICATOR_DATA_FIELD_NUMBER: _ClassVar[int]
+    CLIENT_DATA_JSON_FIELD_NUMBER: _ClassVar[int]
+    SIGNATURE_FIELD_NUMBER: _ClassVar[int]
+    admin_id: str
+    authenticator_data: bytes
+    client_data_json: bytes
+    signature: bytes
+    def __init__(self, admin_id: _Optional[str] = ..., authenticator_data: _Optional[bytes] = ..., client_data_json: _Optional[bytes] = ..., signature: _Optional[bytes] = ...) -> None: ...
+
 class EnrollmentStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = []
 
@@ -1629,6 +2417,18 @@ class EgressMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = []
 
 class ResponseInspection(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = []
+
+class HardwareTier(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = []
+
+class NetworkStratum(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = []
+
+class FlowRole(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = []
+
+class QuarantineState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = []
 
 class GatewayMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):

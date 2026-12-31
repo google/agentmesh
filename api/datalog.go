@@ -129,6 +129,8 @@ const (
 	// RoleControlPlane is the role the control plane's own peer presents to
 	// routers when it connects to publish events.
 	RoleControlPlane = "mesh:role:control-plane"
+	RoleAuditor      = "mesh:role:auditor"
+	RoleAdmin        = "mesh:role:admin"
 )
 
 // ValidateBootstrapTokenRole validates that a bootstrap token requests a valid
@@ -407,6 +409,60 @@ const (
 	// Contains: biscuit.String(base64urlProto)
 	// Example Datalog: tar_block("ChB0YXNrLWJxLXJlYWQtMTIz...")
 	FactTARBlock = "tar_block"
+
+	// Non-declarable Block-0 hardware-attestation namespace (Tri-Namespace
+	// Authority Isolation: label() vs. claim() vs. hw_*).
+	FactHWTier       = "hw_tier"
+	FactHWFamily     = "hw_family"
+	FactHWCap        = "hw_cap"
+	FactHWKeyHash    = "hw_key_hash"
+	FactTupleDigest  = "tuple_digest"
+	FactHWAttestedAt = "hw_attested_at"
+
+	// Delegated carrying-actor hardware posture facts minted on /token/exchange.
+	FactActorHWTier      = "actor_hw_tier"
+	FactActorHWFamily    = "actor_hw_family"
+	FactActorHWCap       = "actor_hw_cap"
+	FactActorHWKeyHash   = "actor_hw_key_hash"
+	FactActorTupleDigest = "actor_tuple_digest"
+
+	// Block-0 issuer key identifier (matches pb.Biscuit.RootKeyId when stamped).
+	FactIssuedBy = "issued_by"
+	// Block-0 network stratum identifier (Tier-0 only for Stratum-0).
+	FactStratum = "stratum"
+
+	// Block-0 allowed hardware declassifier key hash (32 bytes).
+	FactDeclassifierKey = "declassifier_key"
+
+	// Block-0 pinned MCP tool-manifest SHA-256 digest:
+	// mcp_tool_manifest("mcp", "<service_name>", <32-byte digest>).
+	FactMCPToolManifest = "mcp_tool_manifest"
+
+	// Derived weakest-link hardware assurance predicates evaluated by
+	// BaselineHWRules and BaselineHWPolicyCheck.
+	FactRawEffRank               = "raw_eff_rank"
+	FactRawActorRank             = "raw_actor_rank"
+	FactEffectiveHWRank          = "effective_hw_rank"
+	FactEffectiveActorHWRank     = "effective_actor_hw_rank"
+	FactEffectiveHWCap           = "effective_hw_cap"
+	FactEffectiveHWCapsMask      = "effective_hw_caps_mask"
+	FactEffectiveActorHWCapsMask = "effective_actor_hw_caps_mask"
+	FactAuditorTierFloor         = "auditor_tier_floor"
+	FactHWTierMissing            = "hw_tier_missing"
+	FactActorHWTierMissing       = "actor_hw_tier_missing"
+	FactHWFamilyMissing          = "hw_family_missing"
+	FactHWTupleDigestMissing     = "hw_tuple_digest_missing"
+	FactHWPolicyViolation        = "hw_policy_violation"
+	FactRequireHWPoP             = "require_hw_pop"
+
+	// Canonical 6-predicate Biscuit v3.3 third-party block allowlist (0 rules,
+	// 0 checks, 0 scopes, pre-ECDSA pinned external keys).
+	FactTPHWPoP           = "tp_hw_pop"
+	FactTPStepUp          = "tp_step_up"
+	FactTPAttest          = "tp_attest"
+	FactTPDeclassify      = "tp_declassify"
+	FactTPDeclassifyClear = "tp_declassify_clear"
+	FactTPAuditorVerdict  = "tp_auditor_verdict"
 )
 
 // MarkerTerm is the single term every marker fact carries, written `true` in
@@ -473,6 +529,16 @@ var (
 	// method() and path() satisfy it. Added wherever BaselineRules are.
 	BaselineHTTPRules []biscuit.Rule
 
+	// BaselineHWRules compute the weakest-link hardware assurance lattice meet
+	// (effective_hw_rank, effective_actor_hw_rank, effective_hw_cap) across
+	// subject, carrying actor, and dynamic auditor_tier_floor.
+	BaselineHWRules []biscuit.Rule
+
+	// BaselineHWPolicyCheck rejects any request where mesh policy derived a
+	// hw_policy_violation($reason) fact, overriding even pre-minted Block-0
+	// grants or permissive local policies.
+	BaselineHWPolicyCheck biscuit.Check
+
 	// BaselineReplayCheck verifies that the client peer ID matches the connection peer ID.
 	BaselineReplayCheck biscuit.Check
 
@@ -528,6 +594,10 @@ type DatalogSources struct {
 	Rules []string
 	// HTTPRules derive service grants from narrowed grants (BaselineHTTPRules).
 	HTTPRules []string
+	// HWRules derive weakest-link hardware assurance ranks and caps (BaselineHWRules).
+	HWRules []string
+	// HWPolicyCheck is BaselineHWPolicyCheck.
+	HWPolicyCheck string
 	// TargetFactRules map identity facts to target_fact (TargetFactRules).
 	TargetFactRules []string
 	// ReplayCheck is BaselineReplayCheck.
@@ -681,7 +751,42 @@ func init() {
 		BaselineHTTPRules = append(BaselineHTTPRules, r)
 	}
 
+	// 2c. Weakest-Link Hardware Assurance Lattice Rules.
+	// Lower numeric rank means stronger hardware assurance (0=silicon_interlock
+	// .. 40=software_only). Meet = maximum rank across subject, carrying actor
+	// (when delegated), and dynamic auditor_tier_floor (0 when not downgraded).
+	// Missing hardware facts fail closed to rank 40 via hw_tier_missing(true)
+	// / actor_hw_tier_missing(true) injected by AuthorizeMeshRequest.
+	BaselineSources.HWRules = []string{
+		fmt.Sprintf(`%s($r) <- %s($n), %s($r, $tn)`, FactRawEffRank, FactNode, FactHWTier),
+		fmt.Sprintf(`%s($sr) <- %s($a), %s($sr, $sn), %s($ar, $an), $sr >= $ar`, FactRawEffRank, FactActorNode, FactHWTier, FactActorHWTier),
+		fmt.Sprintf(`%s($ar) <- %s($a), %s($sr, $sn), %s($ar, $an), $ar > $sr`, FactRawEffRank, FactActorNode, FactHWTier, FactActorHWTier),
+		fmt.Sprintf(`%s(%d) <- %s(true)`, FactRawEffRank, HardwareRankSoftwareOnly, FactHWTierMissing),
+		fmt.Sprintf(`%s($r) <- %s($n), %s($r, $tn)`, FactRawActorRank, FactNode, FactHWTier),
+		fmt.Sprintf(`%s($ar) <- %s($a), %s($ar, $an)`, FactRawActorRank, FactActorNode, FactActorHWTier),
+		fmt.Sprintf(`%s(%d) <- %s(true)`, FactRawActorRank, HardwareRankSoftwareOnly, FactActorHWTierMissing),
+		fmt.Sprintf(`%s($r) <- %s($r), %s($f), $r >= $f`, FactEffectiveHWRank, FactRawEffRank, FactAuditorTierFloor),
+		fmt.Sprintf(`%s($f) <- %s($r), %s($f), $f > $r`, FactEffectiveHWRank, FactRawEffRank, FactAuditorTierFloor),
+		fmt.Sprintf(`%s($r) <- %s($r), %s($f), $r >= $f`, FactEffectiveActorHWRank, FactRawActorRank, FactAuditorTierFloor),
+		fmt.Sprintf(`%s($f) <- %s($r), %s($f), $f > $r`, FactEffectiveActorHWRank, FactRawActorRank, FactAuditorTierFloor),
+		fmt.Sprintf(`%s($c) <- %s($n), %s($c)`, FactEffectiveHWCap, FactNode, FactHWCap),
+		fmt.Sprintf(`%s($c) <- %s($a), %s($c), %s($c)`, FactEffectiveHWCap, FactActorNode, FactHWCap, FactActorHWCap),
+	}
+	for i, rStr := range BaselineSources.HWRules {
+		r, err := parser.FromStringRule(rStr)
+		if err != nil {
+			panic(fmt.Sprintf("failed to parse baseline hw rule %d: %v", i, err))
+		}
+		BaselineHWRules = append(BaselineHWRules, r)
+	}
+
 	var err error
+
+	BaselineSources.HWPolicyCheck = fmt.Sprintf(`reject if %s($reason)`, FactHWPolicyViolation)
+	BaselineHWPolicyCheck, err = parser.FromStringCheck(BaselineSources.HWPolicyCheck)
+	if err != nil {
+		panic(fmt.Sprintf("failed to parse hw policy check: %v", err))
+	}
 
 	// BaselineReplayCheck prevents token theft/replay by ensuring the client_peer_id fact (embedded by the control plane during issuance)
 	// perfectly matches the connection_peer_id fact (provided by the local node verifying the incoming libp2p connection).

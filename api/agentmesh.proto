@@ -24,12 +24,27 @@ import "google/protobuf/timestamp.proto";
 message AuthFrame {
   bytes biscuit = 1;
   string target_service = 2; // Optional: specific service requested
+  // 32-byte measured execution tuple digest (enclave proxy || dm-verity || policy).
+  bytes tuple_digest = 3;
+  // Fresh or cached hardware attestation evidence bound to tls_exporter_secret.
+  HardwareEvidence execution_tuple_quote = 4;
+  // Signature by enclave attestation key over channel binding + tuple_digest.
+  bytes channel_binding_sig = 5;
+  // Monotonic minimum quorum epoch observed by the sender (rollback defense).
+  uint64 quorum_min_epoch = 6;
+  // Optional SPDM hardware-enforced live taint quote.
+  bytes live_taint_quote = 7;
 }
 
 message AuthResponse {
   bool success = 1;
   string error = 2; // populated only if success is false
   bytes biscuit = 3; // The server's own Biscuit token (for mutual auth)
+  bytes tuple_digest = 4;
+  HardwareEvidence execution_tuple_quote = 5;
+  bytes channel_binding_sig = 6;
+  uint64 quorum_min_epoch = 7;
+  bytes live_taint_quote = 8;
 }
 
 // RouterGoAway is what a router sends, on GoAwayProtocolID, to a member it
@@ -54,15 +69,44 @@ message MeshEvent {
     BANNED = 0;
     KEY_ROTATION = 1;
     POLICY_UPDATE = 2;
+    EPOCH_CHECKPOINT = 3;
+    INTERMEDIATE_REVOKED = 4;
+    QUARANTINE_COMMIT = 5;
+    HW_KEY_REVOKED = 6;
+    HW_TIER_DOWNGRADED = 7;
+    SUBJECT_REVOKED = 8;
+    BISCUIT_REVOKED = 9;
   }
   Type type = 1;
   string peer_id = 2;
   // When the control plane recorded the event. Receivers ignore an event
-  // further than a few minutes from their clock and, for bans, one older
-  // than the last they applied for the peer.
+  // further than a few minutes from their clock and, for bans, enforce
+  // monotonic (quorum_epoch, seq_no) ordering.
   google.protobuf.Timestamp event_time = 3;
   bytes new_public_key = 4;
   bytes signature = 5;
+  uint64 quorum_epoch = 6;
+  uint32 signing_key_id = 7;
+  uint64 seq_no = 8;
+  TransparencyReceipt transparency_receipt = 9;
+  bytes payload = 10;
+  RoughtimeAnchor roughtime = 11;
+  // 32-byte revocation digest: SHA-256(issuer || 0x00 || subject) for
+  // SUBJECT_REVOKED, or raw 32-byte Biscuit revocation ID for BISCUIT_REVOKED.
+  bytes revocation_digest = 12;
+  // 32-byte canonical H(PK_hw) for HW_KEY_REVOKED.
+  bytes revoked_hw_key_hash = 13;
+  // Floor hardware tier for HW_TIER_DOWNGRADED. Receivers MUST reject
+  // HARDWARE_TIER_UNSPECIFIED (0) or treat it fail-closed as TIER_4.
+  HardwareTier downgraded_hw_tier = 14;
+  // Hash-chain link to the immediately preceding MeshEvent (seq_no - 1).
+  bytes prev_event_hash = 15;
+  // Expiry bound for non-evictable revocation store pruning.
+  google.protobuf.Timestamp revocation_expire_time = 16;
+  // Typed intermediate cell key ID for INTERMEDIATE_REVOKED.
+  uint32 revoked_intermediate_key_id = 17;
+  // Note: transparency_receipt (field 9) is attached post-signing and
+  // excluded from the event signature payload.
 }
 
 message EnrollRequest {
@@ -85,6 +129,9 @@ message EnrollRequest {
   // node's peer_id.
   int64 challenge_unix_ms = 6;
   bytes challenge_signature = 7;
+  HardwareEvidence hardware_evidence = 8;
+  uint64 quorum_min_epoch = 9;
+  bytes clone_gen = 10;
 }
 
 message EnrollResponse {
@@ -93,6 +140,9 @@ message EnrollResponse {
   bytes control_plane_public_key = 3;
   repeated string router_addresses = 4;
   google.protobuf.Timestamp expire_time = 5;
+  uint64 quorum_epoch = 6;
+  RoughtimeAnchor roughtime = 7;
+  KeysResponse initial_key_set = 8;
 }
 
 enum EnrollmentStatus {
@@ -118,6 +168,9 @@ message BootstrapEnrollRequest {
   // a bootstrap token alone must never satisfy it.
   int64 challenge_unix_ms = 6;
   bytes challenge_signature = 7;
+  HardwareEvidence hardware_evidence = 8;
+  uint64 quorum_min_epoch = 9;
+  bytes clone_gen = 10;
 }
 
 // BootstrapEnrollResponse answers POST /enroll and GET /enroll/status.
@@ -134,6 +187,9 @@ message BootstrapEnrollResponse {
   bytes control_plane_public_key = 5;   // Populated only if APPROVED
   repeated string router_addresses = 6; // Populated only if APPROVED
   google.protobuf.Timestamp expire_time = 7; // Populated only if APPROVED
+  uint64 quorum_epoch = 8;
+  RoughtimeAnchor roughtime = 9;
+  KeysResponse initial_key_set = 10;
 }
 
 
@@ -185,6 +241,16 @@ message ServiceInfo {
   string description = 3;
   // Optional external ingress exposure for this service.
   ServiceIngress ingress = 4;
+  // Orthogonal data-flow security roles for runtime tainting.
+  repeated FlowRole flow_roles = 5;
+  // 32-byte SHA-256 of RFC 8785 (JCS) canonical JSON of sorted MCP tools/list.
+  bytes tool_manifest_sha256 = 6;
+  // Fine-grained taint labels emitted when read (e.g. "pii:payroll").
+  repeated string taint_labels = 7;
+  // Minimum caller hardware tier required to invoke this service.
+  HardwareTier min_caller_hw_tier = 8;
+  // Required orthogonal hardware capability bitmask for callers.
+  uint64 required_caller_hw_caps = 9;
 }
 
 message CommandBackend {
@@ -232,6 +298,18 @@ message ControlPlaneInfoResponse {
   // control plane that leaves it unset leaves them on the defaults the
   // api package names.
   DirectoryParameters directory = 7;
+  uint64 quorum_epoch = 8;
+  // 32-byte unpredictable threshold-signed salt rotating Kademlia OverlayID_e.
+  bytes kademlia_epoch_salt = 9;
+  uint32 signing_key_id = 10;
+  bytes signature = 11;
+  uint64 revocation_head_seq = 12;
+  bytes revocation_head_hash = 13;
+  RoughtimeAnchor roughtime = 14;
+  // Post-signature transparency receipt; excluded from signature (field 11).
+  TransparencyReceipt transparency_receipt = 15;
+  // Signing timestamp for freshness checks against replay.
+  google.protobuf.Timestamp sign_time = 16;
 }
 
 // DirectoryParameters are the settings of the DHT the routers serve, set
@@ -249,6 +327,14 @@ message DirectoryParameters {
   // leaves within it and two missed announcements do not unlist one that
   // did not.
   google.protobuf.Duration record_ttl = 3;
+  uint32 quorum_w = 4;
+  uint32 quorum_r = 5;
+  uint32 max_per_hw_family = 6;
+  uint32 max_per_operator = 7;
+  uint32 min_domains = 8;
+  google.protobuf.Duration max_partition_horizon = 9;
+  uint32 min_partition_stratum0 = 10;
+  uint32 min_partition_domains = 11;
 }
 
 // DirectoryRequest is what a member asks a router it is attached to over
@@ -290,6 +376,8 @@ message DirectoryProvide {
   // key (PeerKey), replicated across Kademlia routers and served at
   // GET/HEAD /ingress/<peer_id>/<path>.
   SignedIngressDocuments documents = 6;
+  // End-to-end provider-signed record verified by every Stratum-0 replica.
+  SignedProviderRecord signed_record = 7;
 }
 
 // DirectoryWithdraw removes the sender's record under key, from the router
@@ -299,17 +387,22 @@ message DirectoryProvide {
 message DirectoryWithdraw {
   bytes key = 1;
   string provider = 2;
+  SignedWithdrawal signed_withdrawal = 3;
 }
 
 // DirectoryFindProviders asks for up to limit providers of key.
 message DirectoryFindProviders {
   bytes key = 1;
   uint32 limit = 2;
+  bytes caller_nonce = 3;
+  uint64 epoch = 4;
 }
 
 // DirectoryFindPeer asks where peer_id is reached.
 message DirectoryFindPeer {
   string peer_id = 1;
+  bytes caller_nonce = 2;
+  uint64 epoch = 3;
 }
 
 // DirectoryResponse answers one DirectoryRequest. providers answers
@@ -319,6 +412,8 @@ message DirectoryResponse {
   repeated PeerRecord providers = 1;
   PeerRecord peer = 2;
   string error = 3;
+  DirectoryPlacementReceipt placement_receipt = 4;
+  SignedDirectoryAnswer signed_answer = 5;
 }
 
 // PeerRecord is a peer and the addresses it is reached at, relayed ones
@@ -330,6 +425,7 @@ message PeerRecord {
   ServiceIngress ingress = 3;
   // Present on PeerKey records that publish signed read-only ingress documents.
   SignedIngressDocuments documents = 4;
+  SignedProviderRecord signed_record = 5;
 }
 
 // IngressDocument is one read-only static document a member publishes in the
@@ -396,6 +492,13 @@ message RouterInfo {
   // trailing slash (e.g. "https://bananas.sam-mesh.dev/ingress"). Empty when
   // external ingress is disabled on this router.
   string ingress_url = 6;
+  HardwareTier hw_tier = 7;
+  string hw_family = 8;
+  NetworkStratum stratum = 9;
+  bytes hw_key_hash = 10;
+  string operator_domain = 11;
+  bytes vrf_public_key_p256 = 12;
+  uint64 hw_cap_mask = 13;
 }
 
 message RouterLeaseRequest {
@@ -423,6 +526,9 @@ message RouterLeaseRequest {
   int32 connection_limit = 10;
   // Optional base URL where this router serves external HTTP ingress.
   string ingress_url = 11;
+  bool redact_peer_graph = 12;
+  NetworkStratum requested_stratum = 13;
+  HardwareEvidence fresh_quote = 14;
 }
 
 message RouterLeaseResponse {
@@ -459,6 +565,14 @@ message PolicyRole {
   // signing.publish_public_key or ingress_documents grants this automatically
   // to its served_by nodes.
   bool allow_ingress_documents = 9;
+  HardwareTier min_hw_tier = 10;
+  HardwareTier min_actor_hw_tier = 11;
+  bool require_hw_pop_on_https = 12;
+  google.protobuf.Duration require_fresh_check_ttl = 13;
+  uint64 required_hw_caps = 14;
+  uint64 required_actor_hw_caps = 15;
+  repeated bytes allowed_declassifier_key_hashes = 16;
+  bool partition_reseed_allowed = 17;
 }
 
 // IngressGrant permits a role to expose matching inbound services on router
@@ -538,6 +652,15 @@ message EgressDestination {
   // Templates may reference {{ingress_url}}, {{peer_id}}, {{destination}},
   // {{key_id}}, {{public_jwk}}, and {{public_jwks}}.
   repeated EgressIngressDocument ingress_documents = 13;
+  // Minimum effective_hw_rank of the caller.
+  HardwareTier min_hw_tier = 14;
+  // Minimum hw_tier of the serving egress node.
+  HardwareTier min_server_hw_tier = 15;
+  // Data-flow security roles; empty defaults fail-closed to [EXTERNAL_EGRESS].
+  repeated FlowRole flow_roles = 16;
+  repeated string taint_labels = 17;
+  uint64 required_hw_caps = 18;
+  uint64 required_server_hw_caps = 19;
 }
 
 // HTTPMessageSignature configures generic outbound RFC 9421 HTTP message
@@ -759,6 +882,10 @@ message PolicyBinding {
   // "https://idp.example", "device.trust_tier": "high"}). Multiple bindings
   // may target the same role to express OR-of-AND conditions.
   map<string, string> claims = 3;
+  HardwareTier min_hw_tier = 4;
+  repeated string allowed_hw_families = 5;
+  repeated bytes allowed_tuple_digests = 6;
+  uint64 required_hw_caps = 7;
 }
 
 // PolicyConfig is the mesh policy as the operator writes it: roles, bindings,
@@ -789,6 +916,14 @@ message PolicyConfigGetResponse {
   repeated string datalog_rules = 1;
   // Optional mesh gateway guardrails when configured in PolicyConfig.
   GatewayPolicy gateway_policy = 2;
+  uint64 policy_epoch = 3;
+  bytes policy_digest = 4;
+  uint32 signing_key_id = 5;
+  bytes signature = 6;
+  // Post-signature transparency receipt; excluded from signature (field 6).
+  TransparencyReceipt transparency_receipt = 7;
+  // Signing timestamp for freshness checks against replay.
+  google.protobuf.Timestamp sign_time = 8;
 }
 
 message PolicyConfigUpdateResponse {
@@ -811,11 +946,23 @@ message KeysResponse {
   // When the set was signed; receivers reject responses outside a short
   // freshness window so a captured set cannot be replayed.
   google.protobuf.Timestamp sign_time = 2;
-  // One ed25519 signature per entry of public_keys, by that key, over the
-  // deterministic encoding of this message with signatures cleared. A
-  // receiver trusting any key still valid on the control plane can verify
-  // the whole set (see api.VerifyKeysResponse).
+  // Legacy per-key ed25519 signatures over {public_keys, sign_time} for
+  // backward compatibility with shipped Go/JS/Python clients.
   repeated bytes signatures = 3;
+  uint64 quorum_epoch = 4;
+  repeated RootKeyEntry root_keys = 5;
+  repeated IntermediateIssuerCert intermediate_certs = 6;
+  repeated uint32 revoked_intermediate_key_ids = 7;
+  MultiDomainAttestationProof domain_attestation = 8;
+  // Post-signature transparency receipt; excluded from threshold_signature (field 13).
+  TransparencyReceipt transparency_receipt = 9;
+  RoughtimeAnchor roughtime = 10;
+  repeated ThirdPartyVerifierKey trusted_third_party_keys = 11;
+  uint32 threshold_signing_key_id = 12;
+  // Tier-0 threshold signature over domain-separated KeysResponsePayloadV2
+  // covering all fields except signatures (3), transparency_receipt (9), and
+  // threshold_signature (13).
+  bytes threshold_signature = 13;
 }
 
 message TokenRefreshRequest {
@@ -840,12 +987,17 @@ message TokenRefreshRequest {
   // stored enrollment's identity, and renews the stored claims and session
   // expiry in place before minting the refreshed biscuit.
   string jwt = 4;
+  HardwareEvidence hardware_evidence = 5;
+  uint64 quorum_min_epoch = 6;
+  bytes clone_gen = 7;
 }
 
 message TokenRefreshResponse {
   bytes biscuit_token = 1;
   google.protobuf.Timestamp expire_time = 2;
   string error_message = 3;
+  uint64 quorum_epoch = 4;
+  RoughtimeAnchor roughtime = 5;
 }
 
 // NodeCatalogReport is the body of POST /nodes/catalog: a node's
@@ -985,6 +1137,14 @@ message EnrolledNode {
   // The node was enrolled by an ephemeral token and is forgotten soon after
   // it falls silent.
   bool ephemeral = 11;
+  HardwareTier hw_tier = 12;
+  string hw_family = 13;
+  bytes hw_key_hash = 14;
+  bytes tuple_digest = 15;
+  google.protobuf.Timestamp hw_attested_time = 16;
+  uint64 hw_cap_mask = 17;
+  HardwareTier auditor_tier_floor = 18;
+  QuarantineState quarantine_state = 19;
 }
 
 // RouterLease is a router's current registration with the control plane.
@@ -1068,6 +1228,14 @@ message PeerEvidenceResponse {
   google.protobuf.Timestamp expire_time = 6;
   repeated string revocation_ids = 7; // hex
   google.protobuf.Timestamp check_time = 8;
+  HardwareTier hw_tier = 9;
+  string hw_family = 10;
+  bytes hw_key_hash = 11;
+  bytes tuple_digest = 12;
+  uint64 hw_cap_mask = 13;
+  HardwareEvidence fresh_quote = 14;
+  bytes challenge_nonce = 15;
+  bytes live_taint_quote = 16;
 }
 
 // ============================================================================
@@ -1139,6 +1307,14 @@ message TaskAuthorizationRule {
   // the minimum across the authority block's expiration() fact and every
   // appended block's expire_time.
   google.protobuf.Timestamp expire_time = 4;
+  // Monotonic union of accumulated runtime taint labels across blocks 1..k.
+  repeated string taint_labels = 5;
+  // Monotonic union of prohibited FlowRoles evaluated before allowed_services.
+  repeated FlowRole denied_roles = 6;
+  // Per-task MCP manifest SHA-256 pins intersected with policy pins.
+  map<string, bytes> pinned_tool_manifests = 7;
+  // Optional OS/enclave taint domain identifier (e.g. cgroup v2 inode).
+  uint64 taint_domain_id = 8;
 }
 
 message TaskRule {
@@ -1199,6 +1375,11 @@ message TokenExchangeRequest {
   // "mesh:token-exchange:<peer_id>:<challenge_unix_ms>".
   int64 challenge_unix_ms = 4;
   bytes challenge_signature = 5;
+  // Optional hardware attestation for the delegated subject; absent fails
+  // closed to HARDWARE_TIER_4_SOFTWARE_ONLY.
+  HardwareEvidence subject_hardware_evidence = 6;
+  // Optional fresh hardware quote for the carrying actor node.
+  HardwareEvidence actor_hardware_evidence = 7;
 }
 
 message TokenExchangeResponse {
@@ -1226,6 +1407,11 @@ message STSTokenRequest {
   // "mesh:sts-token:<peer_id>:<challenge_unix_ms>".
   int64 challenge_unix_ms = 4;
   bytes challenge_signature = 5;
+  // Optional 32-byte SHA-256 of the exact approved egress payload for
+  // single-payload tp_declassify verification.
+  bytes payload_sha256 = 6;
+  // Optional SPDM hardware-enforced live taint quote.
+  bytes live_taint_quote = 7;
 }
 
 message STSTokenResponse {
@@ -1236,12 +1422,340 @@ message STSTokenResponse {
   string task_name = 5;
 }
 
+message PeerTierDowngrade {
+  string peer_id = 1;
+  // Must be a non-UNSPECIFIED HardwareTier; receivers reject UNSPECIFIED (0).
+  HardwareTier downgraded_hw_tier = 2;
+}
+
 // RevocationsResponse answers GET /revocations on the control plane: the set of
-// revoked Biscuit authority revocation IDs (hex-encoded RevocationIds()[0]) and
-// banned peer IDs.
+// revoked Biscuit authority revocation IDs (hex-encoded RevocationIds()[0]),
+// banned peer IDs, hardware key hashes, subject digests, and tier downgrades.
 message RevocationsResponse {
   repeated string revocation_ids = 1;
   repeated string banned_peer_ids = 2;
+  repeated bytes revoked_hw_key_hashes = 3;
+  repeated bytes revoked_subject_digests = 4;
+  repeated uint32 revoked_intermediate_key_ids = 5;
+  // Deterministically sorted by peer_id (replaces protobuf map for cross-language signing).
+  repeated PeerTierDowngrade downgraded_peer_tiers = 6;
+  uint64 quorum_epoch = 7;
+  uint64 revocation_head_seq = 8;
+  bytes revocation_head_hash = 9;
+  uint32 signing_key_id = 10;
+  bytes signature = 11;
+  // Signing timestamp for freshness checks against replayed revocation snapshots.
+  google.protobuf.Timestamp sign_time = 12;
+}
+
+// ============================================================================
+// High-Assurance Hardware Stratification, BFT Control Plane & Quorum Directory
+// ============================================================================
+
+// Permanent hardware assurance lattice. UNSPECIFIED = 0 preserves proto3
+// backward compatibility on policy fields while failing closed to
+// HARDWARE_TIER_4_SOFTWARE_ONLY on enrollment and node records.
+enum HardwareTier {
+  HARDWARE_TIER_UNSPECIFIED = 0;
+  HARDWARE_TIER_0_SILICON_INTERLOCK = 1; // Datalog rank 0: hardware-enforced silicon taint interlock
+  HARDWARE_TIER_1_SPLIT_ENCLAVE = 2;     // Datalog rank 10: SEV-SNP VMPL0 / TDX 1.5 L1 + measured enclave proxy
+  HARDWARE_TIER_2_SINGLE_ENCLAVE = 3;    // Datalog rank 20: Nitro / single-ring SNP|TDX / AVF / KVM+vTPM
+  HARDWARE_TIER_3_HW_ROOTED_HOST = 4;    // Datalog rank 30: TPM 2.0 / Apple SE / StrongBox / FIDO2|PIV
+  HARDWARE_TIER_4_SOFTWARE_ONLY = 5;     // Datalog rank 40: K8s SA / OIDC / bare containers
+}
+
+// Network topology stratum separating core DHT routers from edge ingress and endpoints.
+enum NetworkStratum {
+  NETWORK_STRATUM_UNSPECIFIED = 0;
+  NETWORK_STRATUM_0_CORE = 1;
+  NETWORK_STRATUM_1_EDGE = 2;
+  NETWORK_STRATUM_2_ENDPOINT = 3;
+}
+
+// Orthogonal data-flow security roles for runtime information-flow enforcement.
+enum FlowRole {
+  FLOW_ROLE_UNSPECIFIED = 0;
+  FLOW_ROLE_INTERNAL_CONTROL = 1;
+  FLOW_ROLE_PRIVATE_DATA = 2;
+  FLOW_ROLE_UNTRUSTED_INPUT = 3;
+  FLOW_ROLE_EXTERNAL_EGRESS = 4;
+  FLOW_ROLE_PRIVILEGED_WRITE = 5;
+}
+
+enum QuarantineState {
+  QUARANTINE_STATE_UNSPECIFIED = 0;
+  QUARANTINE_STATE_ACTIVE = 1;
+  QUARANTINE_STATE_DEGRADED = 2;
+  QUARANTINE_STATE_QUARANTINED = 3;
+}
+
+// Cryptographic hardware attestation evidence presented at enrollment,
+// refresh, or live challenge (never copied verbatim into wire Biscuits).
+message HardwareEvidence {
+  bytes binding_nonce = 1;
+  bytes hw_public_key = 2;
+  string hw_key_algorithm = 3;
+  bytes tuple_digest = 4;
+  oneof evidence {
+    SEVSNPEvidence sev_snp = 10;
+    TDXEvidence tdx = 11;
+    NitroEvidence nitro = 12;
+    OpenDICEEvidence open_dice = 13;
+    TPM2Evidence tpm2 = 14;
+    FIDO2Evidence fido2 = 15;
+    PIVEvidence piv = 16;
+    MobileKeyAttestation mobile_key = 17;
+  }
+}
+
+message SEVSNPEvidence {
+  bytes attestation_report = 1;
+  repeated bytes vcek_cert_chain = 2;
+  // Explicit presence prevents proto3 zero value from silently asserting VMPL0.
+  // Verifiers MUST derive/cross-check VMPL directly from attestation_report offset 0x30.
+  optional uint32 vmpl = 3;
+}
+
+message TDXEvidence {
+  bytes quote = 1;
+  bytes collateral_json = 2;
+  bool split_l1_mode = 3;
+}
+
+message NitroEvidence {
+  bytes cose_sign1_doc = 1;
+}
+
+message OpenDICEEvidence {
+  bytes bcc_cbor = 1;
+}
+
+message TPM2Evidence {
+  bytes ak_pub = 1;
+  bytes quote_attest = 2;
+  bytes quote_signature = 3;
+  repeated bytes ek_cert_chain = 4;
+  bytes pcrs_cbor = 5;
+}
+
+message FIDO2Evidence {
+  // WebAuthn attestationObject; batch cert is verified during enrollment but
+  // NEVER hashed as a revocation key (revocation hashes unique PK_hw).
+  bytes attestation_object = 1;
+  bytes client_data_json = 2;
+  bytes credential_id = 3;
+  bool user_verified = 4;
+}
+
+message PIVEvidence {
+  repeated bytes cert_chain_der = 1;
+  bytes pop_signature = 2;
+  bool per_device_unique_cert = 3;
+}
+
+message MobileKeyAttestation {
+  string platform = 1; // "apple_se" | "android_strongbox"
+  repeated bytes cert_chain_der = 2;
+  bytes attestation_blob = 3;
+  bytes pop_signature = 4;
+}
+
+message RootKeyEntry {
+  uint32 root_key_id = 1;
+  string algorithm = 2; // "ed25519" | "secp256r1"
+  bytes public_key = 3;
+  google.protobuf.Timestamp not_before_time = 4;
+  google.protobuf.Timestamp expire_time = 5;
+}
+
+message IssuerScopeConstraints {
+  repeated string allowed_roles = 1;
+  repeated string forbidden_roles = 2;
+  google.protobuf.Duration max_token_ttl = 3;
+  // Strongest HardwareTier this intermediate issuer may attest
+  // (minted_rank >= HardwareTierRank(max_assured_hw_tier)).
+  // HARDWARE_TIER_UNSPECIFIED (0) fails closed to HARDWARE_TIER_4_SOFTWARE_ONLY.
+  HardwareTier max_assured_hw_tier = 4;
+  repeated string allowed_label_patterns = 5;
+  uint64 allowed_hw_caps_mask = 6;
+  bool allow_declassifier_key = 7;
+  bool allow_stratum_claim = 8;
+  repeated string allowed_claim_issuers = 9;
+}
+
+message IntermediateIssuerCert {
+  uint32 key_id = 1;
+  string algorithm = 2; // "ed25519" | "secp256r1"
+  bytes public_key = 3;
+  IssuerScopeConstraints scope = 4;
+  google.protobuf.Timestamp not_before_time = 5;
+  google.protobuf.Timestamp expire_time = 6;
+  uint32 parent_root_key_id = 7;
+  bytes parent_signature = 8;
+}
+
+message ThirdPartyVerifierKey {
+  string key_id = 1;
+  string algorithm = 2; // "secp256r1" | "ed25519"
+  bytes public_key = 3;
+  string purpose = 4; // "auditor_verdict" | "declassify" | "step_up_attest" | "rot_attest"
+  google.protobuf.Timestamp expire_time = 5;
+  string hw_family = 6;
+  string operator_domain = 7;
+  HardwareTier approver_hw_tier = 8;
+  google.protobuf.Timestamp not_before_time = 9;
+}
+
+message MultiDomainAttestationProof {
+  uint64 quorum_epoch = 1;
+  repeated string hw_families = 2;
+  repeated string operator_domains = 3;
+  repeated bytes replica_quote_digests = 4;
+}
+
+message TransparencyReceipt {
+  string log_id = 1;
+  uint64 tree_size = 2;
+  bytes root_hash = 3;
+  uint64 leaf_index = 4;
+  repeated bytes inclusion_proof = 5;
+  bytes witness_cosignature = 6;
+}
+
+message RoughtimeAnchor {
+  google.protobuf.Timestamp midpoint_time = 1;
+  google.protobuf.Duration radius = 2;
+  bytes signed_response = 3;
+}
+
+message SignedProviderRecord {
+  bytes key = 1;
+  string provider_peer_id = 2;
+  string service = 3;
+  repeated string addrs = 4;
+  ServiceIngress ingress = 5;
+  bytes provider_biscuit = 6;
+  uint64 seq_no = 7;
+  uint64 epoch = 8;
+  google.protobuf.Timestamp expire_time = 9;
+  bytes signature = 10;
+}
+
+message SignedWithdrawal {
+  bytes key = 1;
+  string provider_peer_id = 2;
+  uint64 seq_no = 3;
+  uint64 epoch = 4;
+  google.protobuf.Timestamp withdraw_time = 5;
+  bytes signature = 6;
+}
+
+message DirectoryPlacementReceipt {
+  string router_peer_id = 1;
+  bytes key = 2;
+  string provider_peer_id = 3;
+  uint64 record_seq_no = 4;
+  uint64 epoch = 5;
+  google.protobuf.Timestamp accept_time = 6;
+  bytes signature = 7;
+  bytes record_digest = 8; // 32-byte SHA-256 of canonical deterministic SignedProviderRecord
+  google.protobuf.Timestamp effective_expire_time = 9; // min(accept_time + record_ttl, record.expire_time, biscuit_expiry)
+}
+
+message SignedDirectoryAnswer {
+  string router_peer_id = 1;
+  bytes key = 2;
+  bytes caller_nonce = 3;
+  uint64 epoch = 4;
+  bytes record_set_digest = 5;
+  uint64 revocation_head_seq = 6;
+  bytes revocation_head_hash = 7;
+  google.protobuf.Timestamp answer_time = 8;
+  bytes signature = 9;
+}
+
+message EventWatermarkReceipt {
+  string router_peer_id = 1;
+  uint64 quorum_epoch = 2;
+  uint64 seq_no = 3;
+  bytes event_hash = 4;
+  google.protobuf.Timestamp ack_time = 5;
+  bytes signature = 6;
+}
+
+message SuppressionEvidence {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    RECORD_OMISSION = 1;
+    REVOCATION_SUPPRESSION = 2;
+    EQUIVOCATION = 3;
+  }
+  Kind kind = 1;
+  string accused_router_peer_id = 2;
+  DirectoryPlacementReceipt placement_receipt = 3;
+  SignedDirectoryAnswer answer_a = 4;
+  SignedDirectoryAnswer answer_b = 5;
+  EventWatermarkReceipt prior_watermark = 6;
+  bytes reporter_signature = 7;
+}
+
+message Cosignature {
+  string peer_id = 1;
+  bytes signature = 2;
+}
+
+message PartitionSubEpochCert {
+  uint64 base_quorum_epoch = 1;
+  uint32 sub_epoch = 2;
+  bytes sub_epoch_salt = 3;
+  bytes vrf_output = 4;
+  bytes vrf_proof = 5;
+  string leader_peer_id = 6;
+  google.protobuf.Timestamp partition_start_time = 7;
+  google.protobuf.Timestamp expire_time = 8;
+  repeated Cosignature cosignatures = 9;
+}
+
+message PartitionQuarantineNotice {
+  string target_peer_id = 1;
+  bytes target_hw_key_hash = 2;
+  uint64 base_quorum_epoch = 3;
+  uint32 sub_epoch = 4;
+  google.protobuf.Timestamp notice_time = 5;
+  repeated Cosignature cosignatures = 6;
+  // 32-byte sub_epoch_salt binding this notice to one PartitionSubEpochCert branch.
+  bytes sub_epoch_salt = 7;
+}
+
+message WebAuthnAdminApproval {
+  string admin_id = 1;
+  bytes authenticator_data = 2;
+  bytes client_data_json = 3;
+  bytes signature = 4;
+}
+
+message AdminApprovalBundle {
+  bytes action_digest = 1;
+  google.protobuf.Timestamp expire_time = 2;
+  repeated WebAuthnAdminApproval approvals = 3;
+}
+
+message RestoreReseedRequest {
+  bytes clone_nonce_hw = 1;
+  bytes vmgenid = 2;
+  string old_peer_id = 3;
+  uint64 entropy_epoch = 4;
+  HardwareEvidence hardware_evidence = 5;
+}
+
+message RestoreReseedResponse {
+  bytes quorum_entropy = 1;
+  uint64 quorum_min_epoch = 2;
+  bool clone_detected = 3;
+  bytes fresh_biscuit = 4;
+  RoughtimeAnchor roughtime = 5;
+  uint32 signing_key_id = 6;
+  bytes quorum_signature = 7;
 }
 
 // ============================================================================
