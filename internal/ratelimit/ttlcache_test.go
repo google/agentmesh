@@ -210,3 +210,116 @@ func TestTTLCacheAddIfAbsentAt(t *testing.T) {
 		t.Fatalf("concurrent AddIfAbsentAt winners = %d, want 1", got)
 	}
 }
+
+func TestTTLCachePruneAt(t *testing.T) {
+	base := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	var evicted []string
+	c, err := NewTTLCache[string, int](8, 5*time.Second, func(k string, _ int) {
+		evicted = append(evicted, k)
+	})
+	if err != nil {
+		t.Fatalf("NewTTLCache: %v", err)
+	}
+
+	if got := c.PruneAt(base); got != 0 {
+		t.Fatalf("PruneAt on empty cache = %d, want 0", got)
+	}
+
+	c.AddAt("a", 1, base)                    // expires base+5s
+	c.AddAt("b", 2, base.Add(3*time.Second)) // expires base+8s
+	// Promote "a" to MRU via GetAt; PruneAt must still prune it at base+5s.
+	if _, ok := c.GetAt("a", base.Add(4*time.Second)); !ok {
+		t.Fatal("expected GetAt(a) hit")
+	}
+
+	cases := []struct {
+		name        string
+		at          time.Time
+		wantRemoved int
+		wantLen     int
+	}{
+		{"before any expiry", base.Add(4 * time.Second), 0, 2},
+		{"exact first expiry prunes a only", base.Add(5 * time.Second), 1, 1},
+		{"after second expiry prunes b", base.Add(9 * time.Second), 1, 0},
+		{"idempotent when already empty", base.Add(10 * time.Second), 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := c.PruneAt(tc.at); got != tc.wantRemoved {
+				t.Fatalf("PruneAt() = %d, want %d", got, tc.wantRemoved)
+			}
+			if got := c.Len(); got != tc.wantLen {
+				t.Fatalf("Len() = %d, want %d", got, tc.wantLen)
+			}
+		})
+	}
+	if len(evicted) != 2 || evicted[0] != "a" || evicted[1] != "b" {
+		t.Fatalf("evicted = %v, want [a b]", evicted)
+	}
+}
+
+func TestTTLCacheTakeAt(t *testing.T) {
+	base := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	var evictMu sync.Mutex
+	var evicted []string
+	c, err := NewTTLCache[string, int](8, 5*time.Second, func(k string, _ int) {
+		evictMu.Lock()
+		evicted = append(evicted, k)
+		evictMu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("NewTTLCache: %v", err)
+	}
+
+	// Missing key returns false.
+	if v, ok := c.TakeAt("missing", base); ok || v != 0 {
+		t.Fatalf("TakeAt(missing) = (%d, %v), want (0, false)", v, ok)
+	}
+
+	// Live key is returned once and removed atomically.
+	c.AddAt("tok", 42, base)
+	if v, ok := c.TakeAt("tok", base.Add(time.Second)); !ok || v != 42 {
+		t.Fatalf("TakeAt(tok) = (%d, %v), want (42, true)", v, ok)
+	}
+	if _, ok := c.TakeAt("tok", base.Add(time.Second)); ok {
+		t.Fatal("second TakeAt(tok) should miss after single-use consumption")
+	}
+
+	// Expired key is removed and returns miss.
+	c.AddAt("old", 99, base)
+	if _, ok := c.TakeAt("old", base.Add(5*time.Second)); ok {
+		t.Fatal("TakeAt(old) at expiry should miss")
+	}
+	if c.Len() != 0 {
+		t.Fatalf("Len() = %d after expired TakeAt, want 0", c.Len())
+	}
+
+	// Concurrent callers racing on a single-use token: exactly one succeeds.
+	c.AddAt("race", 7, base)
+	var winners atomic.Int32
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if v, ok := c.TakeAt("race", base.Add(time.Second)); ok && v == 7 {
+				winners.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := winners.Load(); got != 1 {
+		t.Fatalf("concurrent TakeAt winners = %d, want 1", got)
+	}
+
+	// Expiry list must already be clean after TakeAt, with no double-eviction.
+	if pruned := c.PruneAt(base.Add(time.Hour)); pruned != 0 {
+		t.Fatalf("PruneAt after TakeAt = %d, want 0", pruned)
+	}
+	evictMu.Lock()
+	gotEvicted := append([]string(nil), evicted...)
+	evictMu.Unlock()
+	if len(gotEvicted) != 3 || gotEvicted[0] != "tok" || gotEvicted[1] != "old" || gotEvicted[2] != "race" {
+		t.Fatalf("onEvict keys = %v, want [tok old race]", gotEvicted)
+	}
+}

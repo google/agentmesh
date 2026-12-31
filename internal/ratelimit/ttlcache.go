@@ -54,7 +54,7 @@ type TTLCache[K comparable, V any] struct {
 
 // NewTTLCache creates a bounded TTLCache holding at most size entries, each
 // valid for ttl. If onEvict is non-nil, it is invoked whenever an entry is
-// evicted due to capacity, expiration removal, or Remove.
+// removed due to capacity eviction, expiration pruning, Remove, or TakeAt.
 func NewTTLCache[K comparable, V any](size int, ttl time.Duration, onEvict func(K, V)) (*TTLCache[K, V], error) {
 	if size <= 0 {
 		return nil, errors.New("ttlcache size must be positive")
@@ -187,6 +187,36 @@ func (c *TTLCache[K, V]) Remove(key K) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.lru.Remove(key)
+}
+
+// TakeAt atomically removes and returns key if it is present and unexpired at
+// now (useful for single-use handoff tokens). Expired entries are removed and
+// treated as a miss. If onEvict was configured, it is invoked for both live
+// consumptions and expired removals.
+func (c *TTLCache[K, V]) TakeAt(key K, now time.Time) (V, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.lru.Peek(key)
+	if !ok {
+		var zero V
+		return zero, false
+	}
+	c.lru.Remove(key)
+	if !now.Before(ent.expiresAt) {
+		var zero V
+		return zero, false
+	}
+	return ent.value, true
+}
+
+// PruneAt removes all entries expired at or before now in O(k) time (where k
+// is the number of expired entries) and returns how many were removed.
+func (c *TTLCache[K, V]) PruneAt(now time.Time) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	before := c.lru.Len()
+	c.pruneExpiredLocked(now)
+	return before - c.lru.Len()
 }
 
 // Len returns the current number of entries stored in the cache (including
