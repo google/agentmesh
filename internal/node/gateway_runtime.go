@@ -39,6 +39,7 @@ import (
 	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/llmgateway"
+	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/google/agentmesh/internal/usage"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -151,9 +152,9 @@ type GatewayRuntime struct {
 	wrapperPIDs   map[int]int // wrapper/subreaper pid -> refcount (strict descendants blocked)
 	spawnInFlight int         // count of children between cmd.Start and BindPID
 
-	uiMu       sync.Mutex
-	uiHandoffs map[[32]byte]time.Time
-	uiCookies  map[[32]byte]time.Time
+	uiCachesOnce sync.Once
+	uiHandoffs   *ratelimit.TTLCache[[32]byte, struct{}]
+	uiCookies    *ratelimit.TTLCache[[32]byte, struct{}]
 
 	acpCtrlMu sync.RWMutex
 	acpCtrl   ACPController
@@ -286,9 +287,8 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 		proxyTokens:      map[[32]byte]*wrapSession{},
 		wrappedPIDs:      map[int]int{},
 		wrapperPIDs:      map[int]int{},
-		uiHandoffs:       map[[32]byte]time.Time{},
-		uiCookies:        map[[32]byte]time.Time{},
 	}
+	rt.ensureUICaches()
 
 	var allowedModes []string
 	if opts.ManagedPolicy != nil {
@@ -2188,14 +2188,9 @@ func (c *gatewayStateCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(c.wrapSessionsDesc, prometheus.GaugeValue, float64(activeSess))
 	ch <- prometheus.MustNewConstMetric(c.wrappedPIDsDesc, prometheus.GaugeValue, float64(pidCount))
 
-	c.rt.uiMu.Lock()
-	uiCount := 0
-	for _, exp := range c.rt.uiCookies {
-		if !now.After(exp) {
-			uiCount++
-		}
-	}
-	c.rt.uiMu.Unlock()
+	c.rt.ensureUICaches()
+	c.rt.uiCookies.PruneAt(now)
+	uiCount := c.rt.uiCookies.Len()
 	ch <- prometheus.MustNewConstMetric(c.uiSessionsDesc, prometheus.GaugeValue, float64(uiCount))
 }
 
