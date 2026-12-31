@@ -15,6 +15,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -33,7 +34,6 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/credprovider"
 	"github.com/google/agentmesh/internal/identity"
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -98,32 +98,20 @@ func (n *AgentMeshNode) VerifyLocalBiscuit(rawToken []byte) (*identity.VerifiedB
 	if len(rawToken) == 0 {
 		return nil, errors.New("empty biscuit token")
 	}
-	b, _, err := identity.UnmarshalInbound(rawToken)
-	if err != nil {
-		return nil, fmt.Errorf("invalid biscuit: %w", err)
-	}
-	if n.IsBiscuitRevoked(b) {
-		return nil, errors.New("biscuit is revoked")
-	}
-	keys := n.trustedPublicKeys()
-	if len(keys) == 0 {
+	now := time.Now()
+	scopedOpts := n.scopedVerifyOptions(now)
+	if len(scopedOpts.TrustedTier0) == 0 && len(scopedOpts.TrustedLegacy) == 0 {
 		return nil, errors.New("no trusted control plane keys available")
 	}
-	claims, err := identity.InspectVerifiedBiscuit(rawToken, keys, n.BiscuitTimeout)
+	claims, err := identity.InspectVerifiedBiscuitWithScope(rawToken, n.BiscuitTimeout, scopedOpts)
 	if err != nil {
 		return nil, err
 	}
-	if n.revokedPeers != nil {
-		for _, pidStr := range []string{claims.NodePeerID, claims.ActorNodePeerID, claims.ClientPeerID} {
-			if pidStr == "" {
-				continue
-			}
-			if pid, pErr := peer.Decode(pidStr); pErr == nil {
-				if _, banned := n.revokedPeers.Get(pid.String()); banned {
-					return nil, fmt.Errorf("peer %s is banned", pid.String())
-				}
-			}
-		}
+	if n.IsBiscuitRevoked(claims.Biscuit) {
+		return nil, errors.New("biscuit is revoked")
+	}
+	if err := n.checkClaimsNotRevoked(claims, now); err != nil {
+		return nil, err
 	}
 	return claims, nil
 }
@@ -155,6 +143,9 @@ func (n *AgentMeshNode) verifyLocalCallerBiscuit(rawToken []byte) (*identity.Ver
 }
 
 func (n *AgentMeshNode) localPeerID() (peer.ID, error) {
+	if derived := n.DerivedPeerID(); derived != "" {
+		return derived, nil
+	}
 	if n.Host != nil && n.Host.ID() != "" {
 		return n.Host.ID(), nil
 	}
@@ -173,109 +164,88 @@ func (n *AgentMeshNode) controlPlaneURL() (string, error) {
 	return "", errors.New("control plane URL not configured in node store")
 }
 
+// extractJWTSubjectDigest parses the unverified JWS payload of a compact JWT
+// solely to compute SHA-256(iss || 0x00 || sub) for pre-cache revocation
+// checks; cryptographic verification of the JWT still happens at the control plane.
+func extractJWTSubjectDigest(compactJWT string) ([sha256.Size]byte, bool) {
+	var zero [sha256.Size]byte
+	parts := strings.Split(strings.TrimSpace(compactJWT), ".")
+	if len(parts) != 3 {
+		return zero, false
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		payloadBytes, err = base64.URLEncoding.DecodeString(parts[1])
+		if err != nil {
+			return zero, false
+		}
+	}
+	var claims struct {
+		Iss string `json:"iss"`
+		Sub string `json:"sub"`
+	}
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return zero, false
+	}
+	d, err := api.SubjectRevocationDigest(strings.TrimSpace(claims.Iss), strings.TrimSpace(claims.Sub))
+	if err != nil {
+		return zero, false
+	}
+	return d, true
+}
+
+func (n *AgentMeshNode) ensureDelegatedBiscuitCache() *indexedTokenCache[*api.TokenExchangeResponse] {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.delegatedBiscuitCache == nil {
+		n.delegatedBiscuitCache = newIndexedTokenCache[*api.TokenExchangeResponse](1024)
+	}
+	return n.delegatedBiscuitCache
+}
+
+func (n *AgentMeshNode) ensureSTSTokenCache() *indexedTokenCache[*api.STSTokenResponse] {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.stsTokenCache == nil {
+		n.stsTokenCache = newIndexedTokenCache[*api.STSTokenResponse](1024)
+	}
+	return n.stsTokenCache
+}
+
 // ExchangeSubjectJWT calls POST /token/exchange on the Control Plane to verify
 // an external JWT (OIDC, K8s SA, SPIFFE JWT-SVID) and mint a short-lived
 // Delegated Session Biscuit bound to this node. Unattenuated, unsealed
-// exchanges are cached in memory by SHA-256 of the subject JWT.
+// exchanges are cached in memory by SHA-256 of the subject JWT with secondary
+// revocation indices so any peer, subject, Biscuit, hardware-key revocation,
+// or hardware-tier downgrade invalidates matching cached entries synchronously.
 func (n *AgentMeshNode) ExchangeSubjectJWT(ctx context.Context, subjectToken, subjectTokenType string, taskRule *api.TaskAuthorizationRule, seal bool) (*api.TokenExchangeResponse, error) {
+	if n.IsRestoreFrozen() {
+		return nil, ErrRestoreGateFrozen
+	}
 	if subjectToken == "" {
 		return nil, errors.New("subject_token is required")
 	}
+	now := time.Now()
+	jwtSubjectDigest, hasJWTSubject := extractJWTSubjectDigest(subjectToken)
+	if hasJWTSubject && n.revocations.IsSubjectDigestRevoked(jwtSubjectDigest, now) {
+		n.purgeAllCachesBySubject(jwtSubjectDigest)
+		return nil, errors.New("subject is revoked")
+	}
+	if localPID, pErr := n.localPeerID(); pErr == nil && n.revocations.IsPeerIDBanned(localPID) {
+		return nil, fmt.Errorf("actor node %s is banned", localPID)
+	}
+
 	cacheable := taskRule == nil && !seal
 	sum := sha256.Sum256([]byte(subjectTokenType + "|" + subjectToken))
 	cacheKey := hex.EncodeToString(sum[:])
 
+	var cache *indexedTokenCache[*api.TokenExchangeResponse]
 	if cacheable {
-		n.mu.Lock()
-		if n.delegatedBiscuitCache == nil {
-			n.delegatedBiscuitCache, _ = lru.New[string, *api.TokenExchangeResponse](1024)
-		}
-		cache := n.delegatedBiscuitCache
-		n.mu.Unlock()
-		if cache != nil {
-			if cached, ok := cache.Get(cacheKey); ok && cached != nil {
-				if cached.GetExpireTime().IsValid() && cached.GetExpireTime().AsTime().After(time.Now().Add(10*time.Second)) {
-					if b, _, err := identity.UnmarshalInbound(cached.GetBiscuitToken()); err == nil && !n.IsBiscuitRevoked(b) {
-						return cached, nil
-					}
-				}
-				cache.Remove(cacheKey)
-			}
-		}
-	}
-
-	cpURL, err := n.controlPlaneURL()
-	if err != nil {
-		return nil, err
-	}
-	nodeBiscuit := n.GetIdentity()
-	if len(nodeBiscuit) == 0 {
-		return nil, errors.New("node has no enrolled biscuit identity")
-	}
-	if n.config.PrivKey == nil {
-		return nil, errors.New("node has no private key")
-	}
-	pid, err := n.localPeerID()
-	if err != nil {
-		return nil, err
-	}
-	challengeMs := time.Now().UnixMilli()
-	challenge := api.TokenExchangeChallenge(pid.String(), challengeMs)
-	sig, err := n.config.PrivKey.Sign([]byte(challenge))
-	if err != nil {
-		return nil, fmt.Errorf("failed to sign token exchange challenge: %w", err)
-	}
-	req := &api.TokenExchangeRequest{
-		SubjectToken:       subjectToken,
-		TaskRule:           taskRule,
-		Seal:               seal,
-		ChallengeUnixMs:    challengeMs,
-		ChallengeSignature: sig,
-	}
-	resp, err := n.controlPlane(cpURL).ExchangeToken(ctx, nodeBiscuit, req)
-	if err != nil {
-		return nil, err
-	}
-	if cacheable && n.delegatedBiscuitCache != nil {
-		n.delegatedBiscuitCache.Add(cacheKey, resp)
-	}
-	return resp, nil
-}
-
-// MintBorderJWT calls POST /sts/token on the Control Plane to verify a caller
-// Biscuit for an egress destination and mint a short-lived ES256 JWT for cloud
-// STS federation. Minted JWTs are cached in memory until 10s before expiry.
-func (n *AgentMeshNode) MintBorderJWT(ctx context.Context, callerBiscuit []byte, destination, audience string) (*api.STSTokenResponse, error) {
-	if len(callerBiscuit) == 0 {
-		callerBiscuit = n.GetIdentity()
-	}
-	if len(callerBiscuit) == 0 {
-		return nil, errors.New("missing biscuit for STS token minting")
-	}
-	destination = api.NormalizeMeshHost(destination)
-	if destination == "" {
-		return nil, errors.New("destination is required")
-	}
-	h := sha256.New()
-	h.Write(callerBiscuit)
-	h.Write([]byte("|" + destination + "|" + audience))
-	cacheKey := hex.EncodeToString(h.Sum(nil))
-
-	n.mu.Lock()
-	if n.stsTokenCache == nil {
-		n.stsTokenCache, _ = lru.New[string, *api.STSTokenResponse](1024)
-	}
-	cache := n.stsTokenCache
-	n.mu.Unlock()
-	if b, _, err := identity.UnmarshalInbound(callerBiscuit); err == nil && n.IsBiscuitRevoked(b) {
-		if cache != nil {
-			cache.Remove(cacheKey)
-		}
-		return nil, errors.New("biscuit is revoked")
-	}
-	if cache != nil {
-		if cached, ok := cache.Get(cacheKey); ok && cached != nil {
-			if cached.GetExpireTime().IsValid() && cached.GetExpireTime().AsTime().After(time.Now().Add(10*time.Second)) {
+		cache = n.ensureDelegatedBiscuitCache()
+		if cached, ok := cache.Get(cacheKey, now, func(tags tokenCacheTags, cachedAt time.Time) bool {
+			return n.isTokenCacheTagsRevoked(tags, cachedAt, now)
+		}); ok && cached != nil {
+			if b, _, err := identity.UnmarshalInbound(cached.GetBiscuitToken()); err == nil && !n.IsBiscuitRevoked(b) {
 				return cached, nil
 			}
 			cache.Remove(cacheKey)
@@ -297,7 +267,245 @@ func (n *AgentMeshNode) MintBorderJWT(ctx context.Context, callerBiscuit []byte,
 	if err != nil {
 		return nil, err
 	}
-	challengeMs := time.Now().UnixMilli()
+	reqStart := time.Now()
+	challengeMs := reqStart.UnixMilli()
+	challenge := api.TokenExchangeChallenge(pid.String(), challengeMs)
+	sig, err := n.config.PrivKey.Sign([]byte(challenge))
+	if err != nil {
+		return nil, fmt.Errorf("failed to sign token exchange challenge: %w", err)
+	}
+	req := &api.TokenExchangeRequest{
+		SubjectToken:       subjectToken,
+		TaskRule:           taskRule,
+		Seal:               seal,
+		ChallengeUnixMs:    challengeMs,
+		ChallengeSignature: sig,
+	}
+	resp, err := n.controlPlane(cpURL).ExchangeToken(ctx, nodeBiscuit, req)
+	if err != nil {
+		return nil, err
+	}
+	// Fail closed: the exchanged Biscuit MUST verify locally against trusted
+	// control-plane keys and the non-evictable revocation store before being
+	// returned or cached.
+	claims, cErr := n.VerifyLocalBiscuit(resp.GetBiscuitToken())
+	if cErr != nil {
+		return nil, fmt.Errorf("exchanged biscuit verification failed: %w", cErr)
+	}
+	tags := tagsFromVerifiedClaims(claims)
+	if !slices.Contains(tags.PeerIDs, pid.String()) {
+		tags.PeerIDs = append(tags.PeerIDs, pid.String())
+	}
+	if hasJWTSubject && !slices.Contains(tags.SubjectDigests, jwtSubjectDigest) {
+		tags.SubjectDigests = append(tags.SubjectDigests, jwtSubjectDigest)
+	}
+	if cacheable && cache != nil && resp.GetExpireTime().IsValid() {
+		if !cache.AddIfNotRevoked(cacheKey, resp, resp.GetExpireTime().AsTime(), tags, reqStart, func(t tokenCacheTags, at time.Time) bool {
+			return n.isTokenCacheTagsRevoked(t, at, time.Now())
+		}) {
+			return nil, errors.New("exchanged biscuit belongs to a revoked or downgraded principal")
+		}
+	} else if n.isTokenCacheTagsRevoked(tags, reqStart, time.Now()) {
+		return nil, errors.New("exchanged biscuit belongs to a revoked or downgraded principal")
+	}
+	return resp, nil
+}
+
+type declassifiedPayloadContextKey struct{}
+
+type declassifiedPayloadContext struct {
+	payloadSHA256     []byte
+	consumedNonceKeys [][sha256.Size]byte
+}
+
+func withDeclassifiedPayload(ctx context.Context, digest []byte, consumedNonceKeys [][sha256.Size]byte) context.Context {
+	if len(digest) != sha256.Size {
+		return ctx
+	}
+	return context.WithValue(ctx, declassifiedPayloadContextKey{}, declassifiedPayloadContext{
+		payloadSHA256:     slices.Clone(digest),
+		consumedNonceKeys: slices.Clone(consumedNonceKeys),
+	})
+}
+
+func declassifiedPayloadFromContext(ctx context.Context) ([]byte, [][sha256.Size]byte) {
+	if ctx == nil {
+		return nil, nil
+	}
+	v, ok := ctx.Value(declassifiedPayloadContextKey{}).(declassifiedPayloadContext)
+	if !ok || len(v.payloadSHA256) != sha256.Size {
+		return nil, nil
+	}
+	return slices.Clone(v.payloadSHA256), slices.Clone(v.consumedNonceKeys)
+}
+
+// MintBorderJWT calls POST /sts/token on the Control Plane to verify a caller
+// Biscuit for an egress destination and mint a short-lived ES256 JWT for cloud
+// STS federation. Minted JWTs are cached in memory with secondary revocation
+// indices and checked synchronously against the non-evictable revocation store
+// on EVERY cache hit.
+func (n *AgentMeshNode) MintBorderJWT(ctx context.Context, callerBiscuit []byte, destination, audience string) (*api.STSTokenResponse, error) {
+	return n.MintBorderJWTWithPayload(ctx, callerBiscuit, destination, audience, nil)
+}
+
+// MintBorderJWTWithPayload calls POST /sts/token on the Control Plane with an
+// optional 32-byte payload SHA-256 bound to a single-use P-256 tp_declassify
+// block. Enforces the caller's local enclave taint floor BEFORE hitting the
+// STS cache or Control Plane, and bypasses caching whenever payloadSHA256 is
+// present or the caller Biscuit carries a tp_declassify block.
+func (n *AgentMeshNode) MintBorderJWTWithPayload(ctx context.Context, callerBiscuit []byte, destination, audience string, payloadSHA256 []byte) (*api.STSTokenResponse, error) {
+	if n.IsRestoreFrozen() {
+		return nil, ErrRestoreGateFrozen
+	}
+	destination = strings.TrimSpace(destination)
+	if strings.HasPrefix(strings.ToLower(destination), api.EgressServicePrefix) {
+		destination = destination[len(api.EgressServicePrefix):]
+	}
+	destination = api.NormalizeMeshHost(destination)
+	if destination == "" {
+		return nil, errors.New("destination is required")
+	}
+	if err := api.ValidateEgressName(destination); err != nil {
+		return nil, fmt.Errorf("invalid destination: %w", err)
+	}
+	if len(payloadSHA256) == 0 {
+		if ctxDigest, _ := declassifiedPayloadFromContext(ctx); len(ctxDigest) == sha256.Size {
+			payloadSHA256 = ctxDigest
+		}
+	}
+	if len(payloadSHA256) != 0 && len(payloadSHA256) != sha256.Size {
+		return nil, fmt.Errorf("payload_sha256 must be %d bytes, got %d", sha256.Size, len(payloadSHA256))
+	}
+	targetService := api.EgressServicePrefix + destination
+	flowRoles, _ := n.GetServiceFlowMetadata(targetService)
+	flowRoles = defaultEgressFlowRoles(flowRoles)
+	allowedScopes := []string{targetService, destination}
+	if pid, pErr := n.localPeerID(); pErr == nil && pid != "" {
+		allowedScopes = append([]string{targetService + "@" + pid.String()}, allowedScopes...)
+	}
+
+	var localDomainID uint64
+	hasLocalDomain := false
+	if attr, ok := CallerAttributionFromContext(ctx); ok && attr.TaintDomainID != 0 {
+		localDomainID = attr.TaintDomainID
+		hasLocalDomain = true
+	}
+	if len(callerBiscuit) == 0 {
+		var err error
+		callerBiscuit, localDomainID, hasLocalDomain, err = n.outboundBiscuitForTarget(ctx, targetService, flowRoles, allowedScopes, payloadSHA256)
+		if err != nil {
+			return nil, fmt.Errorf("missing biscuit for STS token minting: %w", err)
+		}
+	}
+	if len(callerBiscuit) == 0 {
+		return nil, errors.New("missing biscuit for STS token minting")
+	}
+
+	reqStart := time.Now()
+	claims, err := n.VerifyLocalBiscuit(callerBiscuit)
+	if err != nil {
+		return nil, err
+	}
+	callerTags := tagsFromVerifiedClaims(claims)
+	if n.isTokenCacheTagsRevoked(callerTags, reqStart, reqStart) {
+		return nil, errors.New("caller biscuit is revoked")
+	}
+
+	// Enforce chronological runtime taint + enclave taint floor BEFORE checking
+	// the STS cache or contacting the Control Plane.
+	var enclaveFloor *identity.TaintFloor
+	if hasLocalDomain {
+		enclaveFloor = n.taintCtrl.Floor(localDomainID)
+	}
+	auth, aErr := claims.NewAuthorizer(n.BiscuitTimeout)
+	if aErr != nil {
+		return nil, fmt.Errorf("create authorizer for STS taint check: %w", aErr)
+	}
+	var allowedConsumed [][sha256.Size]byte
+	if ctxDigest, ctxNonces := declassifiedPayloadFromContext(ctx); len(ctxNonces) > 0 && len(payloadSHA256) == sha256.Size && bytes.Equal(payloadSHA256, ctxDigest) {
+		allowedConsumed = ctxNonces
+	}
+	evalReq := identity.TaintEvaluationRequest{
+		TaskRequest: api.TaskRequestContext{
+			ServiceType: api.ServiceTypeStringEgress,
+			ServiceName: destination,
+		},
+		DestinationOnly:       true,
+		TargetFlowRoles:       flowRoles,
+		TargetScope:           targetService,
+		AllowedTargetScopes:   allowedScopes,
+		PayloadSHA256:         payloadSHA256,
+		Now:                   reqStart,
+		EnclaveFloor:          enclaveFloor,
+		DeclassifyNonceCache:  n.getDeclassifyNonceCache(),
+		PreCheckOnly:          true,
+		AllowedConsumedNonces: allowedConsumed,
+		Authorizer:            auth,
+	}
+	evalRes, taintErr := identity.EvaluateTaskAndTaintChain(claims.Parsed, evalReq)
+	if taintErr != nil {
+		return nil, taintErr
+	}
+	hasAnyDeclassify := evalRes.UsedDeclassify
+	if !hasAnyDeclassify && claims.Parsed != nil {
+		for _, tp := range claims.Parsed.ThirdPartyBlocks {
+			if tp != nil && tp.Kind == api.FactTPDeclassify {
+				hasAnyDeclassify = true
+				break
+			}
+		}
+	}
+	// Only skip stampTaintFloorOnBiscuit when evalRes.UsedDeclassify
+	// cryptographically verified and relied upon a valid current-epoch
+	// tp_declassify block for this exact target & payload AND the wire token
+	// itself preserves every remaining uncleared floor denied role.
+	if enclaveFloor != nil && (!evalRes.UsedDeclassify || !biscuitCoversRemainingDeniedRoles(claims.Parsed, evalReq, evalRes.ActiveDeniedRoles)) {
+		stamped, sErr := stampTaintFloorOnBiscuit(callerBiscuit, enclaveFloor, n.inboundVerifyOptions())
+		if sErr != nil {
+			return nil, sErr
+		}
+		callerBiscuit = stamped
+	}
+
+	cacheable := len(payloadSHA256) == 0 && !hasAnyDeclassify
+	var cacheKey string
+	var cache *indexedTokenCache[*api.STSTokenResponse]
+	if cacheable {
+		h := sha256.New()
+		h.Write(callerBiscuit)
+		h.Write([]byte("|" + destination + "|" + audience))
+		cacheKey = hex.EncodeToString(h.Sum(nil))
+
+		cache = n.ensureSTSTokenCache()
+		if cached, ok := cache.Get(cacheKey, reqStart, func(tags tokenCacheTags, cachedAt time.Time) bool {
+			return n.isTokenCacheTagsRevoked(tags, cachedAt, reqStart)
+		}); ok && cached != nil {
+			return cached, nil
+		}
+	}
+
+	cpURL, err := n.controlPlaneURL()
+	if err != nil {
+		return nil, err
+	}
+	nodeBiscuit := n.GetIdentity()
+	if len(nodeBiscuit) == 0 {
+		return nil, errors.New("node has no enrolled biscuit identity")
+	}
+	if n.config.PrivKey == nil {
+		return nil, errors.New("node has no private key")
+	}
+	pid, err := n.localPeerID()
+	if err != nil {
+		return nil, err
+	}
+	if n.revocations.IsPeerIDBanned(pid) {
+		return nil, fmt.Errorf("egress node %s is banned", pid)
+	}
+	if !slices.Contains(callerTags.PeerIDs, pid.String()) {
+		callerTags.PeerIDs = append(callerTags.PeerIDs, pid.String())
+	}
+	challengeMs := reqStart.UnixMilli()
 	challenge := api.STSTokenChallenge(pid.String(), challengeMs)
 	sig, err := n.config.PrivKey.Sign([]byte(challenge))
 	if err != nil {
@@ -309,20 +517,25 @@ func (n *AgentMeshNode) MintBorderJWT(ctx context.Context, callerBiscuit []byte,
 		Audience:           audience,
 		ChallengeUnixMs:    challengeMs,
 		ChallengeSignature: sig,
+		PayloadSha256:      payloadSHA256,
 	}
 	resp, err := n.controlPlane(cpURL).MintSTSToken(ctx, nodeBiscuit, req)
 	if err != nil {
 		return nil, err
 	}
-	if cache != nil {
-		cache.Add(cacheKey, resp)
+	if cacheable && cache != nil && resp.GetExpireTime().IsValid() {
+		if !cache.AddIfNotRevoked(cacheKey, resp, resp.GetExpireTime().AsTime(), callerTags, reqStart, func(t tokenCacheTags, at time.Time) bool {
+			return n.isTokenCacheTagsRevoked(t, at, time.Now())
+		}) {
+			return nil, errors.New("caller biscuit revoked or downgraded during STS mint")
+		}
+	} else if n.isTokenCacheTagsRevoked(callerTags, reqStart, time.Now()) {
+		return nil, errors.New("caller biscuit revoked or downgraded during STS mint")
 	}
 	return resp, nil
 }
 
-// decodeBiscuitToken decodes a base64 or base64url Biscuit string and checks
-// that it unmarshals as a syntactically valid Biscuit with valid tar_blocks.
-func decodeBiscuitToken(s string) ([]byte, error) {
+func decodeBiscuitTokenWithOptions(s string, opts identity.InboundVerifyOptions) ([]byte, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return nil, errors.New("empty token")
@@ -337,7 +550,7 @@ func decodeBiscuitToken(s string) ([]byte, error) {
 		if err != nil || len(raw) == 0 {
 			continue
 		}
-		if _, _, err := identity.UnmarshalInbound(raw); err == nil {
+		if _, err := identity.UnmarshalInboundWithOptions(raw, opts); err == nil {
 			return raw, nil
 		}
 	}
@@ -371,31 +584,106 @@ func isLikelyJWT(s string) bool {
 //     but failed verification/exchange (so the caller must fail closed);
 //   - (nil, false, nil) when the credential is neither a Biscuit nor a JWT.
 func (n *AgentMeshNode) resolveCallerCredential(ctx context.Context, bearer string) ([]byte, bool, error) {
+	biscuitBytes, isMeshCred, _, err := n.resolveCallerCredentialWithKind(ctx, bearer)
+	return biscuitBytes, isMeshCred, err
+}
+
+func (n *AgentMeshNode) resolveCallerCredentialWithKind(ctx context.Context, bearer string) ([]byte, bool, bool, error) {
 	if n == nil || bearer == "" {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
-	if rawBiscuit, err := decodeBiscuitToken(bearer); err == nil {
+	opts := n.inboundVerifyOptions()
+	if rawBiscuit, err := decodeBiscuitTokenWithOptions(bearer, opts); err == nil {
 		if _, verifyErr := n.verifyLocalCallerBiscuit(rawBiscuit); verifyErr != nil {
-			return nil, true, verifyErr
+			return nil, true, true, verifyErr
 		}
-		return rawBiscuit, true, nil
+		return rawBiscuit, true, true, nil
 	}
-	// Check if it's a syntactically valid Biscuit whose tar_blocks failed validation.
+	// Check if it's a syntactically valid Biscuit whose appended blocks failed validation.
 	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding, base64.RawURLEncoding, base64.RawStdEncoding} {
 		if raw, err := enc.DecodeString(bearer); err == nil && len(raw) > 0 {
-			if _, _, uErr := identity.UnmarshalInbound(raw); uErr != nil && errors.Is(uErr, identity.ErrAppendedBlocks) {
-				return nil, true, uErr
+			if _, uErr := identity.UnmarshalInboundWithOptions(raw, opts); uErr != nil && errors.Is(uErr, identity.ErrAppendedBlocks) {
+				return nil, true, true, uErr
 			}
 		}
 	}
 	if isLikelyJWT(bearer) {
 		resp, err := n.ExchangeSubjectJWT(ctx, bearer, api.TokenTypeJWT, nil, false)
 		if err != nil {
-			return nil, true, err
+			return nil, true, false, err
 		}
-		return resp.GetBiscuitToken(), true, nil
+		return resp.GetBiscuitToken(), true, false, nil
 	}
-	return nil, false, nil
+	return nil, false, false, nil
+}
+
+func canonicalHTTPTarget(basePath, rawQuery string) string {
+	if rawQuery == "" {
+		return basePath
+	}
+	return basePath + "?" + rawQuery
+}
+
+func resolveSidecarTargetService(path string) (svcType, svcName string) {
+	if rest, ok := strings.CutPrefix(path, "/egress/"); ok {
+		host, _, _ := strings.Cut(rest, "/")
+		if host = api.NormalizeMeshHost(host); host != "" {
+			return api.ServiceTypeStringEgress, host
+		}
+		return "", ""
+	}
+	if route, ok := parseEgressRoute(path); ok && route.serviceType != "" && route.serviceName != "" {
+		return route.serviceType, route.serviceName
+	}
+	return "", ""
+}
+
+func (n *AgentMeshNode) enforceSidecarHTTPSHWPoP(r *http.Request, rawToken []byte) error {
+	if r != nil && r.Method == http.MethodConnect {
+		host, _, err := parseConnectHostPort(r)
+		if err != nil {
+			return err
+		}
+		return n.enforceSidecarHTTPSHWPoPWithService(r, rawToken, api.ServiceTypeStringEgress, host)
+	}
+	svcType, svcName := resolveSidecarTargetService(r.URL.Path)
+	return n.enforceSidecarHTTPSHWPoPWithService(r, rawToken, svcType, svcName)
+}
+
+func (n *AgentMeshNode) enforceSidecarHTTPSHWPoPWithService(r *http.Request, rawToken []byte, svcType, svcName string) error {
+	if n == nil || r == nil || len(rawToken) == 0 {
+		return nil
+	}
+	claims, err := n.VerifyLocalBiscuit(rawToken)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	n.MeshPolicyMu.RLock()
+	meshRules := n.MeshPolicyRules
+	n.MeshPolicyMu.RUnlock()
+	auditorFloorRank := n.auditorTierFloorForPeers(claims.PeerIDs(), now)
+	target := canonicalHTTPTarget(r.URL.Path, r.URL.RawQuery)
+	if r.Method == http.MethodConnect {
+		if r.Host != "" {
+			target = r.Host
+		} else {
+			target = r.URL.Host
+		}
+	}
+	forceRequirePoP := false
+	if svcType != "" && svcName != "" && n.services != nil {
+		if st, err := api.ParseServiceType(svcType); err == nil {
+			if svc, ok := n.services.GetTyped(st, svcName); ok && svc.Info() != nil {
+				minTier := svc.Info().GetMinCallerHwTier()
+				if err := api.ValidateHardwareTier(minTier); err != nil {
+					return fmt.Errorf("invalid service min_caller_hw_tier: %w", err)
+				}
+				forceRequirePoP = api.HardwareTierRequiresHWPoP(minTier)
+			}
+		}
+	}
+	return identity.EnforceHTTPSHWPoPForTargetWithRequirement(claims, meshRules, auditorFloorRank, svcType, svcName, r.Method, target, forceRequirePoP, false, now, n.getHWPoPNonceCache(), n.BiscuitTimeout)
 }
 
 // withCallerOrTokenAuth gates a sidecar handler behind either:
@@ -445,11 +733,17 @@ func withCallerOrTokenAuth(node *AgentMeshNode, token string, allowAuthorization
 		// bind it to the request context (and fail closed if that Biscuit/JWT is invalid/revoked).
 		if fromLocalSocket(r) || token == "" {
 			if hasBearer && (token == "" || headerName == api.HeaderMeshBiscuit || !constantTimeEqual(bearer, token)) {
-				biscuitBytes, isMeshCred, err := node.resolveCallerCredential(r.Context(), bearer)
+				biscuitBytes, isMeshCred, fromBiscuit, err := node.resolveCallerCredentialWithKind(r.Context(), bearer)
 				if isMeshCred {
 					if err != nil {
 						http.Error(w, fmt.Sprintf("Forbidden: %v", err), http.StatusForbidden)
 						return
+					}
+					if !fromLocalSocket(r) && fromBiscuit {
+						if popErr := node.enforceSidecarHTTPSHWPoP(r, biscuitBytes); popErr != nil {
+							http.Error(w, fmt.Sprintf("Forbidden: %v", popErr), http.StatusForbidden)
+							return
+						}
 					}
 					r = r.WithContext(WithCallerBiscuit(r.Context(), biscuitBytes))
 					r.Header.Del(headerName)
@@ -486,10 +780,16 @@ func withCallerOrTokenAuth(node *AgentMeshNode, token string, allowAuthorization
 			return
 		}
 
-		biscuitBytes, isMeshCred, err := node.resolveCallerCredential(r.Context(), bearer)
+		biscuitBytes, isMeshCred, fromBiscuit, err := node.resolveCallerCredentialWithKind(r.Context(), bearer)
 		if !isMeshCred || err != nil {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
+		}
+		if fromBiscuit {
+			if popErr := node.enforceSidecarHTTPSHWPoP(r, biscuitBytes); popErr != nil {
+				http.Error(w, fmt.Sprintf("Forbidden: %v", popErr), http.StatusForbidden)
+				return
+			}
 		}
 		r = r.WithContext(WithCallerBiscuit(r.Context(), biscuitBytes))
 		r.Header.Del(headerName)
@@ -517,6 +817,10 @@ func withCallerOrTokenAuth(node *AgentMeshNode, token string, allowAuthorization
 // requested_token_type=jwt asks for a border JWT for an egress:// resource.
 // The node returns one only on a trusted transport (fromTrustedTransport).
 func handleNodeOAuthToken(node *AgentMeshNode, sidecarToken string, w http.ResponseWriter, r *http.Request) {
+	handleNodeOAuthTokenWithCustody(node, sidecarToken, false, w, r)
+}
+
+func handleNodeOAuthTokenWithCustody(node *AgentMeshNode, sidecarToken string, separateOperator bool, w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeNodeOAuthError(w, http.StatusMethodNotAllowed, "invalid_request", "Method not allowed")
 		return
@@ -593,15 +897,56 @@ func handleNodeOAuthToken(node *AgentMeshNode, sidecarToken string, w http.Respo
 		return
 	}
 
+	var localDomainID uint64
+	hasLocalDomain := false
+	var localFloor *identity.TaintFloor
+	if attr, ok := CallerAttributionFromContext(r.Context()); ok && attr.TaintDomainID != 0 {
+		localDomainID = attr.TaintDomainID
+		hasLocalDomain = true
+		localFloor = node.taintCtrl.Floor(localDomainID)
+	}
+	if seal && localFloor != nil {
+		writeNodeOAuthError(w, http.StatusForbidden, "access_denied", "Cannot seal a Biscuit minted from a tainted workload domain")
+		return
+	}
+
+	var payloadSHA256 []byte
+	if pHex := strings.TrimSpace(r.FormValue("payload_sha256")); pHex != "" {
+		dec, dErr := hex.DecodeString(pHex)
+		if dErr != nil || len(dec) != sha256.Size {
+			writeNodeOAuthError(w, http.StatusBadRequest, "invalid_request", "payload_sha256 must be a 64-character hex SHA-256 digest")
+			return
+		}
+		payloadSHA256 = dec
+	}
+
 	var baseBiscuit []byte
 	var expiresAt time.Time
+	tarAppliedByCP := false
+
+	egressSvcType, egressSvcName := "", ""
+	if requestedTokenType == api.TokenTypeJWT {
+		for _, res := range resources {
+			if strings.HasPrefix(strings.ToLower(res), api.EgressServicePrefix) {
+				egressSvcType = api.ServiceTypeStringEgress
+				egressSvcName = api.NormalizeMeshHost(res[len(api.EgressServicePrefix):])
+				break
+			}
+		}
+	}
 
 	if subjectToken != "" && subjectToken != "self" {
-		if rawBiscuit, bErr := decodeBiscuitToken(subjectToken); bErr == nil {
+		if rawBiscuit, bErr := decodeBiscuitTokenWithOptions(subjectToken, node.inboundVerifyOptions()); bErr == nil {
 			claims, vErr := node.verifyLocalCallerBiscuit(rawBiscuit)
 			if vErr != nil {
 				writeNodeOAuthError(w, http.StatusBadRequest, "invalid_grant", vErr.Error())
 				return
+			}
+			if !fromLocalSocket(r) {
+				if popErr := node.enforceSidecarHTTPSHWPoPWithService(r, rawBiscuit, egressSvcType, egressSvcName); popErr != nil {
+					writeNodeOAuthError(w, http.StatusForbidden, "invalid_grant", popErr.Error())
+					return
+				}
 			}
 			baseBiscuit = rawBiscuit
 			expiresAt = claims.Expiration
@@ -609,37 +954,35 @@ func handleNodeOAuthToken(node *AgentMeshNode, sidecarToken string, w http.Respo
 			writeNodeOAuthError(w, http.StatusBadRequest, "invalid_grant", "subject_token is not a valid Biscuit")
 			return
 		} else {
-			// External JWT: exchange at the Control Plane.
-			if requestedTokenType != api.TokenTypeJWT {
-				resp, exErr := node.ExchangeSubjectJWT(r.Context(), subjectToken, subjectTokenType, tar, seal)
-				if exErr != nil {
-					subjectRejected(exErr)
-					return
-				}
-				expIn := int64(300)
-				if resp.GetExpireTime().IsValid() {
-					expIn = int64(time.Until(resp.GetExpireTime().AsTime()).Seconds())
-					if expIn <= 0 {
-						expIn = 1
-					}
-				}
-				writeNodeOAuthTokenResponse(w, base64.StdEncoding.EncodeToString(resp.GetBiscuitToken()), api.TokenTypeBiscuit, expIn, scope)
-				return
-			}
-			resp, exErr := node.ExchangeSubjectJWT(r.Context(), subjectToken, subjectTokenType, tar, false)
+			// External JWT: exchange at the Control Plane. Never bypass the
+			// caller's local enclave taint floor with an early untainted return.
+			exchangeSeal := seal && requestedTokenType != api.TokenTypeJWT && localFloor == nil
+			resp, exErr := node.ExchangeSubjectJWT(r.Context(), subjectToken, subjectTokenType, tar, exchangeSeal)
 			if exErr != nil {
 				subjectRejected(exErr)
 				return
 			}
 			baseBiscuit = resp.GetBiscuitToken()
+			tarAppliedByCP = true
 			if resp.GetExpireTime().IsValid() {
 				expiresAt = resp.GetExpireTime().AsTime()
+			}
+			if requestedTokenType != api.TokenTypeJWT && localFloor == nil {
+				expIn := int64(300)
+				if !expiresAt.IsZero() {
+					expIn = int64(time.Until(expiresAt).Seconds())
+					if expIn <= 0 {
+						expIn = 1
+					}
+				}
+				writeNodeOAuthTokenResponse(w, base64.StdEncoding.EncodeToString(baseBiscuit), api.TokenTypeBiscuit, expIn, scope)
+				return
 			}
 		}
 	} else {
 		// No subject_token (or "self"): authenticate caller via a client
 		// assertion or the sidecar gate, and use the caller's Biscuit if
-		// provided, or the node's own Biscuit.
+		// provided, or the node's own Biscuit (preserving per-domain taint).
 		var callerBiscuit []byte
 		if hasClientAssertion {
 			resp, exErr := node.ExchangeSubjectJWT(r.Context(), clientAssertion, api.TokenTypeJWT, nil, false)
@@ -657,9 +1000,32 @@ func handleNodeOAuthToken(node *AgentMeshNode, sidecarToken string, w http.Respo
 			}
 		}
 		if len(callerBiscuit) > 0 {
+			if !fromLocalSocket(r) {
+				if popErr := node.enforceSidecarHTTPSHWPoPWithService(r, callerBiscuit, egressSvcType, egressSvcName); popErr != nil {
+					writeNodeOAuthError(w, http.StatusForbidden, "invalid_grant", popErr.Error())
+					return
+				}
+			}
 			baseBiscuit = callerBiscuit
 		} else {
-			baseBiscuit = node.GetIdentity()
+			if separateOperator && !fromOperatorSocket(r) && (r.TLS == nil || len(r.TLS.VerifiedChains) == 0) {
+				writeNodeOAuthError(w, http.StatusForbidden, "access_denied", "Operator custody socket or verified mTLS required to mint tokens from standing node identity")
+				return
+			}
+			rawNode := node.GetIdentity()
+			if len(rawNode) == 0 {
+				writeNodeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "Node has no identity biscuit")
+				return
+			}
+			if hasLocalDomain {
+				if err := node.taintCtrl.EnsureWorkingBiscuit(localDomainID, rawNode, node.inboundVerifyOptions()); err != nil {
+					writeNodeOAuthError(w, http.StatusForbidden, "access_denied", fmt.Sprintf("Failed to load enclave working biscuit: %v", err))
+					return
+				}
+				baseBiscuit = node.taintCtrl.WorkingBiscuitCopy(localDomainID)
+			} else {
+				baseBiscuit = rawNode
+			}
 		}
 		if len(baseBiscuit) == 0 {
 			writeNodeOAuthError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "Node has no identity biscuit")
@@ -670,30 +1036,30 @@ func handleNodeOAuthToken(node *AgentMeshNode, sidecarToken string, w http.Respo
 		}
 	}
 
-	if tar != nil {
+	if tar != nil && !tarAppliedByCP {
 		if tar.GetExpireTime().IsValid() && (expiresAt.IsZero() || tar.GetExpireTime().AsTime().Before(expiresAt)) {
 			expiresAt = tar.GetExpireTime().AsTime()
 		}
-		baseBiscuit, err = identity.AttenuateBiscuit(baseBiscuit, tar)
+		baseBiscuit, err = identity.AttenuateBiscuitWithOptions(rand.Reader, baseBiscuit, tar, node.inboundVerifyOptions())
 		if err != nil {
 			writeNodeOAuthError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("Failed to attenuate biscuit: %v", err))
-			return
-		}
-	}
-	if seal {
-		baseBiscuit, err = identity.SealBiscuit(baseBiscuit)
-		if err != nil {
-			writeNodeOAuthError(w, http.StatusInternalServerError, "server_error", fmt.Sprintf("Failed to seal biscuit: %v", err))
 			return
 		}
 	}
 
 	// If the caller explicitly requested an outbound border JWT for an egress resource:
 	if requestedTokenType == api.TokenTypeJWT {
+		if seal {
+			baseBiscuit, err = identity.SealBiscuit(baseBiscuit)
+			if err != nil {
+				writeNodeOAuthError(w, http.StatusInternalServerError, "server_error", fmt.Sprintf("Failed to seal biscuit: %v", err))
+				return
+			}
+		}
 		dest := ""
 		for _, res := range resources {
-			if after, ok := strings.CutPrefix(res, api.EgressServicePrefix); ok {
-				dest = after
+			if strings.HasPrefix(strings.ToLower(res), api.EgressServicePrefix) {
+				dest = res[len(api.EgressServicePrefix):]
 				break
 			}
 		}
@@ -701,7 +1067,7 @@ func handleNodeOAuthToken(node *AgentMeshNode, sidecarToken string, w http.Respo
 			writeNodeOAuthError(w, http.StatusBadRequest, "invalid_target", "requested_token_type=jwt requires an egress://<destination> resource")
 			return
 		}
-		stsResp, stsErr := node.MintBorderJWT(r.Context(), baseBiscuit, dest, audience)
+		stsResp, stsErr := node.MintBorderJWTWithPayload(r.Context(), baseBiscuit, dest, audience, payloadSHA256)
 		if stsErr != nil {
 			writeNodeOAuthError(w, http.StatusForbidden, "access_denied", stsErr.Error())
 			return
@@ -715,6 +1081,24 @@ func handleNodeOAuthToken(node *AgentMeshNode, sidecarToken string, w http.Respo
 		}
 		writeNodeOAuthTokenResponse(w, stsResp.GetJwt(), api.TokenTypeJWT, expIn, scope)
 		return
+	}
+
+	// Returning a Biscuit to a tainted local workload MUST cryptographically
+	// stamp the enclave taint floor onto the returned Biscuit (failing closed
+	// if baseBiscuit was already sealed so the floor cannot be appended).
+	if hasLocalDomain && localFloor != nil {
+		baseBiscuit, err = stampTaintFloorOnBiscuit(baseBiscuit, localFloor, node.inboundVerifyOptions())
+		if err != nil {
+			writeNodeOAuthError(w, http.StatusForbidden, "access_denied", err.Error())
+			return
+		}
+	}
+	if seal {
+		baseBiscuit, err = identity.SealBiscuit(baseBiscuit)
+		if err != nil {
+			writeNodeOAuthError(w, http.StatusInternalServerError, "server_error", fmt.Sprintf("Failed to seal biscuit: %v", err))
+			return
+		}
 	}
 
 	expIn := int64(300)
@@ -781,7 +1165,7 @@ func handleNodeOAuthRevoke(node *AgentMeshNode, sidecarToken string, w http.Resp
 		return
 	}
 
-	rawBiscuit, err := decodeBiscuitToken(tokenStr)
+	rawBiscuit, err := decodeBiscuitTokenWithOptions(tokenStr, node.inboundVerifyOptions())
 	if err != nil {
 		// Per RFC 7009 Section 2.2, invalid tokens still return 200 OK if the
 		// client is authenticated, or 400 if unrecognizable and unauthenticated.

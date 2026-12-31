@@ -16,10 +16,10 @@ package node
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -329,6 +329,12 @@ func (n *AgentMeshNode) purgeLabelGateVerdicts() {
 // still held to the floor — the whole point of a floor is that the party being
 // constrained does not get to opt out of it by saying nothing.
 func (n *AgentMeshNode) VerifyProvider(ctx context.Context, peerID peer.ID, required map[string]string, service string) error {
+	if n.IsRestoreFrozen() {
+		return ErrRestoreGateFrozen
+	}
+	if n.revocations.IsPeerIDBanned(peerID) {
+		return fmt.Errorf("provider %s is banned", peerID)
+	}
 	floor, err := n.effectiveEgressFloor()
 	if err != nil {
 		return err
@@ -337,19 +343,33 @@ func (n *AgentMeshNode) VerifyProvider(ctx context.Context, peerID peer.ID, requ
 	// still verifies that the peer holds a control-plane-signed biscuit bound
 	// to it, which is what makes a discovered peer a provider at all.
 	key := labelGateKey(peerID, required, floor) + "=svc=" + service
-	if until, ok := n.peerLabelGate.Get(key); ok && time.Now().Before(until) {
-		return nil
+	now := time.Now()
+	if n.peerLabelGate != nil {
+		if _, ok := n.peerLabelGate.GetWithMargin(key, now, 0, func(tags tokenCacheTags, cachedAt time.Time) bool {
+			return n.isTokenCacheTagsRevoked(tags, cachedAt, now)
+		}); ok {
+			return nil
+		}
 	}
 
+	checkStartedAt := time.Now()
 	providerBiscuit, err := n.fetchPeerBiscuit(ctx, peerID)
 	if err != nil {
 		return fmt.Errorf("provider %s labels unverifiable: %w: %w", peerID, ErrProviderUnreachable, err)
 	}
-	if err := n.checkProvider(providerBiscuit, peerID, required, service); err != nil {
+	tags, err := n.checkProviderWithTags(providerBiscuit, peerID, required, service)
+	if err != nil {
 		return err
 	}
-
-	n.peerLabelGate.Add(key, time.Now().Add(labelGateTTL))
+	if n.peerLabelGate != nil {
+		if !n.peerLabelGate.AddIfNotRevoked(key, struct{}{}, time.Now().Add(labelGateTTL), tags, checkStartedAt, func(t tokenCacheTags, at time.Time) bool {
+			return n.isTokenCacheTagsRevoked(t, at, time.Now())
+		}) {
+			return fmt.Errorf("provider %s credential revoked", peerID)
+		}
+	} else if n.isTokenCacheTagsRevoked(tags, checkStartedAt, time.Now()) {
+		return fmt.Errorf("provider %s credential revoked", peerID)
+	}
 	return nil
 }
 
@@ -359,45 +379,53 @@ func (n *AgentMeshNode) checkPeerLabels(providerBiscuit []byte, peerID peer.ID, 
 }
 
 // checkProvider verifies the provider's biscuit (control-plane signature,
-// expiry, binding to peerID) and evaluates the caller's requirement, the
-// operator's egress floor and, for a named service, the publish grant
-// against its attested facts.
+// expiry, binding to peerID, revocation state) and evaluates the caller's
+// requirement, the operator's egress floor and, for a named service, the
+// publish grant against its attested facts.
 func (n *AgentMeshNode) checkProvider(providerBiscuit []byte, peerID peer.ID, required map[string]string, service string) error {
+	_, err := n.checkProviderWithTags(providerBiscuit, peerID, required, service)
+	return err
+}
+
+func (n *AgentMeshNode) checkProviderWithTags(providerBiscuit []byte, peerID peer.ID, required map[string]string, service string) (tokenCacheTags, error) {
+	if n.revocations.IsPeerIDBanned(peerID) {
+		return tokenCacheTags{}, fmt.Errorf("provider %s is banned", peerID)
+	}
 	floor, err := n.effectiveEgressFloor()
 	if err != nil {
-		return err
+		return tokenCacheTags{}, err
 	}
 	if len(providerBiscuit) == 0 {
-		return fmt.Errorf("provider %s returned no identity biscuit; not an enrolled peer (required labels %v, egress floor %v)", peerID, required, floor)
+		return tokenCacheTags{}, fmt.Errorf("provider %s returned no identity biscuit; not an enrolled peer (required labels %v, egress floor %v)", peerID, required, floor)
 	}
 
-	n.keysMu.RLock()
-	trustedKeys := make([]ed25519.PublicKey, 0, len(n.trustedKeys))
-	for _, tk := range n.trustedKeys {
-		trustedKeys = append(trustedKeys, tk.Key)
-	}
-	n.keysMu.RUnlock()
-	if len(trustedKeys) == 0 {
-		return fmt.Errorf("no trusted control plane keys loaded")
+	opts := n.scopedVerifyOptions(time.Now())
+	if len(opts.TrustedTier0) == 0 && len(opts.TrustedLegacy) == 0 {
+		return tokenCacheTags{}, fmt.Errorf("no trusted control plane keys loaded")
 	}
 
-	b, key, err := identity.VerifyBiscuitAndGetKey(providerBiscuit, peerID, trustedKeys, n.BiscuitTimeout)
+	parsed, _, key, _, _, tier1Cert, err := identity.VerifyBiscuitWithScopeAuthorizer(providerBiscuit, peerID, n.BiscuitTimeout, opts)
 	if err != nil {
-		return fmt.Errorf("provider %s biscuit verification failed: %w", peerID, err)
+		return tokenCacheTags{}, fmt.Errorf("provider %s biscuit verification failed: %w", peerID, err)
 	}
+	b := parsed.Biscuit
 	if n.IsBiscuitRevoked(b) {
 		logger.Warnw("Rejecting provider with revoked biscuit", "peer_id", peerID.String())
-		return fmt.Errorf("provider %s biscuit is revoked", peerID)
+		return tokenCacheTags{}, fmt.Errorf("provider %s biscuit is revoked", peerID)
 	}
 	// Only nodes host services. A router's or an admin's biscuit is a valid
 	// mesh identity but not a provider, and must not be dialled as one.
-	if err := identity.RequireRole(b, key, api.RoleNode, n.BiscuitTimeout); err != nil {
-		return fmt.Errorf("provider %s is not enrolled as a node: %w", peerID, err)
+	if err := identity.RequireRoleWithKey(b, key, api.RoleNode, n.BiscuitTimeout); err != nil {
+		return tokenCacheTags{}, fmt.Errorf("provider %s is not enrolled as a node: %w", peerID, err)
 	}
 
-	authorizer, err := b.Authorizer(key, identity.AuthorizerOptions(n.BiscuitTimeout)...)
+	var tier1Scope *api.IssuerScopeConstraints
+	if tier1Cert != nil {
+		tier1Scope = tier1Cert.GetScope()
+	}
+	authorizer, err := identity.NewScopedAuthorizer(b, key, tier1Scope, n.BiscuitTimeout)
 	if err != nil {
-		return fmt.Errorf("provider %s authorizer instantiation failed: %w", peerID, err)
+		return tokenCacheTags{}, fmt.Errorf("provider %s authorizer instantiation failed: %w", peerID, err)
 	}
 	// Two checks, not one merged set: the floor is the operator's and no
 	// caller input reaches it. Both are conjunctions, and the authorizer ANDs
@@ -405,14 +433,14 @@ func (n *AgentMeshNode) checkProvider(providerBiscuit []byte, peerID peer.ID, re
 	if len(required) > 0 {
 		check, err := api.LabelCheck(required)
 		if err != nil {
-			return err
+			return tokenCacheTags{}, err
 		}
 		authorizer.AddCheck(check)
 	}
 	if len(floor) > 0 {
 		check, err := api.LabelCheck(floor)
 		if err != nil {
-			return err
+			return tokenCacheTags{}, err
 		}
 		authorizer.AddCheck(check)
 	}
@@ -422,27 +450,35 @@ func (n *AgentMeshNode) checkProvider(providerBiscuit []byte, peerID peer.ID, re
 			err = fmt.Errorf("%w: %w", ErrLabelsNotSatisfied, err)
 		}
 		if len(floor) > 0 {
-			return fmt.Errorf("provider %s does not attest every label of the caller requirement %v and the egress floor %v: %w", peerID, required, floor, err)
+			return tokenCacheTags{}, fmt.Errorf("provider %s does not attest every label of the caller requirement %v and the egress floor %v: %w", peerID, required, floor, err)
 		}
-		return fmt.Errorf("provider %s does not attest every label of %v: %w", peerID, required, err)
+		return tokenCacheTags{}, fmt.Errorf("provider %s does not attest every label of %v: %w", peerID, required, err)
+	}
+	tags, err := n.checkAuthorizerRevocations(parsed, authorizer, peerID, time.Now())
+	if err != nil {
+		return tokenCacheTags{}, fmt.Errorf("provider %s credential revoked: %w", peerID, err)
+	}
+	if !slices.Contains(tags.PeerIDs, peerID.String()) {
+		tags.PeerIDs = append(tags.PeerIDs, peerID.String())
 	}
 	if service != "" && service != "system://"+api.CatalogTarget {
 		// The catalog is every node's own and names no published service.
 		svcType, svcName := api.ParseServiceTarget(service)
 		if svcType == "" || svcName == "" {
-			return fmt.Errorf("service %q must be <type>://<name>", service)
+			return tokenCacheTags{}, fmt.Errorf("service %q must be <type>://<name>", service)
 		}
 		n.MeshPolicyMu.RLock()
 		meshRules := n.MeshPolicyRules
 		n.MeshPolicyMu.RUnlock()
-		if err := identity.RequirePublish(b, key, svcType, svcName, meshRules, n.BiscuitTimeout); err != nil {
+		auditorFloorRank := n.auditorTierFloorForPeers(tags.PeerIDs, time.Now())
+		if err := identity.RequirePublishWithKey(b, key, svcType, svcName, meshRules, auditorFloorRank, n.BiscuitTimeout, tier1Scope); err != nil {
 			if stopped, _ := authorizerLimit(err); stopped {
-				return fmt.Errorf("provider %s grant for %s undecided: %w", peerID, service, err)
+				return tokenCacheTags{}, fmt.Errorf("provider %s grant for %s undecided: %w", peerID, service, err)
 			}
-			return fmt.Errorf("%w: %w", ErrProviderNotGranted, err)
+			return tokenCacheTags{}, fmt.Errorf("%w: %w", ErrProviderNotGranted, err)
 		}
 	}
-	return nil
+	return tags, nil
 }
 
 // peerBiscuitFetch is one credential handshake in flight to a peer. Every
@@ -531,6 +567,9 @@ func (n *AgentMeshNode) fetchPeerBiscuitEvidence(ctx context.Context, peerID pee
 	n.preparePeerAddrs(ctx, peerID)
 	dialCtx, cancel := context.WithTimeout(labelGateDialContext(ctx), labelGateDialTimeout)
 	defer cancel()
+	if n.restoreFrozen.Load() {
+		return peerBiscuitObservation{}, ErrRestoreGateFrozen
+	}
 	s, err := n.Host.NewStream(dialCtx, peerID, api.AuthProtocolID)
 	if err != nil {
 		return peerBiscuitObservation{}, fmt.Errorf("failed to open auth stream: %w", err)
@@ -542,7 +581,10 @@ func (n *AgentMeshNode) fetchPeerBiscuitEvidence(ctx context.Context, peerID pee
 		return peerBiscuitObservation{}, fmt.Errorf("authenticated connection peer %s does not match requested peer %s", connectionPeer, peerID)
 	}
 
-	authBytes, err := proto.Marshal(&api.AuthFrame{Biscuit: ourBiscuit})
+	if n.restoreFrozen.Load() {
+		return peerBiscuitObservation{}, ErrRestoreGateFrozen
+	}
+	authBytes, err := proto.Marshal(&api.AuthFrame{Biscuit: ourBiscuit, QuorumMinEpoch: n.quorumMinEpoch.Load()})
 	if err != nil {
 		return peerBiscuitObservation{}, fmt.Errorf("marshal auth frame: %w", err)
 	}
@@ -564,6 +606,9 @@ func (n *AgentMeshNode) fetchPeerBiscuitEvidence(ctx context.Context, peerID pee
 	}
 	if !resp.Success {
 		return peerBiscuitObservation{}, fmt.Errorf("auth rejected: %s", resp.Error)
+	}
+	if err := n.checkPeerQuorumMinEpoch(resp.GetQuorumMinEpoch()); err != nil {
+		return peerBiscuitObservation{}, err
 	}
 	return peerBiscuitObservation{
 		Biscuit:        resp.Biscuit,

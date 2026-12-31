@@ -28,7 +28,6 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/ratelimit"
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -172,9 +171,7 @@ func TestHandleBannedEvent(t *testing.T) {
 	}
 
 	for _, spelling := range []string{banned.String(), peer.ToCid(banned).String()} {
-		revokedCache, _ := lru.New[string, int64](10)
 		node := &AgentMeshNode{
-			revokedPeers:   revokedCache,
 			BiscuitTimeout: 500 * time.Millisecond,
 		}
 
@@ -184,7 +181,7 @@ func TestHandleBannedEvent(t *testing.T) {
 			EventTime: timestamppb.Now(),
 		})
 
-		if !node.revokedPeers.Contains(banned.String()) {
+		if !node.IsPeerBanned(banned.String()) {
 			t.Errorf("peer announced as %q is not revoked under its canonical id", spelling)
 		}
 		if gater := (&nodeConnGate{node: node}); gater.InterceptPeerDial(banned) {
@@ -205,14 +202,8 @@ func TestBannedPeerCanonicalisation(t *testing.T) {
 	canonicalID := p.String()
 	cidv1ID := peer.ToCid(p).String()
 
-	revokedCache, err := lru.New[string, int64](10)
-	if err != nil {
-		t.Fatalf("failed to create revocation cache: %v", err)
-	}
 	node := &AgentMeshNode{
-		revokedPeers:      revokedCache,
-		peerLastEventTime: make(map[string]int64),
-		BiscuitTimeout:    500 * time.Millisecond,
+		BiscuitTimeout: 500 * time.Millisecond,
 	}
 
 	ts := time.Now().UnixMilli()
@@ -222,11 +213,19 @@ func TestBannedPeerCanonicalisation(t *testing.T) {
 		EventTime: timestamppb.New(time.UnixMilli(ts)),
 	})
 
-	if !node.revokedPeers.Contains(canonicalID) {
-		t.Errorf("revokedPeers missing canonical ID %q (event used %q)", canonicalID, cidv1ID)
+	if !node.IsPeerBanned(canonicalID) {
+		t.Errorf("revocations missing canonical ID %q (event used %q)", canonicalID, cidv1ID)
 	}
-	if got := node.peerLastEventTime[canonicalID]; got != ts {
-		t.Errorf("peerLastEventTime[%q] = %d, want %d", canonicalID, got, ts)
+	if got := node.revocations.BannedPeerCount(); got != 1 {
+		t.Errorf("BannedPeerCount = %d, want 1 canonical entry", got)
+	}
+	// Out-of-order older legacy event for same peer (even under canonical spelling) must be rejected.
+	if err := node.applyVerifiedRevocationEvent(&api.MeshEvent{
+		Type:      api.MeshEvent_BANNED,
+		PeerId:    canonicalID,
+		EventTime: timestamppb.New(time.UnixMilli(ts - 1000)),
+	}); err == nil {
+		t.Errorf("expected older legacy event for %q to be rejected", canonicalID)
 	}
 }
 
@@ -837,11 +836,7 @@ func TestFindProvidersSkipsRevoked(t *testing.T) {
 	}
 	dir.add(key, hostB.ID(), hostB.Addrs()...)
 
-	revokedCache, err := lru.New[string, int64](10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	node := &AgentMeshNode{Host: hostA, Directory: directory, revokedPeers: revokedCache}
+	node := &AgentMeshNode{Host: hostA, Directory: directory}
 
 	// Positive control: the record is findable before the ban, so a later
 	// empty result is the guard and not a lookup that never worked.
@@ -853,7 +848,7 @@ func TestFindProvidersSkipsRevoked(t *testing.T) {
 		t.Fatalf("expected to find %s as provider, got %v", hostB.ID(), providers)
 	}
 
-	node.revokedPeers.Add(hostB.ID().String(), time.Now().UnixMilli())
+	node.BanPeer(hostB.ID(), time.Now())
 
 	providers, err = node.FindProvidersByName(ctx, api.ServiceType_SERVICE_TYPE_MCP, "revoked-svc")
 	if err != nil {

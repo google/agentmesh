@@ -199,7 +199,8 @@ func newAttemptWriter(dst http.ResponseWriter) *attemptWriter {
 	return &attemptWriter{dst: dst, header: http.Header{}}
 }
 
-func (a *attemptWriter) Header() http.Header { return a.header }
+func (a *attemptWriter) Header() http.Header         { return a.header }
+func (a *attemptWriter) Unwrap() http.ResponseWriter { return a.dst }
 
 func (a *attemptWriter) WriteHeader(code int) {
 	if a.started || a.retryable {

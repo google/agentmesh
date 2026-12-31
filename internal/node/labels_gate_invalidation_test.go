@@ -16,12 +16,13 @@ package node
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/google/agentmesh/api"
@@ -60,19 +61,24 @@ func TestSyncMeshPolicyPurgesLabelGateVerdicts(t *testing.T) {
 			}))
 			defer server.Close()
 
-			node := newPolicySyncNode(t, tt.firstRules)
+			node, cpPriv := newPolicySyncNode(t, tt.firstRules)
 			// First sync establishes the baseline policy.
-			syncPolicy(t, node, tt.firstRules)
+			syncPolicy(t, node, cpPriv, 1, tt.firstRules)
 
 			key := labelGateKey(peer.ID("provider"), nil, nil) + "=svc=mcp://calc"
-			node.peerLabelGate.Add(key, time.Now().Add(labelGateTTL))
-			if _, ok := node.peerLabelGate.Get(key); !ok {
+			now := time.Now()
+			node.peerLabelGate.Add(key, struct{}{}, now.Add(labelGateTTL), tokenCacheTags{}, now)
+			if _, ok := node.peerLabelGate.GetWithMargin(key, now, 0, nil); !ok {
 				t.Fatal("precondition: the verdict should be cached before the policy changes")
 			}
 
-			syncPolicy(t, node, tt.secondRules)
+			secondEpoch := uint64(1)
+			if tt.wantPurged {
+				secondEpoch = 2
+			}
+			syncPolicy(t, node, cpPriv, secondEpoch, tt.secondRules)
 
-			_, cached := node.peerLabelGate.Get(key)
+			_, cached := node.peerLabelGate.GetWithMargin(key, now, 0, nil)
 			if cached == tt.wantPurged {
 				t.Fatalf("verdict cached = %v after a policy sync, want cached = %v", cached, !tt.wantPurged)
 			}
@@ -84,21 +90,22 @@ func TestSyncMeshPolicyPurgesLabelGateVerdicts(t *testing.T) {
 // key, so stale entries would never match again; purging keeps the invariant
 // that no verdict outlives the policy it was reached under.
 func TestSetManagedPolicyPurgesLabelGateVerdicts(t *testing.T) {
-	node := newPolicySyncNode(t, nil)
+	node, _ := newPolicySyncNode(t, nil)
 
 	key := labelGateKey(peer.ID("provider"), nil, nil) + "=svc=mcp://calc"
-	node.peerLabelGate.Add(key, time.Now().Add(labelGateTTL))
+	now := time.Now()
+	node.peerLabelGate.Add(key, struct{}{}, now.Add(labelGateTTL), tokenCacheTags{}, now)
 
 	node.SetManagedPolicy(&api.ManagedPolicy{})
 
-	if _, cached := node.peerLabelGate.Get(key); cached {
+	if _, cached := node.peerLabelGate.GetWithMargin(key, now, 0, nil); cached {
 		t.Fatal("a managed-policy change must drop cached label-gate verdicts")
 	}
 }
 
 // newPolicySyncNode builds the smallest node syncMeshPolicy needs: a store with
-// a control-plane URL and a cached identity.
-func newPolicySyncNode(t *testing.T, rules []string) *AgentMeshNode {
+// a control-plane URL, a cached identity, and a trusted control-plane signing key.
+func newPolicySyncNode(t *testing.T, rules []string) (*AgentMeshNode, ed25519.PrivateKey) {
 	t.Helper()
 	store, err := NewStore(t.TempDir())
 	if err != nil {
@@ -106,21 +113,29 @@ func newPolicySyncNode(t *testing.T, rules []string) *AgentMeshNode {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	cache, err := lru.New[string, time.Time](labelGateCacheSize)
+	cpPub, cpPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	node := &AgentMeshNode{Store: store, peerLabelGate: cache}
+	cache := newIndexedTokenCache[struct{}](labelGateCacheSize)
+	node := &AgentMeshNode{
+		Store:         store,
+		peerLabelGate: cache,
+		trustedKeys:   []TrustedKey{{Key: cpPub}},
+	}
 	node.SetIdentityCache([]byte("identity"))
-	return node
+	return node, cpPriv
 }
 
-// syncPolicy points the node at a control plane answering with rules and runs
-// one policy sync. The URL is rewritten on each call so a test can change the
-// policy between syncs.
-func syncPolicy(t *testing.T, node *AgentMeshNode, rules []string) {
+// syncPolicy points the node at a control plane answering with a signed policy
+// response at epoch and runs one policy sync. The URL is rewritten on each call
+// so a test can change the policy between syncs.
+func syncPolicy(t *testing.T, node *AgentMeshNode, cpPriv ed25519.PrivateKey, epoch uint64, rules []string) {
 	t.Helper()
 	resp := &api.PolicyConfigGetResponse{DatalogRules: rules}
+	if err := api.SignPolicyResponse(resp, epoch, 0, cpPriv, time.Now()); err != nil {
+		t.Fatalf("SignPolicyResponse: %v", err)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/policies", protoHandler(t, resp))
 	server := httptest.NewServer(mux)
@@ -131,5 +146,38 @@ func syncPolicy(t *testing.T, node *AgentMeshNode, rules []string) {
 	}
 	if err := node.syncMeshPolicy(context.Background()); err != nil {
 		t.Fatalf("syncMeshPolicy: %v", err)
+	}
+}
+
+func TestIndexedTokenCachePurgeClearsEntriesAndSecondaryIndices(t *testing.T) {
+	now := time.Now()
+	c := newIndexedTokenCache[string](8)
+	var subj, hw [32]byte
+	subj[0] = 1
+	hw[0] = 2
+	c.Add("k1", "v1", now.Add(time.Hour), tokenCacheTags{
+		PeerIDs:        []string{"peer-1"},
+		SubjectDigests: [][32]byte{subj},
+		BiscuitIDs:     []string{"bid-1"},
+		HWKeyHashes:    [][32]byte{hw},
+	}, now)
+	c.Add("k2", "v2", now.Add(time.Hour), tokenCacheTags{PeerIDs: []string{"peer-2"}}, now)
+
+	c.Purge()
+
+	if got := c.Len(); got != 0 {
+		t.Fatalf("Len() after Purge = %d, want 0", got)
+	}
+	if n := c.PurgeByPeer("peer-1"); n != 0 {
+		t.Fatalf("PurgeByPeer after Purge = %d, want 0", n)
+	}
+	if n := c.PurgeBySubject(subj); n != 0 {
+		t.Fatalf("PurgeBySubject after Purge = %d, want 0", n)
+	}
+	if n := c.PurgeByBiscuitID("bid-1"); n != 0 {
+		t.Fatalf("PurgeByBiscuitID after Purge = %d, want 0", n)
+	}
+	if n := c.PurgeByHWKey(hw); n != 0 {
+		t.Fatalf("PurgeByHWKey after Purge = %d, want 0", n)
 	}
 }

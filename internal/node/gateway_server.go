@@ -121,6 +121,10 @@ func StartGatewaySidecarServer(
 			return
 		}
 		defer rt.releaseMesh(ms)
+		if ms.node.IsRestoreFrozen() {
+			http.Error(w, "Service Unavailable: Post-Restore Entropy Gate Frozen", http.StatusServiceUnavailable)
+			return
+		}
 		handleNodeOAuthToken(ms.node, token, w, r)
 	})))
 	mux.Handle("/oauth/revoke", rejectWrappedAgentOnSocket(rt, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -133,6 +137,10 @@ func StartGatewaySidecarServer(
 			return
 		}
 		defer rt.releaseMesh(ms)
+		if ms.node.IsRestoreFrozen() {
+			http.Error(w, "Service Unavailable: Post-Restore Entropy Gate Frozen", http.StatusServiceUnavailable)
+			return
+		}
 		handleNodeOAuthRevoke(ms.node, token, w, r)
 	})))
 
@@ -210,6 +218,10 @@ func StartGatewaySidecarServer(
 			return
 		}
 		defer rt.releaseMesh(ms)
+		if ms.node.IsRestoreFrozen() {
+			http.Error(w, "Service Unavailable: Post-Restore Entropy Gate Frozen", http.StatusServiceUnavailable)
+			return
+		}
 		handleIdentityEvidence(ms.node, w, r)
 	})))))
 	mux.Handle("/mesh/identity/", rejectWrappedAgentOnSocket(rt, withAuth(token, true, requireIdentityEvidenceTransport(http.HandlerFunc(handleIdentityEvidenceNotFound)))))
@@ -223,6 +235,10 @@ func StartGatewaySidecarServer(
 			return
 		}
 		defer rt.releaseMesh(ms)
+		if ms.node.IsRestoreFrozen() {
+			http.Error(w, "Service Unavailable: Post-Restore Entropy Gate Frozen", http.StatusServiceUnavailable)
+			return
+		}
 		handlePeerEvidence(ms.node, w, r)
 	})))))
 	mux.Handle("/mesh/", withDynamicMeshAuth(rt, token, false, true, func(ms *meshSession, w http.ResponseWriter, r *http.Request) {
@@ -1067,6 +1083,7 @@ func withDynamicMeshAuth(
 		if requireConnected {
 			h = withMeshConnection(ms.node, h)
 		}
+		h = withNotRestoreFrozen(ms.node, h)
 		withCallerOrTokenAuth(ms.node, token, allowAuthFallback, h).ServeHTTP(w, r)
 	})
 }

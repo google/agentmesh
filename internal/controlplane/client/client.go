@@ -21,6 +21,7 @@ package client
 import (
 	"bytes"
 	"context"
+	stdcrypto "crypto"
 	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/base64"
@@ -269,15 +270,52 @@ func (c *Client) FetchInfo(ctx context.Context) (*api.ControlPlaneInfoResponse, 
 // (api.VerifyKeysResponse): whoever answers the URL must already be the
 // control plane, not become it.
 func (c *Client) FetchKeys(ctx context.Context, trusted []ed25519.PublicKey) ([]ed25519.PublicKey, error) {
+	keys, _, err := c.FetchKeysFull(ctx, trusted)
+	return keys, err
+}
+
+// FetchKeysFull is FetchKeys returning the verified KeysResponse envelope as
+// well (including trusted_third_party_keys, root_keys, and intermediate_certs).
+func (c *Client) FetchKeysFull(ctx context.Context, trusted []ed25519.PublicKey) ([]ed25519.PublicKey, *api.KeysResponse, error) {
+	return c.FetchKeysFullV2(ctx, trusted, nil)
+}
+
+// FetchKeysFullV2 fetches /keys and verifies it against trustedTier0 (v2
+// threshold signature) when non-empty, or against legacy trusted Ed25519 keys.
+func (c *Client) FetchKeysFullV2(ctx context.Context, trusted []ed25519.PublicKey, trustedTier0 map[uint32]stdcrypto.PublicKey) ([]ed25519.PublicKey, *api.KeysResponse, error) {
 	var resp api.KeysResponse
 	if err := c.get(ctx, "/keys", nil, nil, &resp); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if len(trustedTier0) > 0 {
+		now := time.Now()
+		if err := api.VerifyKeysResponseV2(&resp, trustedTier0, now); err != nil {
+			return nil, nil, fmt.Errorf("/keys v2 response rejected: %w", err)
+		}
+		var edKeys []ed25519.PublicKey
+		for _, rk := range resp.GetRootKeys() {
+			if !api.IsTier0RootKeyID(rk.GetRootKeyId()) {
+				continue
+			}
+			if nbf := rk.GetNotBeforeTime(); nbf != nil && now.Before(nbf.AsTime()) {
+				continue
+			}
+			if exp := rk.GetExpireTime(); exp != nil && !now.Before(exp.AsTime()) {
+				continue
+			}
+			if pub, err := api.ParseSigningPublicKey(rk.GetAlgorithm(), rk.GetPublicKey()); err == nil {
+				if ed, ok := pub.(ed25519.PublicKey); ok {
+					edKeys = append(edKeys, ed)
+				}
+			}
+		}
+		return edKeys, &resp, nil
 	}
 	keys, err := api.VerifyKeysResponse(&resp, trusted, time.Now())
 	if err != nil {
-		return nil, fmt.Errorf("/keys response rejected: %w", err)
+		return nil, nil, fmt.Errorf("/keys response rejected: %w", err)
 	}
-	return keys, nil
+	return keys, &resp, nil
 }
 
 // FetchPolicy is GET /policies, authenticated with the caller's biscuit and
@@ -302,13 +340,29 @@ func (c *Client) FetchEgress(ctx context.Context, biscuit []byte) (*api.EgressAs
 	return &egress, nil
 }
 
+// FetchEgressFlowMetadata is GET /egress?scope=flow_metadata, returning
+// sanitized mesh-wide (Name, FlowRoles, TaintLabels) classifications for all
+// egress destinations so workload nodes enforce tainting on remote gateways.
+func (c *Client) FetchEgressFlowMetadata(ctx context.Context, biscuit []byte) (*api.EgressAssignmentsResponse, error) {
+	var egress api.EgressAssignmentsResponse
+	if err := c.get(ctx, "/egress?scope=flow_metadata", biscuit, api.EgressChallenge, &egress); err != nil {
+		return nil, err
+	}
+	return &egress, nil
+}
+
 // FetchRevocations is GET /revocations, authenticated with the caller's
-// biscuit and signed challenge: the revoked Biscuit IDs and banned peer IDs
-// currently tracked by the control plane.
-func (c *Client) FetchRevocations(ctx context.Context, biscuit []byte) (*api.RevocationsResponse, error) {
+// biscuit and signed challenge: the revoked Biscuit IDs, banned peer IDs,
+// hardware-key/subject revocations, and tier downgrades currently tracked by
+// the control plane. The response is accepted only if verified under a trusted
+// legacy or Tier-0 key (api.VerifyRevocationsResponse).
+func (c *Client) FetchRevocations(ctx context.Context, biscuit []byte, trustedLegacy []ed25519.PublicKey, trustedTier0 map[uint32]stdcrypto.PublicKey) (*api.RevocationsResponse, error) {
 	var revocations api.RevocationsResponse
 	if err := c.get(ctx, "/revocations", biscuit, api.RevocationsChallenge, &revocations); err != nil {
 		return nil, err
+	}
+	if err := api.VerifyRevocationsResponse(&revocations, trustedLegacy, trustedTier0, time.Now()); err != nil {
+		return nil, fmt.Errorf("/revocations response rejected: %w", err)
 	}
 	return &revocations, nil
 }

@@ -159,6 +159,16 @@ type Options struct {
 	// FIPS enables strict FIPS 140-3 transport, TLS, and key-type enforcement
 	// for this router. Also activated automatically when fipsmode.Active() is true.
 	FIPS bool
+	// Stratum assigns this router to a network topology tier (Stratum-0 core
+	// DHT backbone or Stratum-1 edge ingress). Stratum-0 routers strictly
+	// forbid external HTTP ingress.
+	Stratum api.NetworkStratum
+	// RedactPeerGraph suppresses reporting connected_peers in router leases.
+	RedactPeerGraph bool
+	// DirectoryWALPath, when non-empty, persists signed directory records and
+	// withdrawal tombstones in a bbolt write-ahead log so receipted records
+	// survive router restarts without causing RECORD_OMISSION false positives.
+	DirectoryWALPath string
 }
 
 // Default sets default values for options.
@@ -215,6 +225,17 @@ func (o *Options) Validate() error {
 	for _, s := range o.ExternalAddrs {
 		if _, err := multiaddr.NewMultiaddr(s); err != nil {
 			return fmt.Errorf("external address %q: %w", s, err)
+		}
+	}
+	if err := api.ValidateNetworkStratum(o.Stratum); err != nil {
+		return fmt.Errorf("stratum: %w", err)
+	}
+	if o.Stratum == api.NetworkStratum_NETWORK_STRATUM_2_ENDPOINT {
+		return fmt.Errorf("router stratum must not be NETWORK_STRATUM_2_ENDPOINT")
+	}
+	if o.Stratum == api.NetworkStratum_NETWORK_STRATUM_0_CORE {
+		if o.IngressAddr != "" || strings.TrimSpace(o.IngressURL) != "" || o.AdvertiseSinglePortIngress || o.IngressTLSCertPath != "" || o.IngressTLSKeyPath != "" || o.HTTPFallbackHandler != nil {
+			return fmt.Errorf("Stratum-0 core router forbids external HTTP ingress (IngressAddr, IngressURL, AdvertiseSinglePortIngress, HTTPFallbackHandler, and ingress TLS paths must be unset)")
 		}
 	}
 	if err := tlsconfig.ValidatePair(o.IngressTLSCertPath, o.IngressTLSKeyPath); err != nil {

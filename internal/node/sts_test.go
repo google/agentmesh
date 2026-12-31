@@ -313,24 +313,136 @@ func TestNodeOAuthRevokeAndSyncRevocations(t *testing.T) {
 	// so the node's own client reaches cpServer without touching
 	// http.DefaultTransport, which every other test's background request
 	// also reads.
+	signResp := true
 	cpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/revocations" {
 			http.NotFound(w, r)
 			return
 		}
-		payload, _ := proto.Marshal(&api.RevocationsResponse{
+		revResp := &api.RevocationsResponse{
 			RevocationIds: []string{revIDHex},
-		})
+		}
+		if signResp {
+			if err := api.SignRevocationsResponse(revResp, 0, h.cpPriv, time.Now()); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		payload, err := proto.Marshal(revResp)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		w.Header().Set("Content-Type", "application/x-protobuf")
 		_, _ = w.Write(payload)
 	}))
 	defer cpServer.Close()
 
+	// Unsigned /revocations response must be refused fail-closed.
+	signResp = false
+	if err := h.node.syncRevocations(context.Background(), cpServer.URL); err == nil {
+		t.Fatalf("syncRevocations accepted unsigned response, want error")
+	}
+
+	// Signed /revocations response is verified and revokes thirdBiscuit.
+	signResp = true
 	if err := h.node.syncRevocations(context.Background(), cpServer.URL); err != nil {
 		t.Fatalf("syncRevocations: %v", err)
 	}
 	if _, err := h.node.VerifyLocalBiscuit(thirdBiscuit); err == nil {
 		t.Fatalf("expected thirdBiscuit to be rejected after syncRevocations")
+	}
+}
+
+func TestSyncRevocationsReplayProtection(t *testing.T) {
+	h := newSTSNodeHarness(t)
+	evilPriv, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evilPeer, err := peer.IDFromPrivateKey(evilPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorPriv, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priorBannedPeer, err := peer.IDFromPrivateKey(priorPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	// Snapshot R0 captured at T0 = now-30s (within freshness window, carrying
+	// priorBannedPeer so reconcileBannedPeers actually runs, before evilPeer was banned).
+	r0 := &api.RevocationsResponse{
+		QuorumEpoch:       2,
+		RevocationHeadSeq: 10,
+		BannedPeerIds:     []string{priorBannedPeer.String()},
+	}
+	if err := api.SignRevocationsResponse(r0, 0, h.cpPriv, now.Add(-30*time.Second)); err != nil {
+		t.Fatalf("SignRevocationsResponse(R0): %v", err)
+	}
+	// Snapshot R1 captured at T1 = now-5s (after evilPeer was banned).
+	r1 := &api.RevocationsResponse{
+		QuorumEpoch:       2,
+		RevocationHeadSeq: 11,
+		BannedPeerIds:     []string{priorBannedPeer.String(), evilPeer.String()},
+	}
+	if err := api.SignRevocationsResponse(r1, 0, h.cpPriv, now.Add(-5*time.Second)); err != nil {
+		t.Fatalf("SignRevocationsResponse: %v", err)
+	}
+	// Stale snapshot (> 5m old).
+	stale := &api.RevocationsResponse{}
+	if err := api.SignRevocationsResponse(stale, 0, h.cpPriv, now.Add(-api.KeysResponseFreshness-time.Minute)); err != nil {
+		t.Fatalf("SignRevocationsResponse(stale): %v", err)
+	}
+
+	var served *api.RevocationsResponse
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/revocations" {
+			http.NotFound(w, r)
+			return
+		}
+		payload, err := proto.Marshal(served)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	// 1. Stale snapshot must be rejected fail-closed.
+	served = stale
+	if err := h.node.syncRevocations(context.Background(), srv.URL); err == nil {
+		t.Fatal("syncRevocations accepted stale response, want error")
+	}
+
+	// 2. Peer evilPeer banned at T0+10s via gossip before any /revocations poll;
+	// replaying R0 (signed at T0) must NOT unban evilPeer because effectiveAt = min(sign_time, fetchedAt).
+	h.node.banPeer(evilPeer, now.Add(-20*time.Second))
+	served = r0
+	if err := h.node.syncRevocations(context.Background(), srv.URL); err != nil {
+		t.Fatalf("syncRevocations(R0): %v", err)
+	}
+	if !h.node.IsPeerBanned(evilPeer.String()) {
+		t.Fatal("replayed /revocations snapshot R0 from before ban unbanned evilPeer")
+	}
+
+	// 3. Advance watermark to R1 (epoch 2, seq 11, sign_time T1); replaying R0 must fail outright.
+	served = r1
+	if err := h.node.syncRevocations(context.Background(), srv.URL); err != nil {
+		t.Fatalf("syncRevocations: %v", err)
+	}
+	served = r0
+	if err := h.node.syncRevocations(context.Background(), srv.URL); err == nil {
+		t.Fatal("syncRevocations accepted regressed watermark replay R0 after R1, want error")
+	}
+	if !h.node.IsPeerBanned(evilPeer.String()) {
+		t.Fatal("evilPeer must remain banned after rejected replay R0")
 	}
 }
 
@@ -1015,9 +1127,9 @@ func TestCrossNodeBiscuitAndBannedPeerRejection(t *testing.T) {
 		t.Fatalf("expected ext_authz to reject foreign Biscuit with spoofed X-Mesh-Peer-Id, got %d", authzRec.Code)
 	}
 
-	// 3. Banning the local peer in revokedPeers causes VerifyLocalBiscuit and ext_authz to reject.
-	h.node.revokedPeers.Add(h.peerID.String(), time.Now().Unix())
-	defer h.node.revokedPeers.Remove(h.peerID.String())
+	// 3. Banning the local peer in revocations causes VerifyLocalBiscuit and ext_authz to reject.
+	h.node.BanPeer(h.peerID, time.Now())
+	defer h.node.UnbanPeer(h.peerID)
 
 	if _, err := h.node.VerifyLocalBiscuit(h.nodeBiscuit); err == nil {
 		t.Fatal("expected VerifyLocalBiscuit to reject banned peer")

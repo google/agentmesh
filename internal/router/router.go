@@ -17,6 +17,7 @@ package router
 import (
 	"bytes"
 	"context"
+	stdcrypto "crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
@@ -44,6 +45,7 @@ import (
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/p2plimits"
 	"github.com/google/agentmesh/internal/ratelimit"
+	"github.com/google/agentmesh/internal/revocation"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	golog "github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p"
@@ -99,10 +101,7 @@ type routerConnGate struct {
 }
 
 func (g *routerConnGate) InterceptPeerDial(p peer.ID) bool {
-	if _, banned := g.r.bannedPeers.Load(p); banned {
-		return false
-	}
-	return true
+	return !g.r.IsPeerBanned(p)
 }
 
 func (g *routerConnGate) InterceptAddrDial(peer.ID, multiaddr.Multiaddr) bool {
@@ -114,7 +113,7 @@ func (g *routerConnGate) InterceptAccept(network.ConnMultiaddrs) bool {
 }
 
 func (g *routerConnGate) InterceptSecured(_ network.Direction, p peer.ID, _ network.ConnMultiaddrs) bool {
-	if _, banned := g.r.bannedPeers.Load(p); banned {
+	if g.r.IsPeerBanned(p) {
 		return false
 	}
 	if g.r.fipsActive() {
@@ -141,7 +140,7 @@ type relayACL struct {
 }
 
 func (a *relayACL) AllowReserve(p peer.ID, addr multiaddr.Multiaddr) bool {
-	if _, banned := a.r.bannedPeers.Load(p); banned {
+	if a.r.IsPeerBanned(p) {
 		logger.Debugf("[Relay] Rejecting reservation for %s: peer is banned", p)
 		return false
 	}
@@ -176,11 +175,11 @@ func (r *Router) reservationTTL() time.Duration {
 }
 
 func (a *relayACL) AllowConnect(src peer.ID, srcAddr multiaddr.Multiaddr, dest peer.ID) bool {
-	if _, banned := a.r.bannedPeers.Load(src); banned {
+	if a.r.IsPeerBanned(src) {
 		logger.Debugf("[Relay] Rejecting connect from %s to %s: src is banned", src, dest)
 		return false
 	}
-	if _, banned := a.r.bannedPeers.Load(dest); banned {
+	if a.r.IsPeerBanned(dest) {
 		logger.Debugf("[Relay] Rejecting connect from %s to %s: dest is banned", src, dest)
 		return false
 	}
@@ -252,10 +251,18 @@ func (r *Router) admitPeer(p peer.ID, expiry time.Time) {
 	}
 }
 
-// memberCredential is a verified credential and the key that verified it.
+// memberCredential is a verified credential, the key that verified it, and its
+// extracted revocation tags for synchronous eviction across all revocation types.
 type memberCredential struct {
-	biscuit *biscuit.Biscuit
-	key     ed25519.PublicKey
+	biscuit        *biscuit.Biscuit
+	rawBiscuit     []byte
+	key            stdcrypto.PublicKey
+	tier1Scope     *api.IssuerScopeConstraints
+	rootKeyID      uint32
+	hasRootKeyID   bool
+	peerIDs        []string
+	subjectDigests [][sha256.Size]byte
+	hwKeyHashes    [][sha256.Size]byte
 }
 
 // forgetPeer is the reverse of admitPeer, and drops the circuit addresses
@@ -399,6 +406,7 @@ type Router struct {
 	DHT                *dht.IpfsDHT
 	PubSub             *pubsub.PubSub
 	EventTopic         *pubsub.Topic
+	RevocationTopic    *pubsub.Topic
 	authenticatedPeers sync.Map
 	// credentials is the credential each admitted member presented, as
 	// memberCredential, for what the directory checks against it.
@@ -406,12 +414,35 @@ type Router struct {
 	// policy is the mesh policy as the control plane renders it
 	// (PolicyConfigGetResponse.datalog_rules), what a member's credential is
 	// evaluated with besides its own facts; nil until the first sync.
-	policy      atomic.Pointer[meshPolicy]
-	bannedPeers sync.Map
+	policy atomic.Pointer[meshPolicy]
 	// directory is how the mesh keeps its directory, read from /info at
 	// start (syncDirectory); records is the records this router holds.
 	directory api.DirectorySettings
 	records   *recordStore
+	// rosterMu guards the verified /info stratum roster and epoch salt used
+	// for Stratum-0 committee selection and Stratum-1 DHT exclusion.
+	rosterMu            sync.RWMutex
+	seenSignedInfo      bool
+	infoHydrated        bool
+	lastInfoSignTime    time.Time
+	quorumEpoch         uint64
+	quorumMinEpoch      atomic.Uint64
+	kademliaEpochSalt   []byte
+	routerRoster        map[peer.ID]*api.RouterInfo
+	stratum0Roster      []*api.RouterInfo
+	edgeRouters         map[peer.ID]bool
+	activePartitionCert *api.PartitionSubEpochCert
+	partitionCertChain  []*api.PartitionSubEpochCert
+	partitionBaseSalt   []byte
+	partitionAnchorTime time.Time
+	// catchingUp suppresses issuing signed placement receipts and directory
+	// answers during cold-boot replay until catchUpUntil elapses and
+	// syncRevocations completes.
+	catchingUp        atomic.Bool
+	revocationsSynced atomic.Bool
+	catchUpUntil      atomic.Int64 // unix nano; 0 when no TTL wait is active
+	watermarkMu       sync.Mutex
+	latestWatermarks  map[uint64]*api.EventWatermarkReceipt
 	// peerRouters is the other routers of the mesh, as /info lists them or as
 	// a handshake proved them: held whatever the load and never sent away.
 	peerRouters sync.Map
@@ -456,11 +487,17 @@ type Router struct {
 	// trustedPublicKeys is what the control plane signs with now, the set
 	// every peer credential is verified against; credential is this
 	// router's own. Both are guarded by keysMu.
-	trustedPublicKeys []ed25519.PublicKey
-	credential        credential
-	keysMu            sync.RWMutex
-	enrollMu          sync.Mutex
-	privKey           crypto.PrivKey
+	trustedPublicKeys     []ed25519.PublicKey
+	trustedTier0Keys      map[uint32]stdcrypto.PublicKey
+	intermediateCerts     map[uint32]*api.IntermediateIssuerCert
+	lastKeysEpoch         uint64
+	trustedThirdPartyKeys []*api.ThirdPartyVerifierKey
+	credential            credential
+	keysMu                sync.RWMutex
+	hwPoPNonceOnce        sync.Once
+	hwPoPNonceCache       *identity.HWPoPNonceCache
+	enrollMu              sync.Mutex
+	privKey               crypto.PrivKey
 	// refreshMu serializes credential issuance: the control plane redeems
 	// only the last biscuit it issued.
 	refreshMu sync.Mutex
@@ -488,7 +525,22 @@ type Router struct {
 	ingressTransportsMu sync.Mutex
 	ingressTransports   []*http.Transport
 
-	revokedTokens revocationSet
+	revocations             revocation.Store
+	revocationStrikes       revocation.StrikeTracker
+	revPushMu               sync.Mutex
+	revPushClosed           bool
+	revPushInFlight         map[string]int
+	revPushSemOnce          sync.Once
+	revPushSem              chan struct{}
+	revReplayOnce           sync.Once
+	revReplayLimiter        *ratelimit.PeerRateLimiter
+	revUnknownKeySyncMu     sync.Mutex
+	lastUnknownKeySync      time.Time
+	revSyncMu               sync.Mutex
+	hasRevocationsWatermark bool
+	lastRevocationsSignTime time.Time
+	lastRevocationsEpoch    uint64
+	lastRevocationsHeadSeq  uint64
 
 	// identityLoggedAt is when the "Router Online" line was last written.
 	identityLoggedAt atomic.Pointer[time.Time]
@@ -577,6 +629,9 @@ func (r *Router) Start() (retErr error) {
 	if err := fipsp2p.ValidatePrivateKey(priv, r.fipsActive()); err != nil {
 		return err
 	}
+	if r.config.Stratum != api.NetworkStratum_NETWORK_STRATUM_UNSPECIFIED && priv.Type() != crypto.Ed25519 {
+		return fmt.Errorf("stratified directory mode requires an Ed25519 peer identity key (got %v)", priv.Type())
+	}
 	r.privKey = priv
 
 	peerID, err := peer.IDFromPrivateKey(priv)
@@ -592,12 +647,58 @@ func (r *Router) Start() (retErr error) {
 		}
 	}
 
-	// 3. Initial Keys Sync
+	// 3. Open directory WAL (if configured) BEFORE syncDirectory so persisted
+	// /info watermarks reject stale replayed /info responses on the first poll.
+	var (
+		walStore    *recordStore
+		walHadState bool
+	)
+	defer func() {
+		// Once walStore is assigned to r.records, the outer r.Close() defer
+		// owns closing it strictly after closing r.Host and waiting on r.wg.
+		if walStore != nil && r.records != walStore {
+			_ = walStore.close()
+		}
+	}()
+	if r.config.DirectoryWALPath != "" {
+		rs, hadState, walErr := newRecordStoreWithWAL(r.directorySettings().RecordTTL, r.config.DirectoryWALPath, time.Now())
+		if walErr != nil {
+			return walErr
+		}
+		walStore = rs
+		walHadState = hadState
+		// Stay in CATCHING_UP on every start until revocations sync finishes;
+		// on cold boot without durable state, also wait RecordTTL so missing
+		// prior receipts cannot trigger false-positive RECORD_OMISSION proofs.
+		r.catchingUp.Store(true)
+		if hadState {
+			if ep, seq, h, ok := rs.loadRevocationHead(); ok {
+				if err := r.revocations.RecordRevocationHead(ep, seq, h); err != nil {
+					logger.Warnf("[Directory] Failed to restore revocation head from WAL: %v", err)
+				}
+			}
+			if st, ep, ok := rs.loadInfoWatermark(); ok {
+				r.rosterMu.Lock()
+				r.seenSignedInfo = true
+				r.lastInfoSignTime = st
+				r.quorumEpoch = ep
+				r.rosterMu.Unlock()
+				if ep > 0 {
+					r.AdvanceQuorumMinEpoch(ep)
+				}
+			}
+		}
+	}
+
+	// 4. Initial Keys & Directory Sync
 	if err := r.syncKeys(); err != nil {
 		return fmt.Errorf("failed initial keys sync: %w", err)
 	}
 	if err := r.syncDirectory(); err != nil {
 		return err
+	}
+	if r.isStratifiedMode() && r.privKey != nil && r.privKey.Type() != crypto.Ed25519 {
+		return fmt.Errorf("stratified directory mode requires an Ed25519 peer identity key (got %v)", r.privKey.Type())
 	}
 
 	// 4. Initialize libp2p host
@@ -657,7 +758,32 @@ func (r *Router) Start() (retErr error) {
 		return err
 	}
 	r.DHT = kadDHT
-	r.records = newRecordStore(r.directory.RecordTTL)
+	dirTTL := r.directorySettings().RecordTTL
+	if walStore != nil {
+		walStore.setTTL(dirTTL)
+		r.records = walStore
+		if !walHadState {
+			r.catchUpUntil.Store(time.Now().Add(dirTTL).UnixNano())
+		}
+		// Persist any /info watermark learned during pre-host syncDirectory.
+		r.rosterMu.RLock()
+		seen := r.seenSignedInfo
+		lastST := r.lastInfoSignTime
+		lastEp := r.quorumEpoch
+		r.rosterMu.RUnlock()
+		if seen {
+			if err := walStore.saveInfoWatermark(lastST, lastEp); err != nil {
+				logger.Warnf("[Directory] Failed to persist /info watermark to WAL: %v", err)
+			}
+		}
+		// Prune only expired/invalid/revoked records (never policy-derived
+		// publish grants, since syncPolicy runs asynchronously after Start).
+		if err := r.pruneRevokedDirectoryRecords(nil); err != nil {
+			r.handleDirectoryWALErr("startup directory revocation prune", err)
+		}
+	} else {
+		r.records = newRecordStore(dirTTL)
+	}
 
 	if err = kadDHT.Bootstrap(r.ctx); err != nil {
 		return err
@@ -674,8 +800,15 @@ func (r *Router) Start() (retErr error) {
 	}
 
 	// Setup PubSub. StrictSign is the default; pinned because the event
-	// validator trusts msg.GetFrom().
-	ps, err := pubsub.NewGossipSub(r.ctx, gated, pubsub.WithMessageSignaturePolicy(pubsub.StrictSign))
+	// validator trusts msg.GetFrom(). Enlarge validation and outbound queues so
+	// general traffic bursts cannot tail-drop priority revocations.
+	ps, err := pubsub.NewGossipSub(
+		r.ctx,
+		gated,
+		pubsub.WithMessageSignaturePolicy(pubsub.StrictSign),
+		pubsub.WithValidateQueueSize(1024),
+		pubsub.WithPeerOutboundQueueSize(1024),
+	)
 	if err != nil {
 		return err
 	}
@@ -686,6 +819,9 @@ func (r *Router) Start() (retErr error) {
 	if err := ps.RegisterTopicValidator(api.GossipEvents, r.validateMeshEvent); err != nil {
 		return fmt.Errorf("register mesh event validator: %w", err)
 	}
+	if err := ps.RegisterTopicValidator(api.GossipRevocations, r.validateRevocationEvent); err != nil {
+		return fmt.Errorf("register revocation event validator: %w", err)
+	}
 
 	topic, err := ps.Join(api.GossipEvents)
 	if err != nil {
@@ -693,11 +829,19 @@ func (r *Router) Start() (retErr error) {
 	}
 	r.EventTopic = topic
 
+	revTopic, err := ps.Join(api.GossipRevocations)
+	if err != nil {
+		return err
+	}
+	r.RevocationTopic = revTopic
+
 	// Setup authentication stream handler
 	hostNode.SetStreamHandler(api.AuthProtocolID, recoverStreamHandler("AuthHandshake", r.HandleAuthHandshake))
 	// The directory a member asks this router for, and routers place
 	// records on each other through.
 	gated.SetStreamHandler(api.DirectoryProtocolID, recoverStreamHandler("Directory", r.handleDirectory))
+	// Direct router-to-router priority revocation push fallback (bypasses PubSub).
+	gated.SetStreamHandler(api.RevocationPushProtocolID, recoverStreamHandler("RevocationPush", r.HandleRevocationPush))
 
 	// Clean authenticated status on peer disconnection
 	hostNode.Network().Notify(&network.NotifyBundle{
@@ -718,13 +862,14 @@ func (r *Router) Start() (retErr error) {
 	r.isReady.Store(true)
 
 	// 5. Start background routines
-	r.wg.Add(5)
+	r.wg.Add(6)
 	go r.runControlPlaneSyncLoop()
 	go r.runShedLoop()
 	go r.listenForControlPlaneEvents(r.ctx)
+	go r.listenForRevocationEvents(r.ctx)
 	go func() {
 		defer r.wg.Done()
-		r.records.runSweep(r.ctx, recordSweepInterval(r.directory.RecordTTL))
+		r.records.runSweep(r.ctx, recordSweepInterval(r.directorySettings().RecordTTL))
 	}()
 	go func() {
 		defer r.wg.Done()
@@ -789,14 +934,32 @@ func (r *Router) enroll(peerID peer.ID) error {
 		return err
 	}
 
+	if len(r.getTrustedTier0Keys()) > 0 && len(r.cloneIntermediateCerts()) == 0 {
+		_ = r.syncKeys()
+	}
+	if opts := r.scopedVerifyOptions(time.Now()); len(opts.TrustedTier0) > 0 {
+		b, key, _, _, err := identity.VerifyBiscuitWithScope(enrollResp.BiscuitToken, peerID, r.config.BiscuitTimeout, opts)
+		if err != nil {
+			return fmt.Errorf("enrolled biscuit token failed scoped verification: %w", err)
+		}
+		if err := identity.RequireRoleWithKey(b, key, r.config.RequiredRole, r.config.BiscuitTimeout); err != nil {
+			return fmt.Errorf("enrolled biscuit token lacks required role %q: %w", r.config.RequiredRole, err)
+		}
+	} else {
+		if len(enrollResp.ControlPlanePublicKey) != ed25519.PublicKeySize {
+			return fmt.Errorf("enrolled control plane public key has invalid length %d", len(enrollResp.ControlPlanePublicKey))
+		}
+		if err := identity.VerifyBiscuitRole(enrollResp.BiscuitToken, enrollResp.ControlPlanePublicKey, r.config.RequiredRole, r.config.BiscuitTimeout); err != nil {
+			return fmt.Errorf("enrolled biscuit token lacks required role %q: %w", r.config.RequiredRole, err)
+		}
+	}
+
 	r.keysMu.Lock()
 	r.credential = newCredential(enrollResp.BiscuitToken, enrollResp.ExpireTime, nil)
-	r.trustedPublicKeys = []ed25519.PublicKey{enrollResp.ControlPlanePublicKey}
-	r.keysMu.Unlock()
-
-	if err := identity.VerifyBiscuitRole(enrollResp.BiscuitToken, enrollResp.ControlPlanePublicKey, r.config.RequiredRole, r.config.BiscuitTimeout); err != nil {
-		return fmt.Errorf("enrolled biscuit token lacks required role %q: %w", r.config.RequiredRole, err)
+	if len(r.trustedTier0Keys) == 0 {
+		r.trustedPublicKeys = []ed25519.PublicKey{enrollResp.ControlPlanePublicKey}
 	}
+	r.keysMu.Unlock()
 
 	return nil
 }
@@ -936,14 +1099,32 @@ func (r *Router) enrollBootstrap(peerID peer.ID) error {
 		return fmt.Errorf("enrollment not approved (status: %v)", enrollResp.Status)
 	}
 
+	if len(r.getTrustedTier0Keys()) > 0 && len(r.cloneIntermediateCerts()) == 0 {
+		_ = r.syncKeys()
+	}
+	if opts := r.scopedVerifyOptions(time.Now()); len(opts.TrustedTier0) > 0 {
+		b, key, _, _, err := identity.VerifyBiscuitWithScope(enrollResp.BiscuitToken, peerID, r.config.BiscuitTimeout, opts)
+		if err != nil {
+			return fmt.Errorf("enrolled biscuit token failed scoped verification: %w", err)
+		}
+		if err := identity.RequireRoleWithKey(b, key, r.config.RequiredRole, r.config.BiscuitTimeout); err != nil {
+			return fmt.Errorf("enrolled biscuit token lacks required role %q: %w", r.config.RequiredRole, err)
+		}
+	} else {
+		if len(enrollResp.ControlPlanePublicKey) != ed25519.PublicKeySize {
+			return fmt.Errorf("enrolled control plane public key has invalid length %d", len(enrollResp.ControlPlanePublicKey))
+		}
+		if err := identity.VerifyBiscuitRole(enrollResp.BiscuitToken, enrollResp.ControlPlanePublicKey, r.config.RequiredRole, r.config.BiscuitTimeout); err != nil {
+			return fmt.Errorf("enrolled biscuit token lacks required role %q: %w", r.config.RequiredRole, err)
+		}
+	}
+
 	r.keysMu.Lock()
 	r.credential = newCredential(enrollResp.BiscuitToken, enrollResp.ExpireTime, nil)
-	r.trustedPublicKeys = []ed25519.PublicKey{enrollResp.ControlPlanePublicKey}
-	r.keysMu.Unlock()
-
-	if err := identity.VerifyBiscuitRole(enrollResp.BiscuitToken, enrollResp.ControlPlanePublicKey, r.config.RequiredRole, r.config.BiscuitTimeout); err != nil {
-		return fmt.Errorf("enrolled biscuit token lacks required role %q: %w", r.config.RequiredRole, err)
+	if len(r.trustedTier0Keys) == 0 {
+		r.trustedPublicKeys = []ed25519.PublicKey{enrollResp.ControlPlanePublicKey}
 	}
+	r.keysMu.Unlock()
 
 	logger.Infof("Router bootstrap enrollment approved! Biscuit received.")
 	return nil
@@ -1022,20 +1203,137 @@ func (r *Router) recoverAfterLease401() error {
 	return r.reEnroll()
 }
 
+// SetTrustedTier0Keys pins external KMS/HSM or BFT threshold Tier-0 root verifying keys keyed by
+// unified 32-bit RootKeyID for /keys v2, /info, /revocations, and /policies
+// verification. Invalid key IDs and nil/typed-nil keys are ignored.
+func (r *Router) SetTrustedTier0Keys(keys map[uint32]stdcrypto.PublicKey) {
+	r.keysMu.Lock()
+	if len(keys) == 0 {
+		r.trustedTier0Keys = nil
+		r.lastKeysEpoch = 0
+		r.intermediateCerts = nil
+	} else {
+		cp := make(map[uint32]stdcrypto.PublicKey, len(keys))
+		for k, v := range keys {
+			if !api.IsTier0RootKeyID(k) || api.IsNilInterfaceOrValue(v) {
+				continue
+			}
+			if ed, ok := v.(ed25519.PublicKey); ok {
+				cp[k] = slices.Clone(ed)
+			} else {
+				cp[k] = v
+			}
+		}
+		r.trustedTier0Keys = cp
+	}
+	r.keysMu.Unlock()
+}
+
+func (r *Router) getTrustedTier0Keys() map[uint32]stdcrypto.PublicKey {
+	r.keysMu.RLock()
+	defer r.keysMu.RUnlock()
+	if len(r.trustedTier0Keys) == 0 {
+		return nil
+	}
+	cp := make(map[uint32]stdcrypto.PublicKey, len(r.trustedTier0Keys))
+	for k, v := range r.trustedTier0Keys {
+		cp[k] = v
+	}
+	return cp
+}
+
 func (r *Router) syncKeys() error {
 	// Only a set signed by a key this router already trusts may replace
 	// the trust set; anything else is whoever answered the URL.
-	newKeys, err := r.controlPlane(10*time.Second).FetchKeys(r.ctx, r.getTrustedPublicKeys())
+	trustedTier0 := r.getTrustedTier0Keys()
+	newKeys, keysResp, err := r.controlPlane(10*time.Second).FetchKeysFullV2(r.ctx, r.getTrustedPublicKeys(), trustedTier0)
 	if err != nil {
 		return err
 	}
 
+	now := time.Now()
+	var (
+		updatedTier0 map[uint32]stdcrypto.PublicKey
+		validEdKeys  []ed25519.PublicKey
+		validCerts   map[uint32]*api.IntermediateIssuerCert
+		revokedIDs   []uint32
+	)
+	if len(trustedTier0) > 0 && keysResp != nil {
+		updatedTier0 = make(map[uint32]stdcrypto.PublicKey, len(keysResp.GetRootKeys()))
+		for _, rk := range keysResp.GetRootKeys() {
+			if !api.IsTier0RootKeyID(rk.GetRootKeyId()) {
+				continue
+			}
+			if nbf := rk.GetNotBeforeTime(); nbf != nil && now.Before(nbf.AsTime()) {
+				continue
+			}
+			if exp := rk.GetExpireTime(); exp != nil && !now.Before(exp.AsTime()) {
+				continue
+			}
+			pub, pErr := api.ParseSigningPublicKey(rk.GetAlgorithm(), rk.GetPublicKey())
+			if pErr != nil {
+				continue
+			}
+			updatedTier0[rk.GetRootKeyId()] = pub
+			if ed, ok := pub.(ed25519.PublicKey); ok {
+				validEdKeys = append(validEdKeys, slices.Clone(ed))
+			}
+		}
+		if len(updatedTier0) == 0 {
+			return errors.New("/keys v2 returned no currently valid Tier-0 root keys")
+		}
+		revokedIDs = keysResp.GetRevokedIntermediateKeyIds()
+		revSet := make(map[uint32]bool, len(revokedIDs))
+		for _, id := range revokedIDs {
+			revSet[id] = true
+		}
+		if len(keysResp.GetIntermediateCerts()) > 0 {
+			validCerts = make(map[uint32]*api.IntermediateIssuerCert, len(keysResp.GetIntermediateCerts()))
+			for _, c := range keysResp.GetIntermediateCerts() {
+				if c == nil || revSet[c.GetKeyId()] {
+					continue
+				}
+				if parts, dErr := api.DecodeRootKeyID(c.GetKeyId()); dErr != nil || (parts.Class != api.RootKeyClassTier1WorkloadCell && parts.Class != api.RootKeyClassTier1PartitionCell) {
+					continue
+				}
+				if api.VerifyIntermediateIssuerCert(c, updatedTier0, now) == nil {
+					validCerts[c.GetKeyId()] = proto.Clone(c).(*api.IntermediateIssuerCert)
+				}
+			}
+		}
+		newKeys = validEdKeys
+	}
+
 	r.keysMu.Lock()
+	if len(updatedTier0) > 0 && keysResp != nil {
+		if keysResp.GetQuorumEpoch() < r.lastKeysEpoch {
+			last := r.lastKeysEpoch
+			r.keysMu.Unlock()
+			return fmt.Errorf("/keys v2 quorum_epoch rollback (%d < %d)", keysResp.GetQuorumEpoch(), last)
+		}
+		r.lastKeysEpoch = keysResp.GetQuorumEpoch()
+		r.trustedTier0Keys = updatedTier0
+		r.intermediateCerts = validCerts
+	}
 	changed := !samePublicKeys(r.trustedPublicKeys, newKeys)
-	r.trustedPublicKeys = newKeys
+	if len(newKeys) > 0 || len(trustedTier0) == 0 || len(updatedTier0) > 0 {
+		// In external KMS/HSM or BFT threshold, rotating Tier-0 from Ed25519 to P-256 leaves validEdKeys
+		// empty; clearing trustedPublicKeys removes the retired Ed25519 key.
+		r.trustedPublicKeys = newKeys
+	}
+	if keysResp != nil {
+		r.trustedThirdPartyKeys = slices.Clone(keysResp.GetTrustedThirdPartyKeys())
+	}
 	r.credential.pin(newKeys)
 	refresh := r.credential.predatesRotation(newKeys)
 	r.keysMu.Unlock()
+	if len(revokedIDs) > 0 {
+		exp := now.Add(24 * time.Hour)
+		for _, kid := range revokedIDs {
+			r.revocations.RevokeIntermediateKeyID(kid, exp, now)
+		}
+		r.evictRevokedCredentials()
+	}
 	if changed {
 		// The set a member's credential is verified against; a refusal
 		// with "no valid key found" is read against this line.
@@ -1055,6 +1353,31 @@ func (r *Router) syncKeys() error {
 
 	logger.Debugf("Synced %d valid public keys from control plane", len(newKeys))
 	return nil
+}
+
+// SetTrustedThirdPartyKeys replaces the router's cached control-plane-blessed
+// third-party verifier keys (for pre-ECDSA key pinning on ingress).
+func (r *Router) SetTrustedThirdPartyKeys(keys []*api.ThirdPartyVerifierKey) {
+	r.keysMu.Lock()
+	r.trustedThirdPartyKeys = slices.Clone(keys)
+	r.keysMu.Unlock()
+}
+
+func (r *Router) getHWPoPNonceCache() *identity.HWPoPNonceCache {
+	r.hwPoPNonceOnce.Do(func() {
+		r.hwPoPNonceCache = identity.NewHWPoPNonceCache(0)
+	})
+	return r.hwPoPNonceCache
+}
+
+func (r *Router) auditorTierFloorForPeers(peerIDs []string, now time.Time) int64 {
+	var worst int64
+	for _, pid := range peerIDs {
+		if ent, ok := r.revocations.PeerTierFloor(pid, now); ok && ent.Rank > worst {
+			worst = ent.Rank
+		}
+	}
+	return worst
 }
 
 // controlPlane reads the pull endpoints of the control plane.
@@ -1090,57 +1413,13 @@ func (r *Router) getTrustedPublicKeys() []ed25519.PublicKey {
 	return append([]ed25519.PublicKey(nil), r.trustedPublicKeys...)
 }
 
-func (r *Router) verifyEvent(event *api.MeshEvent) bool {
-	sig := event.Signature
-	event.Signature = nil
-	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(event)
-	event.Signature = sig
-	if err != nil {
-		logger.Errorf("[Router Event] Failed to marshal event for verification: %v", err)
-		return false
-	}
-
-	keys := r.getTrustedPublicKeys()
-	for _, pubKey := range keys {
-		if len(pubKey) == ed25519.PublicKeySize && ed25519.Verify(pubKey, data, sig) {
-			return true
-		}
-	}
-	return false
-}
-
 // meshEventFreshness bounds how far an event's timestamp may be from now
 // before it is treated as a replay (or a clock the router cannot trust).
 const (
-	meshEventFreshness    = 5 * time.Minute
+	meshEventFreshness    = api.KeysResponseFreshness
 	maxSeenMeshEvents     = 16384
 	defaultEventSyncFloor = 5 * time.Second
 )
-
-// validateMeshEvent is the GossipSub validator for api.GossipEvents: reject
-// (drop and do not forward) anything undecodable or not signed by a trusted
-// control plane, ignore anything stale.
-func (r *Router) validateMeshEvent(_ context.Context, from peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
-	var event api.MeshEvent
-	if err := proto.Unmarshal(msg.Data, &event); err != nil {
-		logger.Warnf("[Router Event] Rejecting undecodable event from %s", from)
-		return pubsub.ValidationReject
-	}
-	if !r.verifyEvent(&event) {
-		logger.Warnf("[Router Event] Potential spoofing attempt: invalid signature on event from %s", from)
-		return pubsub.ValidationReject
-	}
-	if event.EventTime == nil {
-		logger.Warnf("[Router Event] Dropping event without event_time from %s", from)
-		return pubsub.ValidationReject
-	}
-	eventTime := event.EventTime.AsTime()
-	if time.Since(eventTime) > meshEventFreshness || time.Until(eventTime) > meshEventFreshness {
-		logger.Warnf("[Router Event] Dropping stale or future event from %s", from)
-		return pubsub.ValidationIgnore
-	}
-	return pubsub.ValidationAccept
-}
 
 // markMeshEventSeen records eventSig in the handler-level replay deduplication
 // set for 2*meshEventFreshness and returns true if it was already processed.
@@ -1221,9 +1500,8 @@ func (r *Router) handleMeshEvent(event *api.MeshEvent) {
 		return
 	}
 
-	switch event.Type {
-	case api.MeshEvent_BANNED:
-		if event.PeerId != "" {
+	if api.IsPriorityRevocationEvent(event.Type) {
+		if event.Type == api.MeshEvent_BANNED && event.PeerId != "" {
 			if bannedPeer, err := peer.Decode(event.PeerId); err == nil {
 				var eventTime time.Time
 				if event.EventTime != nil {
@@ -1233,18 +1511,20 @@ func (r *Router) handleMeshEvent(event *api.MeshEvent) {
 					logger.Debugf("[Router Event] Ignoring stale BANNED event for peer %s (event_time=%s)", bannedPeer, eventTime.UTC().Format(time.RFC3339Nano))
 					return
 				}
-				logger.Infof("[Router Event] Received BANNED event for peer %s, evicting from authenticated peers and adding to blocklist", bannedPeer)
-				r.forgetPeer(bannedPeer)
-				r.records.removePeer(bannedPeer)
-				// The timestamp is what stops an /info answer that was
-				// already in flight from undoing this (see
-				// reconcileBannedPeers).
-				r.bannedPeers.Store(bannedPeer, now)
-				if r.Host != nil {
-					_ = r.Host.Network().ClosePeer(bannedPeer)
-				}
 			}
 		}
+		applied, err := r.applyVerifiedRevocationEvent(event)
+		if err != nil {
+			logger.Warnf("[Router Event] Skipped priority revocation event %v: %v", event.Type, err)
+			return
+		}
+		if applied {
+			r.pushRevocationToPeers(event)
+		}
+		return
+	}
+
+	switch event.Type {
 	case api.MeshEvent_KEY_ROTATION:
 		logger.Infof("[Router Event] Received KEY_ROTATION event, triggering control plane sync")
 		r.triggerSync()
@@ -1253,7 +1533,6 @@ func (r *Router) handleMeshEvent(event *api.MeshEvent) {
 		r.triggerSync()
 	}
 }
-
 func (r *Router) listenForControlPlaneEvents(ctx context.Context) {
 	defer r.wg.Done()
 	if r.EventTopic == nil {
@@ -1388,6 +1667,30 @@ func (r *Router) syncControlPlane() {
 	r.refreshExpiringCredential()
 }
 
+func (r *Router) acceptRevocationsWatermark(resp *api.RevocationsResponse) error {
+	signTime := resp.GetSignTime().AsTime()
+	epoch := resp.GetQuorumEpoch()
+	seq := resp.GetRevocationHeadSeq()
+	r.revSyncMu.Lock()
+	defer r.revSyncMu.Unlock()
+	if r.hasRevocationsWatermark {
+		if signTime.Before(r.lastRevocationsSignTime) {
+			return fmt.Errorf("revocations response sign_time %s regressed before %s", signTime.UTC().Format(time.RFC3339Nano), r.lastRevocationsSignTime.UTC().Format(time.RFC3339Nano))
+		}
+		if epoch < r.lastRevocationsEpoch {
+			return fmt.Errorf("revocations response quorum_epoch %d regressed before %d", epoch, r.lastRevocationsEpoch)
+		}
+		if epoch == r.lastRevocationsEpoch && seq < r.lastRevocationsHeadSeq {
+			return fmt.Errorf("revocations response revocation_head_seq %d regressed before %d in epoch %d", seq, r.lastRevocationsHeadSeq, epoch)
+		}
+	}
+	r.hasRevocationsWatermark = true
+	r.lastRevocationsSignTime = signTime
+	r.lastRevocationsEpoch = epoch
+	r.lastRevocationsHeadSeq = seq
+	return nil
+}
+
 func (r *Router) syncRevocations() error {
 	r.keysMu.RLock()
 	tok := r.credential.biscuit
@@ -1395,57 +1698,79 @@ func (r *Router) syncRevocations() error {
 	if len(tok) == 0 {
 		return nil
 	}
+	ctx := r.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	fetchedAt := time.Now()
-	resp, err := r.controlPlane(10*time.Second).FetchRevocations(r.ctx, tok)
+	tier0 := r.getTrustedTier0Keys()
+	var legacy []ed25519.PublicKey
+	if len(tier0) == 0 {
+		legacy = r.getTrustedPublicKeys()
+	}
+	resp, err := r.controlPlane(10*time.Second).FetchRevocations(ctx, tok, legacy, tier0)
 	if errors.Is(err, cpclient.ErrNotFound) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	expiry := fetchedAt.Add(24 * time.Hour)
-	for _, revID := range resp.GetRevocationIds() {
-		r.recordRevokedBiscuitID(revID, expiry)
+	if err := r.acceptRevocationsWatermark(resp); err != nil {
+		return err
 	}
-	r.evictRevokedCredentials()
-	if len(resp.GetBannedPeerIds()) > 0 {
-		r.reconcileBannedPeers(resp.GetBannedPeerIds(), fetchedAt)
+	downgradedPeers, err := r.revocations.SyncFromResponse(resp, fetchedAt)
+	if err != nil {
+		return fmt.Errorf("apply revocation response head: %w", err)
 	}
-	return nil
-}
-
-// evictRevokedCredentials removes any admitted peer (member or peer router)
-// whose stored Biscuit appears in revokedTokens and withdraws any directory
-// replicas placed on peer routers for that peer.
-func (r *Router) evictRevokedCredentials() {
-	type revokedPeerKeys struct {
-		pid  peer.ID
-		keys [][]byte
+	var persistErr error
+	if seq := resp.GetRevocationHeadSeq(); seq > 0 && len(resp.GetRevocationHeadHash()) == sha256.Size && r.records != nil {
+		var h [sha256.Size]byte
+		copy(h[:], resp.GetRevocationHeadHash())
+		if err := r.records.saveRevocationHead(resp.GetQuorumEpoch(), seq, h); err != nil {
+			persistErr = fmt.Errorf("persist synced revocation head: %w", err)
+			r.handleDirectoryWALErr("persist synced revocation head", err)
+		}
 	}
-	var toWithdraw []revokedPeerKeys
-	r.credentials.Range(func(k, v any) bool {
-		pid, ok := k.(peer.ID)
-		cred, credOK := v.(memberCredential)
-		if ok && credOK && r.isBiscuitRevoked(cred.biscuit) {
-			logger.Infof("[Revocations] Evicting peer %s with revoked biscuit", pid)
-			var keys [][]byte
-			if r.records != nil {
-				keys = r.records.keysOf(pid)
-				r.records.removePeer(pid)
-			}
-			r.forgetPeer(pid)
-			if r.Host != nil {
-				_ = r.Host.Network().ClosePeer(pid)
-			}
-			if len(keys) > 0 {
-				toWithdraw = append(toWithdraw, revokedPeerKeys{pid: pid, keys: keys})
+	def := &SuppressionDefenseRecord{RevocationsResponse: proto.Clone(resp).(*api.RevocationsResponse)}
+	if err := r.evictRevokedCredentialsWithDefense(def); err != nil {
+		persistErr = errors.Join(persistErr, err)
+	}
+	for _, p := range downgradedPeers {
+		var keys [][]byte
+		if r.records != nil {
+			keys = r.records.keysOf(p)
+		}
+		r.forgetPeer(p)
+		r.peerRouters.Delete(p)
+		if r.records != nil {
+			if err := r.records.removePeerWithDefense(p, def, fetchedAt); err != nil {
+				r.handleDirectoryWALErr("evict downgraded peer", err)
+				persistErr = errors.Join(persistErr, err)
 			}
 		}
-		return true
-	})
-	for _, item := range toWithdraw {
-		r.withdrawPeerReplicas(item.pid, item.keys)
+		if r.Host != nil {
+			r.Host.ConnManager().Unprotect(p, federationTag)
+			_ = r.Host.Network().ClosePeer(p)
+		}
+		if len(keys) > 0 {
+			r.withdrawPeerReplicas(p, keys)
+		}
 	}
+	if len(resp.GetBannedPeerIds()) > 0 {
+		effectiveAt := fetchedAt
+		if signTime := resp.GetSignTime().AsTime(); signTime.Before(effectiveAt) {
+			effectiveAt = signTime
+		}
+		if err := r.reconcileBannedPeersWithDefense(resp.GetBannedPeerIds(), effectiveAt, def); err != nil {
+			persistErr = errors.Join(persistErr, err)
+		}
+	}
+	if persistErr != nil {
+		return persistErr
+	}
+	r.revocationsSynced.Store(true)
+	r.maybeClearCatchingUp()
+	return nil
 }
 
 func (r *Router) replicaOpContext() (context.Context, context.CancelFunc) {
@@ -1508,125 +1833,24 @@ func (r *Router) replacePeerWithoutDocuments(pid peer.ID, addrs []multiaddr.Mult
 	})
 }
 
-const revokedPruneMin = 64
-
-// revocationSet holds active revoked Biscuit authority revocation IDs synced
-// from the control plane. Entries expire by timestamp and are never evicted by
-// capacity, so high-churn revocation cannot push live revocations out of the
-// deny list. Zero-value safe for test routers constructed as &Router{}.
-type revocationSet struct {
-	mu      sync.Mutex
-	entries map[string]time.Time
-	pruneAt int
-}
-
-func normalizeRevocationKey(revID string) string {
-	revID = strings.TrimSpace(revID)
-	if revID == "" {
-		return ""
-	}
-	if (len(revID) == 64 || len(revID) == 128) && isHexDigits(revID) {
-		if raw, err := hex.DecodeString(revID); err == nil && len(raw) > 0 {
-			return base64.RawURLEncoding.EncodeToString(raw)
-		}
-	}
-	return revID
-}
-
-func isHexByte(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-}
-
-func isHexDigits(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if !isHexByte(s[i]) {
-			return false
-		}
-	}
-	return len(s) > 0
-}
-
-func (s *revocationSet) add(revID string, expiry time.Time) {
-	key := normalizeRevocationKey(revID)
-	if key == "" {
+func (r *Router) handleDirectoryWALErr(op string, err error) {
+	if r == nil || err == nil {
 		return
 	}
-	now := time.Now()
-	if !now.Before(expiry) {
-		return
+	logger.Warnf("[Directory] WAL failure during %s; entering CATCHING_UP: %v", op, err)
+	r.revocationsSynced.Store(false)
+	wait := r.directorySettings().RecordTTL
+	if wait <= 0 {
+		wait = api.DefaultDirectorySettings().RecordTTL
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.entries == nil {
-		s.entries = make(map[string]time.Time)
-	}
-	if len(s.entries) >= max(revokedPruneMin, s.pruneAt) {
-		for k, exp := range s.entries {
-			if !now.Before(exp) {
-				delete(s.entries, k)
-			}
-		}
-		s.pruneAt = max(revokedPruneMin, 2*len(s.entries))
-	}
-	if existing, ok := s.entries[key]; !ok || expiry.After(existing) {
-		s.entries[key] = expiry
-	}
-}
-
-func (s *revocationSet) isRevoked(b *biscuit.Biscuit, now time.Time) bool {
-	if s == nil || b == nil {
-		return false
-	}
-	ids := b.RevocationIds()
-	if len(ids) == 0 {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.entries) == 0 {
-		return false
-	}
-	for _, id := range ids {
-		key := base64.RawURLEncoding.EncodeToString(id)
-		if exp, ok := s.entries[key]; ok {
-			if now.Before(exp) {
-				return true
-			}
-			delete(s.entries, key)
+	target := time.Now().Add(wait + api.DirectoryTimestampMaxSkew).UnixNano()
+	for {
+		cur := r.catchUpUntil.Load()
+		if cur >= target || r.catchUpUntil.CompareAndSwap(cur, target) {
+			break
 		}
 	}
-	return false
-}
-
-func (s *revocationSet) activeCount(now time.Time) int {
-	if s == nil {
-		return 0
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := 0
-	for k, exp := range s.entries {
-		if now.Before(exp) {
-			n++
-		} else {
-			delete(s.entries, k)
-		}
-	}
-	return n
-}
-
-func (r *Router) recordRevokedBiscuitID(revID string, expiry time.Time) {
-	if r == nil {
-		return
-	}
-	r.revokedTokens.add(revID, expiry)
-}
-
-func (r *Router) isBiscuitRevoked(b *biscuit.Biscuit) bool {
-	if r == nil || b == nil {
-		return false
-	}
-	return r.revokedTokens.isRevoked(b, time.Now())
+	r.catchingUp.Store(true)
 }
 
 // refreshExpiringCredential refreshes the router's own credential once less
@@ -1659,11 +1883,43 @@ func (r *Router) syncPolicy() error {
 	if err != nil {
 		return err
 	}
+	if len(resp.ProtoReflect().GetUnknown()) > 0 {
+		return fmt.Errorf("control plane %s predates datalog_rules in its policy response; upgrade the control plane", r.config.ControlPlaneURL)
+	}
+	tier0 := r.getTrustedTier0Keys()
+	var trusted []ed25519.PublicKey
+	if len(tier0) == 0 {
+		trusted = r.getTrustedPublicKeys()
+	}
+	if len(trusted) == 0 && len(tier0) == 0 {
+		return errors.New("verify /policies: no trusted control plane keys loaded")
+	}
+	if len(resp.GetSignature()) == 0 {
+		return errors.New("verify /policies: unsigned response rejected")
+	}
+	if err := api.VerifyPolicyResponse(resp, trusted, tier0, time.Now()); err != nil {
+		return fmt.Errorf("verify /policies: %w", err)
+	}
 	rules, err := api.ParseDatalogRules(resp.DatalogRules)
 	if err != nil {
 		return fmt.Errorf("mesh policy carries an unparseable rule: %w", err)
 	}
-	before := r.policy.Swap(&meshPolicy{rules: rules, texts: resp.DatalogRules})
+	next := &meshPolicy{rules: rules, texts: slices.Clone(resp.DatalogRules), epoch: resp.GetPolicyEpoch()}
+	var before *meshPolicy
+	for {
+		before = r.policy.Load()
+		if before != nil {
+			if next.epoch < before.epoch {
+				return fmt.Errorf("verify /policies: policy_epoch rollback (%d < %d)", next.epoch, before.epoch)
+			}
+			if next.epoch == before.epoch && !slices.Equal(before.texts, next.texts) {
+				return fmt.Errorf("verify /policies: policy_epoch %d reused with different rules", next.epoch)
+			}
+		}
+		if r.policy.CompareAndSwap(before, next) {
+			break
+		}
+	}
 	if before == nil || !slices.Equal(before.texts, resp.DatalogRules) {
 		logger.Infof("Synced mesh policy (%d rules)", len(rules))
 		r.sweepRevokedIngressDocuments()
@@ -1674,8 +1930,8 @@ func (r *Router) syncPolicy() error {
 }
 
 // sweepRevokedIngressDocuments clears locally cached ingress documents and
-// purges placed peer-router copies for any attached peer whose credential no
-// longer satisfies current mesh policy.
+// purges placed peer-router copies for any attached peer (or stratified signed
+// record) whose credential no longer satisfies current mesh policy.
 func (r *Router) sweepRevokedIngressDocuments() {
 	if r.records == nil {
 		return
@@ -1698,8 +1954,18 @@ func (r *Router) sweepRevokedIngressDocuments() {
 		}
 		return true
 	})
-	for _, item := range cleared {
-		r.replacePeerWithoutDocuments(item.pid, item.addrs)
+	now := time.Now()
+	for _, entry := range r.records.signedRecordsWithDocuments() {
+		if err := r.requireSignedRecordIngressDocuments(entry.signed, entry.pid, now); err != nil {
+			if _, ok := r.records.clearPeerDocuments(entry.pid); ok {
+				logger.Infof("[Directory] Cleared cached stratified ingress documents for %s after policy change: %v", entry.pid, err)
+			}
+		}
+	}
+	if !r.isStratifiedMode() {
+		for _, item := range cleared {
+			r.replacePeerWithoutDocuments(item.pid, item.addrs)
+		}
 	}
 }
 
@@ -1708,6 +1974,7 @@ func (r *Router) sweepRevokedIngressDocuments() {
 type meshPolicy struct {
 	rules []biscuit.Rule
 	texts []string
+	epoch uint64
 }
 
 // meshPolicyRules is the mesh policy as last synced; empty before the first
@@ -1770,8 +2037,10 @@ func (r *Router) sendLease(ctx context.Context, ttl *time.Duration, attempts int
 		var connectedPeers []string
 		var inbound int32
 		if r.Host != nil && r.Host.Network() != nil {
-			for _, p := range r.Host.Network().Peers() {
-				connectedPeers = append(connectedPeers, p.String())
+			if !r.config.RedactPeerGraph {
+				for _, p := range r.Host.Network().Peers() {
+					connectedPeers = append(connectedPeers, p.String())
+				}
 			}
 			for _, c := range r.Host.Network().Conns() {
 				if c.Stat().Direction == network.DirInbound {
@@ -1803,6 +2072,8 @@ func (r *Router) sendLease(ctx context.Context, ttl *time.Duration, attempts int
 				Connections:        inbound,
 				ConnectionLimit:    int32(r.config.HighWaterMark),
 				IngressUrl:         r.leasedIngressURL(),
+				RedactPeerGraph:    r.config.RedactPeerGraph,
+				RequestedStratum:   r.config.Stratum,
 			}
 			if ttl != nil {
 				req.Ttl = durationpb.New(*ttl)
@@ -1918,48 +2189,43 @@ func (r *Router) logIdentityPeriodically() {
 // in the same tick -- Windows readily does -- otherwise reads a simultaneous
 // ban as the older of the two and drops it.
 func (r *Router) reconcileBannedPeers(peerIDs []string, fetchedAt time.Time) {
-	banned := make(map[peer.ID]struct{}, len(peerIDs))
-	for _, id := range peerIDs {
-		p, err := peer.Decode(id)
-		if err != nil {
-			logger.Warnf("[Federation] Ignoring undecodable banned peer ID %q: %v", id, err)
-			continue
-		}
-		banned[p] = struct{}{}
+	if err := r.reconcileBannedPeersWithDefense(peerIDs, fetchedAt, nil); err != nil {
+		r.handleDirectoryWALErr("reconcile banned peers", err)
 	}
+}
 
-	// Drop bans the control plane no longer holds, except any that landed at
-	// or after the moment this answer was asked for.
-	r.bannedPeers.Range(func(key, value any) bool {
-		p, ok := key.(peer.ID)
-		if !ok {
-			return true
+func (r *Router) reconcileBannedPeersWithDefense(peerIDs []string, fetchedAt time.Time, defense *SuppressionDefenseRecord) error {
+	newlyBanned, unbanned := r.revocations.ReconcilePeers(peerIDs, fetchedAt)
+	for _, key := range unbanned {
+		logger.Infof("[Federation] Peer %s is no longer banned, removing from blocklist", key)
+		if p, err := peer.Decode(key); err == nil {
+			r.recordUnbannedPeer(p, fetchedAt)
 		}
-		if _, still := banned[p]; still {
-			return true
-		}
-		if bannedAt, ok := value.(time.Time); ok && !bannedAt.Before(fetchedAt) {
-			return true
-		}
-		logger.Infof("[Federation] Peer %s is no longer banned, removing from blocklist", p)
-		r.bannedPeers.Delete(p)
-		r.recordUnbannedPeer(p, fetchedAt)
-		return true
-	})
-
-	// Apply the ones it does, evicting anything already admitted.
-	for p := range banned {
-		if _, already := r.bannedPeers.Load(p); already {
-			continue
-		}
+	}
+	var walErr error
+	for _, p := range newlyBanned {
 		logger.Infof("[Federation] Peer %s is banned, adding to blocklist", p)
-		r.bannedPeers.Store(p, fetchedAt)
+		var keys [][]byte
+		if r.records != nil {
+			keys = r.records.keysOf(p)
+		}
 		r.forgetPeer(p)
-		r.records.removePeer(p)
+		r.peerRouters.Delete(p)
+		if r.records != nil {
+			if err := r.records.removePeerWithDefense(p, defense, fetchedAt); err != nil {
+				r.handleDirectoryWALErr("evict reconciled banned peer", err)
+				walErr = errors.Join(walErr, err)
+			}
+		}
 		if r.Host != nil {
+			r.Host.ConnManager().Unprotect(p, federationTag)
 			_ = r.Host.Network().ClosePeer(p)
 		}
+		if len(keys) > 0 {
+			r.withdrawPeerReplicas(p, keys)
+		}
 	}
+	return walErr
 }
 
 // federationCatchUp is how often the sync loop retries the federation step
@@ -1979,10 +2245,19 @@ func (r *Router) connectBootstrapRouters() {
 		logger.Errorf("[Federation] Failed to fetch router info: %v", err)
 		return
 	}
+	if err := r.applyControlPlaneInfo(info, fetchedAt); err != nil {
+		logger.Errorf("[Federation] Rejecting invalid /info response: %v", err)
+		return
+	}
 
 	// /info carries the whole ban set, so this is also where a router that
-	// restarted or missed a MeshEvent_BANNED catches up.
-	r.reconcileBannedPeers(info.GetBannedPeerIds(), fetchedAt)
+	// restarted or missed a MeshEvent_BANNED catches up. Attach the verified
+	// signed /info as the suppression-defense artifact for any evicted record.
+	if err := r.reconcileBannedPeersWithDefense(info.GetBannedPeerIds(), fetchedAt, &SuppressionDefenseRecord{
+		ControlPlaneInfo: proto.Clone(info).(*api.ControlPlaneInfoResponse),
+	}); err != nil {
+		r.handleDirectoryWALErr("reconcile banned peers from /info", err)
+	}
 
 	listed := map[peer.ID]bool{}
 	var listedInfos []peer.AddrInfo
@@ -2026,6 +2301,38 @@ func (r *Router) connectBootstrapRouters() {
 	r.listedRouters.Store(&listedInfos)
 	r.lastFederation.Store(time.Now().UnixNano())
 	r.forgetUnlistedRouters(listed)
+	r.maybeClearCatchingUp()
+}
+
+func (r *Router) maybeClearCatchingUp() {
+	if !r.catchingUp.Load() {
+		return
+	}
+	if !r.revocationsSynced.Load() {
+		return
+	}
+	if until := r.catchUpUntil.Load(); until > 0 && time.Now().UnixNano() < until {
+		return
+	}
+	r.catchingUp.Store(false)
+}
+
+// SetCatchingUp explicitly toggles the router's cold-boot CATCHING_UP state.
+// While true, the router refuses to emit signed placement receipts or answers.
+func (r *Router) SetCatchingUp(v bool) {
+	if !v {
+		r.catchUpUntil.Store(0)
+	}
+	r.catchingUp.Store(v)
+}
+
+// IsCatchingUp reports whether the router is currently in CATCHING_UP mode.
+func (r *Router) IsCatchingUp() bool {
+	if !r.catchingUp.Load() {
+		return false
+	}
+	r.maybeClearCatchingUp()
+	return r.catchingUp.Load()
 }
 
 // federationStaleAfter is how old the last federation pass may be before
@@ -2196,7 +2503,7 @@ func (r *Router) HandleAuthHandshake(s network.Stream) {
 	defer func() { _ = s.Close() }()
 	remotePeer := s.Conn().RemotePeer()
 
-	if _, banned := r.bannedPeers.Load(remotePeer); banned {
+	if r.IsPeerBanned(remotePeer) {
 		logger.Warnf("[AuthN] Rejecting authentication for banned peer %s", remotePeer)
 		authHandshakesTotal.WithLabelValues(handshakeBanned).Inc()
 		_ = s.Reset()
@@ -2229,46 +2536,114 @@ func (r *Router) HandleAuthHandshake(s network.Stream) {
 		authHandshakesTotal.WithLabelValues(handshakeInvalidFrame).Inc()
 		return
 	}
+	if err := r.checkPeerQuorumMinEpoch(exchange.GetQuorumMinEpoch()); err != nil {
+		logger.Warnf("[AuthN] Rejecting handshake from peer %s: %v", remotePeer, err)
+		authHandshakesTotal.WithLabelValues(handshakeUnauthorized).Inc()
+		_ = s.Reset()
+		return
+	}
 
-	// Verify Biscuit and record its expiration so relayACL drops the session on time.
-	b, verifyingKey, expiry, err := identity.VerifyBiscuitAdmission(exchange.Biscuit, remotePeer, r.getTrustedPublicKeys(), r.config.BiscuitTimeout)
+	// Verify Biscuit (local-dev legacy, external KMS/HSM or BFT threshold Tier-0, or Tier-1 cell with
+	// offline ceiling checks) and record its expiration so relayACL drops on time.
+	now := time.Now()
+	claims, err := identity.InspectVerifiedBiscuitWithScope(exchange.Biscuit, r.config.BiscuitTimeout, r.scopedVerifyOptions(now))
 	if err != nil {
-		// A peer stuck on a bad credential retries every few seconds for
-		// days; one line a minute per peer keeps the log readable and the
-		// counter carries the rate.
-		if r.authFailureLog.allow(remotePeer, time.Now()) {
+		if r.authFailureLog.allow(remotePeer, now) {
 			logger.Warnf("[AuthN] Authorization failed for peer %s: %v (further failures from this peer are logged once per minute)", remotePeer, err)
 		}
 		authHandshakesTotal.WithLabelValues(handshakeUnauthorized).Inc()
 		_ = s.Reset()
 		return
 	}
+	b := claims.Biscuit
+	if err := identity.RequireAuthorityBinding(b, remotePeer); err != nil {
+		if r.authFailureLog.allow(remotePeer, now) {
+			logger.Warnf("[AuthN] Peer binding failed for peer %s: %v", remotePeer, err)
+		}
+		authHandshakesTotal.WithLabelValues(handshakeUnauthorized).Inc()
+		_ = s.Reset()
+		return
+	}
+	verifyingKey := claims.VerifyingPublicKey
+	if api.IsNilInterfaceOrValue(verifyingKey) {
+		verifyingKey = claims.VerifyingKey
+	}
+	expiry := claims.Expiration
 	if r.isBiscuitRevoked(b) {
-		if r.authFailureLog.allow(remotePeer, time.Now()) {
+		if r.authFailureLog.allow(remotePeer, now) {
 			logger.Warnf("[AuthN] Rejecting revoked biscuit for peer %s", remotePeer)
 		}
 		authHandshakesTotal.WithLabelValues(handshakeUnauthorized).Inc()
 		_ = s.Reset()
 		return
 	}
+	if err := r.checkClaimsNotRevoked(claims, now); err != nil {
+		if r.authFailureLog.allow(remotePeer, now) {
+			logger.Warnf("[AuthN] Rejecting handshake for peer %s: %v", remotePeer, err)
+		}
+		authHandshakesTotal.WithLabelValues(handshakeUnauthorized).Inc()
+		_ = s.Reset()
+		return
+	}
 
+	// Evaluate router role BEFORE admitting so the transient pre-barrier window
+	// is minimized; admitPeerRouter runs before the TOCTOU barrier so any
+	// concurrent revocation evicts membership, peerRouters, and federationTag.
+	isPeerRouter := identity.RequireRoleWithKey(b, verifyingKey, api.RoleRouter, r.config.BiscuitTimeout) == nil
 	r.admitPeer(remotePeer, expiry)
-	r.credentials.Store(remotePeer, memberCredential{biscuit: b, key: verifyingKey})
-	authHandshakesTotal.WithLabelValues(handshakeOK).Inc()
-	logger.Infof("[AuthN] Successfully authenticated peer %s", remotePeer)
-	// A router that proves the router role is a peer router from here on,
-	// not from the next federation pass: it is never a member to shed.
-	if identity.RequireRole(b, verifyingKey, api.RoleRouter, r.config.BiscuitTimeout) == nil {
+	peerIDs := claims.PeerIDs()
+	if !slices.Contains(peerIDs, remotePeer.String()) {
+		peerIDs = append(peerIDs, remotePeer.String())
+	}
+	var rkidVal uint32
+	var hasRKID bool
+	if rkid := b.RootKeyID(); rkid != nil {
+		rkidVal = *rkid
+		hasRKID = true
+	}
+	r.credentials.Store(remotePeer, memberCredential{
+		biscuit:        b,
+		rawBiscuit:     slices.Clone(exchange.Biscuit),
+		key:            verifyingKey,
+		tier1Scope:     claims.Tier1Scope,
+		rootKeyID:      rkidVal,
+		hasRootKeyID:   hasRKID,
+		peerIDs:        peerIDs,
+		subjectDigests: claims.SubjectDigests(),
+		hwKeyHashes:    claims.HWKeyHashes(),
+	})
+	if isPeerRouter {
 		r.admitPeerRouter(remotePeer)
 	}
+	// Post-store TOCTOU barrier: if a revocation landed between the pre-store
+	// check and storing into credentials/authenticatedPeers, evict immediately.
+	if r.IsPeerBanned(remotePeer) || r.checkClaimsNotRevoked(claims, time.Now()) != nil {
+		r.forgetPeer(remotePeer)
+		if isPeerRouter {
+			r.peerRouters.Delete(remotePeer)
+			if r.Host != nil {
+				r.Host.ConnManager().Unprotect(remotePeer, federationTag)
+			}
+		}
+		r.records.removePeer(remotePeer)
+		if r.Host != nil {
+			_ = r.Host.Network().ClosePeer(remotePeer)
+		}
+		authHandshakesTotal.WithLabelValues(handshakeUnauthorized).Inc()
+		_ = s.Reset()
+		return
+	}
+	authHandshakesTotal.WithLabelValues(handshakeOK).Inc()
+	logger.Infof("[AuthN] Successfully authenticated peer %s", remotePeer)
 
 	// Send mutual response (our sealed biscuit)
 	ourBiscuit := r.getSealedBiscuit()
 
 	writer := msgio.NewVarintWriter(s)
 	resp := &api.AuthResponse{
-		Success: true,
-		Biscuit: ourBiscuit,
+		Success:        true,
+		Biscuit:        ourBiscuit,
+		QuorumMinEpoch: r.QuorumMinEpoch(),
 	}
 	respBytes, _ := proto.Marshal(resp)
 	if err := writer.WriteMsg(respBytes); err != nil {
@@ -2279,7 +2654,7 @@ func (r *Router) HandleAuthHandshake(s network.Stream) {
 // performMutualAuth initiates client-side mutual authentication handshake.
 func (r *Router) performMutualAuth(s network.Stream) error {
 	remotePeer := s.Conn().RemotePeer()
-	if _, banned := r.bannedPeers.Load(remotePeer); banned {
+	if r.IsPeerBanned(remotePeer) {
 		return fmt.Errorf("peer %s is banned", remotePeer)
 	}
 	_ = s.SetDeadline(time.Now().Add(5 * time.Second))
@@ -2287,7 +2662,7 @@ func (r *Router) performMutualAuth(s network.Stream) error {
 	// Send our sealed biscuit
 	ourBiscuit := r.getSealedBiscuit()
 	writer := msgio.NewVarintWriter(s)
-	authFrame := &api.AuthFrame{Biscuit: ourBiscuit}
+	authFrame := &api.AuthFrame{Biscuit: ourBiscuit, QuorumMinEpoch: r.QuorumMinEpoch()}
 	data, _ := proto.Marshal(authFrame)
 	if err := writer.WriteMsg(data); err != nil {
 		return fmt.Errorf("write mutual auth frame: %w", err)
@@ -2309,34 +2684,76 @@ func (r *Router) performMutualAuth(s network.Stream) error {
 	if !resp.Success {
 		return fmt.Errorf("mutual auth handshake rejected: %s", resp.Error)
 	}
+	if err := r.checkPeerQuorumMinEpoch(resp.GetQuorumMinEpoch()); err != nil {
+		return fmt.Errorf("mutual auth handshake rejected: %w", err)
+	}
 
-	trustedKeys := r.getTrustedPublicKeys()
-	if len(trustedKeys) == 0 {
+	now := time.Now()
+	opts := r.scopedVerifyOptions(now)
+	if len(opts.TrustedTier0) == 0 && len(opts.TrustedLegacy) == 0 {
 		return fmt.Errorf("no trusted control plane keys loaded")
 	}
 
-	// Verify remote biscuit
-	b, verifyingKey, err := identity.VerifyBiscuitAndGetKey(resp.Biscuit, remotePeer, trustedKeys, r.config.BiscuitTimeout)
+	// Verify remote biscuit via scoped verifier.
+	claims, err := identity.InspectVerifiedBiscuitWithScope(resp.Biscuit, r.config.BiscuitTimeout, opts)
 	if err != nil {
 		return fmt.Errorf("failed to verify peer router biscuit: %w", err)
 	}
+	b := claims.Biscuit
+	if err := identity.RequireAuthorityBinding(b, remotePeer); err != nil {
+		return fmt.Errorf("failed to verify peer router biscuit binding: %w", err)
+	}
+	verifyingKey := claims.VerifyingPublicKey
+	if api.IsNilInterfaceOrValue(verifyingKey) {
+		verifyingKey = claims.VerifyingKey
+	}
+	expiry := claims.Expiration
 	if r.isBiscuitRevoked(b) {
 		return fmt.Errorf("peer router %s biscuit is revoked", remotePeer)
 	}
+	if err := r.checkClaimsNotRevoked(claims, now); err != nil {
+		return fmt.Errorf("peer router %s credential revoked: %w", remotePeer, err)
+	}
 
 	// Enforce required role inside the biscuit
-	if err := identity.RequireRole(b, verifyingKey, r.config.RequiredRole, r.config.BiscuitTimeout); err != nil {
+	if err := identity.RequireRoleWithKey(b, verifyingKey, r.config.RequiredRole, r.config.BiscuitTimeout); err != nil {
 		return fmt.Errorf("remote peer lacks router authorization role: %w", err)
 	}
 
-	expiry, err := identity.VerifyBiscuitAndGetExpiry(resp.Biscuit, remotePeer, []ed25519.PublicKey{verifyingKey}, r.config.BiscuitTimeout)
-	if err != nil {
-		return fmt.Errorf("failed to extract peer router biscuit expiry: %w", err)
-	}
-
 	r.admitPeer(remotePeer, expiry)
-	r.credentials.Store(remotePeer, memberCredential{biscuit: b, key: verifyingKey})
+	peerIDs := claims.PeerIDs()
+	if !slices.Contains(peerIDs, remotePeer.String()) {
+		peerIDs = append(peerIDs, remotePeer.String())
+	}
+	var rkidVal uint32
+	var hasRKID bool
+	if rkid := b.RootKeyID(); rkid != nil {
+		rkidVal = *rkid
+		hasRKID = true
+	}
+	r.credentials.Store(remotePeer, memberCredential{
+		biscuit:        b,
+		rawBiscuit:     slices.Clone(resp.Biscuit),
+		key:            verifyingKey,
+		tier1Scope:     claims.Tier1Scope,
+		rootKeyID:      rkidVal,
+		hasRootKeyID:   hasRKID,
+		peerIDs:        peerIDs,
+		subjectDigests: claims.SubjectDigests(),
+		hwKeyHashes:    claims.HWKeyHashes(),
+	})
 	r.admitPeerRouter(remotePeer)
+	// Post-store TOCTOU barrier: evict if revoked during handshake/admission.
+	if r.IsPeerBanned(remotePeer) || r.checkClaimsNotRevoked(claims, time.Now()) != nil {
+		r.forgetPeer(remotePeer)
+		r.peerRouters.Delete(remotePeer)
+		r.records.removePeer(remotePeer)
+		if r.Host != nil {
+			r.Host.ConnManager().Unprotect(remotePeer, federationTag)
+			_ = r.Host.Network().ClosePeer(remotePeer)
+		}
+		return fmt.Errorf("peer router %s credential revoked during mutual auth", remotePeer)
+	}
 	return nil
 }
 
@@ -2346,6 +2763,9 @@ func (r *Router) Close() error {
 	// Draining: no renewal may extend the lease past the withdrawal below,
 	// which goes out while the host and the credential are still there.
 	r.shutdown.Store(true)
+	r.revPushMu.Lock()
+	r.revPushClosed = true
+	r.revPushMu.Unlock()
 	r.withdrawLease()
 	r.drainMembers()
 	if r.cancel != nil {
@@ -2389,6 +2809,13 @@ func (r *Router) Close() error {
 	r.ingressTransportsMu.Unlock()
 	for _, tr := range ingressTransports {
 		tr.CloseIdleConnections()
+	}
+	// Close the WAL strictly AFTER closing the host and waiting for background
+	// goroutines so no in-flight directory handler can write after close().
+	if r.records != nil {
+		if err := r.records.close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -2564,16 +2991,86 @@ func (r *Router) RefreshEnrollment(ctx context.Context) error {
 	return nil
 }
 
+func (r *Router) cloneIntermediateCerts() map[uint32]*api.IntermediateIssuerCert {
+	r.keysMu.RLock()
+	defer r.keysMu.RUnlock()
+	if len(r.intermediateCerts) == 0 {
+		return nil
+	}
+	out := make(map[uint32]*api.IntermediateIssuerCert, len(r.intermediateCerts))
+	for k, v := range r.intermediateCerts {
+		if v != nil {
+			out[k] = proto.Clone(v).(*api.IntermediateIssuerCert)
+		}
+	}
+	return out
+}
+
+func (r *Router) hasTrustedControlPlaneKeys() bool {
+	if r == nil {
+		return false
+	}
+	r.keysMu.RLock()
+	defer r.keysMu.RUnlock()
+	return len(r.trustedTier0Keys) > 0 || len(r.trustedPublicKeys) > 0
+}
+
+func (r *Router) scopedVerifyOptions(now time.Time) identity.ScopedVerifyOptions {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	r.keysMu.RLock()
+	var trustedTier0 map[uint32]stdcrypto.PublicKey
+	if len(r.trustedTier0Keys) > 0 {
+		trustedTier0 = make(map[uint32]stdcrypto.PublicKey, len(r.trustedTier0Keys))
+		for k, v := range r.trustedTier0Keys {
+			trustedTier0[k] = v
+		}
+	}
+	var trustedLegacy []ed25519.PublicKey
+	if len(trustedTier0) == 0 && len(r.trustedPublicKeys) > 0 {
+		trustedLegacy = make([]ed25519.PublicKey, len(r.trustedPublicKeys))
+		for i, k := range r.trustedPublicKeys {
+			trustedLegacy[i] = slices.Clone(k)
+		}
+	}
+	var intermediateCerts map[uint32]*api.IntermediateIssuerCert
+	if len(r.intermediateCerts) > 0 {
+		intermediateCerts = make(map[uint32]*api.IntermediateIssuerCert, len(r.intermediateCerts))
+		for k, v := range r.intermediateCerts {
+			if v != nil {
+				intermediateCerts[k] = proto.Clone(v).(*api.IntermediateIssuerCert)
+			}
+		}
+	}
+	ttpKeys := slices.Clone(r.trustedThirdPartyKeys)
+	r.keysMu.RUnlock()
+	return identity.ScopedVerifyOptions{
+		TrustedTier0:           trustedTier0,
+		TrustedLegacy:          trustedLegacy,
+		IntermediateCerts:      intermediateCerts,
+		IsIntermediateRevoked:  func(id uint32) bool { return r.revocations.IsIntermediateKeyRevoked(id, now) },
+		RequireStrictRootKeyID: len(trustedTier0) > 0,
+		Now:                    now,
+		Inbound: identity.InboundVerifyOptions{
+			TrustedThirdPartyKeys: ttpKeys,
+			RevokedHWKeys: func(hwHash [sha256.Size]byte) bool {
+				return r.revocations.IsHWKeyRevoked(hwHash, now)
+			},
+		},
+	}
+}
+
 func (r *Router) verifyOwnBiscuit(token []byte, peerID peer.ID) error {
-	trusted := r.getTrustedPublicKeys()
-	if len(trusted) == 0 {
+	opts := r.scopedVerifyOptions(time.Now())
+	if len(opts.TrustedTier0) == 0 && len(opts.TrustedLegacy) == 0 {
 		return fmt.Errorf("no trusted control plane keys loaded")
 	}
-	_, key, err := identity.VerifyBiscuitAndGetKey(token, peerID, trusted, r.config.BiscuitTimeout)
+	b, key, _, _, err := identity.VerifyBiscuitWithScope(token, peerID, r.config.BiscuitTimeout, opts)
 	if err != nil {
 		return err
 	}
-	return identity.VerifyBiscuitRole(token, key, r.config.RequiredRole, r.config.BiscuitTimeout)
+	return identity.RequireRoleWithKey(b, key, r.config.RequiredRole, r.config.BiscuitTimeout)
 }
 
 // samePublicKeys reports whether a and b hold the same keys in any order.

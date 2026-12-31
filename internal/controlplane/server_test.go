@@ -234,6 +234,20 @@ func TestControlPlaneBasic(t *testing.T) {
 			t.Fatalf("failed to create server: %v", err)
 		}
 
+		// /info fails closed until the control plane holds a signing key.
+		uninitRec := httptest.NewRecorder()
+		srv2.HandleInfo(uninitRec, httptest.NewRequest(http.MethodGet, "/info", nil))
+		if uninitRec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 from /info without signing key, got %d", uninitRec.Code)
+		}
+		pub2, priv2, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		if err := st.SaveInitialKey(context.Background(), priv2, pub2); err != nil {
+			t.Fatalf("save initial key: %v", err)
+		}
+
 		rec := httptest.NewRecorder()
 		srv2.HandleInfo(rec, httptest.NewRequest(http.MethodGet, "/info", nil))
 		if rec.Code != http.StatusOK {

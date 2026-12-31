@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/version"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -216,6 +217,16 @@ func (n *AgentMeshNode) CallMCPTool(ctx context.Context, targetPeer peer.ID, too
 	}
 	defer cleanup()
 
+	// When manifest pinning is active for targetService, verify tools/list
+	// inline via RFC 8785 JCS before invoking tools/call so legitimate
+	// call_remote_tool invocations succeed while rug-pulled or undeclared tools
+	// fail closed with JSON-RPC -32005.
+	if n.hasClientMCPManifestPin(ctx, targetService) {
+		if _, err := session.ListTools(ctx, nil); err != nil {
+			return nil, fmt.Errorf("failed to verify pinned tool manifest for %s: %w", targetService, err)
+		}
+	}
+
 	// We don't need to marshall the params, the SDK takes care of it
 	// Passing pre-marshaled []byte triggers encoding/json's base64 which gets rejected
 	callParams := &mcp.CallToolParams{
@@ -289,12 +300,95 @@ func (n *AgentMeshNode) connectMCPSessionWithRetry(ctx context.Context, targetPe
 // (find_remote_tools) can hide forbidden services instead of leaking their names.
 var ErrAuthRejected = errors.New("auth rejected")
 
+func (n *AgentMeshNode) hasClientMCPManifestPin(ctx context.Context, targetService string) bool {
+	canonicalSvc := api.CanonicalServiceKey(targetService)
+	if _, ok := n.GetPinnedMCPToolManifest(canonicalSvc); ok {
+		return true
+	}
+	raw := n.GetRequestIdentity(ctx)
+	if len(raw) == 0 {
+		return false
+	}
+	if parsed, err := identity.UnmarshalInboundWithOptions(raw, n.inboundVerifyOptions()); err == nil && parsed != nil {
+		for _, tr := range parsed.TaskRules {
+			if len(tr.GetPinnedToolManifests()[canonicalSvc]) > 0 {
+				return true
+			}
+		}
+	}
+	if claims, err := n.VerifyLocalBiscuit(raw); err == nil && claims != nil {
+		if auth, aErr := claims.NewAuthorizer(n.BiscuitTimeout); aErr == nil {
+			if manifests, mErr := identity.ExtractAuthorityToolManifests(auth); mErr == nil {
+				if _, ok := manifests[canonicalSvc]; ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (n *AgentMeshNode) ConnectMCPSession(ctx context.Context, targetPeer peer.ID, targetService string, requiredLabels map[string]string) (*mcp.ClientSession, func(), error) {
+	canonicalSvc := api.CanonicalServiceKey(targetService)
 	// The AuthFrame below carries the caller's credential, so the provider is
 	// verified first over AuthProtocolID with this node's own, as the HTTP
 	// path does: an unverified peer never receives the caller's Biscuit.
-	if err := n.VerifyProvider(ctx, targetPeer, requiredLabels, targetService); err != nil {
+	if err := n.VerifyProvider(ctx, targetPeer, requiredLabels, canonicalSvc); err != nil {
 		return nil, nil, err
+	}
+	biscuitBytes, domainID, hasLocalDomain, bErr := n.outboundBiscuitForContext(ctx)
+	if bErr != nil {
+		return nil, nil, fmt.Errorf("failed to load sealed outbound identity biscuit: %w", bErr)
+	}
+	var targetFlowRoles []api.FlowRole
+	var targetTaintLabels []string
+	if hasLocalDomain && !strings.HasPrefix(canonicalSvc, "system://") {
+		var mErr error
+		targetFlowRoles, targetTaintLabels, mErr = n.ensureRemoteServiceFlowMetadata(ctx, targetPeer, api.ServiceTypeStringMCP, canonicalSvc)
+		if mErr != nil {
+			return nil, nil, fmt.Errorf("%w: remote service flow metadata unavailable for %s on %s: %v", ErrAuthRejected, canonicalSvc, targetPeer, mErr)
+		}
+	} else {
+		targetFlowRoles, targetTaintLabels = n.GetServiceFlowMetadataForPeer(targetPeer, canonicalSvc)
+	}
+	if hasLocalDomain && len(targetFlowRoles) > 0 {
+		if err := n.taintCtrl.CheckOutboundFlow(domainID, targetFlowRoles); err != nil {
+			return nil, nil, fmt.Errorf("%w: %w", ErrAuthRejected, err)
+		}
+	}
+
+	// Resolve client-side pinned MCP tool-manifest SHA-256 across node config,
+	// caller Biscuit TAR pinned_tool_manifests, and Block-0 mcp_tool_manifest
+	// facts (failing closed on parse/verification errors or conflicts).
+	var manifestSources [][]byte
+	if d, ok := n.GetPinnedMCPToolManifest(canonicalSvc); ok {
+		manifestSources = append(manifestSources, d[:])
+	}
+	parsedCaller, pErr := identity.UnmarshalInboundWithOptions(biscuitBytes, n.inboundVerifyOptions())
+	if pErr != nil {
+		return nil, nil, fmt.Errorf("invalid caller biscuit for MCP session: %w", pErr)
+	}
+	for _, tr := range parsedCaller.TaskRules {
+		if d := tr.GetPinnedToolManifests()[canonicalSvc]; len(d) > 0 {
+			manifestSources = append(manifestSources, d)
+		}
+	}
+	if claims, vErr := n.VerifyLocalBiscuit(biscuitBytes); vErr == nil && claims != nil {
+		auth, aErr := claims.NewAuthorizer(n.BiscuitTimeout)
+		if aErr != nil {
+			return nil, nil, fmt.Errorf("authorizer for Block-0 mcp_tool_manifest: %w", aErr)
+		}
+		authManifests, mErr := identity.ExtractAuthorityToolManifests(auth)
+		if mErr != nil {
+			return nil, nil, mErr
+		}
+		if d, ok := authManifests[canonicalSvc]; ok {
+			manifestSources = append(manifestSources, d[:])
+		}
+	}
+	pinnedDigest, hasPin, mergeErr := identity.MergePinnedToolManifests(manifestSources...)
+	if mergeErr != nil {
+		return nil, nil, mergeErr
 	}
 
 	// Open stream
@@ -305,6 +399,9 @@ func (n *AgentMeshNode) ConnectMCPSession(ctx context.Context, targetPeer peer.I
 	dialCtx = network.WithAllowLimitedConn(dialCtx, "mcp")
 	defer cancel()
 
+	if n.restoreFrozen.Load() {
+		return nil, nil, fmt.Errorf("%w: %w", ErrAuthRejected, ErrRestoreGateFrozen)
+	}
 	s, err := n.Host.NewStream(dialCtx, targetPeer, api.MCPProtocolID)
 	if err != nil {
 		// If dial failed completely, mark private IP failed so we skip it next time
@@ -330,37 +427,79 @@ func (n *AgentMeshNode) ConnectMCPSession(ctx context.Context, targetPeer peer.I
 	}
 	logger.Debugf("Opened stream to %s for MCP\n", targetPeer)
 
+	// Register the stream immediately after NewStream (before writing
+	// AuthFrame) so a concurrent revocation, tier downgrade, restore freeze,
+	// or taint event synchronously resets the stream mid-handshake.
+	authStartedAt := time.Now()
+	streamTags, tagErr := n.streamTagsForBiscuit(biscuitBytes, targetPeer)
+	if tagErr != nil {
+		if errors.Is(tagErr, identity.ErrNotABiscuit) {
+			streamTags = tokenCacheTags{PeerIDs: []string{targetPeer.String()}}
+		} else {
+			_ = s.Reset()
+			return nil, nil, fmt.Errorf("%w: %v", ErrAuthRejected, tagErr)
+		}
+	}
+	var unregFlow func()
+	if hasLocalDomain && len(targetFlowRoles) > 0 {
+		var regErr error
+		unregFlow, regErr = n.taintCtrl.BeginOutboundFlow(domainID, targetFlowRoles, &n.activeStreams, streamTags, func() {
+			_ = s.Reset()
+		})
+		if regErr != nil {
+			_ = s.Reset()
+			return nil, nil, fmt.Errorf("%w: %w", ErrAuthRejected, regErr)
+		}
+	} else {
+		unregFlow = n.activeStreams.Register(streamTags, func() {
+			_ = s.Reset()
+		})
+	}
+
 	cleanup := func() {
+		if unregFlow != nil {
+			unregFlow()
+		}
 		if err := s.Close(); err != nil {
 			logger.Debugf("[MCP] Failed to close stream: %v", err)
 		}
 	}
 
-	// Load caller's task biscuit from ctx when present, falling back to a sealed
-	// copy of this node's standing biscuit so outbound peers never see an unsealed
-	// standing credential.
-	biscuitBytes := n.GetOutboundRequestIdentity(ctx)
-	if len(biscuitBytes) == 0 {
+	if n.restoreFrozen.Load() {
 		cleanup()
-		return nil, nil, fmt.Errorf("failed to load identity biscuit: empty credential")
+		return nil, nil, fmt.Errorf("%w: %w", ErrAuthRejected, ErrRestoreGateFrozen)
 	}
-
-	// Marshal AuthFrame
+	if n.isTokenCacheTagsRevoked(streamTags, authStartedAt, time.Now()) {
+		cleanup()
+		return nil, nil, fmt.Errorf("%w: credential revoked or downgraded", ErrAuthRejected)
+	}
+	// Marshal AuthFrame using the sealed wire copy prepared above.
 	authFrame := api.AuthFrame{
-		Biscuit:       biscuitBytes,
-		TargetService: targetService,
+		Biscuit:        biscuitBytes,
+		TargetService:  canonicalSvc,
+		QuorumMinEpoch: n.quorumMinEpoch.Load(),
 	}
 	authBytes, _ := proto.Marshal(&authFrame)
 
 	// Handshake should be fast; set a hard deadline to prevent hanging
 	_ = s.SetDeadline(time.Now().Add(10 * time.Second))
 
-	// Write AuthFrame
+	// Write AuthFrame (guarded under GuardedOutboundWrite when tracked).
 	logger.Debugf("Writing auth frame to %s...\n", targetPeer)
 	writer := msgio.NewVarintWriter(s)
-	if err := writer.WriteMsg(authBytes); err != nil {
+	writeAuth := func() error { return writer.WriteMsg(authBytes) }
+	var writeErr error
+	if hasLocalDomain && len(targetFlowRoles) > 0 {
+		writeErr = n.taintCtrl.GuardedOutboundWrite(domainID, targetFlowRoles, writeAuth)
+	} else {
+		writeErr = writeAuth()
+	}
+	if writeErr != nil {
 		cleanup()
-		return nil, nil, fmt.Errorf("failed to write auth frame to %s: %w", targetPeer, err)
+		if errors.Is(writeErr, identity.ErrFlowTaintDenied) {
+			return nil, nil, fmt.Errorf("%w: failed to write auth frame to %s: %w", ErrAuthRejected, targetPeer, writeErr)
+		}
+		return nil, nil, fmt.Errorf("failed to write auth frame to %s: %w", targetPeer, writeErr)
 	}
 
 	// Read ACK
@@ -383,8 +522,15 @@ func (n *AgentMeshNode) ConnectMCPSession(ctx context.Context, targetPeer peer.I
 	}
 
 	if !resp.Success {
+		if hasLocalDomain && hasTaintTriggerRole(targetFlowRoles) {
+			_, _ = n.taintCtrl.OnInboundDataBeforeDelivery(domainID, targetFlowRoles, targetTaintLabels, &n.activeStreams, n.inboundVerifyOptions())
+		}
 		cleanup()
 		return nil, nil, fmt.Errorf("%w by %s: %s", ErrAuthRejected, targetPeer, resp.Error)
+	}
+	if err := n.checkPeerQuorumMinEpoch(resp.GetQuorumMinEpoch()); err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("%w by %s: %v", ErrAuthRejected, targetPeer, err)
 	}
 
 	// The provider's biscuit is verified unconditionally: signature, expiry,
@@ -393,22 +539,47 @@ func (n *AgentMeshNode) ConnectMCPSession(ctx context.Context, targetPeer peer.I
 	// peer is enrolled and may serve it. Caller-required labels and the
 	// operator's egress floor are additional checks on the same token. An
 	// empty target is the peer's own catalog, which names no service.
-	if err := n.checkProvider(resp.Biscuit, targetPeer, requiredLabels, targetService); err != nil {
+	if err := n.checkProvider(resp.Biscuit, targetPeer, requiredLabels, canonicalSvc); err != nil {
 		cleanup()
 		return nil, nil, err
 	}
 
-	// Handoff to SDK using custom transport
-	transport := NewStreamTransport(s)
+	// Handoff to SDK using custom transport (wrapped with inline RFC 8785 JCS
+	// manifest pinning and pre-delivery taint barrier when configured).
+	var transport mcp.Transport = NewStreamTransport(s)
+	if hasPin || (hasLocalDomain && len(targetFlowRoles) > 0) {
+		var verifier *mcpManifestVerifier
+		if hasPin {
+			_, svcName := api.ParseServiceTarget(canonicalSvc)
+			verifier = newMCPManifestVerifier(svcName, targetPeer.String(), pinnedDigest, true, n.emitMCPManifestViolation)
+		}
+		transport = &manifestCheckingTransport{
+			inner:             transport,
+			verifier:          verifier,
+			taintCtrl:         &n.taintCtrl,
+			activeStreams:     &n.activeStreams,
+			domainID:          domainID,
+			hasLocalDomain:    hasLocalDomain,
+			targetFlowRoles:   targetFlowRoles,
+			targetTaintLabels: targetTaintLabels,
+			inboundOpts:       n.inboundVerifyOptions(),
+		}
+	}
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "agentmesh-node-mcp-client", Version: version.String()}, nil)
 
 	session, err := mcpClient.Connect(ctx, transport, nil)
 	if err != nil {
+		if unregFlow != nil {
+			unregFlow()
+		}
 		cleanup()
 		return nil, nil, fmt.Errorf("failed to connect client: %w", err)
 	}
 
 	fullCleanup := func() {
+		if unregFlow != nil {
+			unregFlow()
+		}
 		_ = session.Close()
 		cleanup()
 	}
@@ -416,13 +587,243 @@ func (n *AgentMeshNode) ConnectMCPSession(ctx context.Context, targetPeer peer.I
 	return session, fullCleanup, nil
 }
 
-// fetchRemoteServiceCatalog calls the remote peer's list_local_services
-// MCP tool with the type filter and returns the parsed catalog.
-func (n *AgentMeshNode) fetchRemoteServiceCatalog(ctx context.Context, peerID peer.ID, typeStr string) ([]*api.ServiceInfo, error) {
-	return n.fetchRemoteServiceCatalogWithLabels(ctx, peerID, typeStr, nil)
+// ensureEgressFlowMetadata returns authoritative Control-Plane flow roles and
+// taint labels for canonicalSvc ("egress://..."). If the node has a configured
+// Control Plane URL and FetchEgressFlowMetadata has never succeeded yet, it
+// performs a singleflight on-demand sync and fails closed on error so an
+// untainted workload cannot silently access a remote PRIVATE_DATA egress
+// destination as EXTERNAL_EGRESS. Standalone nodes without a Control Plane URL
+// (or with an explicit SetServiceFlowMetadata override) continue to work and
+// default untagged egress destinations to EXTERNAL_EGRESS.
+func (n *AgentMeshNode) ensureEgressFlowMetadata(ctx context.Context, canonicalSvc string) ([]api.FlowRole, []string, error) {
+	canonicalSvc = api.CanonicalServiceKey(canonicalSvc)
+	if n == nil || canonicalSvc == "" {
+		return nil, nil, nil
+	}
+	n.manifestMu.Lock()
+	if roles, ok := n.serviceFlowRoles[canonicalSvc]; ok {
+		labels := slices.Clone(n.serviceTaintLabels[canonicalSvc])
+		n.manifestMu.Unlock()
+		return defaultEgressFlowRoles(roles), labels, nil
+	}
+	if n.egressFlowMetaSynced {
+		n.manifestMu.Unlock()
+		return []api.FlowRole{api.FlowRole_FLOW_ROLE_EXTERNAL_EGRESS}, nil, nil
+	}
+	n.manifestMu.Unlock()
+
+	var cpURL string
+	if n.Store != nil {
+		if u, err := n.Store.LoadControlPlaneURL(); err == nil {
+			cpURL = strings.TrimSpace(u)
+		}
+	}
+	if cpURL == "" {
+		return []api.FlowRole{api.FlowRole_FLOW_ROLE_EXTERNAL_EGRESS}, nil, nil
+	}
+
+	n.manifestMu.Lock()
+	if roles, ok := n.serviceFlowRoles[canonicalSvc]; ok {
+		labels := slices.Clone(n.serviceTaintLabels[canonicalSvc])
+		n.manifestMu.Unlock()
+		return defaultEgressFlowRoles(roles), labels, nil
+	}
+	if n.egressFlowMetaSynced {
+		n.manifestMu.Unlock()
+		return []api.FlowRole{api.FlowRole_FLOW_ROLE_EXTERNAL_EGRESS}, nil, nil
+	}
+	inflight := n.egressFlowMetaInFlight
+	if inflight == nil {
+		inflight = &catalogProbeState{done: make(chan struct{})}
+		n.egressFlowMetaInFlight = inflight
+		n.manifestMu.Unlock()
+		go func() {
+			token := n.GetIdentity()
+			if len(token) == 0 && n.Store != nil {
+				token, _ = n.Store.LoadIdentity()
+			}
+			var syncErr error
+			if len(token) == 0 {
+				syncErr = errors.New("node has no identity token to fetch egress flow metadata")
+			} else {
+				probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				metaResp, mErr := n.controlPlane(cpURL).FetchEgressFlowMetadata(probeCtx, token)
+				cancel()
+				if mErr != nil {
+					syncErr = fmt.Errorf("fetch egress flow metadata: %w", mErr)
+				} else if metaResp != nil {
+					n.replaceEgressFlowMetadata(metaResp.GetEgress())
+				} else {
+					n.replaceEgressFlowMetadata(nil)
+				}
+			}
+			n.manifestMu.Lock()
+			inflight.err = syncErr
+			n.egressFlowMetaInFlight = nil
+			close(inflight.done)
+			n.manifestMu.Unlock()
+		}()
+	} else {
+		n.manifestMu.Unlock()
+	}
+
+	select {
+	case <-inflight.done:
+		if inflight.err != nil {
+			return nil, nil, inflight.err
+		}
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+
+	n.manifestMu.RLock()
+	roles := slices.Clone(n.serviceFlowRoles[canonicalSvc])
+	labels := slices.Clone(n.serviceTaintLabels[canonicalSvc])
+	n.manifestMu.RUnlock()
+	return defaultEgressFlowRoles(roles), labels, nil
 }
 
-func (n *AgentMeshNode) fetchRemoteServiceCatalogWithLabels(ctx context.Context, peerID peer.ID, typeStr string, requiredLabels map[string]string) ([]*api.ServiceInfo, error) {
+// ensureRemoteServiceFlowMetadata atomically resolves and returns the flow
+// roles and taint labels for canonicalSvc on targetPeer before an attributed
+// local workload invokes it.
+//   - Authoritative Control-Plane/local metadata takes precedence.
+//   - egress:// keys use ensureEgressFlowMetadata (never peer catalogs).
+//   - Concurrent probes to targetPeer are deduplicated via peerCatalogInFlight
+//     on a detached 3s non-attributed context.
+//   - peerCatalogSynced is stamped atomically inside the same manifestMu hold
+//     as recordRemotePeerCatalogMetadataLocked, in-flight peers are never
+//     evicted, and probe.snapshot returns the resolved entry directly to avoid
+//     any eviction TOCTOU at maxPeerCatalogSynced.
+//   - If a caller waited on an existing in-flight probe and canonicalSvc is
+//     absent from its snapshot, it loops once to run a single fresh probe.
+//     If still absent after a fresh probe, it fails closed (and records a short
+//     peerCatalogMissCooldown to throttle repeated nonexistent-name lookups).
+func (n *AgentMeshNode) ensureRemoteServiceFlowMetadata(ctx context.Context, targetPeer peer.ID, svcTypeStr, canonicalSvc string) ([]api.FlowRole, []string, error) {
+	if n == nil || n.Host == nil || targetPeer == "" || strings.HasPrefix(canonicalSvc, "system://") {
+		return nil, nil, nil
+	}
+	canonicalSvc = api.CanonicalServiceKey(canonicalSvc)
+	if canonicalSvc == "" {
+		return nil, nil, nil
+	}
+	if targetPeer == n.Host.ID() {
+		roles, labels := n.GetServiceFlowMetadataForPeer(targetPeer, canonicalSvc)
+		return roles, labels, nil
+	}
+	if strings.HasPrefix(canonicalSvc, api.EgressServicePrefix) {
+		return n.ensureEgressFlowMetadata(ctx, canonicalSvc)
+	}
+
+	psKey := peerServiceKey{peerID: targetPeer, serviceKey: canonicalSvc}
+	ranFreshProbe := false
+	for {
+		now := time.Now()
+		n.manifestMu.Lock()
+		if roles, hasAuth := n.serviceFlowRoles[canonicalSvc]; hasAuth {
+			labels := slices.Clone(n.serviceTaintLabels[canonicalSvc])
+			n.manifestMu.Unlock()
+			return slices.Clone(roles), labels, nil
+		}
+		if last, ok := n.peerCatalogSynced[targetPeer]; ok && !last.IsZero() && now.Sub(last) < 30*time.Second {
+			if ent, hasSvc := n.remoteServiceFlowMeta[psKey]; hasSvc {
+				roles, labels := slices.Clone(ent.roles), slices.Clone(ent.labels)
+				n.manifestMu.Unlock()
+				return roles, labels, nil
+			}
+			if !ranFreshProbe {
+				if missAt, missed := n.peerCatalogMisses[psKey]; missed && now.Sub(missAt) < peerCatalogMissCooldown {
+					n.manifestMu.Unlock()
+					return nil, nil, fmt.Errorf("service %s not advertised in remote peer %s catalog", canonicalSvc, targetPeer)
+				}
+			}
+		}
+		if ranFreshProbe {
+			n.manifestMu.Unlock()
+			return nil, nil, fmt.Errorf("service %s not advertised in remote peer %s catalog", canonicalSvc, targetPeer)
+		}
+		if inflight, ok := n.peerCatalogInFlight[targetPeer]; ok {
+			n.manifestMu.Unlock()
+			select {
+			case <-inflight.done:
+				if inflight.err != nil {
+					return nil, nil, inflight.err
+				}
+				if ent, ok := inflight.snapshot[canonicalSvc]; ok {
+					return slices.Clone(ent.roles), slices.Clone(ent.labels), nil
+				}
+				// Waiter saw an older in-flight snapshot that lacked canonicalSvc;
+				// loop once to trigger a single fresh probe.
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		probe := &catalogProbeState{done: make(chan struct{})}
+		if n.peerCatalogInFlight == nil {
+			n.peerCatalogInFlight = make(map[peer.ID]*catalogProbeState)
+		}
+		n.peerCatalogInFlight[targetPeer] = probe
+		n.manifestMu.Unlock()
+		ranFreshProbe = true
+
+		go func() {
+			probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			services, probeErr := n.fetchRemoteServiceCatalogRaw(probeCtx, targetPeer, "")
+			cancel()
+
+			doneAt := time.Now()
+			n.manifestMu.Lock()
+			if probeErr == nil {
+				snap, recErr := n.recordRemotePeerCatalogMetadataLocked(targetPeer, "", services, true, doneAt)
+				if recErr != nil {
+					probeErr = recErr
+					delete(n.peerCatalogSynced, targetPeer)
+				} else {
+					probe.snapshot = snap
+				}
+			} else {
+				delete(n.peerCatalogSynced, targetPeer)
+				logger.Debugf("[Taint] Remote catalog flow-metadata probe to %s failed: %v", targetPeer, probeErr)
+			}
+			probe.err = probeErr
+			delete(n.peerCatalogInFlight, targetPeer)
+			close(probe.done)
+			n.manifestMu.Unlock()
+		}()
+
+		select {
+		case <-probe.done:
+			if probe.err != nil {
+				return nil, nil, probe.err
+			}
+			if ent, ok := probe.snapshot[canonicalSvc]; ok {
+				return slices.Clone(ent.roles), slices.Clone(ent.labels), nil
+			}
+			n.manifestMu.Lock()
+			if roles, hasAuth := n.serviceFlowRoles[canonicalSvc]; hasAuth {
+				labels := slices.Clone(n.serviceTaintLabels[canonicalSvc])
+				n.manifestMu.Unlock()
+				return slices.Clone(roles), labels, nil
+			}
+			if n.peerCatalogMisses == nil {
+				n.peerCatalogMisses = make(map[peerServiceKey]time.Time)
+			}
+			if len(n.peerCatalogMisses) < maxPeerCatalogSynced*4 {
+				n.peerCatalogMisses[psKey] = time.Now()
+			}
+			n.manifestMu.Unlock()
+			return nil, nil, fmt.Errorf("service %s not advertised in remote peer %s catalog", canonicalSvc, targetPeer)
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+}
+
+func (n *AgentMeshNode) fetchRemoteServiceCatalogRaw(ctx context.Context, peerID peer.ID, typeStr string) ([]*api.ServiceInfo, error) {
+	return n.fetchRemoteServiceCatalogRawWithLabels(ctx, peerID, typeStr, nil)
+}
+
+func (n *AgentMeshNode) fetchRemoteServiceCatalogRawWithLabels(ctx context.Context, peerID peer.ID, typeStr string, requiredLabels map[string]string) ([]*api.ServiceInfo, error) {
 	n.preparePeerAddrs(ctx, peerID)
 
 	session, cleanup, err := n.ConnectMCPSession(ctx, peerID, "system://"+api.CatalogTarget, requiredLabels)
@@ -453,6 +854,23 @@ func (n *AgentMeshNode) fetchRemoteServiceCatalogWithLabels(ctx context.Context,
 		logger.Warnf("[Discovery] catalog unmarshal failed; raw text from %s: %q", peerID, truncateForLog(text.Text))
 		return nil, fmt.Errorf("unmarshal: %w", err)
 	}
+	return services, nil
+}
+
+// fetchRemoteServiceCatalog calls the remote peer's list_local_services
+// MCP tool with the type filter and returns the parsed catalog.
+func (n *AgentMeshNode) fetchRemoteServiceCatalog(ctx context.Context, peerID peer.ID, typeStr string) ([]*api.ServiceInfo, error) {
+	return n.fetchRemoteServiceCatalogWithLabels(ctx, peerID, typeStr, nil)
+}
+
+func (n *AgentMeshNode) fetchRemoteServiceCatalogWithLabels(ctx context.Context, peerID peer.ID, typeStr string, requiredLabels map[string]string) ([]*api.ServiceInfo, error) {
+	services, err := n.fetchRemoteServiceCatalogRawWithLabels(ctx, peerID, typeStr, requiredLabels)
+	if err != nil {
+		return nil, err
+	}
+	// Populate peer-scoped, non-egress flow metadata cache without ever
+	// overwriting authoritative Control-Plane/local metadata or egress:// keys.
+	n.recordRemotePeerCatalogMetadata(peerID, typeStr, services)
 	return services, nil
 }
 

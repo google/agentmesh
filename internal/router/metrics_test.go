@@ -88,7 +88,7 @@ func TestRouterMetricsListener(t *testing.T) {
 	r.records.put([]byte("k"), peer.ID("peer-a"), nil, time.Now())
 	r.authenticatedPeers.Store(peer.ID("peer-a"), true)
 	r.authenticatedPeers.Store(peer.ID("peer-b"), true)
-	r.bannedPeers.Store(peer.ID("peer-x"), true)
+	r.revocations.BanPeer("peer-x", time.Now())
 	r.recordRevokedBiscuitID("revoked-token-1", time.Now().Add(time.Hour))
 	// Two peer routers listed, of which one is authenticated.
 	r.peerRouters.Store(peer.ID("peer-a"), true)

@@ -17,8 +17,12 @@ package controlplane
 import (
 	"bytes"
 	"context"
+	stdcrypto "crypto"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -125,6 +129,36 @@ type P2PMeshAdapter struct {
 	// close tears down what NewMeshPublisher built; nil when the host and
 	// topic belong to someone else (agentmesh-one's embedded router).
 	close func() error
+	// sequencer optionally assigns monotonic (quorum_epoch, seq_no, prev_event_hash)
+	// to priority revocation events before they are signed and gossiped.
+	sequencer func(ctx context.Context, assign func(epoch, seq uint64, prevHash []byte) ([sha256.Size]byte, error)) error
+	// rootSigner optionally supplies an external/BFT signer (external KMS/HSM and BFT threshold modes).
+	rootSigner RootSigner
+	closed     bool
+	publishWG  sync.WaitGroup
+}
+
+// SetRootSigner configures the RootSigner used to sign publisher credentials
+// and gossiped MeshEvents (in external KMS/HSM and BFT threshold modes, avoiding SQL key reads).
+func (p *P2PMeshAdapter) SetRootSigner(rs RootSigner) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.rootSigner = rs
+	p.mu.Unlock()
+}
+
+// SetEventSequencer configures the callback that durably assigns
+// (quorum_epoch, seq_no, prev_event_hash) to priority revocation MeshEvents
+// before signing and publishing them.
+func (p *P2PMeshAdapter) SetEventSequencer(fn func(ctx context.Context, assign func(epoch, seq uint64, prevHash []byte) ([sha256.Size]byte, error)) error) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.sequencer = fn
+	p.mu.Unlock()
 }
 
 // NewP2PMeshAdapter publishes on an existing host's topic. The caller owns
@@ -335,12 +369,33 @@ func (p *P2PMeshAdapter) connectRouters(ctx context.Context) {
 // publisher's connection as a stranger's and close it on its deadline, and
 // an event published in the gap would reach nobody.
 func (p *P2PMeshAdapter) authenticate(ctx context.Context, router peer.ID) error {
-	priv, _, err := p.store.GetCurrentKey(ctx)
-	if err != nil {
-		return fmt.Errorf("signing key: %w", err)
-	}
+	p.mu.Lock()
+	rs := p.rootSigner
+	store := p.store
+	p.mu.Unlock()
+
 	expiry := time.Now().Add(publisherCredentialTTL)
-	biscuit, _, err := identity.MintBiscuitToken(priv, jwt.MapClaims{"sub": "control-plane"}, nil, p.host.ID(), expiry, []string{api.RoleControlPlane}, nil, nil)
+	var (
+		biscuit []byte
+		err     error
+	)
+	if rs != nil && rs.Mode() != ModeLocalDev {
+		signer, kid, sErr := rs.SignerFor(ctx, PurposeRootBiscuitInfra)
+		if sErr != nil {
+			return fmt.Errorf("signing key: %w", sErr)
+		}
+		var kidPtr *uint32
+		if kid != 0 {
+			kidPtr = &kid
+		}
+		biscuit, _, err = identity.MintBiscuitTokenWithSigner(signer, kidPtr, jwt.MapClaims{"sub": "control-plane"}, nil, p.host.ID(), expiry, []string{api.RoleControlPlane}, nil, nil, nil, nil)
+	} else {
+		priv, _, kErr := p.store.GetCurrentKey(ctx)
+		if kErr != nil {
+			return fmt.Errorf("signing key: %w", kErr)
+		}
+		biscuit, _, err = identity.MintBiscuitToken(priv, jwt.MapClaims{"sub": "control-plane"}, nil, p.host.ID(), expiry, []string{api.RoleControlPlane}, nil, nil)
+	}
 	if err != nil {
 		return fmt.Errorf("mint credential: %w", err)
 	}
@@ -356,7 +411,15 @@ func (p *P2PMeshAdapter) authenticate(ctx context.Context, router peer.ID) error
 	}
 	defer func() { _ = s.Close() }()
 	_ = s.SetDeadline(time.Now().Add(RouterDialTimeout))
-	frame, err := proto.Marshal(&api.AuthFrame{Biscuit: wireBiscuit})
+	var localEpoch uint64
+	if store != nil {
+		if st, sErr := store.GetDirectoryEpochState(ctx); sErr == nil && st != nil {
+			localEpoch = st.QuorumEpoch
+		} else if sErr != nil && !errors.Is(sErr, storage.ErrNotFound) {
+			return fmt.Errorf("load directory epoch for router handshake: %w", sErr)
+		}
+	}
+	frame, err := proto.Marshal(&api.AuthFrame{Biscuit: wireBiscuit, QuorumMinEpoch: localEpoch})
 	if err != nil {
 		return err
 	}
@@ -375,6 +438,9 @@ func (p *P2PMeshAdapter) authenticate(ctx context.Context, router peer.ID) error
 	}
 	if !resp.GetSuccess() {
 		return fmt.Errorf("refused: %s", resp.GetError())
+	}
+	if localEpoch > 0 && resp.GetQuorumMinEpoch() < localEpoch {
+		return fmt.Errorf("refused: router quorum_min_epoch %d < local %d", resp.GetQuorumMinEpoch(), localEpoch)
 	}
 	p.admittedMu.Lock()
 	p.admittedUntil[router] = expiry
@@ -411,16 +477,51 @@ func routerAddrInfo(r storage.RouterLease) (peer.AddrInfo, error) {
 }
 
 func (p *P2PMeshAdapter) PublishEvent(ctx context.Context, eventType api.MeshEvent_Type, peerID string, payload []byte) error {
+	// Snapshot mutable adapter fields under p.mu without holding the mutex across
+	// external KMS/HSM or BFT threshold signing, SQL CAS retries, or GossipSub I/O so
+	// authenticate/SetRootSigner/Close are never stalled by a slow quorum round.
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	if p.closed || p.topic == nil {
+		p.mu.Unlock()
+		return errors.New("mesh publisher topic is nil or closed")
+	}
+	rs := p.rootSigner
+	store := p.store
+	sequencer := p.sequencer
+	topic := p.topic
+	p.publishWG.Add(1)
+	p.mu.Unlock()
+	defer p.publishWG.Done()
 
-	var privKey ed25519.PrivateKey
-	if p.store != nil {
-		key, err := p.signingKeyFor(ctx, eventType, payload)
+	signCtx := ctx
+	var cancelSign context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		signCtx, cancelSign = context.WithTimeout(ctx, RouterDialTimeout)
+		defer cancelSign()
+	}
+
+	var (
+		signer       stdcrypto.Signer
+		signingKeyID uint32
+	)
+	if rs != nil && rs.Mode() != ModeLocalDev {
+		if eventType == api.MeshEvent_KEY_ROTATION {
+			return errors.New("KEY_ROTATION events in external/BFT mode must be published via signed /keys v2 or an explicit retiring-key signer")
+		}
+		s, kid, err := rs.SignerFor(signCtx, PurposeMeshEvent)
 		if err != nil {
 			return fmt.Errorf("failed to retrieve signing key for event publishing: %w", err)
 		}
-		privKey = key
+		signer = s
+		signingKeyID = kid
+	} else if store != nil {
+		key, err := signingKeyFor(signCtx, store, eventType, payload)
+		if err != nil {
+			return fmt.Errorf("failed to retrieve signing key for event publishing: %w", err)
+		}
+		if len(key) > 0 {
+			signer = key
+		}
 	}
 
 	var canonical string
@@ -436,18 +537,49 @@ func (p *P2PMeshAdapter) PublishEvent(ctx context.Context, eventType api.MeshEve
 	}
 
 	event := &api.MeshEvent{
-		Type:         eventType,
-		PeerId:       canonical,
-		EventTime:    timestamppb.Now(),
-		NewPublicKey: payload,
+		Type:      eventType,
+		PeerId:    canonical,
+		EventTime: timestamppb.Now(),
+	}
+	switch eventType {
+	case api.MeshEvent_HW_KEY_REVOKED:
+		event.RevokedHwKeyHash = payload
+	case api.MeshEvent_HW_TIER_DOWNGRADED:
+		if len(payload) == 4 {
+			event.DowngradedHwTier = api.HardwareTier(binary.BigEndian.Uint32(payload))
+		}
+	case api.MeshEvent_SUBJECT_REVOKED, api.MeshEvent_BISCUIT_REVOKED:
+		event.RevocationDigest = payload
+	case api.MeshEvent_INTERMEDIATE_REVOKED:
+		if len(payload) != 4 {
+			return fmt.Errorf("INTERMEDIATE_REVOKED payload must be 4 big-endian bytes, got %d", len(payload))
+		}
+		event.RevokedIntermediateKeyId = binary.BigEndian.Uint32(payload)
+	default:
+		event.NewPublicKey = payload
 	}
 
-	if privKey != nil {
-		eventData, err := proto.MarshalOptions{Deterministic: true}.Marshal(event)
-		if err != nil {
-			return fmt.Errorf("failed to marshal event for signing: %w", err)
+	if sequencer != nil && api.IsPriorityRevocationEvent(eventType) {
+		// Refresh EventTime and clear any prior signature on each CAS attempt.
+		if err := sequencer(signCtx, func(epoch, seq uint64, prevHash []byte) ([sha256.Size]byte, error) {
+			event.QuorumEpoch = epoch
+			event.SeqNo = seq
+			event.PrevEventHash = prevHash
+			event.EventTime = timestamppb.Now()
+			event.Signature = nil
+			if signer != nil {
+				if err := api.SignMeshEvent(event, signingKeyID, signer, event.EventTime.AsTime()); err != nil {
+					return [sha256.Size]byte{}, fmt.Errorf("failed to sign mesh event: %w", err)
+				}
+			}
+			return api.MeshEventHash(event)
+		}); err != nil {
+			return fmt.Errorf("failed to sequence mesh event: %w", err)
 		}
-		event.Signature = ed25519.Sign(privKey, eventData)
+	} else if signer != nil {
+		if err := api.SignMeshEvent(event, signingKeyID, signer, event.EventTime.AsTime()); err != nil {
+			return fmt.Errorf("failed to sign mesh event: %w", err)
+		}
 	}
 
 	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(event)
@@ -455,7 +587,7 @@ func (p *P2PMeshAdapter) PublishEvent(ctx context.Context, eventType api.MeshEve
 		return fmt.Errorf("failed to marshal signed mesh event: %w", err)
 	}
 
-	if err := p.topic.Publish(ctx, data); err != nil {
+	if err := topic.Publish(signCtx, data); err != nil {
 		return fmt.Errorf("failed to publish mesh event to topic %s: %w", api.GossipEvents, err)
 	}
 
@@ -479,11 +611,18 @@ func (p *P2PMeshAdapter) PublishEvent(ctx context.Context, eventType api.MeshEve
 // retired into its grace period (the one with the latest expiration that is
 // not newPub); every other event is signed by the current key.
 func (p *P2PMeshAdapter) signingKeyFor(ctx context.Context, eventType api.MeshEvent_Type, newPub []byte) (ed25519.PrivateKey, error) {
+	p.mu.Lock()
+	store := p.store
+	p.mu.Unlock()
+	return signingKeyFor(ctx, store, eventType, newPub)
+}
+
+func signingKeyFor(ctx context.Context, store storage.Store, eventType api.MeshEvent_Type, newPub []byte) (ed25519.PrivateKey, error) {
 	if eventType != api.MeshEvent_KEY_ROTATION {
-		key, _, err := p.store.GetCurrentKey(ctx)
+		key, _, err := store.GetCurrentKey(ctx)
 		return key, err
 	}
-	pairs, err := p.store.GetAllValidKeys(ctx)
+	pairs, err := store.GetAllValidKeys(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -499,7 +638,7 @@ func (p *P2PMeshAdapter) signingKeyFor(ctx context.Context, eventType api.MeshEv
 	}
 	if retiring == nil {
 		// First key ever: there is no previous key and nobody to convince.
-		key, _, err := p.store.GetCurrentKey(ctx)
+		key, _, err := store.GetCurrentKey(ctx)
 		return key, err
 	}
 	return retiring.Private, nil
@@ -514,6 +653,14 @@ func (p *P2PMeshAdapter) GetNodeStatus(ctx context.Context, peerID string) (*Nod
 }
 
 func (p *P2PMeshAdapter) Close() error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	p.mu.Unlock()
+	p.publishWG.Wait()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.close == nil {

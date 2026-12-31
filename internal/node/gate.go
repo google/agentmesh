@@ -16,7 +16,9 @@ package node
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/connmgr"
 	"github.com/libp2p/go-libp2p/core/control"
@@ -42,9 +44,12 @@ type nodeConnGate struct {
 
 // InterceptPeerDial controls who we are allowed to call (Outbound)
 func (g *nodeConnGate) InterceptPeerDial(p peer.ID) (allow bool) {
+	if g.node != nil && g.node.restoreFrozen.Load() {
+		return false
+	}
 	logger.Debugf("[Gater] InterceptPeerDial for %s", p)
-	if g.node.revokedPeers != nil && g.node.revokedPeers.Contains(p.String()) {
-		logger.Warnf("[Gater] InterceptPeerDial denying %s: in revoked cache", p)
+	if g.node.revocations.IsPeerIDBanned(p) {
+		logger.Warnf("[Gater] InterceptPeerDial denying %s: in revoked store", p)
 		return false
 	}
 	logger.Debugf("[Gater] InterceptPeerDial allowing %s", p)
@@ -53,19 +58,28 @@ func (g *nodeConnGate) InterceptPeerDial(p peer.ID) (allow bool) {
 
 // InterceptAddrDial ensures we only dial specific approved networks
 func (g *nodeConnGate) InterceptAddrDial(p peer.ID, m multiaddr.Multiaddr) (allow bool) {
+	if g.node != nil && g.node.restoreFrozen.Load() {
+		return false
+	}
 	return true
 }
 
 // InterceptAccept controls who can call us (Inbound)
 func (g *nodeConnGate) InterceptAccept(n network.ConnMultiaddrs) (allow bool) {
+	if g.node != nil && g.node.restoreFrozen.Load() {
+		return false
+	}
 	return true // Connection allowed, but InterceptSecured will verify the PeerID
 }
 
 // InterceptSecured is called after TLS handshake. This is our Layer 2 Check.
 func (g *nodeConnGate) InterceptSecured(dir network.Direction, p peer.ID, n network.ConnMultiaddrs) (allow bool) {
+	if g.node != nil && g.node.restoreFrozen.Load() {
+		return false
+	}
 	logger.Debugf("[Gater] InterceptSecured for %s (dir: %v)", p, dir)
-	if g.node.revokedPeers != nil && g.node.revokedPeers.Contains(p.String()) {
-		logger.Warnf("[Gater] InterceptSecured denying %s: in revoked cache", p)
+	if g.node.revocations.IsPeerIDBanned(p) {
+		logger.Warnf("[Gater] InterceptSecured denying %s: in revoked store", p)
 		return false
 	}
 	if g.node.config.FIPS || fipsmode.Active() {
@@ -82,6 +96,28 @@ func (g *nodeConnGate) InterceptSecured(dir network.Direction, p peer.ID, n netw
 // It routes the authenticated stream to the appropriate backend service,
 // or serves the internal MCP catalog if the TargetService is empty/catalog.
 func (n *AgentMeshNode) HandleMCPStream(s network.Stream, reqCtx RequestContext) {
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	defer streamCancel()
+
+	tags := reqCtx.StreamTags
+	if reqCtx.PeerID != "" && len(tags.PeerIDs) == 0 {
+		tags.PeerIDs = []string{reqCtx.PeerID.String()}
+	}
+	unregister := n.activeStreams.Register(tags, func() {
+		streamCancel()
+		_ = s.Reset()
+	})
+	defer unregister()
+
+	// Post-register TOCTOU barrier: if a revocation, HW_TIER_DOWNGRADED, or
+	// Stage-0 post-restore freeze landed between AuthMiddleware and Register,
+	// terminate immediately.
+	if n.restoreFrozen.Load() || n.isTokenCacheTagsRevoked(tags, reqCtx.AuthStartedAt, time.Now()) {
+		streamCancel()
+		_ = s.Reset()
+		return
+	}
+
 	// If the TargetService is for a registered local backend, dumb-pipe proxy to it.
 	// Restrict the built-in catalog MCP server to an empty target or the explicit
 	// system://mesh.catalog target so grants like mcp://* cannot bypass the
@@ -100,7 +136,8 @@ func (n *AgentMeshNode) HandleMCPStream(s network.Stream, reqCtx RequestContext)
 		if t, err := api.ParseServiceType(targetType); err == nil && t == api.ServiceType_SERVICE_TYPE_MCP {
 			if svc, ok := n.services.GetTyped(t, targetName); ok {
 				if mcpSvc, isMcp := svc.(*MCPService); isMcp {
-					mcpSvc.HandleStreamPassThroughWithRevocation(s, reqCtx, func() error {
+					reqCtx.OnManifestAlert = n.emitMCPManifestViolation
+					mcpSvc.HandleStreamPassThroughContext(streamCtx, s, reqCtx, func() error {
 						return n.checkCallerRevoked(reqCtx.PeerID, reqCtx.ActorNode, reqCtx.RevocationIDs)
 					})
 					return
@@ -120,10 +157,10 @@ func (n *AgentMeshNode) HandleMCPStream(s network.Stream, reqCtx RequestContext)
 	}()
 
 	transport := NewStreamTransport(s)
-	ctx := context.Background()
+	ctx := streamCtx
 	if !reqCtx.EffectiveExp.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, reqCtx.EffectiveExp)
+		ctx, cancel = context.WithDeadline(streamCtx, reqCtx.EffectiveExp)
 		defer cancel()
 	}
 	if err := n.catalogServer().Run(ctx, transport); err != nil {
@@ -141,6 +178,23 @@ type acpStreamHandler interface {
 // matching local ACPService, refusing any non-ACP service type to prevent
 // protocol/type confusion.
 func (n *AgentMeshNode) HandleACPStream(s network.Stream, reqCtx RequestContext) {
+	tags := reqCtx.StreamTags
+	if reqCtx.PeerID != "" && len(tags.PeerIDs) == 0 {
+		tags.PeerIDs = []string{reqCtx.PeerID.String()}
+	}
+	unregister := n.activeStreams.Register(tags, func() {
+		_ = s.Reset()
+	})
+	defer unregister()
+
+	// Post-register TOCTOU barrier: if a revocation, HW_TIER_DOWNGRADED, or
+	// Stage-0 post-restore freeze landed between AuthMiddleware and Register,
+	// terminate immediately.
+	if n.restoreFrozen.Load() || n.isTokenCacheTagsRevoked(tags, reqCtx.AuthStartedAt, time.Now()) {
+		_ = s.Reset()
+		return
+	}
+
 	target := reqCtx.Target
 	targetType, targetName := api.ParseServiceTarget(target)
 	if n.services == nil {
@@ -167,6 +221,12 @@ func (n *AgentMeshNode) HandleACPStream(s network.Stream, reqCtx RequestContext)
 		return
 	}
 	handler.HandleStreamPassThrough(s, reqCtx, func() error {
+		if n.restoreFrozen.Load() {
+			return ErrRestoreGateFrozen
+		}
+		if n.isTokenCacheTagsRevoked(tags, reqCtx.AuthStartedAt, time.Now()) {
+			return errors.New("caller credential revoked or downgraded")
+		}
 		return n.checkCallerRevoked(reqCtx.PeerID, reqCtx.ActorNode, reqCtx.RevocationIDs)
 	})
 }
@@ -190,7 +250,10 @@ func (n *AgentMeshNode) catalogServer() *mcp.Server {
 	return n.catalogMCPServer
 }
 func (g *nodeConnGate) InterceptUpgraded(n network.Conn) (allow bool, cc control.DisconnectReason) {
-	if g.node.config.FIPS || fipsmode.Active() {
+	if g.node != nil && g.node.restoreFrozen.Load() {
+		return false, 0
+	}
+	if (g.node != nil && g.node.config.FIPS) || fipsmode.Active() {
 		if err := fipsp2p.ValidatePublicKey(n.RemotePublicKey(), true); err != nil {
 			logger.Warnf("[Gater] InterceptUpgraded denying %s: %v", n.RemotePeer(), err)
 			return false, 0

@@ -17,7 +17,6 @@ package router
 import (
 	"net"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
@@ -257,8 +256,8 @@ func (c *routerStateCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	ch <- prometheus.MustNewConstMetric(c.connectionsDesc, prometheus.GaugeValue, float64(inbound), "inbound")
 	ch <- prometheus.MustNewConstMetric(c.connectionsDesc, prometheus.GaugeValue, float64(outbound), "outbound")
-	ch <- prometheus.MustNewConstMetric(c.bannedDesc, prometheus.GaugeValue, float64(syncMapLen(&r.bannedPeers)))
-	ch <- prometheus.MustNewConstMetric(c.revokedDesc, prometheus.GaugeValue, float64(r.revokedTokens.activeCount(time.Now())))
+	ch <- prometheus.MustNewConstMetric(c.bannedDesc, prometheus.GaugeValue, float64(r.revocations.BannedPeerCount()))
+	ch <- prometheus.MustNewConstMetric(c.revokedDesc, prometheus.GaugeValue, float64(r.revocations.ActiveBiscuitCount(time.Now())))
 	ch <- prometheus.MustNewConstMetric(c.dhtDesc, prometheus.GaugeValue, float64(r.DHT.RoutingTable().Size()))
 	ch <- prometheus.MustNewConstMetric(c.recordsDesc, prometheus.GaugeValue, float64(r.records.size()))
 
@@ -268,15 +267,6 @@ func (c *routerStateCollector) Collect(ch chan<- prometheus.Metric) {
 	if !expiry.IsZero() {
 		ch <- prometheus.MustNewConstMetric(c.biscuitExpiryDesc, prometheus.GaugeValue, float64(expiry.Unix()))
 	}
-}
-
-func syncMapLen(m *sync.Map) int {
-	n := 0
-	m.Range(func(_, _ any) bool {
-		n++
-		return true
-	})
-	return n
 }
 
 // serveMetrics opens the operator listener: /metrics, /healthz, /readyz and

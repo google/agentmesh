@@ -1948,3 +1948,35 @@ func generateTestCerts(t *testing.T) (tls.Certificate, []byte, []byte) {
 	}
 	return tlsCert, certPEM, append(append([]byte(nil), certPEM...), keyPEM...)
 }
+
+func TestIsMCPRoute(t *testing.T) {
+	tests := []struct {
+		name          string
+		path          string
+		targetService string
+		want          bool
+	}{
+		{name: "exact /mcp", path: "/mcp", want: true},
+		{name: "prefix /mcp/vault", path: "/mcp/vault", want: true},
+		{name: "uppercase /MCP/vault with query", path: "/MCP/vault?foo=bar", want: true},
+		{name: "exact /mesh/mcp", path: "/mesh/mcp", want: true},
+		{name: "prefix /mesh/mcp/vault", path: "/mesh/mcp/vault", want: true},
+		{name: "peer-scoped /mesh/<peer>/mcp", path: "/mesh/12D3KooWPeer/mcp", want: true},
+		{name: "peer-scoped /mesh/<peer>/mcp/vault/tools", path: "/mesh/12D3KooWPeer/mcp/vault/tools", want: true},
+		{name: "non-MCP egress path containing /mcp/", path: "/egress/api.example.com/mcp/v1/tools", want: false},
+		{name: "non-MCP a2a path containing /mcp/", path: "/a2a/myagent/mcp/callback", want: false},
+		{name: "non-MCP generic api path containing /mcp/", path: "/api/v1/mcp/status", want: false},
+		{name: "prefix collision /mcpx/vault", path: "/mcpx/vault", want: false},
+		{name: "peer-scoped prefix collision /mesh/<peer>/mcpx/vault", path: "/mesh/12D3KooWPeer/mcpx/vault", want: false},
+		{name: "target service header mcp://", path: "/custom/endpoint", targetService: "mcp://vault", want: true},
+		{name: "target service header uppercase MCP://", path: "/custom/endpoint", targetService: "MCP://vault", want: true},
+		{name: "target service header a2a://", path: "/custom/endpoint", targetService: "a2a://agent", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isMCPRoute(tc.path, tc.targetService); got != tc.want {
+				t.Fatalf("isMCPRoute(%q, %q) = %v, want %v", tc.path, tc.targetService, got, tc.want)
+			}
+		})
+	}
+}

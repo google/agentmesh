@@ -250,7 +250,7 @@ func TestGossipJunkFloodIsRejectedNotForwarded(t *testing.T) {
 	waitUntil(t, 10*time.Second, "signed event to be forwarded after the flood", func() bool {
 		return sawSigned(second)
 	})
-	if !victim.revokedPeers.Contains(second.String()) {
+	if !victim.IsPeerBanned(second.String()) {
 		t.Error("the signed ban behind the flood was not applied by the node")
 	}
 

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/identity"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-msgio"
@@ -423,13 +424,78 @@ func logACPWaitErr(serviceName string, err error) {
 	}
 }
 
+type trackedACPStream struct {
+	network.Stream
+	unregister func()
+}
+
+func (s *trackedACPStream) Close() error {
+	if s.unregister != nil {
+		s.unregister()
+	}
+	return s.Stream.Close()
+}
+
+func (s *trackedACPStream) Reset() error {
+	if s.unregister != nil {
+		s.unregister()
+	}
+	return s.Stream.Reset()
+}
+
 // DialACPStream verifies targetPeer's identity, publish grant, and required
 // labels, opens a raw /mesh/acp/1.0.0 bidirectional stream, completes the
 // AuthFrame/AuthResponse handshake, and returns the authenticated stream ready
 // for line-delimited ACP JSON-RPC pass-through.
 func (n *AgentMeshNode) DialACPStream(ctx context.Context, targetPeer peer.ID, targetService string, requiredLabels map[string]string) (network.Stream, error) {
+	if n.IsRestoreFrozen() {
+		return nil, ErrRestoreGateFrozen
+	}
 	if err := n.VerifyProvider(ctx, targetPeer, requiredLabels, targetService); err != nil {
 		return nil, err
+	}
+
+	canonicalSvc := api.CanonicalServiceKey(targetService)
+	var flowRoles []api.FlowRole
+	var taintLabels []string
+	var allowedScopes []string
+	if canonicalSvc != "" {
+		allowedScopes = []string{canonicalSvc + "@" + targetPeer.String(), canonicalSvc}
+		if attr, ok := CallerAttributionFromContext(ctx); ok && attr.TaintDomainID != 0 {
+			var mErr error
+			flowRoles, taintLabels, mErr = n.ensureRemoteServiceFlowMetadata(ctx, targetPeer, api.ServiceTypeStringACP, canonicalSvc)
+			if mErr != nil {
+				return nil, fmt.Errorf("resolving remote ACP flow metadata: %w", mErr)
+			}
+		} else {
+			flowRoles, taintLabels = n.GetServiceFlowMetadataForPeer(targetPeer, canonicalSvc)
+		}
+	}
+
+	biscuitBytes, domainID, hasLocalDomain, idErr := n.outboundBiscuitForTarget(ctx, canonicalSvc, flowRoles, allowedScopes, nil)
+	if idErr != nil {
+		if errors.Is(idErr, identity.ErrNotABiscuit) {
+			biscuitBytes = n.GetOutboundRequestIdentity(ctx)
+		} else {
+			return nil, fmt.Errorf("preparing ACP outbound biscuit: %w", idErr)
+		}
+	}
+	if len(biscuitBytes) == 0 {
+		return nil, fmt.Errorf("empty identity biscuit")
+	}
+	if hasLocalDomain && len(flowRoles) > 0 {
+		if err := n.taintCtrl.CheckOutboundFlow(domainID, flowRoles); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrAuthRejected, err)
+		}
+	}
+	authStartedAt := time.Now()
+	streamTags, tagErr := n.streamTagsForBiscuit(biscuitBytes, targetPeer)
+	if tagErr != nil {
+		if errors.Is(tagErr, identity.ErrNotABiscuit) {
+			streamTags = tokenCacheTags{PeerIDs: []string{targetPeer.String()}}
+		} else {
+			return nil, fmt.Errorf("verifying outbound ACP biscuit tags: %w", tagErr)
+		}
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -441,47 +507,88 @@ func (n *AgentMeshNode) DialACPStream(ctx context.Context, targetPeer peer.ID, t
 		return nil, fmt.Errorf("opening ACP stream to %s: %w", targetPeer, err)
 	}
 
-	biscuitBytes := n.GetOutboundRequestIdentity(ctx)
-	if len(biscuitBytes) == 0 {
-		_ = s.Close()
-		return nil, fmt.Errorf("empty identity biscuit")
+	var unreg func()
+	if hasLocalDomain && len(flowRoles) > 0 {
+		var regErr error
+		unreg, regErr = n.taintCtrl.BeginOutboundFlow(domainID, flowRoles, &n.activeStreams, streamTags, func() {
+			_ = s.Reset()
+		})
+		if regErr != nil {
+			_ = s.Reset()
+			return nil, fmt.Errorf("%w: %w", ErrAuthRejected, regErr)
+		}
+	} else {
+		unreg = n.activeStreams.Register(streamTags, func() {
+			_ = s.Reset()
+		})
+	}
+	failStream := func(retErr error) (network.Stream, error) {
+		if unreg != nil {
+			unreg()
+		}
+		_ = s.Reset()
+		return nil, retErr
+	}
+
+	if n.IsRestoreFrozen() {
+		return failStream(ErrRestoreGateFrozen)
+	}
+	if n.isTokenCacheTagsRevoked(streamTags, authStartedAt, time.Now()) {
+		return failStream(fmt.Errorf("%w: credential revoked or downgraded", ErrAuthRejected))
 	}
 
 	authBytes, err := proto.Marshal(&api.AuthFrame{
-		Biscuit:       biscuitBytes,
-		TargetService: targetService,
+		Biscuit:        biscuitBytes,
+		TargetService:  targetService,
+		QuorumMinEpoch: n.quorumMinEpoch.Load(),
 	})
 	if err != nil {
-		_ = s.Close()
-		return nil, err
+		return failStream(err)
 	}
 
 	_ = s.SetDeadline(time.Now().Add(10 * time.Second))
 	writer := msgio.NewVarintWriter(s)
-	if err := writer.WriteMsg(authBytes); err != nil {
-		_ = s.Close()
-		return nil, fmt.Errorf("writing ACP auth frame: %w", err)
+	writeAuth := func() error { return writer.WriteMsg(authBytes) }
+	if hasLocalDomain && len(flowRoles) > 0 {
+		err = n.taintCtrl.GuardedOutboundWrite(domainID, flowRoles, writeAuth)
+	} else {
+		err = writeAuth()
+	}
+	if err != nil {
+		return failStream(fmt.Errorf("writing ACP auth frame: %w", err))
 	}
 
 	reader := msgio.NewVarintReaderSize(s, 64*1024)
 	msg, err := reader.ReadMsg()
 	if err != nil {
-		_ = s.Close()
-		return nil, fmt.Errorf("reading ACP auth response: %w", err)
+		return failStream(fmt.Errorf("reading ACP auth response: %w", err))
 	}
 	var resp api.AuthResponse
 	uErr := proto.Unmarshal(msg, &resp)
 	reader.ReleaseMsg(msg)
 	if uErr != nil {
-		_ = s.Close()
-		return nil, fmt.Errorf("decoding ACP auth response: %w", uErr)
+		return failStream(fmt.Errorf("decoding ACP auth response: %w", uErr))
 	}
 	if !resp.Success {
-		_ = s.Close()
-		return nil, fmt.Errorf("%w: %s", ErrAuthRejected, resp.Error)
+		return failStream(fmt.Errorf("%w: %s", ErrAuthRejected, resp.Error))
+	}
+	if err := n.checkPeerQuorumMinEpoch(resp.GetQuorumMinEpoch()); err != nil {
+		return failStream(fmt.Errorf("%w: %v", ErrAuthRejected, err))
 	}
 	_ = s.SetDeadline(time.Time{})
-	return s, nil
+	if hasLocalDomain && len(flowRoles) > 0 {
+		return &taintGuardedStream{
+			Stream:      s,
+			ctrl:        &n.taintCtrl,
+			streams:     &n.activeStreams,
+			domainID:    domainID,
+			flowRoles:   flowRoles,
+			taintLabels: taintLabels,
+			opts:        n.inboundVerifyOptions(),
+			unregister:  unreg,
+		}, nil
+	}
+	return &trackedACPStream{Stream: s, unregister: unreg}, nil
 }
 
 // InProcessACPService wraps an in-process HTTP/SSE ACP handler (such as

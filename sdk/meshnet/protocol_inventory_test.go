@@ -61,6 +61,7 @@ var (
 
 	gatedProtocols = []protocol.ID{
 		api.IngressProtocolID,
+		api.RevocationPushProtocolID,
 		pubsub.FloodSubID,
 		api.DHTProtocolID,
 	}

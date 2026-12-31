@@ -247,7 +247,19 @@ func (s *EgressService) serveInspectedEgress(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	callerCtx := s.extractCallerContext(r.Context())
+	var callerCtx egressCallerContext
+	if s.node != nil {
+		var err error
+		callerCtx, _, _, err = s.verifyCallerContext(r.Context())
+		if err != nil {
+			logger.Warnf("[Egress] %s: rejecting caller before inspection: %v", s.info.Name, err)
+			recordEgressDecision(s.info.Name, egressOutcomeDeny)
+			refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
+			return
+		}
+	} else {
+		callerCtx = s.extractCallerContext(r.Context())
+	}
 
 	maxBytes := int64(defaultExtProcMaxBufferBytes)
 	hasExplicitMax := false
@@ -952,6 +964,9 @@ func evaluateModelArmorResponse(respBytes []byte) (blocked bool, replacement str
 
 func (s *EgressService) newSafeModelArmorTransport() http.RoundTripper {
 	dial := func(ctx context.Context, _, addr string) (net.Conn, error) {
+		if s.node != nil && s.node.restoreFrozen.Load() {
+			return nil, ErrRestoreGateFrozen
+		}
 		return dialSafeEgressTCP(ctx, addr, s.allowsLocalTarget() || s.modelArmorBaseURL != "")
 	}
 	var tr *http.Transport
@@ -961,7 +976,8 @@ func (s *EgressService) newSafeModelArmorTransport() http.RoundTripper {
 		tr = &http.Transport{}
 	}
 	tr.DialContext = dial
-	return fipsmode.HTTPTransport(tr)
+	fipsActive := fipsmode.Active() || (s.node != nil && s.node.config.FIPS)
+	return fipsmode.HTTPTransportForMode(tr, fipsActive)
 }
 
 func (s *EgressService) resolveModelArmorEndpoint(ctx context.Context, template string) (string, string, error) {

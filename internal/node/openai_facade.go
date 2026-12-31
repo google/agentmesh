@@ -23,12 +23,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/identity"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -65,6 +67,7 @@ type modelProvider struct {
 // mesh provider, preferring local. Function fields are seams so unit tests
 // can fake discovery and probing.
 type openAIFacade struct {
+	node          *AgentMeshNode
 	forward       http.Handler // egress proxy handling /mesh/<peer>/<type>/<name>/...
 	localPeerID   func() string
 	localServices func() []Service
@@ -111,6 +114,7 @@ func newOpenAIFacade(node *AgentMeshNode, egress http.Handler) *openAIFacade {
 		},
 	}
 	return &openAIFacade{
+		node:        node,
 		forward:     egress,
 		ttl:         modelRegistryTTL,
 		localPeerID: func() string { return node.Host.ID().String() },
@@ -130,7 +134,7 @@ func newOpenAIFacade(node *AgentMeshNode, egress http.Handler) *openAIFacade {
 			return fetchRemoteModels(ctx, node, client, peerID, srvName)
 		},
 		isRevoked: func(peerID string) bool {
-			return node.revokedPeers != nil && node.revokedPeers.Contains(peerID)
+			return node.revocations.IsPeerBanned(peerID)
 		},
 		localLabels:          node.attestedLabels,
 		effectiveEgressFloor: node.effectiveEgressFloor,
@@ -142,24 +146,60 @@ func newOpenAIFacade(node *AgentMeshNode, egress http.Handler) *openAIFacade {
 			return node.VerifyProvider(ctx, pid, required, api.ServiceTypeStringInference+"://"+service)
 		},
 		authorizeLocal: func(ctx context.Context, serviceName, method, path string) error {
+			target := api.CanonicalServiceKey(api.InferenceServicePrefix + serviceName)
+			flowRoles, _ := node.GetServiceFlowMetadata(target)
+			if node.services != nil {
+				if svc, ok := node.services.GetTyped(api.ServiceType_SERVICE_TYPE_INFERENCE, serviceName); ok && svc != nil && svc.Info() != nil {
+					for _, r := range svc.Info().GetFlowRoles() {
+						if r != api.FlowRole_FLOW_ROLE_UNSPECIFIED && !slices.Contains(flowRoles, r) {
+							flowRoles = append(flowRoles, r)
+						}
+					}
+				}
+			}
+			var domainID uint64
+			hasLocalDomain := false
+			if attr, ok := CallerAttributionFromContext(ctx); ok && attr.TaintDomainID != 0 {
+				domainID = attr.TaintDomainID
+				hasLocalDomain = true
+			}
+			if hasLocalDomain && len(flowRoles) > 0 {
+				if err := node.taintCtrl.CheckOutboundFlow(domainID, flowRoles); err != nil {
+					return err
+				}
+			}
 			callerBiscuit := CallerBiscuitFromContext(ctx)
 			if len(callerBiscuit) == 0 {
-				return nil
+				if !hasLocalDomain || !node.hasTrustedControlPlaneKeys() {
+					return nil
+				}
+				var idErr error
+				callerBiscuit, _, _, idErr = node.outboundBiscuitForContext(ctx)
+				if idErr != nil || len(callerBiscuit) == 0 {
+					return fmt.Errorf("missing sealed identity for local inference authorization: %w", idErr)
+				}
 			}
 			pid, _ := node.localPeerID()
-			return node.VerifyBiscuitToken(callerBiscuit, RequestContext{
-				PeerID:   pid,
-				Protocol: "local-api",
-				Target:   api.InferenceServicePrefix + serviceName,
-				HTTP:     &HTTPRequestFacts{Method: method, Path: path},
-				Local:    true,
-			})
+			reqCtx := RequestContext{
+				PeerID:          pid,
+				Protocol:        "local-api",
+				Target:          target,
+				HTTP:            &HTTPRequestFacts{Method: method, Path: path},
+				Local:           true,
+				TargetFlowRoles: flowRoles,
+			}
+			if hasLocalDomain {
+				reqCtx.TaintDomainID = domainID
+			}
+			return node.VerifyBiscuitToken(callerBiscuit, reqCtx)
 		},
 	}
 }
 
 // fetchRemoteModels probes a remote provider's backend /v1/models through its
-// libp2p ingress, authenticating with this node's biscuit.
+// libp2p ingress on a clean non-workload context, authenticating with a sealed
+// copy of this node's own standing biscuit (never an unsealed biscuit or a
+// caller workload's attributed context).
 func fetchRemoteModels(ctx context.Context, node *AgentMeshNode, client *http.Client, peerID, srvName string) ([]string, error) {
 	pid, err := peer.Decode(peerID)
 	if err != nil {
@@ -173,24 +213,35 @@ func fetchRemoteModels(ctx context.Context, node *AgentMeshNode, client *http.Cl
 	if floorErr != nil {
 		return nil, floorErr
 	}
-	ctx, cancel := context.WithTimeout(network.WithAllowLimitedConn(ctx, "openai-facade"), remoteModelProbeTimeout)
-	defer cancel()
-	if cond := node.Host.Network().Connectedness(pid); cond != network.Connected && cond != network.Limited {
-		node.preparePeerAddrs(ctx, pid)
+	rawID := node.GetIdentity()
+	if len(rawID) == 0 && node.Store != nil {
+		rawID, _ = node.Store.LoadIdentity()
 	}
-	if err := node.VerifyProvider(ctx, pid, floor, target); err != nil {
-		return nil, err
-	}
-	sealedIdentity := node.GetSealedIdentity()
-	if sealedIdentity == nil {
+	if len(rawID) == 0 {
 		return nil, fmt.Errorf("missing node identity")
 	}
+	sealedID, err := identity.SealBiscuitCopy(rawID)
+	if err != nil {
+		return nil, fmt.Errorf("seal node identity for model probe: %w", err)
+	}
+	probeCtx, cancel := context.WithTimeout(network.WithAllowLimitedConn(context.Background(), "openai-facade"), remoteModelProbeTimeout)
+	stopAfter := context.AfterFunc(ctx, cancel)
+	defer func() {
+		stopAfter()
+		cancel()
+	}()
+	if cond := node.Host.Network().Connectedness(pid); cond != network.Connected && cond != network.Limited {
+		node.preparePeerAddrs(probeCtx, pid)
+	}
+	if err := node.VerifyProvider(probeCtx, pid, floor, target); err != nil {
+		return nil, err
+	}
 	u := fmt.Sprintf("libp2p://%s/%s/%s/v1/models", pid.String(), api.ServiceTypeStringInference, srvName)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set(api.HeaderMeshBiscuit, base64.StdEncoding.EncodeToString(sealedIdentity))
+	req.Header.Set(api.HeaderMeshBiscuit, base64.StdEncoding.EncodeToString(sealedID))
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -521,6 +572,81 @@ func (f *openAIFacade) serveLocal(w http.ResponseWriter, r *http.Request, servic
 		// Attribute locally served tokens to this node in usage metrics.
 		if id := f.localPeerID(); id != "" {
 			r.Header.Set(api.HeaderPeerID, id)
+		}
+		// Merge authoritative service flow metadata with ServiceInfo, register
+		// every local inference stream in activeStreams with full credential
+		// revocation tags, attach outboundFlowMeta so InferenceService wraps
+		// upstream sockets in taintGuardedConn, and wrap responses in
+		// taintBarrierResponseWriter when the local service carries FlowRoles.
+		if f.node != nil && svc.Info() != nil {
+			target := api.CanonicalServiceKey(api.InferenceServicePrefix + serviceName)
+			flowRoles, taintLabels := f.node.GetServiceFlowMetadata(target)
+			for _, role := range svc.Info().GetFlowRoles() {
+				if role != api.FlowRole_FLOW_ROLE_UNSPECIFIED && !slices.Contains(flowRoles, role) {
+					flowRoles = append(flowRoles, role)
+				}
+			}
+			for _, lbl := range svc.Info().GetTaintLabels() {
+				if lbl != "" && !slices.Contains(taintLabels, lbl) {
+					taintLabels = append(taintLabels, lbl)
+				}
+			}
+			var domainID uint64
+			hasLocalDomain := false
+			if attr, ok := CallerAttributionFromContext(r.Context()); ok && attr.TaintDomainID != 0 {
+				domainID = attr.TaintDomainID
+				hasLocalDomain = true
+			}
+			tok := f.node.GetOutboundRequestIdentity(r.Context())
+			localPID, _ := f.node.localPeerID()
+			streamTags, tagErr := f.node.streamTagsForBiscuit(tok, localPID)
+			if tagErr != nil {
+				if len(tok) == 0 || !f.node.hasTrustedControlPlaneKeys() {
+					if localPID != "" {
+						streamTags = tokenCacheTags{PeerIDs: []string{localPID.String()}}
+					}
+				} else {
+					writeOpenAIError(w, http.StatusForbidden, "permission_denied", fmt.Sprintf("credential rejected: %v", tagErr))
+					return
+				}
+			}
+			reqStreamCtx, cleanupStream, revoked, flowErr := f.node.registerHTTPFlowStream(w, r, streamTags, domainID, hasLocalDomain, flowRoles, false, 0, time.Now())
+			if flowErr != nil || revoked {
+				writeOpenAIError(w, http.StatusForbidden, "permission_denied", "authorization denied by taint or revocation policy")
+				return
+			}
+			defer cleanupStream()
+			reqStreamCtx = withOutboundFlowMeta(reqStreamCtx, outboundFlowMeta{
+				node:           f.node,
+				domainID:       domainID,
+				hasLocalDomain: hasLocalDomain,
+				flowRoles:      flowRoles,
+				taintLabels:    taintLabels,
+				tags:           streamTags,
+			})
+			r = r.WithContext(reqStreamCtx)
+			if hasLocalDomain && len(flowRoles) > 0 && r.Body != nil && r.Body != http.NoBody {
+				r.Body = &taintGuardedReadCloser{
+					ReadCloser: r.Body,
+					ctrl:       &f.node.taintCtrl,
+					domainID:   domainID,
+					flowRoles:  flowRoles,
+				}
+			}
+			if hasLocalDomain && hasTaintTriggerRole(flowRoles) {
+				bw := &taintBarrierResponseWriter{
+					w:         w,
+					ctrl:      &f.node.taintCtrl,
+					streams:   &f.node.activeStreams,
+					opts:      f.node.inboundVerifyOptions(),
+					domainID:  domainID,
+					srcRoles:  flowRoles,
+					srcLabels: taintLabels,
+				}
+				svc.Handler().ServeHTTP(bw, r)
+				bw.EnsureBarrierAfterHandler()
+				return
+			}
 		}
 		svc.Handler().ServeHTTP(w, r)
 		return
