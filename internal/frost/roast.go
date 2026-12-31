@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"filippo.io/edwards25519"
 	"github.com/google/agentmesh/api"
 )
 
@@ -77,7 +78,7 @@ type readyCommitment struct {
 type Coordinator struct {
 	pub          *PublicKeyPackage
 	participants map[Identifier]Participant
-	verifyingPts map[Identifier]point
+	verifyingPts map[Identifier]*edwards25519.Point
 	order        []Identifier
 
 	signMu sync.Mutex
@@ -93,8 +94,7 @@ func NewCoordinator(pub *PublicKeyPackage, participants []Participant) (*Coordin
 	if pub == nil || pub.MinSigners < 2 || pub.MaxSigners < pub.MinSigners || pub.MaxSigners > 65535 {
 		return nil, errors.New("roast: invalid public key package")
 	}
-	var gk point
-	if err := gk.setBytes(pub.GroupKey[:]); err != nil || gk.isSmallOrder() || !gk.isTorsionFree() {
+	if _, err := decodePrimeOrderPoint(pub.GroupKey[:]); err != nil {
 		return nil, errors.New("roast: invalid group public key")
 	}
 	vssCommits, err := parseAndValidateVSSCommitments(pub.GroupKey, pub.Commitments, pub.MinSigners)
@@ -102,7 +102,7 @@ func NewCoordinator(pub *PublicKeyPackage, participants []Participant) (*Coordin
 		return nil, fmt.Errorf("roast: %w", err)
 	}
 	pm := make(map[Identifier]Participant, len(participants))
-	vpts := make(map[Identifier]point, len(participants))
+	vpts := make(map[Identifier]*edwards25519.Point, len(participants))
 	order := make([]Identifier, 0, len(participants))
 	for _, p := range participants {
 		if api.IsNilInterfaceOrValue(p) {
@@ -125,13 +125,13 @@ func NewCoordinator(pub *PublicKeyPackage, participants []Participant) (*Coordin
 		if !ok {
 			return nil, fmt.Errorf("roast: participant %d missing from public key package", id)
 		}
-		var yp point
-		if err := yp.setBytes(yb[:]); err != nil || yp.isSmallOrder() || !yp.isTorsionFree() {
+		yp, err := decodePrimeOrderPoint(yb[:])
+		if err != nil {
 			return nil, fmt.Errorf("roast: participant %d has invalid verifying share", id)
 		}
 		if len(vssCommits) > 0 {
 			want := evalVSSCommitments(id, vssCommits)
-			if !yp.equal(&want) {
+			if yp.Equal(want) != 1 {
 				return nil, fmt.Errorf("roast: participant %d verifying share does not match VSS commitments", id)
 			}
 		}
@@ -241,9 +241,9 @@ type roastSession struct {
 	prepDone    chan error
 	prepared    bool
 	prepErr     error
-	rhos        []scalar
+	rhos        []*edwards25519.Scalar
 	rBytes      [32]byte
-	challenge   scalar
+	challenge   *edwards25519.Scalar
 	shares      map[Identifier]SignatureShare
 	unverified  []SignatureShare
 	aborted     bool
@@ -253,9 +253,12 @@ func parseReadyCommitment(rc *readyCommitment) bool {
 	if rc.id == 0 || rc.commitment.ID != rc.id {
 		return false
 	}
-	var hp, bp point
-	if hp.setBytes(rc.commitment.Hiding[:]) != nil || hp.isSmallOrder() || !hp.isTorsionFree() ||
-		bp.setBytes(rc.commitment.Binding[:]) != nil || bp.isSmallOrder() || !bp.isTorsionFree() {
+	hp, err := decodePrimeOrderPoint(rc.commitment.Hiding[:])
+	if err != nil {
+		return false
+	}
+	bp, err := decodePrimeOrderPoint(rc.commitment.Binding[:])
+	if err != nil {
 		return false
 	}
 	rc.parsed = parsedCommitment{
@@ -506,7 +509,7 @@ func (c *Coordinator) SignContext(ctx context.Context, msg []byte) ([]byte, erro
 				return nil
 			}
 			for _, sh := range pending {
-				if vErr := verifySharePrepared(c.pub, s.parsed, s.rhos, &s.challenge, sh, c.verifyingPts); vErr != nil {
+				if vErr := verifySharePrepared(c.pub, s.parsed, s.rhos, s.challenge, sh, c.verifyingPts); vErr != nil {
 					c.markMalicious(sh.ID)
 					delete(c.cached, sh.ID)
 					dropped[sh.ID] = true
@@ -576,7 +579,7 @@ func (c *Coordinator) SignContext(ctx context.Context, msg []byte) ([]byte, erro
 					allShares = append(allShares, sh)
 				}
 				allShares = append(allShares, sess.unverified...)
-				sig, aErr := aggregatePrepared(c.pub, sess.parsed, sess.rhos, sess.rBytes, &sess.challenge, msgCopy, allShares, c.verifyingPts)
+				sig, aErr := aggregatePrepared(c.pub, sess.parsed, sess.rhos, sess.rBytes, sess.challenge, msgCopy, allShares, c.verifyingPts)
 				if aErr == nil {
 					return sig, nil
 				}

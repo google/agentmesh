@@ -30,6 +30,7 @@ import (
 	"slices"
 	"sync"
 
+	"filippo.io/edwards25519"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/fipsmode"
 )
@@ -48,15 +49,12 @@ var ErrMonotonicCounterViolation = errors.New("frost: monotonic hardware counter
 // Identifier is a non-zero FROST participant identifier (1..65535).
 type Identifier uint16
 
-func (id Identifier) toScalar() scalar {
-	var s scalar
-	s.setUint64(uint64(id))
-	return s
+func (id Identifier) toScalar() *edwards25519.Scalar {
+	return scalarFromUint64(uint64(id))
 }
 
 func (id Identifier) bytes() [32]byte {
-	s := id.toScalar()
-	return s.bytes()
+	return scalarBytes(id.toScalar())
 }
 
 // ShareVerificationError identifies a participant that submitted a corrupt
@@ -110,7 +108,7 @@ type KeyPackage struct {
 	ID          Identifier
 	MinSigners  int
 	MaxSigners  int
-	secretShare scalar
+	secretShare edwards25519.Scalar
 	GroupKey    [32]byte
 	Commitments [][32]byte
 }
@@ -118,7 +116,7 @@ type KeyPackage struct {
 // Zero overwrites secret share material in memory.
 func (kp *KeyPackage) Zero() {
 	if kp != nil {
-		kp.secretShare.zero()
+		zeroScalar(&kp.secretShare)
 	}
 }
 
@@ -164,10 +162,10 @@ type SigningCommitments struct {
 }
 
 type signingNonces struct {
-	hiding       scalar
-	binding      scalar
-	hidingPt     point
-	bindingPt    point
+	hiding       edwards25519.Scalar
+	binding      edwards25519.Scalar
+	hidingPt     *edwards25519.Point
+	bindingPt    *edwards25519.Point
 	hidingPub    [32]byte
 	bindingPub   [32]byte
 	committedCtr uint64
@@ -175,10 +173,10 @@ type signingNonces struct {
 }
 
 func (n *signingNonces) zero() {
-	n.hiding.zero()
-	n.binding.zero()
-	n.hidingPt = point{}
-	n.bindingPt = point{}
+	zeroScalar(&n.hiding)
+	zeroScalar(&n.binding)
+	n.hidingPt = nil
+	n.bindingPt = nil
 	n.consumed = true
 }
 
@@ -188,7 +186,7 @@ type SignatureShare struct {
 	Share [32]byte
 }
 
-func hashToScalar(parts ...[]byte) scalar {
+func hashToScalar(parts ...[]byte) *edwards25519.Scalar {
 	h := sha512.New()
 	defer h.Reset()
 	for _, p := range parts {
@@ -197,14 +195,16 @@ func hashToScalar(parts ...[]byte) scalar {
 	var sum [64]byte
 	defer clear(sum[:])
 	h.Sum(sum[:0])
-	var s scalar
-	_ = s.setUniformBytes(sum[:])
+	s, err := edwards25519.NewScalar().SetUniformBytes(sum[:])
+	if err != nil {
+		panic("frost: SetUniformBytes(64B): " + err.Error())
+	}
 	return s
 }
 
-func h1(m []byte) scalar { return hashToScalar([]byte(contextString), []byte("rho"), m) }
+func h1(m []byte) *edwards25519.Scalar { return hashToScalar([]byte(contextString), []byte("rho"), m) }
 
-func h3(parts ...[]byte) scalar {
+func h3(parts ...[]byte) *edwards25519.Scalar {
 	all := make([][]byte, 0, len(parts)+2)
 	all = append(all, []byte(contextString), []byte("nonce"))
 	all = append(all, parts...)
@@ -265,13 +265,12 @@ func TrustedDealerKeygen(minSigners, maxSigners int, rng io.Reader) (map[Identif
 	if rng != rand.Reader && fipsmode.Enforced() {
 		return nil, nil, errors.New("frost: FIPS 140-3 mode forbids custom non-FIPS RNG")
 	}
-	coeffs := make([]scalar, minSigners)
+	coeffs := make([]*edwards25519.Scalar, minSigners)
 	defer func() {
 		for i := range coeffs {
-			coeffs[i].zero()
+			zeroScalar(coeffs[i])
 		}
 	}()
-	commitPts := make([]point, minSigners)
 	commitBytes := make([][32]byte, minSigners)
 	for {
 		var err error
@@ -279,20 +278,20 @@ func TrustedDealerKeygen(minSigners, maxSigners int, rng io.Reader) (map[Identif
 		if err != nil {
 			return nil, nil, err
 		}
-		commitPts[0].scalarBaseMult(&coeffs[0])
-		if !commitPts[0].isSmallOrder() {
+		pt := edwards25519.NewIdentityPoint().ScalarBaseMult(coeffs[0])
+		if !isSmallOrder(pt) {
+			commitBytes[0] = pointBytes(pt)
 			break
 		}
 	}
-	commitBytes[0] = commitPts[0].bytes()
 	for k := 1; k < minSigners; k++ {
 		c, err := randomNonZeroScalar(rng)
 		if err != nil {
 			return nil, nil, err
 		}
 		coeffs[k] = c
-		commitPts[k].scalarBaseMult(&c)
-		commitBytes[k] = commitPts[k].bytes()
+		pt := edwards25519.NewIdentityPoint().ScalarBaseMult(c)
+		commitBytes[k] = pointBytes(pt)
 	}
 
 	pubPkg := &PublicKeyPackage{
@@ -307,25 +306,24 @@ func TrustedDealerKeygen(minSigners, maxSigners int, rng io.Reader) (map[Identif
 		id := Identifier(i)
 		x := id.toScalar()
 		// Horner's method for f(x).
-		val := coeffs[minSigners-1]
+		val := edwards25519.NewScalar().Set(coeffs[minSigners-1])
 		for k := minSigners - 2; k >= 0; k-- {
-			val.mul(&val, &x)
-			val.add(&val, &coeffs[k])
+			val.MultiplyAdd(val, x, coeffs[k])
 		}
-		var yi point
-		yi.scalarBaseMult(&val)
-		if yi.isSmallOrder() {
+		yi := edwards25519.NewIdentityPoint().ScalarBaseMult(val)
+		if isSmallOrder(yi) {
 			return nil, nil, errors.New("frost: generated degenerate verifying share; retry keygen")
 		}
-		pubPkg.VerifyingShares[id] = yi.bytes()
+		pubPkg.VerifyingShares[id] = pointBytes(yi)
 		kp := &KeyPackage{
 			ID:          id,
 			MinSigners:  minSigners,
 			MaxSigners:  maxSigners,
-			secretShare: val,
+			secretShare: *val,
 			GroupKey:    commitBytes[0],
 			Commitments: slices.Clone(commitBytes),
 		}
+		zeroScalar(val)
 		if err := VerifyKeyPackage(kp); err != nil {
 			return nil, nil, err
 		}
@@ -334,37 +332,31 @@ func TrustedDealerKeygen(minSigners, maxSigners int, rng io.Reader) (map[Identif
 	return keyPkgs, pubPkg, nil
 }
 
-func evalVSSCommitments(id Identifier, commitments []point) point {
+func evalVSSCommitments(id Identifier, commitments []*edwards25519.Point) *edwards25519.Point {
 	x := id.toScalar()
-	var xPow, tmp scalar
-	xPow.setOne()
-	var rhs point
-	rhs.setIdentity()
+	xPow := edwards25519.NewScalar().Set(scalarOne)
+	scalars := make([]*edwards25519.Scalar, len(commitments))
 	for i := range commitments {
-		var term point
-		term.scalarMult(&xPow, &commitments[i])
-		rhs.add(&rhs, &term)
-		tmp.mul(&xPow, &x)
-		xPow = tmp
+		scalars[i] = edwards25519.NewScalar().Set(xPow)
+		xPow.Multiply(xPow, x)
 	}
-	return rhs
+	return edwards25519.NewIdentityPoint().VarTimeMultiScalarMult(scalars, commitments)
 }
 
-func parseAndValidateVSSCommitments(groupKey [32]byte, raw [][32]byte, minSigners int) ([]point, error) {
+func parseAndValidateVSSCommitments(groupKey [32]byte, raw [][32]byte, minSigners int) ([]*edwards25519.Point, error) {
 	if len(raw) != minSigners || minSigners < 2 {
 		return nil, errors.New("frost: malformed VSS commitment vector")
 	}
 	if raw[0] != groupKey {
 		return nil, errors.New("frost: commitment[0] does not match group key")
 	}
-	pts := make([]point, len(raw))
+	pts := make([]*edwards25519.Point, len(raw))
 	for i, cb := range raw {
-		if err := pts[i].setBytes(cb[:]); err != nil {
+		p, err := decodePrimeOrderPoint(cb[:])
+		if err != nil {
 			return nil, fmt.Errorf("frost: invalid VSS commitment[%d]: %w", i, err)
 		}
-		if pts[i].isSmallOrder() || !pts[i].isTorsionFree() {
-			return nil, fmt.Errorf("frost: VSS commitment[%d] is small-order or not in prime-order subgroup", i)
-		}
+		pts[i] = p
 	}
 	return pts, nil
 }
@@ -378,20 +370,19 @@ func VerifyKeyPackage(kp *KeyPackage) error {
 	if kp.MaxSigners < kp.MinSigners || kp.MaxSigners > 65535 || int(kp.ID) > kp.MaxSigners {
 		return errors.New("frost: key package ID or MaxSigners out of range")
 	}
-	if kp.secretShare.isZero() {
+	if scalarIsZero(&kp.secretShare) {
 		return errors.New("frost: secret share cannot be zero")
 	}
 	commitPts, err := parseAndValidateVSSCommitments(kp.GroupKey, kp.Commitments, kp.MinSigners)
 	if err != nil {
 		return err
 	}
-	var lhs point
-	lhs.scalarBaseMult(&kp.secretShare)
-	if lhs.isSmallOrder() {
+	lhs := edwards25519.NewIdentityPoint().ScalarBaseMult(&kp.secretShare)
+	if isSmallOrder(lhs) {
 		return errors.New("frost: degenerate verifying share")
 	}
 	rhs := evalVSSCommitments(kp.ID, commitPts)
-	if !lhs.equal(&rhs) {
+	if lhs.Equal(rhs) != 1 {
 		return errors.New("frost: secret share fails Feldman VSS verification")
 	}
 	return nil
@@ -517,7 +508,7 @@ func (s *Signer) Commit(rng io.Reader) (SigningCommitments, [16]byte, error) {
 	ctr := s.nextCtr
 	var ctrBuf [8]byte
 	binary.LittleEndian.PutUint64(ctrBuf[:], ctr)
-	secBytes := s.kp.secretShare.bytes()
+	secBytes := scalarBytes(&s.kp.secretShare)
 	defer clear(secBytes[:])
 
 	// Extends RFC 9591 §4.1 nonce_generate with explicit (token || ctr || role)
@@ -525,23 +516,20 @@ func (s *Signer) Commit(rng io.Reader) (SigningCommitments, [16]byte, error) {
 	// unique DDRop monotonic hardware counter ticket.
 	d := h3(hRand[:], token[:], ctrBuf[:], []byte{0x01}, secBytes[:])
 	e := h3(bRand[:], token[:], ctrBuf[:], []byte{0x02}, secBytes[:])
-	if d.isZero() || e.isZero() {
-		d.zero()
-		e.zero()
+	defer zeroScalar(d)
+	defer zeroScalar(e)
+	if scalarIsZero(d) || scalarIsZero(e) {
 		return SigningCommitments{}, [16]byte{}, errors.New("frost: derived zero nonce")
 	}
-	var dp, ep point
-	dp.scalarBaseMult(&d)
-	ep.scalarBaseMult(&e)
-	if dp.isSmallOrder() || ep.isSmallOrder() {
-		d.zero()
-		e.zero()
+	dp := edwards25519.NewIdentityPoint().ScalarBaseMult(d)
+	ep := edwards25519.NewIdentityPoint().ScalarBaseMult(e)
+	if isSmallOrder(dp) || isSmallOrder(ep) {
 		return SigningCommitments{}, [16]byte{}, errors.New("frost: derived small-order commitment")
 	}
-	db, eb := dp.bytes(), ep.bytes()
+	db, eb := pointBytes(dp), pointBytes(ep)
 	s.nonces[token] = &signingNonces{
-		hiding:       d,
-		binding:      e,
+		hiding:       *d,
+		binding:      *e,
 		hidingPt:     dp,
 		bindingPt:    ep,
 		hidingPub:    db,
@@ -554,8 +542,8 @@ func (s *Signer) Commit(rng io.Reader) (SigningCommitments, [16]byte, error) {
 type parsedCommitment struct {
 	id      Identifier
 	idBytes [32]byte
-	hiding  point
-	binding point
+	hiding  *edwards25519.Point
+	binding *edwards25519.Point
 	raw     SigningCommitments
 }
 
@@ -574,12 +562,13 @@ func validateAndSortCommitments(list []SigningCommitments, minSigners, maxSigner
 		if c.ID == 0 || int(c.ID) > maxSigners {
 			return nil, nil, fmt.Errorf("frost: commitment identifier %d out of range", c.ID)
 		}
-		var hp, bp point
-		if err := hp.setBytes(c.Hiding[:]); err != nil || hp.isSmallOrder() || !hp.isTorsionFree() {
-			return nil, nil, fmt.Errorf("frost: invalid hiding commitment from %d", c.ID)
+		hp, err := decodePrimeOrderPoint(c.Hiding[:])
+		if err != nil {
+			return nil, nil, fmt.Errorf("frost: invalid hiding commitment from %d: %w", c.ID, err)
 		}
-		if err := bp.setBytes(c.Binding[:]); err != nil || bp.isSmallOrder() || !bp.isTorsionFree() {
-			return nil, nil, fmt.Errorf("frost: invalid binding commitment from %d", c.ID)
+		bp, err := decodePrimeOrderPoint(c.Binding[:])
+		if err != nil {
+			return nil, nil, fmt.Errorf("frost: invalid binding commitment from %d: %w", c.ID, err)
 		}
 		parsed[i] = parsedCommitment{
 			id:      c.ID,
@@ -617,7 +606,7 @@ func sortValidatedCommitments(parsed []parsedCommitment, minSigners int) ([]pars
 	return parsed, encoded, nil
 }
 
-func computeBindingFactorsAndR(groupKey [32]byte, parsed []parsedCommitment, encodedList, msg []byte) ([]scalar, [32]byte, error) {
+func computeBindingFactorsAndR(groupKey [32]byte, parsed []parsedCommitment, encodedList, msg []byte) ([]*edwards25519.Scalar, [32]byte, error) {
 	msgHash := h4(msg)
 	listHash := h5(encodedList)
 	prefix := make([]byte, 0, 32+64+64+32)
@@ -625,51 +614,47 @@ func computeBindingFactorsAndR(groupKey [32]byte, parsed []parsedCommitment, enc
 	prefix = append(prefix, msgHash[:]...)
 	prefix = append(prefix, listHash[:]...)
 
-	rhos := make([]scalar, len(parsed))
-	bindings := make([]point, len(parsed))
-	var R point
-	R.setIdentity()
+	rhos := make([]*edwards25519.Scalar, len(parsed))
+	bindings := make([]*edwards25519.Point, len(parsed))
 	for i := range parsed {
 		buf := append(prefix[:32+64+64], parsed[i].idBytes[:]...)
 		rhos[i] = h1(buf)
 		bindings[i] = parsed[i].binding
 	}
 	// All binding factors and commitments are public protocol inputs.
-	R.multiScalarMultVartime(rhos, bindings)
+	R := edwards25519.NewIdentityPoint().VarTimeMultiScalarMult(rhos, bindings)
 	for i := range parsed {
-		R.add(&R, &parsed[i].hiding)
+		R.Add(R, parsed[i].hiding)
 	}
-	if R.isSmallOrder() {
+	if isSmallOrder(R) {
 		return nil, [32]byte{}, errors.New("frost: degenerate small-order group commitment R")
 	}
-	return rhos, R.bytes(), nil
+	return rhos, pointBytes(R), nil
 }
 
-func computeChallenge(rb [32]byte, groupKey [32]byte, msg []byte) scalar {
+func computeChallenge(rb [32]byte, groupKey [32]byte, msg []byte) *edwards25519.Scalar {
 	return hashToScalar(rb[:], groupKey[:], msg)
 }
 
-func lagrangeCoeff(id Identifier, parsed []parsedCommitment) (scalar, error) {
+func lagrangeCoeff(id Identifier, parsed []parsedCommitment) (*edwards25519.Scalar, error) {
 	xi := id.toScalar()
-	var num, den, diff scalar
-	num.setOne()
-	den.setOne()
+	num := edwards25519.NewScalar().Set(scalarOne)
+	den := edwards25519.NewScalar().Set(scalarOne)
+	diff := edwards25519.NewScalar()
 	for i := range parsed {
 		if parsed[i].id == id {
 			continue
 		}
 		xj := parsed[i].id.toScalar()
-		num.mul(&num, &xj)
-		diff.sub(&xj, &xi)
-		den.mul(&den, &diff)
+		num.Multiply(num, xj)
+		diff.Subtract(xj, xi)
+		den.Multiply(den, diff)
 	}
-	var denInv scalar
-	if !denInv.invert(&den) {
-		return scalar{}, errors.New("frost: duplicate identifier in Lagrange interpolation")
+	denInv, ok := invertNonZeroScalar(den)
+	if !ok {
+		return nil, errors.New("frost: duplicate identifier in Lagrange interpolation")
 	}
-	var out scalar
-	out.mul(&num, &denInv)
-	return out, nil
+	return edwards25519.NewScalar().Multiply(num, denInv), nil
 }
 
 // Sign executes FROST Round 2 for sessionToken. It permanently zeroes the
@@ -706,16 +691,16 @@ func (s *Signer) Sign(sessionToken [16]byte, commitments []SigningCommitments, m
 	}
 	delete(s.nonces, sessionToken)
 	n.consumed = true
-	hiding := n.hiding
-	binding := n.binding
+	hiding := edwards25519.NewScalar().Set(&n.hiding)
+	binding := edwards25519.NewScalar().Set(&n.binding)
 	hidingPt := n.hidingPt
 	bindingPt := n.bindingPt
 	committedCtr := n.committedCtr
 	n.zero()
 	s.mu.Unlock()
 
-	defer hiding.zero()
-	defer binding.zero()
+	defer zeroScalar(hiding)
+	defer zeroScalar(binding)
 
 	parsed := make([]parsedCommitment, len(commitments))
 	for i, c := range commitments {
@@ -732,12 +717,13 @@ func (s *Signer) Sign(sessionToken [16]byte, commitments []SigningCommitments, m
 			}
 			continue
 		}
-		var hp, bp point
-		if err := hp.setBytes(c.Hiding[:]); err != nil || hp.isSmallOrder() || !hp.isTorsionFree() {
-			return SignatureShare{}, fmt.Errorf("frost: invalid hiding commitment from %d", c.ID)
+		hp, err := decodePrimeOrderPoint(c.Hiding[:])
+		if err != nil {
+			return SignatureShare{}, fmt.Errorf("frost: invalid hiding commitment from %d: %w", c.ID, err)
 		}
-		if err := bp.setBytes(c.Binding[:]); err != nil || bp.isSmallOrder() || !bp.isTorsionFree() {
-			return SignatureShare{}, fmt.Errorf("frost: invalid binding commitment from %d", c.ID)
+		bp, err := decodePrimeOrderPoint(c.Binding[:])
+		if err != nil {
+			return SignatureShare{}, fmt.Errorf("frost: invalid binding commitment from %d: %w", c.ID, err)
 		}
 		parsed[i] = parsedCommitment{
 			id:      c.ID,
@@ -778,17 +764,13 @@ func (s *Signer) Sign(sessionToken [16]byte, commitments []SigningCommitments, m
 		return SignatureShare{}, err
 	}
 
-	var t1, t2, z scalar
-	t1.mul(&rhos[selfIdx], &binding)
-	t2.mul(&lambda, &s.kp.secretShare)
-	t2.mul(&t2, &c)
-	z.add(&hiding, &t1)
-	z.add(&z, &t2)
-	defer t1.zero()
-	defer t2.zero()
-	defer z.zero()
+	lc := edwards25519.NewScalar().Multiply(lambda, c)
+	z := edwards25519.NewScalar().MultiplyAdd(rhos[selfIdx], binding, hiding)
+	z.MultiplyAdd(lc, &s.kp.secretShare, z)
+	defer zeroScalar(lc)
+	defer zeroScalar(z)
 
-	return SignatureShare{ID: s.kp.ID, Share: z.bytes()}, nil
+	return SignatureShare{ID: s.kp.ID, Share: scalarBytes(z)}, nil
 }
 
 // VerifySignatureShare verifies a single participant's Round-2 share against
@@ -797,8 +779,7 @@ func VerifySignatureShare(pub *PublicKeyPackage, commitments []SigningCommitment
 	if pub == nil {
 		return errors.New("frost: nil public key package")
 	}
-	var gk point
-	if err := gk.setBytes(pub.GroupKey[:]); err != nil || gk.isSmallOrder() || !gk.isTorsionFree() {
+	if _, err := decodePrimeOrderPoint(pub.GroupKey[:]); err != nil {
 		return errors.New("frost: invalid group public key")
 	}
 	parsed, encodedList, err := validateAndSortCommitments(commitments, pub.MinSigners, pub.MaxSigners)
@@ -810,10 +791,10 @@ func VerifySignatureShare(pub *PublicKeyPackage, commitments []SigningCommitment
 		return err
 	}
 	c := computeChallenge(rb, pub.GroupKey, msg)
-	return verifySharePrepared(pub, parsed, rhos, &c, share, nil)
+	return verifySharePrepared(pub, parsed, rhos, c, share, nil)
 }
 
-func verifySharePrepared(pub *PublicKeyPackage, parsed []parsedCommitment, rhos []scalar, c *scalar, share SignatureShare, cachedY map[Identifier]point) error {
+func verifySharePrepared(pub *PublicKeyPackage, parsed []parsedCommitment, rhos []*edwards25519.Scalar, c *edwards25519.Scalar, share SignatureShare, cachedY map[Identifier]*edwards25519.Point) error {
 	idx := -1
 	for i := range parsed {
 		if parsed[i].id == share.ID {
@@ -824,7 +805,7 @@ func verifySharePrepared(pub *PublicKeyPackage, parsed []parsedCommitment, rhos 
 	if idx < 0 {
 		return &ShareVerificationError{Culprit: share.ID, Reason: "participant not in commitment list"}
 	}
-	var yi point
+	var yi *edwards25519.Point
 	if cached, ok := cachedY[share.ID]; ok {
 		yi = cached
 	} else {
@@ -832,28 +813,29 @@ func verifySharePrepared(pub *PublicKeyPackage, parsed []parsedCommitment, rhos 
 		if !ok {
 			return &ShareVerificationError{Culprit: share.ID, Reason: "unknown verifying share"}
 		}
-		if err := yi.setBytes(yiBytes[:]); err != nil || yi.isSmallOrder() || !yi.isTorsionFree() {
+		var err error
+		yi, err = decodePrimeOrderPoint(yiBytes[:])
+		if err != nil {
 			return &ShareVerificationError{Culprit: share.ID, Reason: "invalid verifying share"}
 		}
 	}
-	var zi scalar
-	if err := zi.setCanonicalBytes(share.Share[:]); err != nil {
+	zi, err := edwards25519.NewScalar().SetCanonicalBytes(share.Share[:])
+	if err != nil {
 		return &ShareVerificationError{Culprit: share.ID, Reason: err.Error()}
 	}
 	lambda, err := lagrangeCoeff(share.ID, parsed)
 	if err != nil {
 		return &ShareVerificationError{Culprit: share.ID, Reason: err.Error()}
 	}
-	var lc scalar
-	lc.mul(&lambda, c)
+	lc := edwards25519.NewScalar().Multiply(lambda, c)
 	// z_i, rho_i, lambda_i*c, D_i, E_i, and Y_i are all public values.
-	var lhs, rhs point
-	lhs.scalarBaseMultVartime(&zi)
-	scalars := [2]scalar{rhos[idx], lc}
-	pts := [2]point{parsed[idx].binding, yi}
-	rhs.multiScalarMultVartime(scalars[:], pts[:])
-	rhs.add(&parsed[idx].hiding, &rhs)
-	if !lhs.equal(&rhs) {
+	lhs := edwards25519.NewIdentityPoint().ScalarBaseMult(zi)
+	rhs := edwards25519.NewIdentityPoint().VarTimeMultiScalarMult(
+		[]*edwards25519.Scalar{rhos[idx], lc},
+		[]*edwards25519.Point{parsed[idx].binding, yi},
+	)
+	rhs.Add(parsed[idx].hiding, rhs)
+	if lhs.Equal(rhs) != 1 {
 		return &ShareVerificationError{Culprit: share.ID, Reason: "VSS share equation mismatch"}
 	}
 	return nil
@@ -865,8 +847,7 @@ func Aggregate(pub *PublicKeyPackage, commitments []SigningCommitments, msg []by
 	if pub == nil {
 		return nil, errors.New("frost: nil public key package")
 	}
-	var gk point
-	if err := gk.setBytes(pub.GroupKey[:]); err != nil || gk.isSmallOrder() || !gk.isTorsionFree() {
+	if _, err := decodePrimeOrderPoint(pub.GroupKey[:]); err != nil {
 		return nil, errors.New("frost: invalid group public key")
 	}
 	parsed, encodedList, err := validateAndSortCommitments(commitments, pub.MinSigners, pub.MaxSigners)
@@ -878,25 +859,25 @@ func Aggregate(pub *PublicKeyPackage, commitments []SigningCommitments, msg []by
 		return nil, err
 	}
 	c := computeChallenge(rb, pub.GroupKey, msg)
-	return aggregatePrepared(pub, parsed, rhos, rb, &c, msg, shares, nil)
+	return aggregatePrepared(pub, parsed, rhos, rb, c, msg, shares, nil)
 }
 
-func aggregatePrepared(pub *PublicKeyPackage, parsed []parsedCommitment, rhos []scalar, rb [32]byte, c *scalar, msg []byte, shares []SignatureShare, cachedY map[Identifier]point) ([]byte, error) {
+func aggregatePrepared(pub *PublicKeyPackage, parsed []parsedCommitment, rhos []*edwards25519.Scalar, rb [32]byte, c *edwards25519.Scalar, msg []byte, shares []SignatureShare, cachedY map[Identifier]*edwards25519.Point) ([]byte, error) {
 	if len(shares) != len(parsed) {
 		return nil, fmt.Errorf("frost: got %d signature shares for %d commitments", len(shares), len(parsed))
 	}
 	seen := make(map[Identifier]bool, len(shares))
-	var zSum scalar
+	zSum := edwards25519.NewScalar()
 	for _, sh := range shares {
 		if seen[sh.ID] {
 			return nil, fmt.Errorf("frost: duplicate signature share from %d", sh.ID)
 		}
 		seen[sh.ID] = true
-		var zi scalar
-		if err := zi.setCanonicalBytes(sh.Share[:]); err != nil {
+		zi, err := edwards25519.NewScalar().SetCanonicalBytes(sh.Share[:])
+		if err != nil {
 			return nil, &ShareVerificationError{Culprit: sh.ID, Reason: err.Error()}
 		}
-		zSum.add(&zSum, &zi)
+		zSum.Add(zSum, zi)
 	}
 	// Verify every commitment participant supplied a share.
 	for _, pc := range parsed {
@@ -904,7 +885,7 @@ func aggregatePrepared(pub *PublicKeyPackage, parsed []parsedCommitment, rhos []
 			return nil, fmt.Errorf("frost: missing signature share from %d", pc.id)
 		}
 	}
-	zb := zSum.bytes()
+	zb := scalarBytes(zSum)
 	sig := make([]byte, ed25519.SignatureSize)
 	copy(sig[:32], rb[:])
 	copy(sig[32:], zb[:])

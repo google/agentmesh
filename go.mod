@@ -5,6 +5,9 @@ go 1.27.0
 require (
 	cloud.google.com/go/auth v0.24.8
 	cloud.google.com/go/auth/oauth2adapt v0.3.1
+	filippo.io/bigmod v0.1.1-0.20260103110540-f8a47775ebe5
+	filippo.io/edwards25519 v1.2.0
+	filippo.io/nistec v0.0.4
 	fyne.io/systray v1.12.2
 	github.com/a2aproject/a2a-go/v2 v2.9.0
 	github.com/anthropics/anthropic-sdk-go v1.84.0
@@ -51,7 +54,6 @@ require (
 require (
 	cloud.google.com/go v0.116.0 // indirect
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
-	filippo.io/bigmod v0.1.1-0.20260103110540-f8a47775ebe5 // indirect
 	filippo.io/keygen v1.0.0 // indirect
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.0 // indirect
 	github.com/Azure/azure-sdk-for-go/sdk/internal v1.13.0 // indirect

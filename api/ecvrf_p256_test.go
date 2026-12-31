@@ -24,6 +24,8 @@ import (
 	"errors"
 	"slices"
 	"testing"
+
+	"filippo.io/nistec"
 )
 
 func mustHex(t *testing.T, s string) []byte {
@@ -67,6 +69,9 @@ func TestECVRFP256RFC9381Example10(t *testing.T) {
 		}
 		if _, err := ECVRFVerifyP256(parsedPK, alpha, wantPi); !errors.Is(err, ErrECVRFDisabledInFIPS) {
 			t.Fatalf("ECVRFVerifyP256 under FIPS = %v, want ErrECVRFDisabledInFIPS", err)
+		}
+		if _, err := ECVRFProofToHashP256(wantPi); !errors.Is(err, ErrECVRFDisabledInFIPS) {
+			t.Fatalf("ECVRFProofToHashP256 under FIPS = %v, want ErrECVRFDisabledInFIPS", err)
 		}
 		return
 	}
@@ -151,17 +156,42 @@ func TestECVRFP256NegativeCases(t *testing.T) {
 	if _, err := ECVRFVerifyP256(&priv.PublicKey, alpha, highS); err == nil {
 		t.Fatal("expected failure for s >= q")
 	}
-	// Exact s == q boundary rejected (non-canonical).
+	// Exact s == q boundary rejected (non-canonical) in both Verify and ProofToHash.
 	exactQ := slices.Clone(pi)
 	elliptic.P256().Params().N.FillBytes(exactQ[ECVRFPointSizeP256+ECVRFChallengeSizeP256 : ECVRFProofSizeP256])
 	if _, err := ECVRFVerifyP256(&priv.PublicKey, alpha, exactQ); err == nil {
 		t.Fatal("expected failure for exact s == q")
 	}
-	// s == 0 and c == 0 boundary proofs rejected cleanly (no panic).
+	if _, err := ECVRFProofToHashP256(exactQ); err == nil {
+		t.Fatal("expected ECVRFProofToHashP256 failure for exact s == q")
+	}
+	// s == 0 / c == 0 boundary proofs rejected cleanly (no panic).
 	zeroSC := slices.Clone(pi)
 	clear(zeroSC[ECVRFPointSizeP256:ECVRFProofSizeP256])
 	if _, err := ECVRFVerifyP256(&priv.PublicKey, alpha, zeroSC); err == nil {
 		t.Fatal("expected failure for s == 0, c == 0")
+	}
+	zeroSNonZeroC := slices.Clone(pi)
+	clear(zeroSNonZeroC[ECVRFPointSizeP256+ECVRFChallengeSizeP256 : ECVRFProofSizeP256])
+	if _, err := ECVRFVerifyP256(&priv.PublicKey, alpha, zeroSNonZeroC); err == nil {
+		t.Fatal("expected failure for s == 0, c != 0")
+	}
+	nonZeroSZeroC := slices.Clone(pi)
+	clear(nonZeroSZeroC[ECVRFPointSizeP256 : ECVRFPointSizeP256+ECVRFChallengeSizeP256])
+	if _, err := ECVRFVerifyP256(&priv.PublicKey, alpha, nonZeroSZeroC); err == nil {
+		t.Fatal("expected failure for s != 0, c == 0")
+	}
+	// Forged (s=1, c=1) with Y=B exercises U = 1*B - 1*B == O inside ECVRFVerifyP256.
+	genPub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), nistec.NewP256Point().SetGenerator().Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	uInfProof := slices.Clone(pi)
+	clear(uInfProof[ECVRFPointSizeP256:ECVRFProofSizeP256])
+	uInfProof[ECVRFPointSizeP256+ECVRFChallengeSizeP256-1] = 1 // c = 1
+	uInfProof[ECVRFProofSizeP256-1] = 1                        // s = 1
+	if _, err := ECVRFVerifyP256(genPub, alpha, uInfProof); err == nil {
+		t.Fatal("expected failure when U = s*B - c*Y is identity")
 	}
 	// Uninitialized private key rejected.
 	emptyPriv := &ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: elliptic.P256()}}
@@ -200,4 +230,145 @@ func TestECVRFP256NegativeCases(t *testing.T) {
 	if _, _, err := ECVRFProveP256(badPriv, alpha); err == nil {
 		t.Fatal("expected failure for mismatched private/public coordinates")
 	}
+}
+
+func TestECVRFP256PointHelpers(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubPt, comp, err := p256PublicKeyPoint(&priv.PublicKey)
+	if err != nil {
+		t.Fatalf("p256PublicKeyPoint(valid): %v", err)
+	}
+
+	t.Run("p256ValidatedUncompressed", func(t *testing.T) {
+		p384Priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tests := []struct {
+			name    string
+			pub     *ecdsa.PublicKey
+			wantErr bool
+		}{
+			{name: "valid_p256", pub: &priv.PublicKey, wantErr: false},
+			{name: "nil_key", pub: nil, wantErr: true},
+			{name: "wrong_curve_p384", pub: &p384Priv.PublicKey, wantErr: true},
+			{name: "uninitialized_p256", pub: &ecdsa.PublicKey{Curve: elliptic.P256()}, wantErr: true},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := p256ValidatedUncompressed(tc.pub)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("p256ValidatedUncompressed err = %v, wantErr = %v", err, tc.wantErr)
+				}
+				if !tc.wantErr && (len(got) != 65 || got[0] != 0x04) {
+					t.Fatalf("unexpected uncompressed length/prefix: len=%d", len(got))
+				}
+			})
+		}
+	})
+
+	t.Run("p256CompressUncompressed", func(t *testing.T) {
+		uncomp, err := priv.PublicKey.Bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		badPrefix := slices.Clone(uncomp)
+		badPrefix[0] = 0x02
+		tests := []struct {
+			name    string
+			in      []byte
+			wantErr bool
+		}{
+			{name: "valid_uncompressed", in: uncomp, wantErr: false},
+			{name: "short_slice", in: uncomp[:64], wantErr: true},
+			{name: "wrong_prefix", in: badPrefix, wantErr: true},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := p256CompressUncompressed(tc.in)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("p256CompressUncompressed err = %v, wantErr = %v", err, tc.wantErr)
+				}
+				if !tc.wantErr && got != comp {
+					t.Fatalf("p256CompressUncompressed = %x, want %x", got, comp)
+				}
+			})
+		}
+	})
+
+	t.Run("p256ParseCompressed", func(t *testing.T) {
+		uncomp := make([]byte, 65)
+		uncomp[0] = 0x04
+		badPrefix := slices.Clone(comp[:])
+		badPrefix[0] = 0x05
+		tests := []struct {
+			name    string
+			raw     []byte
+			wantErr bool
+		}{
+			{name: "valid_compressed", raw: comp[:], wantErr: false},
+			{name: "infinity_single_zero", raw: []byte{0x00}, wantErr: true},
+			{name: "uncompressed_rejected", raw: uncomp, wantErr: true},
+			{name: "bad_prefix", raw: badPrefix, wantErr: true},
+			{name: "off_curve_all_ff", raw: append([]byte{0x02}, bytes.Repeat([]byte{0xff}, 32)...), wantErr: true},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				pt, err := p256ParseCompressed(tc.raw)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("p256ParseCompressed err = %v, wantErr = %v", err, tc.wantErr)
+				}
+				if !tc.wantErr && pt.Equal(pubPt) != 1 {
+					t.Fatal("parsed point did not match original public key point")
+				}
+			})
+		}
+	})
+
+	t.Run("p256CompressPoint", func(t *testing.T) {
+		got, err := p256CompressPoint(pubPt)
+		if err != nil || got != comp {
+			t.Fatalf("p256CompressPoint(valid) = (%x, %v), want %x", got, err, comp)
+		}
+		if _, err := p256CompressPoint(nil); err == nil {
+			t.Fatal("p256CompressPoint(nil) expected error")
+		}
+		if _, err := p256CompressPoint(nistec.NewP256Point()); err == nil {
+			t.Fatal("p256CompressPoint(infinity) expected error")
+		}
+		// P + (-P) also equals infinity and must be rejected.
+		neg := nistec.NewP256Point().Negate(pubPt)
+		sum := nistec.NewP256Point().Add(pubPt, neg)
+		if _, err := p256CompressPoint(sum); err == nil {
+			t.Fatal("p256CompressPoint(P + -P) expected error")
+		}
+	})
+
+	t.Run("p256PublicKeyPoint", func(t *testing.T) {
+		p384Priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tests := []struct {
+			name    string
+			pub     *ecdsa.PublicKey
+			wantErr bool
+		}{
+			{name: "valid_p256", pub: &priv.PublicKey, wantErr: false},
+			{name: "nil_key", pub: nil, wantErr: true},
+			{name: "wrong_curve_p384", pub: &p384Priv.PublicKey, wantErr: true},
+			{name: "uninitialized_p256", pub: &ecdsa.PublicKey{Curve: elliptic.P256()}, wantErr: true},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, err := p256PublicKeyPoint(tc.pub)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("p256PublicKeyPoint err = %v, wantErr = %v", err, tc.wantErr)
+				}
+			})
+		}
+	})
 }
