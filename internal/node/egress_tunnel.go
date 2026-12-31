@@ -34,6 +34,7 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/p2plimits"
+	"github.com/google/agentmesh/internal/safedial"
 	"github.com/google/agentmesh/internal/tlsinspect"
 	gostream "github.com/libp2p/go-libp2p-gostream"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -105,102 +106,19 @@ func (s *EgressService) allowsLocalTarget() bool {
 	return false
 }
 
+func egressDialPolicy(allowLocal bool) safedial.Policy {
+	if allowLocal {
+		return safedial.PolicyAllowLocal
+	}
+	return safedial.PolicyPublicOnly
+}
+
 func isForbiddenEgressAddr(addr netip.Addr, allowLocal bool) bool {
-	ip := addr.Unmap()
-	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return true
-	}
-	if !allowLocal {
-		if ip.IsLoopback() || ip.IsPrivate() || !ip.IsGlobalUnicast() {
-			return true
-		}
-		if ip.Is4() {
-			b := ip.As4()
-			// RFC 1122 "This" network (0.0.0.0/8)
-			if b[0] == 0 {
-				return true
-			}
-			// RFC 6598 Carrier-Grade NAT (100.64.0.0/10)
-			if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
-				return true
-			}
-			// RFC 6890 IETF Protocol Assignments (192.0.0.0/24) & TEST-NET-1 (192.0.2.0/24)
-			if b[0] == 192 && b[1] == 0 && (b[2] == 0 || b[2] == 2) {
-				return true
-			}
-			// RFC 2544 Benchmarking (198.18.0.0/15)
-			if b[0] == 198 && (b[1] == 18 || b[1] == 19) {
-				return true
-			}
-			// RFC 5737 TEST-NET-2 (198.51.100.0/24) & TEST-NET-3 (203.0.113.0/24)
-			if (b[0] == 198 && b[1] == 51 && b[2] == 100) || (b[0] == 203 && b[1] == 0 && b[2] == 113) {
-				return true
-			}
-			// RFC 1112 Reserved for Future Use / Class E (240.0.0.0/4)
-			if b[0] >= 240 {
-				return true
-			}
-		} else if ip.Is6() {
-			b := ip.As16()
-			// RFC 6052 Well-Known Prefix NAT64 (64:ff9b::/96)
-			if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
-				b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
-				b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
-				return true
-			}
-			// RFC 3849 Documentation (2001:db8::/32)
-			if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8 {
-				return true
-			}
-			// RFC 3056 6to4 (2002::/16) — check embedded IPv4
-			if b[0] == 0x20 && b[1] == 0x02 {
-				v4 := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
-				if isForbiddenEgressAddr(v4, false) {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return safedial.IsForbidden(addr, egressDialPolicy(allowLocal))
 }
 
 func dialSafeEgressTCP(ctx context.Context, addr string, allowLocal bool) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	var ips []netip.Addr
-	if parsed, pErr := netip.ParseAddr(host); pErr == nil {
-		ips = []netip.Addr{parsed}
-	} else {
-		resolved, rErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-		if rErr != nil {
-			return nil, rErr
-		}
-		ips = resolved
-	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("no IP addresses resolved for %s", host)
-	}
-	var allowed []netip.Addr
-	for _, ip := range ips {
-		if !isForbiddenEgressAddr(ip, allowLocal) {
-			allowed = append(allowed, ip)
-		}
-	}
-	if len(allowed) == 0 {
-		return nil, fmt.Errorf("egress dial to %s refused: resolved IP is in a forbidden range", host)
-	}
-	var d net.Dialer
-	var lastErr error
-	for _, ip := range allowed {
-		conn, dErr := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.Unmap().String(), port))
-		if dErr == nil {
-			return conn, nil
-		}
-		lastErr = dErr
-	}
-	return nil, lastErr
+	return safedial.DialTCP(ctx, addr, egressDialPolicy(allowLocal), net.Dialer{})
 }
 
 // ServeTunnel handles a named TCP CONNECT tunnel on an EGRESS_MODE_TCP
