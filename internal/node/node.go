@@ -20,7 +20,6 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/relay"
 
 	"bytes"
-	"container/list"
 	"context"
 	stdcrypto "crypto"
 	"crypto/ed25519"
@@ -51,6 +50,7 @@ import (
 	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/google/agentmesh/internal/revocation"
 	"github.com/google/agentmesh/internal/tlsconfig"
+	lru "github.com/hashicorp/golang-lru/v2"
 	golog "github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p"
 	gostream "github.com/libp2p/go-libp2p-gostream"
@@ -69,6 +69,7 @@ import (
 	"github.com/multiformats/go-multiaddr"
 	madns "github.com/multiformats/go-multiaddr-dns"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -267,9 +268,9 @@ type AgentMeshNode struct {
 	redialing map[peer.ID]bool
 	// dialing holds the routers a dialAndAttach goroutine is attaching to.
 	dialing map[peer.ID]bool
-	// handshaking holds the routers a handshake is in flight with; a second
-	// caller waits for that one (authRouter).
-	handshaking map[peer.ID]chan struct{}
+	// authRouterSF deduplicates concurrent router handshakes to the same router
+	// peer ID (authRouter).
+	authRouterSF singleflight.Group
 	// routerCatalog is every router the node knows of; attached are the
 	// Options.Routers of them it keeps a session with; shunned are the ones
 	// it stays off until the time given, having been sent away or having
@@ -330,14 +331,13 @@ type AgentMeshNode struct {
 	declassifyNonceCache    *identity.HWPoPNonceCache
 	manifestMu              sync.RWMutex
 	pinnedToolManifests     map[string][sha256.Size]byte
-	httpMCPVerifiers        map[httpMCPManifestKey]*httpMCPVerifierEntry
-	httpMCPVerifierOrder    *list.List
+	httpMCPVerifiers        *lru.Cache[httpMCPManifestKey, *mcpManifestVerifier]
 	peerCatalogSynced       map[peer.ID]time.Time
 	peerCatalogInFlight     map[peer.ID]*catalogProbeState
 	peerCatalogMisses       map[peerServiceKey]time.Time
 	remoteServiceFlowMeta   map[peerServiceKey]serviceFlowMeta
 	egressFlowMetaSynced    bool
-	egressFlowMetaInFlight  *catalogProbeState
+	egressFlowMetaSF        singleflight.Group
 	serviceFlowRoles        map[string][]api.FlowRole
 	serviceTaintLabels      map[string][]string
 	onMCPManifestViolation  func(MCPManifestAlert)
@@ -414,6 +414,7 @@ type AgentMeshNode struct {
 	tearingDown atomic.Bool
 	bgMu        sync.Mutex
 	bgStopped   bool
+	runCtx      context.Context
 	runCancel   context.CancelFunc
 	bgWG        sync.WaitGroup
 
@@ -833,6 +834,7 @@ func (n *AgentMeshNode) Start(ctx context.Context) (startErr error) {
 	n.bgMu.Lock()
 	n.bgStopped = false
 	n.tearingDown.Store(false)
+	n.runCtx = nodeCtx
 	n.runCancel = nodeCancel
 	n.bgMu.Unlock()
 	defer func() {
@@ -842,6 +844,7 @@ func (n *AgentMeshNode) Start(ctx context.Context) (startErr error) {
 				n.runCancel()
 				n.runCancel = nil
 			}
+			n.runCtx = nil
 			n.bgStopped = true
 			n.bgMu.Unlock()
 			n.bgWG.Wait()
@@ -1936,50 +1939,61 @@ func (n *AgentMeshNode) loadIdentityForAuth() ([]byte, error) {
 // bounded by RouterConnectTimeout so a router that is down does not hold
 // its caller for long.
 func (n *AgentMeshNode) authRouter(ctx context.Context, router peer.AddrInfo, biscuitBytes []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if n.isAuthenticatedAndConnected(router.ID) {
 		return nil
 	}
-	n.mu.Lock()
-	if done, inFlight := n.handshaking[router.ID]; inFlight {
-		n.mu.Unlock()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return ctx.Err()
+	var ran atomic.Bool
+	ch := n.authRouterSF.DoChan(string(router.ID), func() (any, error) {
+		ran.Store(true)
+		n.bgMu.Lock()
+		if n.bgStopped || n.tearingDown.Load() {
+			n.bgMu.Unlock()
+			return nil, context.Canceled
+		}
+		baseCtx := n.runCtx
+		n.bgWG.Add(1)
+		n.bgMu.Unlock()
+		defer n.bgWG.Done()
+		if baseCtx == nil {
+			baseCtx = context.WithoutCancel(ctx)
 		}
 		if n.isAuthenticatedAndConnected(router.ID) {
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("router %s: the handshake in flight did not admit this node", router.ID)
-	}
-	if n.handshaking == nil {
-		n.handshaking = map[peer.ID]chan struct{}{}
-	}
-	done := make(chan struct{})
-	n.handshaking[router.ID] = done
-	n.mu.Unlock()
-	defer func() {
-		n.mu.Lock()
-		delete(n.handshaking, router.ID)
-		n.mu.Unlock()
-		close(done)
-	}()
-
-	routerCtx, cancel := context.WithTimeout(ctx, n.config.RouterConnectTimeout)
-	defer cancel()
-	if err := n.Host.Connect(routerCtx, router); err != nil {
-		if strings.Contains(err.Error(), "peer id mismatch") {
-			return fmt.Errorf("%w: %w", ErrFatalAuth, err)
+		routerCtx, cancel := context.WithTimeout(baseCtx, n.config.RouterConnectTimeout)
+		defer cancel()
+		if err := n.Host.Connect(routerCtx, router); err != nil {
+			if strings.Contains(err.Error(), "peer id mismatch") {
+				return nil, fmt.Errorf("%w: %w", ErrFatalAuth, err)
+			}
+			return nil, fmt.Errorf("failed to connect to router %s at %v: %w", router.ID, router.Addrs, err)
 		}
-		return fmt.Errorf("failed to connect to router %s at %v: %w", router.ID, router.Addrs, err)
-	}
-	if err := n.authenticateRouterSession(routerCtx, router.ID, biscuitBytes); err != nil {
-		return fmt.Errorf("router %s: %w", router.ID, err)
-	}
-	n.authOnce.Do(func() {
-		close(n.authSuccess)
+		if err := n.authenticateRouterSession(routerCtx, router.ID, biscuitBytes); err != nil {
+			return nil, fmt.Errorf("router %s: %w", router.ID, err)
+		}
+		n.authOnce.Do(func() {
+			close(n.authSuccess)
+		})
+		return nil, nil
 	})
-	return nil
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			if !ran.Load() && !n.isAuthenticatedAndConnected(router.ID) {
+				return fmt.Errorf("router %s: the handshake in flight did not admit this node: %w", router.ID, res.Err)
+			}
+			return res.Err
+		}
+		if !n.isAuthenticatedAndConnected(router.ID) {
+			return fmt.Errorf("router %s: the handshake in flight did not admit this node", router.ID)
+		}
+		return nil
+	}
 }
 
 // ConnectAndAuthWithRouter connects to and authenticates with every router
@@ -2913,6 +2927,7 @@ func (n *AgentMeshNode) Teardown() error {
 	n.bgStopped = true
 	cancel := n.runCancel
 	n.runCancel = nil
+	n.runCtx = nil
 	n.bgMu.Unlock()
 	if cancel != nil {
 		cancel()

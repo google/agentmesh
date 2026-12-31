@@ -460,19 +460,19 @@ type Router struct {
 
 	// docMissCache briefly negative-caches missing peer IDs on unauthenticated
 	// /ingress/<peer_id>/<doc> lookups to bound DHT fanout amplification.
-	docMissMu    sync.Mutex
-	docMissCache map[peer.ID]time.Time
+	docMissOnce  sync.Once
+	docMissCache *ratelimit.TTLCache[peer.ID, struct{}]
 
 	// svcMissCache briefly negative-caches missing (peer, service key) pairs on
 	// /ingress/<peer_id>/<type>/<name> lookups to bound peer-router fanout.
-	svcMissMu    sync.Mutex
-	svcMissCache map[svcMissKey]time.Time
+	svcMissOnce  sync.Once
+	svcMissCache *ratelimit.TTLCache[svcMissKey, struct{}]
 
 	// seenMeshEvents deduplicates replayed signed control-plane GossipSub events
 	// at the handler layer across 2*meshEventFreshness so replays cannot trigger
 	// repeated control-plane sync passes or re-apply stale bans.
-	seenMeshEventsMu sync.Mutex
-	seenMeshEvents   map[string]time.Time
+	seenMeshEventsOnce sync.Once
+	seenMeshEvents     *ratelimit.TTLCache[string, struct{}]
 
 	// banOrderMu guards per-peer ban event watermarks and unban reconciliation
 	// timestamps so a replayed BANNED event cannot undo a newer unban.
@@ -1427,27 +1427,11 @@ func (r *Router) markMeshEventSeen(eventSig []byte, now time.Time) bool {
 	if len(eventSig) == 0 {
 		return false
 	}
-	key := string(eventSig)
-	r.seenMeshEventsMu.Lock()
-	defer r.seenMeshEventsMu.Unlock()
-	if r.seenMeshEvents == nil {
-		r.seenMeshEvents = make(map[string]time.Time)
-	}
-	if exp, ok := r.seenMeshEvents[key]; ok && now.Before(exp) {
-		return true
-	}
-	if len(r.seenMeshEvents) >= maxSeenMeshEvents {
-		for k, exp := range r.seenMeshEvents {
-			if !now.Before(exp) {
-				delete(r.seenMeshEvents, k)
-			}
-		}
-		if len(r.seenMeshEvents) >= maxSeenMeshEvents {
-			clear(r.seenMeshEvents)
-		}
-	}
-	r.seenMeshEvents[key] = now.Add(2 * meshEventFreshness)
-	return false
+	r.seenMeshEventsOnce.Do(func() {
+		r.seenMeshEvents, _ = ratelimit.NewTTLCache[string, struct{}](maxSeenMeshEvents, 2*meshEventFreshness, nil)
+	})
+	_, existed := r.seenMeshEvents.AddIfAbsentAt(string(eventSig), struct{}{}, now)
+	return existed
 }
 
 // acceptBanEvent enforces monotonic ordering for BANNED events against both

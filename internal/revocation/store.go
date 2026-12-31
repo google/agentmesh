@@ -35,6 +35,7 @@ import (
 
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -80,12 +81,6 @@ type seenSeqEvent struct {
 	hash     [sha256.Size]byte
 	hasPrev  bool
 	prevHash [sha256.Size]byte
-	seenAt   time.Time
-}
-
-type legacyPeerEvent struct {
-	eventMs int64
-	seenAt  time.Time
 }
 
 // Store is a concurrency-safe, zero-value-usable, non-evictable revocation
@@ -111,17 +106,14 @@ type Store struct {
 	lastPruneIntermediates time.Time
 	lastPruneDowngrades    time.Time
 
-	seenSeq            map[eventSeqKey]seenSeqEvent
-	seenSeqByHash      map[[sha256.Size]byte]time.Time
-	maxSeqByEpoch      map[uint64]uint64
-	maxSeqHashByEpoch  map[uint64][sha256.Size]byte
-	hasHighestEpoch    bool
-	highestEpoch       uint64
-	lastPruneSeenSeq   time.Time
-	seenUnseq          map[[sha256.Size]byte]time.Time
-	lastPruneSeenUnseq time.Time
-	legacyPeerEvents   map[string]legacyPeerEvent
-	lastPruneLegacy    time.Time
+	seenSeq           *ratelimit.TTLCache[eventSeqKey, seenSeqEvent]
+	seenSeqByHash     map[[sha256.Size]byte]time.Time
+	maxSeqByEpoch     map[uint64]uint64
+	maxSeqHashByEpoch map[uint64][sha256.Size]byte
+	hasHighestEpoch   bool
+	highestEpoch      uint64
+	seenUnseq         *ratelimit.TTLCache[[sha256.Size]byte, struct{}]
+	legacyPeerEvents  *ratelimit.TTLCache[string, int64]
 }
 
 func shouldPruneMap(count, pruneAt int, lastPrune, now time.Time) bool {
@@ -227,7 +219,9 @@ func (s *Store) UnbanPeer(peerID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.peers, key)
-	delete(s.legacyPeerEvents, key)
+	if s.legacyPeerEvents != nil {
+		s.legacyPeerEvents.Remove(key)
+	}
 }
 
 // IsPeerBanned reports whether peerID is currently banned.
@@ -294,7 +288,9 @@ func (s *Store) ReconcilePeers(peerIDs []string, effectiveAt time.Time) (newlyBa
 			continue
 		}
 		delete(s.peers, existing)
-		delete(s.legacyPeerEvents, existing)
+		if s.legacyPeerEvents != nil {
+			s.legacyPeerEvents.Remove(existing)
+		}
 		unbanned = append(unbanned, existing)
 	}
 	for key, p := range desired {
@@ -738,121 +734,37 @@ func (s *Store) HasSeenEventHash(hash [sha256.Size]byte, now time.Time) bool {
 	if seenAt, ok := s.seenSeqByHash[hash]; ok && now.Sub(seenAt) <= eventDedupTTL {
 		return true
 	}
-	if seenAt, ok := s.seenUnseq[hash]; ok && now.Sub(seenAt) <= eventDedupTTL {
-		return true
+	if s.seenUnseq != nil {
+		if _, ok := s.seenUnseq.PeekAt(hash, now); ok {
+			return true
+		}
 	}
 	return false
 }
 
-func (s *Store) pruneSeenSeqLocked(now time.Time) {
-	if len(s.seenSeq) == 0 {
+func (s *Store) ensureSeenSeqLocked() {
+	if s.seenSeq != nil {
 		return
 	}
-	if len(s.seenSeq) < maxSeenSeqEvents && !s.lastPruneSeenSeq.IsZero() && now.Sub(s.lastPruneSeenSeq) < storePruneInterval {
-		return
-	}
-	for k, ent := range s.seenSeq {
-		if now.Sub(ent.seenAt) > eventDedupTTL {
-			delete(s.seenSeq, k)
-			delete(s.seenSeqByHash, ent.hash)
-		}
-	}
-	for h, ts := range s.seenSeqByHash {
-		if now.Sub(ts) > eventDedupTTL {
-			delete(s.seenSeqByHash, h)
-		}
-	}
-	for len(s.seenSeq) >= maxSeenSeqEvents {
-		var oldestKey eventSeqKey
-		var oldestTime time.Time
-		first := true
-		for k, ent := range s.seenSeq {
-			if first || ent.seenAt.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = ent.seenAt
-				first = false
-			}
-		}
-		if first {
-			break
-		}
-		delete(s.seenSeqByHash, s.seenSeq[oldestKey].hash)
-		delete(s.seenSeq, oldestKey)
-	}
-	if len(s.maxSeqByEpoch) > maxTrackedEpochs {
-		for ep := range s.maxSeqByEpoch {
-			if ep != s.highestEpoch {
-				delete(s.maxSeqByEpoch, ep)
-				delete(s.maxSeqHashByEpoch, ep)
-				if len(s.maxSeqByEpoch) <= maxTrackedEpochs/2 {
-					break
-				}
-			}
-		}
-	}
-	s.lastPruneSeenSeq = now
+	s.seenSeqByHash = make(map[[sha256.Size]byte]time.Time)
+	s.seenSeq, _ = ratelimit.NewTTLCache[eventSeqKey, seenSeqEvent](maxSeenSeqEvents, eventDedupTTL, func(_ eventSeqKey, ent seenSeqEvent) {
+		delete(s.seenSeqByHash, ent.hash)
+	})
 }
 
-func (s *Store) pruneSeenUnseqLocked(now time.Time) {
-	if len(s.seenUnseq) == 0 {
+func (s *Store) pruneTrackedEpochsLocked() {
+	if len(s.maxSeqByEpoch) <= maxTrackedEpochs {
 		return
 	}
-	if len(s.seenUnseq) < maxSeenUnseqEvents && !s.lastPruneSeenUnseq.IsZero() && now.Sub(s.lastPruneSeenUnseq) < storePruneInterval {
-		return
-	}
-	for h, ts := range s.seenUnseq {
-		if now.Sub(ts) > eventDedupTTL {
-			delete(s.seenUnseq, h)
-		}
-	}
-	for len(s.seenUnseq) >= maxSeenUnseqEvents {
-		var oldestHash [sha256.Size]byte
-		var oldestTime time.Time
-		first := true
-		for h, ts := range s.seenUnseq {
-			if first || ts.Before(oldestTime) {
-				oldestHash = h
-				oldestTime = ts
-				first = false
+	for ep := range s.maxSeqByEpoch {
+		if ep != s.highestEpoch {
+			delete(s.maxSeqByEpoch, ep)
+			delete(s.maxSeqHashByEpoch, ep)
+			if len(s.maxSeqByEpoch) <= maxTrackedEpochs/2 {
+				break
 			}
 		}
-		if first {
-			break
-		}
-		delete(s.seenUnseq, oldestHash)
 	}
-	s.lastPruneSeenUnseq = now
-}
-
-func (s *Store) pruneLegacyPeerEventsLocked(now time.Time) {
-	if len(s.legacyPeerEvents) == 0 {
-		return
-	}
-	if len(s.legacyPeerEvents) < maxLegacyPeerEvents && !s.lastPruneLegacy.IsZero() && now.Sub(s.lastPruneLegacy) < storePruneInterval {
-		return
-	}
-	for k, ent := range s.legacyPeerEvents {
-		if now.Sub(ent.seenAt) > eventDedupTTL {
-			delete(s.legacyPeerEvents, k)
-		}
-	}
-	for len(s.legacyPeerEvents) >= maxLegacyPeerEvents {
-		var oldestKey string
-		var oldestTime time.Time
-		first := true
-		for k, ent := range s.legacyPeerEvents {
-			if first || ent.seenAt.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = ent.seenAt
-				first = false
-			}
-		}
-		if first {
-			break
-		}
-		delete(s.legacyPeerEvents, oldestKey)
-	}
-	s.lastPruneLegacy = now
 }
 
 // AcceptEventOrder enforces CRDT deduplication, equivocation detection, and
@@ -890,21 +802,17 @@ func (s *Store) AcceptEventOrder(event *api.MeshEvent) (gapDetected bool, err er
 
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.seenSeq == nil {
-			s.seenSeq = make(map[eventSeqKey]seenSeqEvent)
-			s.seenSeqByHash = make(map[[sha256.Size]byte]time.Time)
-			s.lastPruneSeenSeq = now
-		}
+		s.ensureSeenSeqLocked()
 		if s.maxSeqByEpoch == nil {
 			s.maxSeqByEpoch = make(map[uint64]uint64)
 		}
 		if s.maxSeqHashByEpoch == nil {
 			s.maxSeqHashByEpoch = make(map[uint64][sha256.Size]byte)
 		}
-		s.pruneSeenSeqLocked(now)
+		s.pruneTrackedEpochsLocked()
 
 		key := eventSeqKey{epoch: epoch, seq: seq}
-		if prev, exists := s.seenSeq[key]; exists {
+		if prev, exists := s.seenSeq.GetAt(key, now); exists {
 			if prev.hash == curHash {
 				return false, ErrDuplicateEvent
 			}
@@ -912,7 +820,7 @@ func (s *Store) AcceptEventOrder(event *api.MeshEvent) (gapDetected bool, err er
 		}
 		// Forward hash-chain check against (epoch, seq-1) when present.
 		if seq > 0 {
-			if pred, ok := s.seenSeq[eventSeqKey{epoch: epoch, seq: seq - 1}]; ok {
+			if pred, ok := s.seenSeq.PeekAt(eventSeqKey{epoch: epoch, seq: seq - 1}, now); ok {
 				if hasPrev && prevHash != pred.hash {
 					return false, fmt.Errorf("%w: epoch %d seq %d prev_event_hash mismatch", ErrBrokenEventChain, epoch, seq)
 				}
@@ -920,19 +828,18 @@ func (s *Store) AcceptEventOrder(event *api.MeshEvent) (gapDetected bool, err er
 		}
 		// Backward hash-chain check against (epoch, seq+1) when seq+1 arrived earlier.
 		if seq < math.MaxUint64 {
-			if succ, ok := s.seenSeq[eventSeqKey{epoch: epoch, seq: seq + 1}]; ok {
+			if succ, ok := s.seenSeq.PeekAt(eventSeqKey{epoch: epoch, seq: seq + 1}, now); ok {
 				if succ.hasPrev && succ.prevHash != curHash {
 					return false, fmt.Errorf("%w: epoch %d seq %d disagrees with seq %d prev_event_hash", ErrBrokenEventChain, epoch, seq, seq+1)
 				}
 			}
 		}
 
-		s.seenSeq[key] = seenSeqEvent{
+		s.seenSeq.AddAt(key, seenSeqEvent{
 			hash:     curHash,
 			hasPrev:  hasPrev,
 			prevHash: prevHash,
-			seenAt:   now,
-		}
+		}, now)
 		s.seenSeqByHash[curHash] = now
 
 		if prevMax, ok := s.maxSeqByEpoch[epoch]; ok {
@@ -962,32 +869,28 @@ func (s *Store) AcceptEventOrder(event *api.MeshEvent) (gapDetected bool, err er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.seenUnseq == nil {
-		s.seenUnseq = make(map[[sha256.Size]byte]time.Time)
-		s.lastPruneSeenUnseq = now
+		s.seenUnseq, _ = ratelimit.NewTTLCache[[sha256.Size]byte, struct{}](maxSeenUnseqEvents, eventDedupTTL, nil)
 	}
-	s.pruneSeenUnseqLocked(now)
-	if seenAt, exists := s.seenUnseq[curHash]; exists && now.Sub(seenAt) <= eventDedupTTL {
+	if _, exists := s.seenUnseq.GetAt(curHash, now); exists {
 		return false, ErrDuplicateEvent
 	}
 
 	if event.GetType() == api.MeshEvent_BANNED && event.GetPeerId() != "" {
 		if key, ok := canonicalPeerIDString(event.GetPeerId()); ok {
 			if s.legacyPeerEvents == nil {
-				s.legacyPeerEvents = make(map[string]legacyPeerEvent)
-				s.lastPruneLegacy = now
+				s.legacyPeerEvents, _ = ratelimit.NewTTLCache[string, int64](maxLegacyPeerEvents, eventDedupTTL, nil)
 			}
-			s.pruneLegacyPeerEventsLocked(now)
 			var eventMs int64
 			if ts := event.GetEventTime(); ts != nil && ts.IsValid() {
 				eventMs = ts.AsTime().UnixMilli()
 			}
-			if prev, exists := s.legacyPeerEvents[key]; exists && eventMs < prev.eventMs {
-				return false, fmt.Errorf("%w: legacy event_time %d < %d for peer %s", ErrRegressedEvent, eventMs, prev.eventMs, key)
+			if prevMs, exists := s.legacyPeerEvents.GetAt(key, now); exists && eventMs < prevMs {
+				return false, fmt.Errorf("%w: legacy event_time %d < %d for peer %s", ErrRegressedEvent, eventMs, prevMs, key)
 			}
-			s.legacyPeerEvents[key] = legacyPeerEvent{eventMs: eventMs, seenAt: now}
+			s.legacyPeerEvents.AddAt(key, eventMs, now)
 		}
 	}
-	s.seenUnseq[curHash] = now
+	s.seenUnseq.AddAt(curHash, struct{}{}, now)
 	return false, nil
 }
 

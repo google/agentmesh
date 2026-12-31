@@ -34,8 +34,8 @@ func TestPerPeerLogLimiter(t *testing.T) {
 	if !l.allow(p, now.Add(perPeerLogInterval)) {
 		t.Fatal("the peer is logged again after the interval")
 	}
-	if _, kept := l.lastAt[q]; kept {
-		t.Fatal("a peer silent for the whole interval is still remembered")
+	if l.cache.Len() != 1 {
+		t.Fatalf("a peer silent for the whole interval is still remembered (cache len=%d, want 1)", l.cache.Len())
 	}
 }
 
