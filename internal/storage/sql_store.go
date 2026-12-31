@@ -24,12 +24,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/sqliteutil"
 	log "github.com/ipfs/go-log/v2"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -58,8 +58,13 @@ func NewSQLStore(driverName, dataSourceName string) (*SQLStore, error) {
 		// to all connections in the connection pool. We default to WAL mode for write
 		// concurrency and busy_timeout to prevent SQLITE_BUSY locking errors.
 		// Callers (e.g. integration tests that copy DB files) can override this by
-		// passing a DSN containing custom query parameter parameters (e.g. "?_pragma=journal_mode(DELETE)&_pragma=busy_timeout(5000)").
-		dataSourceName = dataSourceName + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		// passing a DSN containing custom query parameters.
+		const defaultSQLiteQuery = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		if strings.Contains(dataSourceName, ":memory:") || strings.HasPrefix(dataSourceName, "file:") {
+			dataSourceName = dataSourceName + "?" + defaultSQLiteQuery
+		} else {
+			dataSourceName = sqliteutil.FileDSN(dataSourceName, defaultSQLiteQuery)
+		}
 	}
 	if driverName == "sqlite" {
 		if err := restrictSQLiteFileMode(dataSourceName); err != nil {
@@ -125,17 +130,8 @@ func (s *SQLStore) isPostgres() bool {
 	return strings.Contains(s.driverName, "postgres") || strings.Contains(s.driverName, "pgx")
 }
 
-// sqliteFilePath extracts the on-disk path from a SQLite DSN, or "" for
-// in-memory databases.
 func sqliteFilePath(dsn string) string {
-	path := strings.TrimPrefix(dsn, "file:")
-	if i := strings.IndexByte(path, '?'); i >= 0 {
-		path = path[:i]
-	}
-	if path == "" || strings.Contains(path, ":memory:") {
-		return ""
-	}
-	return path
+	return sqliteutil.FilePathFromDSN(dsn)
 }
 
 // restrictSQLiteFileMode makes the database owner-only. The keyring holds the
@@ -143,21 +139,14 @@ func sqliteFilePath(dsn string) string {
 // 0644 (minus umask). The file is created here, before the driver opens it,
 // because SQLite gives the -wal and -shm side files the main file's mode.
 func restrictSQLiteFileMode(dsn string) error {
-	path := sqliteFilePath(dsn)
+	path := sqliteutil.FilePathFromDSN(dsn)
 	if path == "" {
 		return nil
 	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return fmt.Errorf("failed to create database file %s: %w", path, err)
+	if err := sqliteutil.EnsureRestrictedFile(path); err != nil {
+		return err
 	}
-	_ = f.Close()
-	for _, p := range []string{path, path + "-wal", path + "-shm"} {
-		if err := os.Chmod(p, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("failed to restrict permissions on %s: %w", p, err)
-		}
-	}
-	return nil
+	return sqliteutil.TightenSidecarPerms(path)
 }
 
 type migration struct {
@@ -1043,18 +1032,117 @@ func execIdempotentPostgresMigrationStmt(tx sqlTxExecer, version int, query stri
 	return nil
 }
 
+func isSQLIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func isSQLTagStartByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isSQLTagCharByte(b byte) bool {
+	return isSQLTagStartByte(b) || (b >= '0' && b <= '9')
+}
+
+func parseDollarQuoteTag(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '$' {
+		return "", false
+	}
+	if s[1] == '$' {
+		return "$$", true
+	}
+	if !isSQLTagStartByte(s[1]) {
+		return "", false
+	}
+	for j := 2; j < len(s); j++ {
+		c := s[j]
+		if c == '$' {
+			return s[:j+1], true
+		}
+		if !isSQLTagCharByte(c) {
+			return "", false
+		}
+	}
+	return "", false
+}
+
 func (s *SQLStore) rebind(query string) string {
 	if !s.isPostgres() {
 		return query
 	}
 	var result strings.Builder
+	result.Grow(len(query) + 16)
 	paramIndex := 1
-	for _, char := range query {
-		if char == '?' {
+	for i := 0; i < len(query); i++ {
+		ch := query[i]
+		switch {
+		case ch == '\'' || ch == '"':
+			quote := ch
+			backslashEscape := quote == '\'' && i > 0 && (query[i-1] == 'E' || query[i-1] == 'e') && (i == 1 || !isSQLIdentByte(query[i-2]))
+			result.WriteByte(ch)
+			for i++; i < len(query); i++ {
+				result.WriteByte(query[i])
+				if backslashEscape && query[i] == '\\' && i+1 < len(query) {
+					i++
+					result.WriteByte(query[i])
+					continue
+				}
+				if query[i] == quote {
+					if i+1 < len(query) && query[i+1] == quote {
+						i++
+						result.WriteByte(query[i])
+						continue
+					}
+					break
+				}
+			}
+		case ch == '-' && i+1 < len(query) && query[i+1] == '-':
+			result.WriteString("--")
+			for i += 2; i < len(query); i++ {
+				result.WriteByte(query[i])
+				if query[i] == '\n' {
+					break
+				}
+			}
+		case ch == '/' && i+1 < len(query) && query[i+1] == '*':
+			result.WriteString("/*")
+			depth := 1
+			for i += 2; i < len(query) && depth > 0; {
+				if query[i] == '/' && i+1 < len(query) && query[i+1] == '*' {
+					result.WriteString("/*")
+					depth++
+					i += 2
+					continue
+				}
+				if query[i] == '*' && i+1 < len(query) && query[i+1] == '/' {
+					result.WriteString("*/")
+					depth--
+					i += 2
+					continue
+				}
+				result.WriteByte(query[i])
+				i++
+			}
+			i--
+		case ch == '$':
+			if tag, ok := parseDollarQuoteTag(query[i:]); ok {
+				result.WriteString(tag)
+				start := i + len(tag)
+				if end := strings.Index(query[start:], tag); end >= 0 {
+					result.WriteString(query[start : start+end+len(tag)])
+					i = start + end + len(tag) - 1
+				} else {
+					result.WriteString(query[start:])
+					i = len(query)
+				}
+				continue
+			}
+			result.WriteByte(ch)
+		case ch == '?':
 			fmt.Fprintf(&result, "$%d", paramIndex)
 			paramIndex++
-		} else {
-			result.WriteRune(char)
+		default:
+			result.WriteByte(ch)
 		}
 	}
 	return result.String()
@@ -1303,20 +1391,11 @@ func (s *SQLStore) enrollNodeExec(ctx context.Context, exec sqlExecer, node *Enr
 		node.EnrolledAt = time.Now()
 	}
 
-	var query string
-	if s.isPostgres() {
-		query = s.rebind(`
-			INSERT INTO nodes (peer_id, public_key, biscuit_token, role, enrollment_type, claims_json, owner_id, labels_json, enrolled_at, expires_at, autonomous_recovery, ephemeral, hw_tier, hw_family, hw_key_hash, tuple_digest, hw_attested_at, hw_cap_mask, auditor_tier_floor, banned) 
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
-			ON CONFLICT (peer_id) 
-			DO UPDATE SET public_key = EXCLUDED.public_key, biscuit_token = EXCLUDED.biscuit_token, role = EXCLUDED.role, enrollment_type = EXCLUDED.enrollment_type, claims_json = EXCLUDED.claims_json, owner_id = EXCLUDED.owner_id, labels_json = EXCLUDED.labels_json, enrolled_at = EXCLUDED.enrolled_at, expires_at = EXCLUDED.expires_at, autonomous_recovery = EXCLUDED.autonomous_recovery, ephemeral = EXCLUDED.ephemeral, hw_tier = EXCLUDED.hw_tier, hw_family = EXCLUDED.hw_family, hw_key_hash = EXCLUDED.hw_key_hash, tuple_digest = EXCLUDED.tuple_digest, hw_attested_at = EXCLUDED.hw_attested_at, hw_cap_mask = EXCLUDED.hw_cap_mask, auditor_tier_floor = CASE WHEN nodes.auditor_tier_floor = 0 THEN EXCLUDED.auditor_tier_floor WHEN EXCLUDED.auditor_tier_floor = 0 THEN nodes.auditor_tier_floor ELSE GREATEST(nodes.auditor_tier_floor, EXCLUDED.auditor_tier_floor) END`)
-	} else {
-		query = s.rebind(`
-			INSERT INTO nodes (peer_id, public_key, biscuit_token, role, enrollment_type, claims_json, owner_id, labels_json, enrolled_at, expires_at, autonomous_recovery, ephemeral, hw_tier, hw_family, hw_key_hash, tuple_digest, hw_attested_at, hw_cap_mask, auditor_tier_floor, banned) 
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-			ON CONFLICT (peer_id) 
-			DO UPDATE SET public_key = excluded.public_key, biscuit_token = excluded.biscuit_token, role = excluded.role, enrollment_type = excluded.enrollment_type, claims_json = excluded.claims_json, owner_id = excluded.owner_id, labels_json = excluded.labels_json, enrolled_at = excluded.enrolled_at, expires_at = excluded.expires_at, autonomous_recovery = excluded.autonomous_recovery, ephemeral = excluded.ephemeral, hw_tier = excluded.hw_tier, hw_family = excluded.hw_family, hw_key_hash = excluded.hw_key_hash, tuple_digest = excluded.tuple_digest, hw_attested_at = excluded.hw_attested_at, hw_cap_mask = excluded.hw_cap_mask, auditor_tier_floor = CASE WHEN nodes.auditor_tier_floor = 0 THEN excluded.auditor_tier_floor WHEN excluded.auditor_tier_floor = 0 THEN nodes.auditor_tier_floor ELSE MAX(nodes.auditor_tier_floor, excluded.auditor_tier_floor) END`)
-	}
+	query := s.rebind(`
+		INSERT INTO nodes (peer_id, public_key, biscuit_token, role, enrollment_type, claims_json, owner_id, labels_json, enrolled_at, expires_at, autonomous_recovery, ephemeral, hw_tier, hw_family, hw_key_hash, tuple_digest, hw_attested_at, hw_cap_mask, auditor_tier_floor, banned)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
+		ON CONFLICT (peer_id)
+		DO UPDATE SET public_key = EXCLUDED.public_key, biscuit_token = EXCLUDED.biscuit_token, role = EXCLUDED.role, enrollment_type = EXCLUDED.enrollment_type, claims_json = EXCLUDED.claims_json, owner_id = EXCLUDED.owner_id, labels_json = EXCLUDED.labels_json, enrolled_at = EXCLUDED.enrolled_at, expires_at = EXCLUDED.expires_at, autonomous_recovery = EXCLUDED.autonomous_recovery, ephemeral = EXCLUDED.ephemeral, hw_tier = EXCLUDED.hw_tier, hw_family = EXCLUDED.hw_family, hw_key_hash = EXCLUDED.hw_key_hash, tuple_digest = EXCLUDED.tuple_digest, hw_attested_at = EXCLUDED.hw_attested_at, hw_cap_mask = EXCLUDED.hw_cap_mask, auditor_tier_floor = CASE WHEN nodes.auditor_tier_floor = 0 THEN EXCLUDED.auditor_tier_floor WHEN EXCLUDED.auditor_tier_floor = 0 THEN nodes.auditor_tier_floor WHEN nodes.auditor_tier_floor > EXCLUDED.auditor_tier_floor THEN nodes.auditor_tier_floor ELSE EXCLUDED.auditor_tier_floor END`)
 
 	var hwAttestedMs int64
 	if !node.HWAttestedAt.IsZero() {
@@ -1654,20 +1733,11 @@ func (s *SQLStore) UpsertRouterLease(ctx context.Context, lease *RouterLease) er
 	}
 
 	const columns = `peer_id, multiaddresses, last_lease_renewal, expires_at, connected_peers, dht_size, connections, connection_limit, ingress_url, stratum, operator_domain, vrf_public_key_p256, redact_peer_graph`
-	var query string
-	if s.isPostgres() {
-		query = s.rebind(`
-			INSERT INTO routers (` + columns + `)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (peer_id)
-			DO UPDATE SET multiaddresses = EXCLUDED.multiaddresses, last_lease_renewal = EXCLUDED.last_lease_renewal, expires_at = EXCLUDED.expires_at, connected_peers = EXCLUDED.connected_peers, dht_size = EXCLUDED.dht_size, connections = EXCLUDED.connections, connection_limit = EXCLUDED.connection_limit, ingress_url = EXCLUDED.ingress_url, stratum = EXCLUDED.stratum, operator_domain = EXCLUDED.operator_domain, vrf_public_key_p256 = EXCLUDED.vrf_public_key_p256, redact_peer_graph = EXCLUDED.redact_peer_graph`)
-	} else {
-		query = s.rebind(`
-			INSERT INTO routers (` + columns + `)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (peer_id)
-			DO UPDATE SET multiaddresses = excluded.multiaddresses, last_lease_renewal = excluded.last_lease_renewal, expires_at = excluded.expires_at, connected_peers = excluded.connected_peers, dht_size = excluded.dht_size, connections = excluded.connections, connection_limit = excluded.connection_limit, ingress_url = excluded.ingress_url, stratum = excluded.stratum, operator_domain = excluded.operator_domain, vrf_public_key_p256 = excluded.vrf_public_key_p256, redact_peer_graph = excluded.redact_peer_graph`)
-	}
+	query := s.rebind(`
+		INSERT INTO routers (` + columns + `)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (peer_id)
+		DO UPDATE SET multiaddresses = EXCLUDED.multiaddresses, last_lease_renewal = EXCLUDED.last_lease_renewal, expires_at = EXCLUDED.expires_at, connected_peers = EXCLUDED.connected_peers, dht_size = EXCLUDED.dht_size, connections = EXCLUDED.connections, connection_limit = EXCLUDED.connection_limit, ingress_url = EXCLUDED.ingress_url, stratum = EXCLUDED.stratum, operator_domain = EXCLUDED.operator_domain, vrf_public_key_p256 = EXCLUDED.vrf_public_key_p256, redact_peer_graph = EXCLUDED.redact_peer_graph`)
 
 	_, err = s.db.ExecContext(ctx, query, lease.PeerID, string(addrsBytes), lease.LastRenewal.UnixMilli(), lease.ExpiresAt.UnixMilli(), string(peersBytes), lease.DHTSize, lease.Connections, lease.ConnectionLimit, lease.IngressURL, int32(lease.Stratum), lease.OperatorDomain, lease.VRFPublicKeyP256, lease.RedactPeerGraph)
 	return err
@@ -2405,18 +2475,10 @@ func (s *SQLStore) getEgressDestinationsWith(ctx context.Context, q sqlQueryable
 
 // SaveBootstrapToken persists a new bootstrap token.
 func (s *SQLStore) SaveBootstrapToken(ctx context.Context, token *BootstrapToken) error {
-	var query string
-	if s.isPostgres() {
-		query = s.rebind(`
-			INSERT INTO bootstrap_tokens (id, token_hash, role, owner_id, max_usages, usages_count, description, created_at, expires_at, autonomous_recovery, ephemeral)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (id) DO NOTHING`)
-	} else {
-		query = s.rebind(`
-			INSERT INTO bootstrap_tokens (id, token_hash, role, owner_id, max_usages, usages_count, description, created_at, expires_at, autonomous_recovery, ephemeral)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (id) DO NOTHING`)
-	}
+	query := s.rebind(`
+		INSERT INTO bootstrap_tokens (id, token_hash, role, owner_id, max_usages, usages_count, description, created_at, expires_at, autonomous_recovery, ephemeral)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (id) DO NOTHING`)
 	ownerIDNull := sql.NullString{String: token.OwnerID, Valid: token.OwnerID != ""}
 	_, err := s.db.ExecContext(ctx, query,
 		token.ID,
@@ -3099,18 +3161,10 @@ func (s *SQLStore) ListBootstrapTokens(ctx context.Context) ([]BootstrapToken, e
 
 // SaveUser creates or updates a user.
 func (s *SQLStore) SaveUser(ctx context.Context, user *User) error {
-	var query string
-	if s.isPostgres() {
-		query = s.rebind(`
-			INSERT INTO users (id, issuer, email, role, created_at)
-			VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT (id) DO UPDATE SET issuer = EXCLUDED.issuer, email = EXCLUDED.email, role = EXCLUDED.role`)
-	} else {
-		query = s.rebind(`
-			INSERT INTO users (id, issuer, email, role, created_at)
-			VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT (id) DO UPDATE SET issuer = excluded.issuer, email = excluded.email, role = excluded.role`)
-	}
+	query := s.rebind(`
+		INSERT INTO users (id, issuer, email, role, created_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET issuer = EXCLUDED.issuer, email = EXCLUDED.email, role = EXCLUDED.role`)
 
 	_, err := s.db.ExecContext(ctx, query,
 		user.ID,
@@ -3332,12 +3386,7 @@ func (s *SQLStore) SaveRevokedBiscuit(ctx context.Context, revocationID string, 
 	if revocationID == "" {
 		return nil
 	}
-	var query string
-	if s.isPostgres() {
-		query = s.rebind(`INSERT INTO revoked_biscuits (revocation_id, expires_at) VALUES (?, ?) ON CONFLICT (revocation_id) DO UPDATE SET expires_at = EXCLUDED.expires_at`)
-	} else {
-		query = s.rebind(`INSERT INTO revoked_biscuits (revocation_id, expires_at) VALUES (?, ?) ON CONFLICT (revocation_id) DO UPDATE SET expires_at = excluded.expires_at`)
-	}
+	query := s.rebind(`INSERT INTO revoked_biscuits (revocation_id, expires_at) VALUES (?, ?) ON CONFLICT (revocation_id) DO UPDATE SET expires_at = EXCLUDED.expires_at`)
 	_, err := s.db.ExecContext(ctx, query, revocationID, expiresAt.UnixMilli())
 	return err
 }
@@ -3386,12 +3435,7 @@ func (s *SQLStore) IsBiscuitRevoked(ctx context.Context, revocationID string, no
 
 // SaveRevokedIntermediateKey implements Store.
 func (s *SQLStore) SaveRevokedIntermediateKey(ctx context.Context, keyID uint32, expiresAt time.Time) error {
-	var query string
-	if s.isPostgres() {
-		query = s.rebind(`INSERT INTO revoked_intermediate_keys (key_id, expires_at) VALUES (?, ?) ON CONFLICT (key_id) DO UPDATE SET expires_at = GREATEST(revoked_intermediate_keys.expires_at, EXCLUDED.expires_at)`)
-	} else {
-		query = s.rebind(`INSERT INTO revoked_intermediate_keys (key_id, expires_at) VALUES (?, ?) ON CONFLICT (key_id) DO UPDATE SET expires_at = MAX(revoked_intermediate_keys.expires_at, excluded.expires_at)`)
-	}
+	query := s.rebind(`INSERT INTO revoked_intermediate_keys (key_id, expires_at) VALUES (?, ?) ON CONFLICT (key_id) DO UPDATE SET expires_at = CASE WHEN revoked_intermediate_keys.expires_at > EXCLUDED.expires_at THEN revoked_intermediate_keys.expires_at ELSE EXCLUDED.expires_at END`)
 	_, err := s.db.ExecContext(ctx, query, int64(keyID), expiresAt.UnixMilli())
 	return err
 }
@@ -3675,22 +3719,12 @@ func (s *SQLStore) RecordRestoreReseed(ctx context.Context, peerID string, entro
 		// Never allow a clone-flagged or stale-epoch request to overwrite
 		// last_vmgenid and poison the honest node's next sequential restore.
 		if !cloneDetected && (!hasLast || int64(entropyEpoch) > lastEpoch) {
-			var upsert string
-			if s.isPostgres() {
-				upsert = s.rebind(`INSERT INTO node_last_reseed (peer_id, last_vmgenid, last_entropy_epoch, updated_at)
-					VALUES (?, ?, ?, ?)
-					ON CONFLICT (peer_id) DO UPDATE SET
-						last_vmgenid = CASE WHEN EXCLUDED.last_entropy_epoch > node_last_reseed.last_entropy_epoch THEN EXCLUDED.last_vmgenid ELSE node_last_reseed.last_vmgenid END,
-						last_entropy_epoch = GREATEST(node_last_reseed.last_entropy_epoch, EXCLUDED.last_entropy_epoch),
-						updated_at = GREATEST(node_last_reseed.updated_at, EXCLUDED.updated_at)`)
-			} else {
-				upsert = s.rebind(`INSERT INTO node_last_reseed (peer_id, last_vmgenid, last_entropy_epoch, updated_at)
-					VALUES (?, ?, ?, ?)
-					ON CONFLICT (peer_id) DO UPDATE SET
-						last_vmgenid = CASE WHEN excluded.last_entropy_epoch > node_last_reseed.last_entropy_epoch THEN excluded.last_vmgenid ELSE node_last_reseed.last_vmgenid END,
-						last_entropy_epoch = MAX(node_last_reseed.last_entropy_epoch, excluded.last_entropy_epoch),
-						updated_at = MAX(node_last_reseed.updated_at, excluded.updated_at)`)
-			}
+			upsert := s.rebind(`INSERT INTO node_last_reseed (peer_id, last_vmgenid, last_entropy_epoch, updated_at)
+				VALUES (?, ?, ?, ?)
+				ON CONFLICT (peer_id) DO UPDATE SET
+					last_vmgenid = CASE WHEN EXCLUDED.last_entropy_epoch > node_last_reseed.last_entropy_epoch THEN EXCLUDED.last_vmgenid ELSE node_last_reseed.last_vmgenid END,
+					last_entropy_epoch = CASE WHEN node_last_reseed.last_entropy_epoch > EXCLUDED.last_entropy_epoch THEN node_last_reseed.last_entropy_epoch ELSE EXCLUDED.last_entropy_epoch END,
+					updated_at = CASE WHEN node_last_reseed.updated_at > EXCLUDED.updated_at THEN node_last_reseed.updated_at ELSE EXCLUDED.updated_at END`)
 			if _, err := q.ExecContext(ctx, upsert, peerID, vmgenid, int64(entropyEpoch), nowMs); err != nil {
 				return err
 			}
@@ -3746,12 +3780,7 @@ func (s *SQLStore) SaveRevokedHWKey(ctx context.Context, hwKeyHash []byte, expir
 	if len(hwKeyHash) != 32 {
 		return fmt.Errorf("hw_key_hash must be 32 bytes (got %d)", len(hwKeyHash))
 	}
-	var query string
-	if s.isPostgres() {
-		query = s.rebind(`INSERT INTO revoked_hw_keys (hw_key_hash, expires_at) VALUES (?, ?) ON CONFLICT (hw_key_hash) DO UPDATE SET expires_at = GREATEST(revoked_hw_keys.expires_at, EXCLUDED.expires_at)`)
-	} else {
-		query = s.rebind(`INSERT INTO revoked_hw_keys (hw_key_hash, expires_at) VALUES (?, ?) ON CONFLICT (hw_key_hash) DO UPDATE SET expires_at = MAX(revoked_hw_keys.expires_at, excluded.expires_at)`)
-	}
+	query := s.rebind(`INSERT INTO revoked_hw_keys (hw_key_hash, expires_at) VALUES (?, ?) ON CONFLICT (hw_key_hash) DO UPDATE SET expires_at = CASE WHEN revoked_hw_keys.expires_at > EXCLUDED.expires_at THEN revoked_hw_keys.expires_at ELSE EXCLUDED.expires_at END`)
 	_, err := s.db.ExecContext(ctx, query, hwKeyHash, expiresAt.UnixMilli())
 	return err
 }
@@ -3814,14 +3843,9 @@ func (s *SQLStore) SetNodeAuditorTierFloor(ctx context.Context, peerID string, t
 	if err := api.ValidateHardwareTier(tier); err != nil {
 		return err
 	}
-	var query string
-	if s.isPostgres() {
-		query = s.rebind(`UPDATE nodes SET auditor_tier_floor = CASE WHEN auditor_tier_floor = 0 THEN ? WHEN ? = 0 THEN auditor_tier_floor ELSE GREATEST(auditor_tier_floor, ?) END WHERE peer_id = ?`)
-	} else {
-		query = s.rebind(`UPDATE nodes SET auditor_tier_floor = CASE WHEN auditor_tier_floor = 0 THEN ? WHEN ? = 0 THEN auditor_tier_floor ELSE MAX(auditor_tier_floor, ?) END WHERE peer_id = ?`)
-	}
+	query := s.rebind(`UPDATE nodes SET auditor_tier_floor = CASE WHEN auditor_tier_floor = 0 THEN ? WHEN ? = 0 THEN auditor_tier_floor WHEN auditor_tier_floor > ? THEN auditor_tier_floor ELSE ? END WHERE peer_id = ?`)
 	tVal := int32(tier)
-	res, err := s.db.ExecContext(ctx, query, tVal, tVal, tVal, peerID)
+	res, err := s.db.ExecContext(ctx, query, tVal, tVal, tVal, tVal, peerID)
 	if err != nil {
 		return err
 	}
@@ -3863,16 +3887,9 @@ func (s *SQLStore) SaveDirectoryEpochState(ctx context.Context, state *Directory
 	if state == nil {
 		return fmt.Errorf("directory epoch state is nil")
 	}
-	var query string
-	if s.isPostgres() {
-		query = s.rebind(`INSERT INTO directory_epoch_state (id, quorum_epoch, kademlia_epoch_salt, revocation_head_seq, revocation_head_hash)
-			VALUES (1, ?, ?, ?, ?)
-			ON CONFLICT (id) DO UPDATE SET quorum_epoch = EXCLUDED.quorum_epoch, kademlia_epoch_salt = EXCLUDED.kademlia_epoch_salt, revocation_head_seq = EXCLUDED.revocation_head_seq, revocation_head_hash = EXCLUDED.revocation_head_hash`)
-	} else {
-		query = s.rebind(`INSERT INTO directory_epoch_state (id, quorum_epoch, kademlia_epoch_salt, revocation_head_seq, revocation_head_hash)
-			VALUES (1, ?, ?, ?, ?)
-			ON CONFLICT (id) DO UPDATE SET quorum_epoch = excluded.quorum_epoch, kademlia_epoch_salt = excluded.kademlia_epoch_salt, revocation_head_seq = excluded.revocation_head_seq, revocation_head_hash = excluded.revocation_head_hash`)
-	}
+	query := s.rebind(`INSERT INTO directory_epoch_state (id, quorum_epoch, kademlia_epoch_salt, revocation_head_seq, revocation_head_hash)
+		VALUES (1, ?, ?, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET quorum_epoch = EXCLUDED.quorum_epoch, kademlia_epoch_salt = EXCLUDED.kademlia_epoch_salt, revocation_head_seq = EXCLUDED.revocation_head_seq, revocation_head_hash = EXCLUDED.revocation_head_hash`)
 	var hashArg any
 	if len(state.RevocationHeadHash) > 0 {
 		hashArg = state.RevocationHeadHash
@@ -3927,16 +3944,9 @@ func (s *SQLStore) UpsertRouterAuthorization(ctx context.Context, auth *RouterAu
 	if auth == nil || auth.PeerID == "" {
 		return fmt.Errorf("router authorization requires peer_id")
 	}
-	var query string
-	if s.isPostgres() {
-		query = s.rebind(`INSERT INTO router_authorizations (peer_id, allowed_stratum, operator_domain, vrf_public_key_p256)
-			VALUES (?, ?, ?, ?)
-			ON CONFLICT (peer_id) DO UPDATE SET allowed_stratum = EXCLUDED.allowed_stratum, operator_domain = EXCLUDED.operator_domain, vrf_public_key_p256 = EXCLUDED.vrf_public_key_p256`)
-	} else {
-		query = s.rebind(`INSERT INTO router_authorizations (peer_id, allowed_stratum, operator_domain, vrf_public_key_p256)
-			VALUES (?, ?, ?, ?)
-			ON CONFLICT (peer_id) DO UPDATE SET allowed_stratum = excluded.allowed_stratum, operator_domain = excluded.operator_domain, vrf_public_key_p256 = excluded.vrf_public_key_p256`)
-	}
+	query := s.rebind(`INSERT INTO router_authorizations (peer_id, allowed_stratum, operator_domain, vrf_public_key_p256)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (peer_id) DO UPDATE SET allowed_stratum = EXCLUDED.allowed_stratum, operator_domain = EXCLUDED.operator_domain, vrf_public_key_p256 = EXCLUDED.vrf_public_key_p256`)
 	var vrfArg any
 	if len(auth.VRFPublicKeyP256) > 0 {
 		vrfArg = auth.VRFPublicKeyP256

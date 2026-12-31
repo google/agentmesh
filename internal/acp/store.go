@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +26,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/sqliteutil"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	_ "modernc.org/sqlite" // pure-Go SQLite driver
@@ -79,18 +79,11 @@ func OpenStore(dir string, maxEventsPerSession int) (*Store, error) {
 			return nil, fmt.Errorf("creating acp store directory: %w", err)
 		}
 		dbPath = filepath.Join(dir, StoreFile)
-		f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0600) // #nosec G304 -- data dir chosen by operator
-		if err != nil {
+		if err := sqliteutil.EnsureRestrictedFile(dbPath); err != nil {
 			return nil, fmt.Errorf("creating acp store file: %w", err)
 		}
-		if err := f.Close(); err != nil {
-			return nil, fmt.Errorf("closing acp store file: %w", err)
-		}
-		if err := os.Chmod(dbPath, 0600); err != nil {
-			return nil, fmt.Errorf("securing acp store permissions: %w", err)
-		}
-		writeDSN = sqliteFileDSN(dbPath, "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
-		readDSN = sqliteFileDSN(dbPath, "mode=ro&_pragma=busy_timeout(5000)")
+		writeDSN = sqliteutil.FileDSN(dbPath, "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
+		readDSN = sqliteutil.FileDSN(dbPath, "mode=ro&_pragma=busy_timeout(5000)")
 	}
 
 	writeDB, err := sql.Open("sqlite", writeDSN)
@@ -105,7 +98,7 @@ func OpenStore(dir string, maxEventsPerSession int) (*Store, error) {
 		return nil, err
 	}
 	if dbPath != "" {
-		tightenSQLiteSidecarPerms(dbPath)
+		tightenACPSidecarPerms(dbPath)
 	}
 
 	var readDB *sql.DB
@@ -126,39 +119,6 @@ func OpenStore(dir string, maxEventsPerSession int) (*Store, error) {
 		readDB:              readDB,
 		maxEventsPerSession: maxEventsPerSession,
 	}, nil
-}
-
-func sqliteFileDSN(dbPath, rawQuery string) string {
-	return formatSQLiteFileURI(filepath.ToSlash(dbPath), rawQuery)
-}
-
-// formatSQLiteFileURI formats a forward-slash filesystem path as an RFC 8089 /
-// SQLite file: URI so Windows drive paths ("C:/...") and relative paths are not
-// misinterpreted by SQLite as a URI authority.
-func formatSQLiteFileURI(slashPath, rawQuery string) string {
-	u := &url.URL{
-		Scheme:   "file",
-		RawQuery: rawQuery,
-	}
-	switch {
-	case len(slashPath) >= 2 && ((slashPath[0] >= 'a' && slashPath[0] <= 'z') || (slashPath[0] >= 'A' && slashPath[0] <= 'Z')) && slashPath[1] == ':':
-		u.Path = "/" + slashPath
-	case strings.HasPrefix(slashPath, "/"):
-		u.Path = slashPath
-	default:
-		u.OmitHost = true
-		u.Path = slashPath
-	}
-	return u.String()
-}
-
-func tightenSQLiteSidecarPerms(dbPath string) {
-	for _, suffix := range []string{"-wal", "-shm"} {
-		p := dbPath + suffix
-		if _, err := os.Stat(p); err == nil {
-			_ = os.Chmod(p, 0600)
-		}
-	}
 }
 
 func initACPSchema(db *sql.DB) error {
@@ -385,9 +345,7 @@ func (s *Store) UpsertSession(sess *SessionSummary) error {
 		createNS,
 		updateNS,
 	)
-	if s.path != "" {
-		tightenSQLiteSidecarPerms(s.path)
-	}
+	tightenACPSidecarPerms(s.path)
 	return err
 }
 
@@ -454,9 +412,7 @@ func (s *Store) RecordPairedPeer(serviceName, peerID, principal, sessionID strin
 		ON CONFLICT(service_name, peer_id, principal, session_id) DO UPDATE SET
 			expire_time_ns = MAX(acp_paired_peers.expire_time_ns, excluded.expire_time_ns)
 	`, serviceName, peerID, principal, sessionID, expiresAt.UTC().UnixNano())
-	if s.path != "" {
-		tightenSQLiteSidecarPerms(s.path)
-	}
+	tightenACPSidecarPerms(s.path)
 	return err
 }
 
@@ -599,11 +555,18 @@ func (s *Store) AppendEvent(ev *Event) (uint64, error) {
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
-	if s.path != "" {
-		tightenSQLiteSidecarPerms(s.path)
-	}
+	tightenACPSidecarPerms(s.path)
 	ev.Seq = nextSeq
 	return nextSeq, nil
+}
+
+func tightenACPSidecarPerms(dbPath string) {
+	if dbPath == "" {
+		return
+	}
+	if err := sqliteutil.TightenSidecarPerms(dbPath); err != nil {
+		logger.Warnw("ACP failed to tighten SQLite sidecar permissions", "path", dbPath, "error", err)
+	}
 }
 
 // EventsAfter returns events for sessionID strictly after afterSeq in ascending seq order.
