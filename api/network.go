@@ -15,6 +15,7 @@
 package api
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -58,6 +59,16 @@ const (
 
 	// GossipEvents is the GossipSub topic used to broadcast mesh event updates (e.g., node bans).
 	GossipEvents = "/mesh/events/v1"
+
+	// GossipRevocations is the dedicated flood-exempt GossipSub topic used to
+	// broadcast high-priority cryptographic revocation and tier-downgrade events.
+	GossipRevocations = "/mesh/revocations/v1"
+
+	// RevocationPushProtocolID is the direct libp2p stream protocol on which
+	// routers and control-plane publishers push verified priority revocation
+	// events directly to connected peers without waiting for GossipSub mesh
+	// propagation or competing with general peer rate limiters.
+	RevocationPushProtocolID protocol.ID = "/mesh/revocation-push/1.0.0"
 
 	// GossipControlPlaneSync is the GossipSub topic used by the control plane to sync cluster state.
 	GossipControlPlaneSync = "/mesh/control-plane/sync/v1"
@@ -172,6 +183,38 @@ func NodesCatalogChallenge(peerID string, ts int64) []byte {
 	return []byte("mesh:nodes-catalog:" + peerID + ":" + strconv.FormatInt(ts, 10))
 }
 
+// RestoreReseedChallenge is the payload an enrolled node signs with its
+// identity key at POST /enclave/restore-reseed in the HeaderChallengeTimestamp
+// and HeaderChallengeSignature headers. Binding bodySHA256 prevents request
+// tampering (nonce, vmgenid, entropy_epoch) within the challenge freshness window.
+func RestoreReseedChallenge(peerID string, ts int64, bodySHA256 [sha256.Size]byte) []byte {
+	out := make([]byte, 0, len("mesh:restore-reseed:")+len(peerID)+1+20+1+sha256.Size)
+	out = append(out, "mesh:restore-reseed:"...)
+	out = append(out, peerID...)
+	out = append(out, ':')
+	out = strconv.AppendInt(out, ts, 10)
+	out = append(out, ':')
+	out = append(out, bodySHA256[:]...)
+	return out
+}
+
+// PartitionReseedChallenge is the payload an enrolled node signs with its identity
+// key at POST /partition/reseed in the HeaderChallengeTimestamp and
+// HeaderChallengeSignature headers, binding both bodySHA256 and the
+// headerSHA256 over the canonicalized HeaderPartitionSubEpochCert tokens.
+func PartitionReseedChallenge(peerID string, ts int64, bodySHA256, headerSHA256 [sha256.Size]byte) []byte {
+	out := make([]byte, 0, len("mesh:partition-reseed:")+len(peerID)+1+20+1+sha256.Size+1+sha256.Size)
+	out = append(out, "mesh:partition-reseed:"...)
+	out = append(out, peerID...)
+	out = append(out, ':')
+	out = strconv.AppendInt(out, ts, 10)
+	out = append(out, ':')
+	out = append(out, bodySHA256[:]...)
+	out = append(out, ':')
+	out = append(out, headerSHA256[:]...)
+	return out
+}
+
 // ErrStaleChallengeTimestampMessage is the stable substring returned in a 401
 // response body when a signed challenge timestamp is outside the control
 // plane's freshness window. Clients match this message to recompute
@@ -259,8 +302,9 @@ const (
 	// unpadded base64url signature over the endpoint's challenge payload.
 	// Headers rather than query parameters, so the signature never lands in
 	// access logs, where it would be replayable for its freshness window.
-	HeaderChallengeTimestamp = "X-Mesh-Challenge-Ts"
-	HeaderChallengeSignature = "X-Mesh-Challenge-Sig"
+	HeaderChallengeTimestamp  = "X-Mesh-Challenge-Ts"
+	HeaderChallengeSignature  = "X-Mesh-Challenge-Sig"
+	HeaderAdminApprovalBundle = "X-Mesh-Admin-Approval"
 
 	// HeaderPeerID carries the authenticated libp2p peer ID of the caller.
 	// The mesh ingress handler stamps it after authorization succeeds,

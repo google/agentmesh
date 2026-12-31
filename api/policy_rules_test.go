@@ -380,3 +380,38 @@ func TestBuildPolicyRulesTargetWildcardAllFactsAndHTTPWarning(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildPolicyRulesCustomDatalogReservedPredicateRejection(t *testing.T) {
+	roles := []*PolicyRole{
+		{
+			Name: "low-priv",
+			CustomDatalog: []string{
+				// Leading comment containing "<-" is stripped and properly role-scoped.
+				"// <- x\nright(\"data:admin\") <- true",
+				// Hardware attestation spoofing MUST be rejected with a warning.
+				`hw_tier(0, "tier_0_silicon_interlock") <- true`,
+				// String literal containing "<-" MUST be preserved and properly role-scoped.
+				`custom_arrow("a <- b") <- region("emea")`,
+				// Unconditional rule MUST still be gated on role("low-priv").
+				`right("data:read") <- true`,
+			},
+		},
+	}
+
+	rules, warnings := BuildPolicyRules(roles, nil)
+	if len(warnings) != 1 {
+		t.Fatalf("warnings = %v (len %d), want 1 warning for reserved hw_tier entry", warnings, len(warnings))
+	}
+	texts := PolicyRuleTexts(rules)
+	wantAdmin := `right("data:admin") <- role("low-priv"), true`
+	wantArrow := `custom_arrow("a <- b") <- role("low-priv"), region("emea")`
+	wantRead := `right("data:read") <- role("low-priv"), true`
+	for _, want := range []string{wantAdmin, wantArrow, wantRead} {
+		if !slices.Contains(texts, want) {
+			t.Errorf("missing expected scoped rule %q in %v", want, texts)
+		}
+	}
+	if _, err := ParseDatalogRules(texts); err != nil {
+		t.Fatalf("ParseDatalogRules failed: %v", err)
+	}
+}

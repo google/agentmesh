@@ -87,7 +87,7 @@ func ValidateLabels(labels map[string]string) error {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if err := ValidateLabelKey(k); err != nil {
+		if err := ValidateLabelKeyNotReserved(k); err != nil {
 			return err
 		}
 		if err := ValidateLabelValue(labels[k]); err != nil {
@@ -181,7 +181,7 @@ func ValidateLabelPattern(pattern string) error {
 	if !found {
 		return fmt.Errorf("invalid allowed_label %q: must be \"*\", \"key=*\" or \"key=value\"", pattern)
 	}
-	if err := ValidateLabelKey(key); err != nil {
+	if err := ValidateLabelKeyNotReserved(key); err != nil {
 		return fmt.Errorf("invalid allowed_label %q: %w", pattern, err)
 	}
 	if value == "*" {
