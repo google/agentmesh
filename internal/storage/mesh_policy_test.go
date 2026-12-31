@@ -27,6 +27,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // TestMeshPolicyRoundTripsEveryRoleField stores a role with every field on
@@ -52,10 +53,18 @@ func TestMeshPolicyRoundTripsEveryRoleField(t *testing.T) {
 		AllowedLabels:   []string{"region=*"},
 		// Sorted as the store reads them back: the order of a list has no
 		// meaning in the policy, and a stable one is what tells a change.
-		AllowedPublish:        []string{"inference://*", "mcp://tool"},
-		Http:                  []*api.HTTPGrant{{Service: "mcp://tool", Methods: []string{"GET"}, Paths: []string{"/v1/*"}}},
-		AllowedIngress:        []*api.IngressGrant{{Services: []string{"mcp://tool"}, AllowedAuthModes: []api.IngressAuthMode{api.IngressAuthMode_INGRESS_AUTH_MODE_EDGE}}},
-		AllowIngressDocuments: true,
+		AllowedPublish:               []string{"inference://*", "mcp://tool"},
+		Http:                         []*api.HTTPGrant{{Service: "mcp://tool", Methods: []string{"GET"}, Paths: []string{"/v1/*"}}},
+		AllowedIngress:               []*api.IngressGrant{{Services: []string{"mcp://tool"}, AllowedAuthModes: []api.IngressAuthMode{api.IngressAuthMode_INGRESS_AUTH_MODE_EDGE}}},
+		AllowIngressDocuments:        true,
+		MinHwTier:                    api.HardwareTier_HARDWARE_TIER_2_SINGLE_ENCLAVE,
+		MinActorHwTier:               api.HardwareTier_HARDWARE_TIER_3_HW_ROOTED_HOST,
+		RequireHwPopOnHttps:          true,
+		RequireFreshCheckTtl:         durationpb.New(5 * time.Minute),
+		RequiredHwCaps:               api.HWCapHWKeyNonExportable,
+		RequiredActorHwCaps:          api.HWCapHWKeyNonExportable,
+		AllowedDeclassifierKeyHashes: [][]byte{make([]byte, 32)},
+		PartitionReseedAllowed:       true,
 	}
 
 	// Ensure want populates every field on PolicyRole so any newly added proto

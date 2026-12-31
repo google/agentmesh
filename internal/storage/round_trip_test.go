@@ -15,6 +15,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -127,6 +128,13 @@ func TestEnrolledNodeRoundTripsEveryField(t *testing.T) {
 		// Non-default so the round trip proves the column is read back.
 		AutonomousRecovery: true,
 		Ephemeral:          true,
+		HWTier:             api.HardwareTier_HARDWARE_TIER_1_SPLIT_ENCLAVE,
+		HWFamily:           "sev_snp",
+		HWKeyHash:          bytes.Repeat([]byte{0x42}, 32),
+		TupleDigest:        bytes.Repeat([]byte{0x99}, 32),
+		HWAttestedAt:       time.Now().Add(-10 * time.Minute),
+		HWCapMask:          api.HWCapSplitRingEnclave | api.HWCapMeasuredVsockVerity,
+		AuditorTierFloor:   api.HardwareTier_HARDWARE_TIER_3_HW_ROOTED_HOST,
 	}
 	// Banned is never set by enrollment; a node cannot un-ban itself by
 	// re-enrolling. TestReEnrollmentKeepsAnExistingBan covers that.
@@ -783,6 +791,12 @@ func TestEnrollmentRequestRoundTripsEveryField(t *testing.T) {
 		// would silently drop a node's attested claims.
 		Labels:       map[string]string{"region": "emea"},
 		BiscuitToken: []byte("biscuit"),
+		HWTier:       api.HardwareTier_HARDWARE_TIER_2_SINGLE_ENCLAVE,
+		HWFamily:     "sev_snp",
+		HWKeyHash:    bytes.Repeat([]byte{0x11}, 32),
+		TupleDigest:  bytes.Repeat([]byte{0x22}, 32),
+		HWAttestedAt: time.Now().Add(-5 * time.Minute),
+		HWCapMask:    api.HWCapHWKeyNonExportable | api.HWCapMeasuredVsockVerity,
 		CreatedAt:    time.Now().Add(-time.Hour),
 		ResolvedAt:   &resolvedAt,
 		ResolvedBy:   "admin",
@@ -820,15 +834,19 @@ func TestRouterLeaseRoundTripsEveryField(t *testing.T) {
 	ctx := context.Background()
 
 	want := &RouterLease{
-		PeerID:          "12D3KooWRouter",
-		Addresses:       []string{"/ip4/127.0.0.1/tcp/4001"},
-		LastRenewal:     time.Now().Add(-time.Minute),
-		ExpiresAt:       time.Now().Add(time.Hour),
-		ConnectedPeers:  []string{"12D3KooWPeerA"},
-		DHTSize:         42,
-		Connections:     1200,
-		ConnectionLimit: 4000,
-		IngressURL:      "https://bananas.sam-mesh.dev/ingress",
+		PeerID:           "12D3KooWRouter",
+		Addresses:        []string{"/ip4/127.0.0.1/tcp/4001"},
+		LastRenewal:      time.Now().Add(-time.Minute),
+		ExpiresAt:        time.Now().Add(time.Hour),
+		ConnectedPeers:   []string{"12D3KooWPeerA"},
+		DHTSize:          42,
+		Connections:      1200,
+		ConnectionLimit:  4000,
+		IngressURL:       "https://bananas.sam-mesh.dev/ingress",
+		Stratum:          api.NetworkStratum_NETWORK_STRATUM_1_EDGE,
+		OperatorDomain:   "op-west",
+		VRFPublicKeyP256: append([]byte{0x02}, bytes.Repeat([]byte{0x5a}, 32)...),
+		RedactPeerGraph:  true,
 	}
 	requireAllFieldsSet(t, want)
 
@@ -844,6 +862,82 @@ func TestRouterLeaseRoundTripsEveryField(t *testing.T) {
 		t.Fatalf("GetActiveRouters returned %d, want 1", len(active))
 	}
 	requireFieldsRoundTrip(t, want, &active[0])
+}
+
+func TestDirectoryEpochStateAndRouterAuthorizationRoundTrip(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	wantEpoch := &DirectoryEpochState{
+		QuorumEpoch:        7,
+		KademliaEpochSalt:  bytes.Repeat([]byte{0x3c}, api.KademliaEpochSaltBytes),
+		RevocationHeadSeq:  42,
+		RevocationHeadHash: bytes.Repeat([]byte{0x9e}, 32),
+	}
+	requireAllFieldsSet(t, wantEpoch)
+
+	gotInit, err := store.InitDirectoryEpochStateIfAbsent(ctx, wantEpoch)
+	if err != nil {
+		t.Fatalf("InitDirectoryEpochStateIfAbsent: %v", err)
+	}
+	requireFieldsRoundTrip(t, wantEpoch, gotInit)
+
+	// A second concurrent-style init must not overwrite the existing row.
+	other := &DirectoryEpochState{
+		QuorumEpoch:       99,
+		KademliaEpochSalt: bytes.Repeat([]byte{0xff}, api.KademliaEpochSaltBytes),
+	}
+	gotAgain, err := store.InitDirectoryEpochStateIfAbsent(ctx, other)
+	if err != nil {
+		t.Fatalf("second InitDirectoryEpochStateIfAbsent: %v", err)
+	}
+	requireFieldsRoundTrip(t, wantEpoch, gotAgain)
+
+	wantEpoch.RevocationHeadSeq = 43
+	if err := store.SaveDirectoryEpochState(ctx, wantEpoch); err != nil {
+		t.Fatalf("SaveDirectoryEpochState: %v", err)
+	}
+	gotSaved, err := store.GetDirectoryEpochState(ctx)
+	if err != nil {
+		t.Fatalf("GetDirectoryEpochState: %v", err)
+	}
+	requireFieldsRoundTrip(t, wantEpoch, gotSaved)
+
+	// CAS succeeds on matching (epoch, seq) and rejects stale expected state.
+	casNext := &DirectoryEpochState{
+		QuorumEpoch:        wantEpoch.QuorumEpoch,
+		KademliaEpochSalt:  wantEpoch.KademliaEpochSalt,
+		RevocationHeadSeq:  44,
+		RevocationHeadHash: bytes.Repeat([]byte{0x44}, 32),
+	}
+	if ok, err := store.CompareAndSwapDirectoryEpochState(ctx, 7, 42, casNext); err != nil || ok {
+		t.Fatalf("stale CAS = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := store.CompareAndSwapDirectoryEpochState(ctx, 7, 43, casNext); err != nil || !ok {
+		t.Fatalf("matching CAS = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	wantAuth := &RouterAuthorization{
+		PeerID:           "12D3KooWCoreRouter1",
+		AllowedStratum:   api.NetworkStratum_NETWORK_STRATUM_0_CORE,
+		OperatorDomain:   "op-east",
+		VRFPublicKeyP256: append([]byte{0x03}, bytes.Repeat([]byte{0x77}, 32)...),
+	}
+	requireAllFieldsSet(t, wantAuth)
+	if err := store.UpsertRouterAuthorization(ctx, wantAuth); err != nil {
+		t.Fatalf("UpsertRouterAuthorization: %v", err)
+	}
+	gotAuth, err := store.GetRouterAuthorization(ctx, wantAuth.PeerID)
+	if err != nil {
+		t.Fatalf("GetRouterAuthorization: %v", err)
+	}
+	requireFieldsRoundTrip(t, wantAuth, gotAuth)
+	if err := store.DeleteRouterAuthorization(ctx, wantAuth.PeerID); err != nil {
+		t.Fatalf("DeleteRouterAuthorization: %v", err)
+	}
+	if _, err := store.GetRouterAuthorization(ctx, wantAuth.PeerID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
 }
 
 func TestUserRoundTripsEveryField(t *testing.T) {
@@ -886,9 +980,13 @@ func TestPolicyBindingRoundTripsEveryField(t *testing.T) {
 	ctx := context.Background()
 
 	want := &api.PolicyBinding{
-		Role:    api.RoleNode,
-		Members: []string{"group:platform", api.SystemAuthenticated},
-		Claims:  map[string]string{"device.trust_tier": "high", "iss": "https://idp.corp.example"},
+		Role:                api.RoleNode,
+		Members:             []string{"group:platform", api.SystemAuthenticated},
+		Claims:              map[string]string{"device.trust_tier": "high", "iss": "https://idp.corp.example"},
+		MinHwTier:           api.HardwareTier_HARDWARE_TIER_2_SINGLE_ENCLAVE,
+		AllowedHwFamilies:   []string{"sev_snp", "tdx"},
+		AllowedTupleDigests: [][]byte{bytes.Repeat([]byte{0xaa}, 32)},
+		RequiredHwCaps:      api.HWCapMeasuredVsockVerity,
 	}
 	requireProtoFieldsSet(t, want)
 
@@ -913,6 +1011,32 @@ func TestPolicyBindingRoundTripsEveryField(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got.Claims, want.Claims) {
 		t.Errorf("PolicyBinding.Claims did not round trip: saved %v, loaded %v", want.Claims, got.Claims)
+	}
+	if got.MinHwTier != want.MinHwTier {
+		t.Errorf("PolicyBinding.MinHwTier = %v, want %v", got.MinHwTier, want.MinHwTier)
+	}
+	if !reflect.DeepEqual(got.AllowedHwFamilies, want.AllowedHwFamilies) {
+		t.Errorf("PolicyBinding.AllowedHwFamilies = %v, want %v", got.AllowedHwFamilies, want.AllowedHwFamilies)
+	}
+	if !reflect.DeepEqual(got.AllowedTupleDigests, want.AllowedTupleDigests) {
+		t.Errorf("PolicyBinding.AllowedTupleDigests = %v, want %v", got.AllowedTupleDigests, want.AllowedTupleDigests)
+	}
+	if got.RequiredHwCaps != want.RequiredHwCaps {
+		t.Errorf("PolicyBinding.RequiredHwCaps = %d, want %d", got.RequiredHwCaps, want.RequiredHwCaps)
+	}
+
+	// Verify O(1) revoked_hw_keys persistence and expiry pruning.
+	hwHash := bytes.Repeat([]byte{0x77}, 32)
+	now := time.Now()
+	if err := store.SaveRevokedHWKey(ctx, hwHash, now.Add(time.Hour)); err != nil {
+		t.Fatalf("SaveRevokedHWKey: %v", err)
+	}
+	if rev, err := store.IsHWKeyRevoked(ctx, hwHash, now); err != nil || !rev {
+		t.Fatalf("IsHWKeyRevoked = (%v, %v), want (true, nil)", rev, err)
+	}
+	listedHW, err := store.ListRevokedHWKeys(ctx, now)
+	if err != nil || len(listedHW) != 1 {
+		t.Fatalf("ListRevokedHWKeys = (%d, %v), want (1, nil)", len(listedHW), err)
 	}
 
 	// Multiple PolicyBindings for the same role with distinct claims must stay separate,

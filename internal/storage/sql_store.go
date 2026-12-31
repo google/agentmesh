@@ -15,12 +15,15 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -664,6 +667,188 @@ var migrations = []migration{
 			 ON CONFLICT (key) DO UPDATE SET value = '1'`,
 		},
 	},
+	{
+		// Persist verified node hardware posture, hardware policy constraints
+		// on roles/bindings, and O(1) revoked hardware key hashes (H(PK_hw)).
+		version: 25,
+		postgres: []string{
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS hw_tier INT DEFAULT 0 NOT NULL`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS hw_family VARCHAR(64) DEFAULT '' NOT NULL`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS hw_key_hash BYTEA`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS tuple_digest BYTEA`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS hw_attested_at BIGINT DEFAULT 0 NOT NULL`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS hw_cap_mask BIGINT DEFAULT 0 NOT NULL`,
+			`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS auditor_tier_floor INT DEFAULT 0 NOT NULL`,
+			`ALTER TABLE enrollment_requests ADD COLUMN IF NOT EXISTS hw_tier INT DEFAULT 0 NOT NULL`,
+			`ALTER TABLE enrollment_requests ADD COLUMN IF NOT EXISTS hw_family VARCHAR(64) DEFAULT '' NOT NULL`,
+			`ALTER TABLE enrollment_requests ADD COLUMN IF NOT EXISTS hw_key_hash BYTEA`,
+			`ALTER TABLE enrollment_requests ADD COLUMN IF NOT EXISTS tuple_digest BYTEA`,
+			`ALTER TABLE enrollment_requests ADD COLUMN IF NOT EXISTS hw_attested_at BIGINT DEFAULT 0 NOT NULL`,
+			`ALTER TABLE enrollment_requests ADD COLUMN IF NOT EXISTS hw_cap_mask BIGINT DEFAULT 0 NOT NULL`,
+			`ALTER TABLE roles ADD COLUMN IF NOT EXISTS hw_config_json TEXT DEFAULT '' NOT NULL`,
+			`ALTER TABLE role_bindings ADD COLUMN IF NOT EXISTS hw_config_json TEXT DEFAULT '' NOT NULL`,
+			`CREATE TABLE IF NOT EXISTS revoked_hw_keys (
+				hw_key_hash BYTEA PRIMARY KEY,
+				expires_at BIGINT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_revoked_hw_keys_expires_at ON revoked_hw_keys (expires_at)`,
+		},
+		sqlite: []string{
+			`ALTER TABLE nodes ADD COLUMN hw_tier INTEGER DEFAULT 0 NOT NULL`,
+			`ALTER TABLE nodes ADD COLUMN hw_family TEXT DEFAULT '' NOT NULL`,
+			`ALTER TABLE nodes ADD COLUMN hw_key_hash BLOB`,
+			`ALTER TABLE nodes ADD COLUMN tuple_digest BLOB`,
+			`ALTER TABLE nodes ADD COLUMN hw_attested_at BIGINT DEFAULT 0 NOT NULL`,
+			`ALTER TABLE nodes ADD COLUMN hw_cap_mask BIGINT DEFAULT 0 NOT NULL`,
+			`ALTER TABLE nodes ADD COLUMN auditor_tier_floor INTEGER DEFAULT 0 NOT NULL`,
+			`ALTER TABLE enrollment_requests ADD COLUMN hw_tier INTEGER DEFAULT 0 NOT NULL`,
+			`ALTER TABLE enrollment_requests ADD COLUMN hw_family TEXT DEFAULT '' NOT NULL`,
+			`ALTER TABLE enrollment_requests ADD COLUMN hw_key_hash BLOB`,
+			`ALTER TABLE enrollment_requests ADD COLUMN tuple_digest BLOB`,
+			`ALTER TABLE enrollment_requests ADD COLUMN hw_attested_at BIGINT DEFAULT 0 NOT NULL`,
+			`ALTER TABLE enrollment_requests ADD COLUMN hw_cap_mask BIGINT DEFAULT 0 NOT NULL`,
+			`ALTER TABLE roles ADD COLUMN hw_config_json TEXT DEFAULT '' NOT NULL`,
+			`ALTER TABLE role_bindings ADD COLUMN hw_config_json TEXT DEFAULT '' NOT NULL`,
+			`CREATE TABLE IF NOT EXISTS revoked_hw_keys (
+				hw_key_hash BLOB PRIMARY KEY,
+				expires_at BIGINT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_revoked_hw_keys_expires_at ON revoked_hw_keys (expires_at)`,
+		},
+	},
+	{
+		// Persist stratified Kademlia router metadata (stratum, operator
+		// domain, RFC 9381 ECVRF-P256 public key, peer-graph redaction),
+		// durable singleton directory epoch/salt/revocation head state, and
+		// admin-attested router stratum authorizations (separate from labels).
+		version: 26,
+		postgres: []string{
+			`ALTER TABLE routers ADD COLUMN IF NOT EXISTS stratum INT DEFAULT 0 NOT NULL`,
+			`ALTER TABLE routers ADD COLUMN IF NOT EXISTS operator_domain VARCHAR(128) DEFAULT '' NOT NULL`,
+			`ALTER TABLE routers ADD COLUMN IF NOT EXISTS vrf_public_key_p256 BYTEA`,
+			`ALTER TABLE routers ADD COLUMN IF NOT EXISTS redact_peer_graph BOOLEAN DEFAULT FALSE NOT NULL`,
+			`CREATE TABLE IF NOT EXISTS directory_epoch_state (
+				id INT PRIMARY KEY CHECK (id = 1),
+				quorum_epoch BIGINT NOT NULL,
+				kademlia_epoch_salt BYTEA NOT NULL,
+				revocation_head_seq BIGINT NOT NULL DEFAULT 0,
+				revocation_head_hash BYTEA
+			)`,
+			`CREATE TABLE IF NOT EXISTS router_authorizations (
+				peer_id VARCHAR(255) PRIMARY KEY,
+				allowed_stratum INT NOT NULL DEFAULT 0,
+				operator_domain VARCHAR(128) NOT NULL DEFAULT '',
+				vrf_public_key_p256 BYTEA
+			)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_router_authorizations_vrf_pk ON router_authorizations (vrf_public_key_p256) WHERE vrf_public_key_p256 IS NOT NULL AND OCTET_LENGTH(vrf_public_key_p256) > 0`,
+		},
+		sqlite: []string{
+			`ALTER TABLE routers ADD COLUMN stratum INTEGER DEFAULT 0 NOT NULL`,
+			`ALTER TABLE routers ADD COLUMN operator_domain TEXT DEFAULT '' NOT NULL`,
+			`ALTER TABLE routers ADD COLUMN vrf_public_key_p256 BLOB`,
+			`ALTER TABLE routers ADD COLUMN redact_peer_graph BOOLEAN DEFAULT FALSE NOT NULL`,
+			`CREATE TABLE IF NOT EXISTS directory_epoch_state (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				quorum_epoch BIGINT NOT NULL,
+				kademlia_epoch_salt BLOB NOT NULL,
+				revocation_head_seq BIGINT NOT NULL DEFAULT 0,
+				revocation_head_hash BLOB
+			)`,
+			`CREATE TABLE IF NOT EXISTS router_authorizations (
+				peer_id TEXT PRIMARY KEY,
+				allowed_stratum INTEGER NOT NULL DEFAULT 0,
+				operator_domain TEXT NOT NULL DEFAULT '',
+				vrf_public_key_p256 BLOB
+			)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_router_authorizations_vrf_pk ON router_authorizations (vrf_public_key_p256) WHERE vrf_public_key_p256 IS NOT NULL AND LENGTH(vrf_public_key_p256) > 0`,
+		},
+	},
+	{
+		// Durable Tier-1 intermediate key revocations, consumed WebAuthn admin
+		// approval digests (cross-replica / restart replay defense), and
+		// singleton monotonic policy_epoch metadata.
+		version: 27,
+		postgres: []string{
+			`CREATE TABLE IF NOT EXISTS revoked_intermediate_keys (
+				key_id BIGINT PRIMARY KEY,
+				expires_at BIGINT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS consumed_admin_approvals (
+				digest BYTEA PRIMARY KEY,
+				expires_at BIGINT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_consumed_admin_approvals_expires_at ON consumed_admin_approvals (expires_at)`,
+			`CREATE TABLE IF NOT EXISTS policy_metadata (
+				id INT PRIMARY KEY CHECK (id = 1),
+				policy_epoch BIGINT NOT NULL DEFAULT 1
+			)`,
+		},
+		sqlite: []string{
+			`CREATE TABLE IF NOT EXISTS revoked_intermediate_keys (
+				key_id INTEGER PRIMARY KEY,
+				expires_at INTEGER NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS consumed_admin_approvals (
+				digest BLOB PRIMARY KEY,
+				expires_at INTEGER NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_consumed_admin_approvals_expires_at ON consumed_admin_approvals (expires_at)`,
+			`CREATE TABLE IF NOT EXISTS policy_metadata (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				policy_epoch INTEGER NOT NULL DEFAULT 1
+			)`,
+		},
+	},
+	{
+		// Durable post-restore reseed history, per-peer monotonic watermark for
+		// cross-restart/cross-replica snapshot clone detection, and per-epoch
+		// server-owned partition horizon anchors.
+		version: 28,
+		postgres: []string{
+			`CREATE TABLE IF NOT EXISTS restore_reseed_records (
+				peer_id TEXT NOT NULL,
+				entropy_epoch BIGINT NOT NULL,
+				vmgenid BYTEA NOT NULL,
+				clone_nonce_hw BYTEA NOT NULL,
+				seen_at BIGINT NOT NULL,
+				seen_count INT NOT NULL DEFAULT 1,
+				PRIMARY KEY (peer_id, entropy_epoch, clone_nonce_hw)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_restore_reseed_records_seen_at ON restore_reseed_records (seen_at)`,
+			`CREATE TABLE IF NOT EXISTS node_last_reseed (
+				peer_id TEXT PRIMARY KEY,
+				last_vmgenid BYTEA NOT NULL,
+				last_entropy_epoch BIGINT NOT NULL,
+				updated_at BIGINT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS partition_epoch_anchors (
+				quorum_epoch BIGINT PRIMARY KEY,
+				anchor_at BIGINT NOT NULL
+			)`,
+		},
+		sqlite: []string{
+			`CREATE TABLE IF NOT EXISTS restore_reseed_records (
+				peer_id TEXT NOT NULL,
+				entropy_epoch INTEGER NOT NULL,
+				vmgenid BLOB NOT NULL,
+				clone_nonce_hw BLOB NOT NULL,
+				seen_at INTEGER NOT NULL,
+				seen_count INTEGER NOT NULL DEFAULT 1,
+				PRIMARY KEY (peer_id, entropy_epoch, clone_nonce_hw)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_restore_reseed_records_seen_at ON restore_reseed_records (seen_at)`,
+			`CREATE TABLE IF NOT EXISTS node_last_reseed (
+				peer_id TEXT PRIMARY KEY,
+				last_vmgenid BLOB NOT NULL,
+				last_entropy_epoch INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS partition_epoch_anchors (
+				quorum_epoch INTEGER PRIMARY KEY,
+				anchor_at INTEGER NOT NULL
+			)`,
+		},
+	},
 }
 
 var meshPrefixMigration = []string{
@@ -1121,18 +1306,22 @@ func (s *SQLStore) enrollNodeExec(ctx context.Context, exec sqlExecer, node *Enr
 	var query string
 	if s.isPostgres() {
 		query = s.rebind(`
-			INSERT INTO nodes (peer_id, public_key, biscuit_token, role, enrollment_type, claims_json, owner_id, labels_json, enrolled_at, expires_at, autonomous_recovery, ephemeral, banned) 
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
+			INSERT INTO nodes (peer_id, public_key, biscuit_token, role, enrollment_type, claims_json, owner_id, labels_json, enrolled_at, expires_at, autonomous_recovery, ephemeral, hw_tier, hw_family, hw_key_hash, tuple_digest, hw_attested_at, hw_cap_mask, auditor_tier_floor, banned) 
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE)
 			ON CONFLICT (peer_id) 
-			DO UPDATE SET public_key = EXCLUDED.public_key, biscuit_token = EXCLUDED.biscuit_token, role = EXCLUDED.role, enrollment_type = EXCLUDED.enrollment_type, claims_json = EXCLUDED.claims_json, owner_id = EXCLUDED.owner_id, labels_json = EXCLUDED.labels_json, enrolled_at = EXCLUDED.enrolled_at, expires_at = EXCLUDED.expires_at, autonomous_recovery = EXCLUDED.autonomous_recovery, ephemeral = EXCLUDED.ephemeral`)
+			DO UPDATE SET public_key = EXCLUDED.public_key, biscuit_token = EXCLUDED.biscuit_token, role = EXCLUDED.role, enrollment_type = EXCLUDED.enrollment_type, claims_json = EXCLUDED.claims_json, owner_id = EXCLUDED.owner_id, labels_json = EXCLUDED.labels_json, enrolled_at = EXCLUDED.enrolled_at, expires_at = EXCLUDED.expires_at, autonomous_recovery = EXCLUDED.autonomous_recovery, ephemeral = EXCLUDED.ephemeral, hw_tier = EXCLUDED.hw_tier, hw_family = EXCLUDED.hw_family, hw_key_hash = EXCLUDED.hw_key_hash, tuple_digest = EXCLUDED.tuple_digest, hw_attested_at = EXCLUDED.hw_attested_at, hw_cap_mask = EXCLUDED.hw_cap_mask, auditor_tier_floor = CASE WHEN nodes.auditor_tier_floor = 0 THEN EXCLUDED.auditor_tier_floor WHEN EXCLUDED.auditor_tier_floor = 0 THEN nodes.auditor_tier_floor ELSE GREATEST(nodes.auditor_tier_floor, EXCLUDED.auditor_tier_floor) END`)
 	} else {
 		query = s.rebind(`
-			INSERT INTO nodes (peer_id, public_key, biscuit_token, role, enrollment_type, claims_json, owner_id, labels_json, enrolled_at, expires_at, autonomous_recovery, ephemeral, banned) 
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+			INSERT INTO nodes (peer_id, public_key, biscuit_token, role, enrollment_type, claims_json, owner_id, labels_json, enrolled_at, expires_at, autonomous_recovery, ephemeral, hw_tier, hw_family, hw_key_hash, tuple_digest, hw_attested_at, hw_cap_mask, auditor_tier_floor, banned) 
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
 			ON CONFLICT (peer_id) 
-			DO UPDATE SET public_key = excluded.public_key, biscuit_token = excluded.biscuit_token, role = excluded.role, enrollment_type = excluded.enrollment_type, claims_json = excluded.claims_json, owner_id = excluded.owner_id, labels_json = excluded.labels_json, enrolled_at = excluded.enrolled_at, expires_at = excluded.expires_at, autonomous_recovery = excluded.autonomous_recovery, ephemeral = excluded.ephemeral`)
+			DO UPDATE SET public_key = excluded.public_key, biscuit_token = excluded.biscuit_token, role = excluded.role, enrollment_type = excluded.enrollment_type, claims_json = excluded.claims_json, owner_id = excluded.owner_id, labels_json = excluded.labels_json, enrolled_at = excluded.enrolled_at, expires_at = excluded.expires_at, autonomous_recovery = excluded.autonomous_recovery, ephemeral = excluded.ephemeral, hw_tier = excluded.hw_tier, hw_family = excluded.hw_family, hw_key_hash = excluded.hw_key_hash, tuple_digest = excluded.tuple_digest, hw_attested_at = excluded.hw_attested_at, hw_cap_mask = excluded.hw_cap_mask, auditor_tier_floor = CASE WHEN nodes.auditor_tier_floor = 0 THEN excluded.auditor_tier_floor WHEN excluded.auditor_tier_floor = 0 THEN nodes.auditor_tier_floor ELSE MAX(nodes.auditor_tier_floor, excluded.auditor_tier_floor) END`)
 	}
 
+	var hwAttestedMs int64
+	if !node.HWAttestedAt.IsZero() {
+		hwAttestedMs = node.HWAttestedAt.UnixMilli()
+	}
 	ownerIDNull := sql.NullString{String: node.OwnerID, Valid: node.OwnerID != ""}
 	_, err = exec.ExecContext(ctx, query,
 		node.PeerID,
@@ -1147,16 +1336,24 @@ func (s *SQLStore) enrollNodeExec(ctx context.Context, exec sqlExecer, node *Enr
 		node.ExpiresAt.UnixMilli(),
 		node.AutonomousRecovery,
 		node.Ephemeral,
+		int32(node.HWTier),
+		node.HWFamily,
+		node.HWKeyHash,
+		node.TupleDigest,
+		hwAttestedMs,
+		int64(node.HWCapMask),
+		int32(node.AuditorTierFloor),
 	)
 	return err
 }
 
 // GetNode implements Store.
 func (s *SQLStore) GetNode(ctx context.Context, peerID string) (*EnrolledNode, error) {
-	query := s.rebind(`SELECT peer_id, public_key, biscuit_token, role, enrollment_type, claims_json, owner_id, labels_json, enrolled_at, expires_at, banned, autonomous_recovery, ephemeral FROM nodes WHERE peer_id = ?`)
+	query := s.rebind(`SELECT peer_id, public_key, biscuit_token, role, enrollment_type, claims_json, owner_id, labels_json, enrolled_at, expires_at, banned, autonomous_recovery, ephemeral, hw_tier, hw_family, hw_key_hash, tuple_digest, hw_attested_at, hw_cap_mask, auditor_tier_floor FROM nodes WHERE peer_id = ?`)
 	var node EnrolledNode
 	var claimsJSON, ownerID, labelsJSON sql.NullString
-	var enrolledAtUnix, expiresAtUnix int64
+	var enrolledAtUnix, expiresAtUnix, hwAttestedMs, hwCapMask int64
+	var hwTierInt, auditorFloorInt int32
 	err := s.db.QueryRowContext(ctx, query, peerID).Scan(
 		&node.PeerID,
 		&node.PublicKey,
@@ -1171,6 +1368,13 @@ func (s *SQLStore) GetNode(ctx context.Context, peerID string) (*EnrolledNode, e
 		&node.Banned,
 		&node.AutonomousRecovery,
 		&node.Ephemeral,
+		&hwTierInt,
+		&node.HWFamily,
+		&node.HWKeyHash,
+		&node.TupleDigest,
+		&hwAttestedMs,
+		&hwCapMask,
+		&auditorFloorInt,
 	)
 	if claimsJSON.Valid {
 		node.ClaimsJSON = claimsJSON.String
@@ -1191,6 +1395,12 @@ func (s *SQLStore) GetNode(ctx context.Context, peerID string) (*EnrolledNode, e
 	}
 	node.EnrolledAt = time.UnixMilli(enrolledAtUnix)
 	node.ExpiresAt = time.UnixMilli(expiresAtUnix)
+	node.HWTier = api.HardwareTier(hwTierInt)
+	node.HWCapMask = uint64(hwCapMask)
+	node.AuditorTierFloor = api.HardwareTier(auditorFloorInt)
+	if hwAttestedMs > 0 {
+		node.HWAttestedAt = time.UnixMilli(hwAttestedMs)
+	}
 	return &node, nil
 }
 
@@ -1297,6 +1507,24 @@ func (s *SQLStore) IsIdentityBanned(ctx context.Context, identity string) (bool,
 		return false, err
 	}
 	return true, nil
+}
+
+// ListBannedIdentities implements Store.
+func (s *SQLStore) ListBannedIdentities(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT identity FROM banned_identities ORDER BY identity`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }
 
 // DeleteExpiredNodes implements Store.
@@ -1425,23 +1653,23 @@ func (s *SQLStore) UpsertRouterLease(ctx context.Context, lease *RouterLease) er
 		return err
 	}
 
-	const columns = `peer_id, multiaddresses, last_lease_renewal, expires_at, connected_peers, dht_size, connections, connection_limit, ingress_url`
+	const columns = `peer_id, multiaddresses, last_lease_renewal, expires_at, connected_peers, dht_size, connections, connection_limit, ingress_url, stratum, operator_domain, vrf_public_key_p256, redact_peer_graph`
 	var query string
 	if s.isPostgres() {
 		query = s.rebind(`
 			INSERT INTO routers (` + columns + `)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (peer_id)
-			DO UPDATE SET multiaddresses = EXCLUDED.multiaddresses, last_lease_renewal = EXCLUDED.last_lease_renewal, expires_at = EXCLUDED.expires_at, connected_peers = EXCLUDED.connected_peers, dht_size = EXCLUDED.dht_size, connections = EXCLUDED.connections, connection_limit = EXCLUDED.connection_limit, ingress_url = EXCLUDED.ingress_url`)
+			DO UPDATE SET multiaddresses = EXCLUDED.multiaddresses, last_lease_renewal = EXCLUDED.last_lease_renewal, expires_at = EXCLUDED.expires_at, connected_peers = EXCLUDED.connected_peers, dht_size = EXCLUDED.dht_size, connections = EXCLUDED.connections, connection_limit = EXCLUDED.connection_limit, ingress_url = EXCLUDED.ingress_url, stratum = EXCLUDED.stratum, operator_domain = EXCLUDED.operator_domain, vrf_public_key_p256 = EXCLUDED.vrf_public_key_p256, redact_peer_graph = EXCLUDED.redact_peer_graph`)
 	} else {
 		query = s.rebind(`
 			INSERT INTO routers (` + columns + `)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (peer_id)
-			DO UPDATE SET multiaddresses = excluded.multiaddresses, last_lease_renewal = excluded.last_lease_renewal, expires_at = excluded.expires_at, connected_peers = excluded.connected_peers, dht_size = excluded.dht_size, connections = excluded.connections, connection_limit = excluded.connection_limit, ingress_url = excluded.ingress_url`)
+			DO UPDATE SET multiaddresses = excluded.multiaddresses, last_lease_renewal = excluded.last_lease_renewal, expires_at = excluded.expires_at, connected_peers = excluded.connected_peers, dht_size = excluded.dht_size, connections = excluded.connections, connection_limit = excluded.connection_limit, ingress_url = excluded.ingress_url, stratum = excluded.stratum, operator_domain = excluded.operator_domain, vrf_public_key_p256 = excluded.vrf_public_key_p256, redact_peer_graph = excluded.redact_peer_graph`)
 	}
 
-	_, err = s.db.ExecContext(ctx, query, lease.PeerID, string(addrsBytes), lease.LastRenewal.UnixMilli(), lease.ExpiresAt.UnixMilli(), string(peersBytes), lease.DHTSize, lease.Connections, lease.ConnectionLimit, lease.IngressURL)
+	_, err = s.db.ExecContext(ctx, query, lease.PeerID, string(addrsBytes), lease.LastRenewal.UnixMilli(), lease.ExpiresAt.UnixMilli(), string(peersBytes), lease.DHTSize, lease.Connections, lease.ConnectionLimit, lease.IngressURL, int32(lease.Stratum), lease.OperatorDomain, lease.VRFPublicKeyP256, lease.RedactPeerGraph)
 	return err
 }
 
@@ -1449,7 +1677,7 @@ func (s *SQLStore) UpsertRouterLease(ctx context.Context, lease *RouterLease) er
 // reads the same to every replica and caller; the control plane shuffles the
 // list it hands members (routerAddresses) so they spread across the routers.
 func (s *SQLStore) GetActiveRouters(ctx context.Context) ([]RouterLease, error) {
-	query := s.rebind(`SELECT r.peer_id, r.multiaddresses, r.last_lease_renewal, r.expires_at, r.connected_peers, r.dht_size, r.connections, r.connection_limit, r.ingress_url FROM routers r WHERE r.expires_at > ? AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.peer_id = r.peer_id AND n.banned = ?) ORDER BY r.peer_id`)
+	query := s.rebind(`SELECT r.peer_id, r.multiaddresses, r.last_lease_renewal, r.expires_at, r.connected_peers, r.dht_size, r.connections, r.connection_limit, r.ingress_url, r.stratum, r.operator_domain, r.vrf_public_key_p256, r.redact_peer_graph FROM routers r WHERE r.expires_at > ? AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.peer_id = r.peer_id AND n.banned = ?) ORDER BY r.peer_id`)
 	rows, err := s.db.QueryContext(ctx, query, time.Now().UnixMilli(), true)
 	if err != nil {
 		return nil, err
@@ -1460,10 +1688,12 @@ func (s *SQLStore) GetActiveRouters(ctx context.Context) ([]RouterLease, error) 
 	for rows.Next() {
 		var l RouterLease
 		var addrsStr string
-		var peersStr, ingressURL sql.NullString
-		var dhtSize, connections, connectionLimit sql.NullInt64
+		var peersStr, ingressURL, operatorDomain sql.NullString
+		var dhtSize, connections, connectionLimit, stratum sql.NullInt64
+		var vrfPub []byte
+		var redactPeerGraph sql.NullBool
 		var lastRenewalUnix, expiresAtUnix int64
-		if err := rows.Scan(&l.PeerID, &addrsStr, &lastRenewalUnix, &expiresAtUnix, &peersStr, &dhtSize, &connections, &connectionLimit, &ingressURL); err != nil {
+		if err := rows.Scan(&l.PeerID, &addrsStr, &lastRenewalUnix, &expiresAtUnix, &peersStr, &dhtSize, &connections, &connectionLimit, &ingressURL, &stratum, &operatorDomain, &vrfPub, &redactPeerGraph); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(addrsStr), &l.Addresses); err != nil {
@@ -1485,6 +1715,18 @@ func (s *SQLStore) GetActiveRouters(ctx context.Context) ([]RouterLease, error) 
 		}
 		if ingressURL.Valid {
 			l.IngressURL = ingressURL.String
+		}
+		if stratum.Valid {
+			l.Stratum = api.NetworkStratum(stratum.Int64)
+		}
+		if operatorDomain.Valid {
+			l.OperatorDomain = operatorDomain.String
+		}
+		if len(vrfPub) > 0 {
+			l.VRFPublicKeyP256 = append([]byte(nil), vrfPub...)
+		}
+		if redactPeerGraph.Valid {
+			l.RedactPeerGraph = redactPeerGraph.Bool
 		}
 		l.LastRenewal = time.UnixMilli(lastRenewalUnix)
 		l.ExpiresAt = time.UnixMilli(expiresAtUnix)
@@ -1522,9 +1764,17 @@ func (s *SQLStore) IsPolicySeeded(ctx context.Context) (bool, error) {
 	return val == "1", nil
 }
 
+func (s *SQLStore) bumpPolicyEpochTx(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO policy_metadata (id, policy_epoch) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET policy_epoch = policy_metadata.policy_epoch + 1`))
+	return err
+}
+
 // SaveMeshPolicy replaces the entire mesh policy with the provided roles and bindings.
 func (s *SQLStore) SaveMeshPolicy(ctx context.Context, roles []*api.PolicyRole, bindings []*api.PolicyBinding) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.bumpPolicyEpochTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := s.saveMeshPolicyTx(ctx, tx, roles, bindings); err != nil {
 			return err
 		}
@@ -1543,12 +1793,113 @@ func (s *SQLStore) SavePolicyDocument(ctx context.Context, roles []*api.PolicyRo
 }
 
 // SavePolicyConfig replaces roles, bindings, egress destinations,
-// attested_claims, and optional gateway_policy in one transaction.
+// attested_claims, and optional gateway_policy and increments policy_epoch
+// atomically in one transaction.
 func (s *SQLStore) SavePolicyConfig(ctx context.Context, cfg *api.PolicyConfig) error {
+	_, _, err := s.SavePolicyConfigWithApproval(ctx, cfg, nil, nil, time.Time{}, time.Time{}, 0)
+	return err
+}
+
+type sqlQueryable interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func (s *SQLStore) getPolicyEpochWith(ctx context.Context, q sqlQueryable) (uint64, error) {
+	var epoch int64
+	err := q.QueryRowContext(ctx, s.rebind(`SELECT policy_epoch FROM policy_metadata WHERE id = 1`)).Scan(&epoch)
+	if err == sql.ErrNoRows {
+		return 1, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if epoch < 1 {
+		return 1, nil
+	}
+	return uint64(epoch), nil
+}
+
+// GetPolicyEpoch implements Store.
+func (s *SQLStore) GetPolicyEpoch(ctx context.Context) (uint64, error) {
+	return s.getPolicyEpochWith(ctx, s.db)
+}
+
+// GetPolicySnapshot implements Store, reading roles, bindings, egress
+// destinations, gateway_policy, and policy_epoch within a single snapshot
+// transaction so GET /policies cannot emit a torn (old rules, new epoch) response.
+func (s *SQLStore) GetPolicySnapshot(ctx context.Context) ([]*api.PolicyRole, []*api.PolicyBinding, []*api.EgressDestination, *api.GatewayPolicy, uint64, error) {
+	txOpts := &sql.TxOptions{ReadOnly: true}
+	if s.isPostgres() {
+		txOpts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := s.db.BeginTx(ctx, txOpts)
+	if err != nil {
+		return nil, nil, nil, nil, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	roles, bindings, err := s.getMeshPolicyWith(ctx, tx)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, nil, nil, nil, 0, err
+	}
+	egress, err := s.getEgressDestinationsWith(ctx, tx)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, nil, nil, nil, 0, err
+	}
+	gatewayPolicy, err := s.getGatewayPolicyWith(ctx, tx)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, nil, nil, nil, 0, err
+	}
+	epoch, err := s.getPolicyEpochWith(ctx, tx)
+	if err != nil {
+		return nil, nil, nil, nil, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, nil, nil, 0, err
+	}
+	return roles, bindings, egress, gatewayPolicy, epoch, nil
+}
+
+// SavePolicyConfigWithApproval implements Store.
+func (s *SQLStore) SavePolicyConfigWithApproval(ctx context.Context, cfg *api.PolicyConfig, expectedEpoch *uint64, approvalDigest *[32]byte, expiresAt, now time.Time, maxEntries int) (bool, uint64, error) {
 	if cfg == nil {
 		cfg = &api.PolicyConfig{}
 	}
-	return s.inTx(ctx, func(tx *sql.Tx) error {
+	var (
+		consumed = true
+		newEpoch uint64
+	)
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if expectedEpoch != nil {
+			if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO policy_metadata (id, policy_epoch) VALUES (1, 1) ON CONFLICT (id) DO NOTHING`)); err != nil {
+				return err
+			}
+			res, err := tx.ExecContext(ctx, s.rebind(`UPDATE policy_metadata SET policy_epoch = policy_epoch + 1 WHERE id = 1 AND policy_epoch = ?`), int64(*expectedEpoch))
+			if err != nil {
+				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected != 1 {
+				return ErrPolicyEpochConflict
+			}
+		} else {
+			if err := s.bumpPolicyEpochTx(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if approvalDigest != nil {
+			ok, err := s.consumeAdminApprovalDigestTx(ctx, tx, *approvalDigest, expiresAt, now, maxEntries)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				consumed = false
+				return errApprovalReplayRollback
+			}
+		}
 		if err := s.saveMeshPolicyTx(ctx, tx, cfg.Roles, cfg.Bindings); err != nil {
 			return err
 		}
@@ -1561,9 +1912,26 @@ func (s *SQLStore) SavePolicyConfig(ctx context.Context, cfg *api.PolicyConfig) 
 		if err := s.saveGatewayPolicyTx(ctx, tx, cfg.GatewayPolicy); err != nil {
 			return err
 		}
-		return s.markPolicySeededTx(ctx, tx)
+		if err := s.markPolicySeededTx(ctx, tx); err != nil {
+			return err
+		}
+		var ep int64
+		if err := tx.QueryRowContext(ctx, s.rebind(`SELECT policy_epoch FROM policy_metadata WHERE id = 1`)).Scan(&ep); err != nil {
+			return err
+		}
+		newEpoch = uint64(ep)
+		return nil
 	})
+	if errors.Is(err, errApprovalReplayRollback) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	return consumed, newEpoch, nil
 }
+
+var errApprovalReplayRollback = errors.New("admin approval replay rollback")
 
 func (s *SQLStore) saveAttestedClaimsTx(ctx context.Context, tx *sql.Tx, paths []string) error {
 	if _, err := tx.ExecContext(ctx, "DELETE FROM policy_attested_claims"); err != nil {
@@ -1625,8 +1993,12 @@ func (s *SQLStore) saveGatewayPolicyTx(ctx context.Context, tx *sql.Tx, gp *api.
 
 // GetGatewayPolicy loads the optional mesh gateway policy.
 func (s *SQLStore) GetGatewayPolicy(ctx context.Context) (*api.GatewayPolicy, error) {
+	return s.getGatewayPolicyWith(ctx, s.db)
+}
+
+func (s *SQLStore) getGatewayPolicyWith(ctx context.Context, q sqlQueryable) (*api.GatewayPolicy, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, "SELECT config_json FROM gateway_policy WHERE id = 1").Scan(&raw)
+	err := q.QueryRowContext(ctx, "SELECT config_json FROM gateway_policy WHERE id = 1").Scan(&raw)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -1672,7 +2044,26 @@ func (s *SQLStore) saveMeshPolicyTx(ctx context.Context, tx *sql.Tx, roles []*ap
 		if r == nil {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, s.rebind("INSERT INTO roles (name, description, created_at) VALUES (?, '', ?)"), r.Name, time.Now().UnixMilli()); err != nil {
+		hwRoleJSON := ""
+		if r.MinHwTier != 0 || r.MinActorHwTier != 0 || r.RequireHwPopOnHttps || r.RequireFreshCheckTtl != nil ||
+			r.RequiredHwCaps != 0 || r.RequiredActorHwCaps != 0 || len(r.AllowedDeclassifierKeyHashes) > 0 || r.PartitionReseedAllowed {
+			hwOnly := &api.PolicyRole{
+				MinHwTier:                    r.MinHwTier,
+				MinActorHwTier:               r.MinActorHwTier,
+				RequireHwPopOnHttps:          r.RequireHwPopOnHttps,
+				RequireFreshCheckTtl:         r.RequireFreshCheckTtl,
+				RequiredHwCaps:               r.RequiredHwCaps,
+				RequiredActorHwCaps:          r.RequiredActorHwCaps,
+				AllowedDeclassifierKeyHashes: r.AllowedDeclassifierKeyHashes,
+				PartitionReseedAllowed:       r.PartitionReseedAllowed,
+			}
+			encoded, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(hwOnly)
+			if err != nil {
+				return err
+			}
+			hwRoleJSON = string(encoded)
+		}
+		if _, err := tx.ExecContext(ctx, s.rebind("INSERT INTO roles (name, description, created_at, hw_config_json) VALUES (?, '', ?, ?)"), r.Name, time.Now().UnixMilli(), hwRoleJSON); err != nil {
 			return err
 		}
 		for _, target := range r.AllowedTargets {
@@ -1745,8 +2136,22 @@ func (s *SQLStore) saveMeshPolicyTx(ctx context.Context, tx *sql.Tx, roles []*ap
 			}
 			claimsJSON = string(encoded)
 		}
+		hwBindingJSON := ""
+		if b.MinHwTier != 0 || len(b.AllowedHwFamilies) > 0 || len(b.AllowedTupleDigests) > 0 || b.RequiredHwCaps != 0 {
+			hwOnly := &api.PolicyBinding{
+				MinHwTier:           b.MinHwTier,
+				AllowedHwFamilies:   b.AllowedHwFamilies,
+				AllowedTupleDigests: b.AllowedTupleDigests,
+				RequiredHwCaps:      b.RequiredHwCaps,
+			}
+			encoded, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(hwOnly)
+			if err != nil {
+				return err
+			}
+			hwBindingJSON = string(encoded)
+		}
 		for _, member := range b.Members {
-			if _, err := tx.ExecContext(ctx, s.rebind("INSERT INTO role_bindings (role_name, member, claims_json) VALUES (?, ?, ?)"), b.Role, member, claimsJSON); err != nil {
+			if _, err := tx.ExecContext(ctx, s.rebind("INSERT INTO role_bindings (role_name, member, claims_json, hw_config_json) VALUES (?, ?, ?, ?)"), b.Role, member, claimsJSON, hwBindingJSON); err != nil {
 				return err
 			}
 		}
@@ -1771,21 +2176,41 @@ func (s *SQLStore) GetMeshPolicy(ctx context.Context) ([]*api.PolicyRole, []*api
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rolesRows, err := tx.QueryContext(ctx, s.rebind("SELECT name FROM roles ORDER BY name"))
+	return s.getMeshPolicyWith(ctx, tx)
+}
+
+func (s *SQLStore) getMeshPolicyWith(ctx context.Context, q sqlQueryable) ([]*api.PolicyRole, []*api.PolicyBinding, error) {
+	rolesRows, err := q.QueryContext(ctx, s.rebind("SELECT name, hw_config_json FROM roles ORDER BY name"))
 	if err != nil {
 		return nil, nil, err
 	}
 
 	rolesMap := make(map[string]*api.PolicyRole)
 	var roles []*api.PolicyRole
+	hwUnmarshaler := protojson.UnmarshalOptions{DiscardUnknown: true}
 
 	for rolesRows.Next() {
-		var name string
-		if err := rolesRows.Scan(&name); err != nil {
+		var name, hwConfigJSON string
+		if err := rolesRows.Scan(&name, &hwConfigJSON); err != nil {
 			_ = rolesRows.Close()
 			return nil, nil, err
 		}
 		role := &api.PolicyRole{Name: name}
+		if strings.TrimSpace(hwConfigJSON) != "" {
+			var hwOnly api.PolicyRole
+			if err := hwUnmarshaler.Unmarshal([]byte(hwConfigJSON), &hwOnly); err != nil {
+				_ = rolesRows.Close()
+				return nil, nil, fmt.Errorf("role %s: stored hw_config_json does not parse: %w", name, err)
+			}
+			role.MinHwTier = hwOnly.MinHwTier
+			role.MinActorHwTier = hwOnly.MinActorHwTier
+			role.RequireHwPopOnHttps = hwOnly.RequireHwPopOnHttps
+			role.RequireFreshCheckTtl = hwOnly.RequireFreshCheckTtl
+			role.RequiredHwCaps = hwOnly.RequiredHwCaps
+			role.RequiredActorHwCaps = hwOnly.RequiredActorHwCaps
+			role.AllowedDeclassifierKeyHashes = hwOnly.AllowedDeclassifierKeyHashes
+			role.PartitionReseedAllowed = hwOnly.PartitionReseedAllowed
+		}
 		rolesMap[name] = role
 		roles = append(roles, role)
 	}
@@ -1797,7 +2222,7 @@ func (s *SQLStore) GetMeshPolicy(ctx context.Context) ([]*api.PolicyRole, []*api
 		return nil, nil, err
 	}
 
-	permsRows, err := tx.QueryContext(ctx, s.rebind("SELECT role_name, resource_type, resource_value FROM role_permissions ORDER BY role_name, resource_type, resource_value"))
+	permsRows, err := q.QueryContext(ctx, s.rebind("SELECT role_name, resource_type, resource_value FROM role_permissions ORDER BY role_name, resource_type, resource_value"))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1847,20 +2272,20 @@ func (s *SQLStore) GetMeshPolicy(ctx context.Context) ([]*api.PolicyRole, []*api
 		return nil, nil, err
 	}
 
-	bindingsRows, err := tx.QueryContext(ctx, s.rebind("SELECT role_name, member, claims_json FROM role_bindings ORDER BY role_name, claims_json, member"))
+	bindingsRows, err := q.QueryContext(ctx, s.rebind("SELECT role_name, member, claims_json, hw_config_json FROM role_bindings ORDER BY role_name, claims_json, hw_config_json, member"))
 	if err != nil {
 		return nil, nil, err
 	}
 
 	var bindings []*api.PolicyBinding
-	var lastRole, lastClaimsJSON string
+	var lastRole, lastClaimsJSON, lastHWConfigJSON string
 	for bindingsRows.Next() {
-		var roleName, member, claimsJSON string
-		if err := bindingsRows.Scan(&roleName, &member, &claimsJSON); err != nil {
+		var roleName, member, claimsJSON, hwConfigJSON string
+		if err := bindingsRows.Scan(&roleName, &member, &claimsJSON, &hwConfigJSON); err != nil {
 			_ = bindingsRows.Close()
 			return nil, nil, err
 		}
-		if n := len(bindings); n > 0 && lastRole == roleName && lastClaimsJSON == claimsJSON {
+		if n := len(bindings); n > 0 && lastRole == roleName && lastClaimsJSON == claimsJSON && lastHWConfigJSON == hwConfigJSON {
 			bindings[n-1].Members = append(bindings[n-1].Members, member)
 			continue
 		}
@@ -1871,13 +2296,26 @@ func (s *SQLStore) GetMeshPolicy(ctx context.Context) ([]*api.PolicyRole, []*api
 				return nil, nil, fmt.Errorf("role %s: stored binding claims do not parse: %w", roleName, err)
 			}
 		}
-		bindings = append(bindings, &api.PolicyBinding{
+		b := &api.PolicyBinding{
 			Role:    roleName,
 			Members: []string{member},
 			Claims:  claimsMap,
-		})
+		}
+		if strings.TrimSpace(hwConfigJSON) != "" {
+			var hwOnly api.PolicyBinding
+			if err := hwUnmarshaler.Unmarshal([]byte(hwConfigJSON), &hwOnly); err != nil {
+				_ = bindingsRows.Close()
+				return nil, nil, fmt.Errorf("role %s: stored binding hw_config_json does not parse: %w", roleName, err)
+			}
+			b.MinHwTier = hwOnly.MinHwTier
+			b.AllowedHwFamilies = hwOnly.AllowedHwFamilies
+			b.AllowedTupleDigests = hwOnly.AllowedTupleDigests
+			b.RequiredHwCaps = hwOnly.RequiredHwCaps
+		}
+		bindings = append(bindings, b)
 		lastRole = roleName
 		lastClaimsJSON = claimsJSON
+		lastHWConfigJSON = hwConfigJSON
 	}
 	if err := bindingsRows.Err(); err != nil {
 		_ = bindingsRows.Close()
@@ -1893,6 +2331,9 @@ func (s *SQLStore) GetMeshPolicy(ctx context.Context) ([]*api.PolicyRole, []*api
 // SaveEgressDestinations replaces the egress section of the mesh policy.
 func (s *SQLStore) SaveEgressDestinations(ctx context.Context, egress []*api.EgressDestination) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := s.bumpPolicyEpochTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := s.saveEgressDestinationsTx(ctx, tx, egress); err != nil {
 			return err
 		}
@@ -1928,7 +2369,11 @@ func (s *SQLStore) saveEgressDestinationsTx(ctx context.Context, tx *sql.Tx, egr
 // GetEgressDestinations loads the egress section of the mesh policy, in name
 // order so the rendered document and rules are stable.
 func (s *SQLStore) GetEgressDestinations(ctx context.Context) ([]*api.EgressDestination, error) {
-	rows, err := s.db.QueryContext(ctx, s.rebind("SELECT name, target_url, credential, served_by, config_json FROM egress_destinations ORDER BY name"))
+	return s.getEgressDestinationsWith(ctx, s.db)
+}
+
+func (s *SQLStore) getEgressDestinationsWith(ctx context.Context, q sqlQueryable) ([]*api.EgressDestination, error) {
+	rows, err := q.QueryContext(ctx, s.rebind("SELECT name, target_url, credential, served_by, config_json FROM egress_destinations ORDER BY name"))
 	if err != nil {
 		return nil, err
 	}
@@ -2065,11 +2510,15 @@ func (s *SQLStore) CreateEnrollmentRequest(ctx context.Context, req *EnrollmentR
 	if err != nil {
 		return fmt.Errorf("failed to marshal labels: %w", err)
 	}
-	query := `INSERT INTO enrollment_requests (id, peer_id, public_key, token_id, status, labels_json, biscuit_token, created_at, resolved_at, resolved_by)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	query := `INSERT INTO enrollment_requests (id, peer_id, public_key, token_id, status, labels_json, biscuit_token, hw_tier, hw_family, hw_key_hash, tuple_digest, hw_attested_at, hw_cap_mask, created_at, resolved_at, resolved_by)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	var resAt sql.NullInt64
 	if req.ResolvedAt != nil {
 		resAt = sql.NullInt64{Int64: req.ResolvedAt.UnixMilli(), Valid: true}
+	}
+	var hwAttestedMs int64
+	if !req.HWAttestedAt.IsZero() {
+		hwAttestedMs = req.HWAttestedAt.UnixMilli()
 	}
 	_, err = s.db.ExecContext(ctx, s.rebind(query),
 		req.ID,
@@ -2079,6 +2528,12 @@ func (s *SQLStore) CreateEnrollmentRequest(ctx context.Context, req *EnrollmentR
 		int(req.Status),
 		string(labelsJSON),
 		req.BiscuitToken,
+		int32(req.HWTier),
+		req.HWFamily,
+		req.HWKeyHash,
+		req.TupleDigest,
+		hwAttestedMs,
+		int64(req.HWCapMask),
 		req.CreatedAt.UnixMilli(),
 		resAt,
 		req.ResolvedBy,
@@ -2091,14 +2546,14 @@ func (s *SQLStore) CreateEnrollmentRequest(ctx context.Context, req *EnrollmentR
 
 // GetEnrollmentRequest retrieves request by PeerID.
 func (s *SQLStore) GetEnrollmentRequest(ctx context.Context, peerID string) (*EnrollmentRequest, error) {
-	query := `SELECT id, peer_id, public_key, token_id, status, labels_json, biscuit_token, created_at, resolved_at, resolved_by 
+	query := `SELECT id, peer_id, public_key, token_id, status, labels_json, biscuit_token, hw_tier, hw_family, hw_key_hash, tuple_digest, hw_attested_at, hw_cap_mask, created_at, resolved_at, resolved_by 
 		FROM enrollment_requests WHERE peer_id = ?`
 	return s.scanEnrollmentRequest(s.db.QueryRowContext(ctx, s.rebind(query), peerID))
 }
 
 // GetEnrollmentRequestByID retrieves request by UUID.
 func (s *SQLStore) GetEnrollmentRequestByID(ctx context.Context, id string) (*EnrollmentRequest, error) {
-	query := `SELECT id, peer_id, public_key, token_id, status, labels_json, biscuit_token, created_at, resolved_at, resolved_by 
+	query := `SELECT id, peer_id, public_key, token_id, status, labels_json, biscuit_token, hw_tier, hw_family, hw_key_hash, tuple_digest, hw_attested_at, hw_cap_mask, created_at, resolved_at, resolved_by 
 		FROM enrollment_requests WHERE id = ?`
 	return s.scanEnrollmentRequest(s.db.QueryRowContext(ctx, s.rebind(query), id))
 }
@@ -2112,6 +2567,9 @@ func (s *SQLStore) scanEnrollmentRequest(row scannable) (*EnrollmentRequest, err
 	var resAt sql.NullInt64
 	var statusVal int
 	var labelsJSON sql.NullString
+	var hwTier int32
+	var hwAttestedMs int64
+	var hwCapMask int64
 	var req EnrollmentRequest
 
 	err := row.Scan(
@@ -2122,6 +2580,12 @@ func (s *SQLStore) scanEnrollmentRequest(row scannable) (*EnrollmentRequest, err
 		&statusVal,
 		&labelsJSON,
 		&req.BiscuitToken,
+		&hwTier,
+		&req.HWFamily,
+		&req.HWKeyHash,
+		&req.TupleDigest,
+		&hwAttestedMs,
+		&hwCapMask,
 		&created,
 		&resAt,
 		&req.ResolvedBy,
@@ -2137,6 +2601,11 @@ func (s *SQLStore) scanEnrollmentRequest(row scannable) (*EnrollmentRequest, err
 		}
 	}
 
+	req.HWTier = api.HardwareTier(hwTier)
+	if hwAttestedMs > 0 {
+		req.HWAttestedAt = time.UnixMilli(hwAttestedMs)
+	}
+	req.HWCapMask = uint64(hwCapMask)
 	req.CreatedAt = time.UnixMilli(created)
 	req.Status = api.EnrollmentStatus(statusVal)
 	if resAt.Valid {
@@ -2152,12 +2621,19 @@ func (s *SQLStore) scanEnrollmentRequest(row scannable) (*EnrollmentRequest, err
 	copy(biscuitCopy, req.BiscuitToken)
 	req.BiscuitToken = biscuitCopy
 
+	if len(req.HWKeyHash) > 0 {
+		req.HWKeyHash = append([]byte(nil), req.HWKeyHash...)
+	}
+	if len(req.TupleDigest) > 0 {
+		req.TupleDigest = append([]byte(nil), req.TupleDigest...)
+	}
+
 	return &req, nil
 }
 
 // ListEnrollmentRequests retrieves all requests.
 func (s *SQLStore) ListEnrollmentRequests(ctx context.Context) ([]EnrollmentRequest, error) {
-	query := `SELECT id, peer_id, public_key, token_id, status, labels_json, biscuit_token, created_at, resolved_at, resolved_by 
+	query := `SELECT id, peer_id, public_key, token_id, status, labels_json, biscuit_token, hw_tier, hw_family, hw_key_hash, tuple_digest, hw_attested_at, hw_cap_mask, created_at, resolved_at, resolved_by 
 		FROM enrollment_requests ORDER BY created_at DESC`
 	rows, err := s.db.QueryContext(ctx, s.rebind(query))
 	if err != nil {
@@ -2307,8 +2783,12 @@ func (s *SQLStore) AutoApproveEnrollment(ctx context.Context, req *EnrollmentReq
 		// concurrent /enroll calls for the same peer_id serialize on the
 		// unique constraint without double-spending token usages or
 		// clobbering nodes.biscuit_token.
-		insertQuery := `INSERT INTO enrollment_requests (id, peer_id, public_key, token_id, status, labels_json, biscuit_token, created_at, resolved_at, resolved_by)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		var hwAttestedMs int64
+		if !req.HWAttestedAt.IsZero() {
+			hwAttestedMs = req.HWAttestedAt.UnixMilli()
+		}
+		insertQuery := `INSERT INTO enrollment_requests (id, peer_id, public_key, token_id, status, labels_json, biscuit_token, hw_tier, hw_family, hw_key_hash, tuple_digest, hw_attested_at, hw_cap_mask, created_at, resolved_at, resolved_by)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (peer_id) DO NOTHING`
 		res, err := tx.ExecContext(ctx, s.rebind(insertQuery),
 			req.ID,
@@ -2318,6 +2798,12 @@ func (s *SQLStore) AutoApproveEnrollment(ctx context.Context, req *EnrollmentReq
 			int(req.Status),
 			string(labelsJSON),
 			req.BiscuitToken,
+			int32(req.HWTier),
+			req.HWFamily,
+			req.HWKeyHash,
+			req.TupleDigest,
+			hwAttestedMs,
+			int64(req.HWCapMask),
 			req.CreatedAt.UnixMilli(),
 			resAt,
 			req.ResolvedBy,
@@ -2330,7 +2816,7 @@ func (s *SQLStore) AutoApproveEnrollment(ctx context.Context, req *EnrollmentReq
 			return fmt.Errorf("failed to check created enrollment request: %w", err)
 		}
 		if n == 0 {
-			selectQuery := `SELECT id, peer_id, public_key, token_id, status, labels_json, biscuit_token, created_at, resolved_at, resolved_by
+			selectQuery := `SELECT id, peer_id, public_key, token_id, status, labels_json, biscuit_token, hw_tier, hw_family, hw_key_hash, tuple_digest, hw_attested_at, hw_cap_mask, created_at, resolved_at, resolved_by
 				FROM enrollment_requests WHERE peer_id = ?`
 			found, err := s.scanEnrollmentRequest(tx.QueryRowContext(ctx, s.rebind(selectQuery), req.PeerID))
 			if err != nil {
@@ -2386,7 +2872,7 @@ func (s *SQLStore) ListNodes(ctx context.Context, filter NodeFilter) ([]Enrolled
 	}
 	// Neither blob is read: a list is a view of the rows, and the biscuit is
 	// a 2 KB column per row that only GetNode's single-row callers need.
-	query := `SELECT peer_id, role, enrollment_type, claims_json, owner_id, labels_json, enrolled_at, expires_at, banned, autonomous_recovery, ephemeral FROM nodes` + where + ` ORDER BY enrolled_at DESC, peer_id DESC`
+	query := `SELECT peer_id, role, enrollment_type, claims_json, owner_id, labels_json, enrolled_at, expires_at, banned, autonomous_recovery, ephemeral, hw_tier, hw_family, hw_key_hash, tuple_digest, hw_attested_at, hw_cap_mask, auditor_tier_floor FROM nodes` + where + ` ORDER BY enrolled_at DESC, peer_id DESC`
 	if filter.Limit > 0 {
 		query += ` LIMIT ?`
 		args = append(args, filter.Limit)
@@ -2401,7 +2887,8 @@ func (s *SQLStore) ListNodes(ctx context.Context, filter NodeFilter) ([]Enrolled
 	for rows.Next() {
 		var node EnrolledNode
 		var claimsJSON, ownerID, labelsJSON sql.NullString
-		var enrolledAtUnix, expiresAtUnix int64
+		var enrolledAtUnix, expiresAtUnix, hwAttestedMs, hwCapMask int64
+		var hwTierInt, auditorFloorInt int32
 		err := rows.Scan(
 			&node.PeerID,
 			&node.Role,
@@ -2414,6 +2901,13 @@ func (s *SQLStore) ListNodes(ctx context.Context, filter NodeFilter) ([]Enrolled
 			&node.Banned,
 			&node.AutonomousRecovery,
 			&node.Ephemeral,
+			&hwTierInt,
+			&node.HWFamily,
+			&node.HWKeyHash,
+			&node.TupleDigest,
+			&hwAttestedMs,
+			&hwCapMask,
+			&auditorFloorInt,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan enrolled node: %w", err)
@@ -2431,6 +2925,12 @@ func (s *SQLStore) ListNodes(ctx context.Context, filter NodeFilter) ([]Enrolled
 		}
 		node.EnrolledAt = time.UnixMilli(enrolledAtUnix)
 		node.ExpiresAt = time.UnixMilli(expiresAtUnix)
+		node.HWTier = api.HardwareTier(hwTierInt)
+		node.HWCapMask = uint64(hwCapMask)
+		node.AuditorTierFloor = api.HardwareTier(auditorFloorInt)
+		if hwAttestedMs > 0 {
+			node.HWAttestedAt = time.UnixMilli(hwAttestedMs)
+		}
 		nodes = append(nodes, node)
 	}
 	if err := rows.Err(); err != nil {
@@ -2882,6 +3382,597 @@ func (s *SQLStore) IsBiscuitRevoked(ctx context.Context, revocationID string, no
 		return false, err
 	}
 	return true, nil
+}
+
+// SaveRevokedIntermediateKey implements Store.
+func (s *SQLStore) SaveRevokedIntermediateKey(ctx context.Context, keyID uint32, expiresAt time.Time) error {
+	var query string
+	if s.isPostgres() {
+		query = s.rebind(`INSERT INTO revoked_intermediate_keys (key_id, expires_at) VALUES (?, ?) ON CONFLICT (key_id) DO UPDATE SET expires_at = GREATEST(revoked_intermediate_keys.expires_at, EXCLUDED.expires_at)`)
+	} else {
+		query = s.rebind(`INSERT INTO revoked_intermediate_keys (key_id, expires_at) VALUES (?, ?) ON CONFLICT (key_id) DO UPDATE SET expires_at = MAX(revoked_intermediate_keys.expires_at, excluded.expires_at)`)
+	}
+	_, err := s.db.ExecContext(ctx, query, int64(keyID), expiresAt.UnixMilli())
+	return err
+}
+
+// HasAnyPlaintextSigningKeys implements Store.
+func (s *SQLStore) HasAnyPlaintextSigningKeys(ctx context.Context) (int, int, error) {
+	var edCount, oidcCount int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keyring`).Scan(&edCount); err != nil {
+		return 0, 0, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM oidc_keyring`).Scan(&oidcCount); err != nil {
+		return 0, 0, err
+	}
+	return edCount, oidcCount, nil
+}
+
+// ListRevokedIntermediateKeys implements Store (read-only; never mutates rows
+// so allowExpired refresh checks across sibling replicas cannot reinstate a
+// revoked expired intermediate cert and SQLite reads avoid write-lock pressure).
+func (s *SQLStore) ListRevokedIntermediateKeys(ctx context.Context, now time.Time) (map[uint32]time.Time, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if now.IsZero() {
+		rows, err = s.db.QueryContext(ctx, `SELECT key_id, expires_at FROM revoked_intermediate_keys`)
+	} else {
+		rows, err = s.db.QueryContext(ctx, s.rebind(`SELECT key_id, expires_at FROM revoked_intermediate_keys WHERE expires_at > ?`), now.UnixMilli())
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	res := make(map[uint32]time.Time)
+	for rows.Next() {
+		var rawID, expMs int64
+		if err := rows.Scan(&rawID, &expMs); err != nil {
+			return nil, err
+		}
+		if rawID < 0 || rawID > math.MaxUint32 {
+			continue
+		}
+		res[uint32(rawID)] = time.UnixMilli(expMs)
+	}
+	return res, rows.Err()
+}
+
+// IsIntermediateKeyRevoked implements Store.
+func (s *SQLStore) IsIntermediateKeyRevoked(ctx context.Context, keyID uint32, now time.Time) (bool, error) {
+	var (
+		one int
+		err error
+	)
+	if now.IsZero() {
+		err = s.db.QueryRowContext(ctx, s.rebind(`SELECT 1 FROM revoked_intermediate_keys WHERE key_id = ? LIMIT 1`), int64(keyID)).Scan(&one)
+	} else {
+		err = s.db.QueryRowContext(ctx, s.rebind(`SELECT 1 FROM revoked_intermediate_keys WHERE key_id = ? AND expires_at > ? LIMIT 1`), int64(keyID), now.UnixMilli()).Scan(&one)
+	}
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func ceilUnixMilli(t time.Time) int64 {
+	ms := t.UnixMilli()
+	if t.Nanosecond()%int(time.Millisecond) > 0 && ms < math.MaxInt64 {
+		ms++
+	}
+	return ms
+}
+
+// IsAdminApprovalDigestConsumed implements Store.
+func (s *SQLStore) IsAdminApprovalDigestConsumed(ctx context.Context, digest [32]byte, now time.Time) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT 1 FROM consumed_admin_approvals WHERE digest = ? AND expires_at >= ? LIMIT 1`), digest[:], now.UnixMilli()).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *SQLStore) consumeAdminApprovalDigestTx(ctx context.Context, tx *sql.Tx, digest [32]byte, expiresAt, now time.Time, maxEntries int) (bool, error) {
+	nowMs := now.UnixMilli()
+	// Strict < combined with ceilUnixMilli eliminates any sub-millisecond
+	// truncation window when now and expiresAt fall inside the same millisecond.
+	if _, err := tx.ExecContext(ctx, s.rebind(`DELETE FROM consumed_admin_approvals WHERE expires_at < ?`), nowMs); err != nil {
+		return false, err
+	}
+	if maxEntries > 0 {
+		var count int
+		if err := tx.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM consumed_admin_approvals`)).Scan(&count); err != nil {
+			return false, err
+		}
+		if count >= maxEntries {
+			// Fail closed so replays cannot be evicted.
+			return false, nil
+		}
+	}
+	res, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO consumed_admin_approvals (digest, expires_at) VALUES (?, ?) ON CONFLICT (digest) DO NOTHING`), digest[:], ceilUnixMilli(expiresAt))
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return affected == 1, nil
+}
+
+// ConsumeAdminApprovalDigest implements Store.
+func (s *SQLStore) ConsumeAdminApprovalDigest(ctx context.Context, digest [32]byte, expiresAt, now time.Time, maxEntries int) (bool, error) {
+	var ok bool
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		ok, err = s.consumeAdminApprovalDigestTx(ctx, tx, digest, expiresAt, now, maxEntries)
+		return err
+	})
+	return ok, err
+}
+
+// DeleteAdminApprovalDigest implements Store.
+func (s *SQLStore) DeleteAdminApprovalDigest(ctx context.Context, digest [32]byte) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM consumed_admin_approvals WHERE digest = ?`), digest[:])
+	return err
+}
+
+const (
+	restoreReseedRecordRetention = 30 * 24 * time.Hour
+	maxRestoreReseedRecordsPeer  = 1024
+	maxDuplicateReseedNonces     = 4
+	restoreReseedAdvisoryLockKey = 7345893 // disjoint from schema migration lock 7345892
+)
+
+type sqlExecQueryable interface {
+	sqlQueryable
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func (s *SQLStore) inPeerSerializedWriteTx(ctx context.Context, peerID string, fn func(q sqlExecQueryable) error) error {
+	if s.isPostgres() {
+		return s.inTx(ctx, func(tx *sql.Tx) error {
+			// Serialize concurrent twin-clone reseeds for the same peer_id under
+			// PostgreSQL READ COMMITTED (eliminating write-skew TOCTOU).
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2))`, restoreReseedAdvisoryLockKey, peerID); err != nil {
+				return err
+			}
+			return fn(tx)
+		})
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			if _, rbErr := conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`); rbErr != nil {
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
+		}
+	}()
+	if err := fn(conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// RecordRestoreReseed implements Store atomically and serialized per peer.
+func (s *SQLStore) RecordRestoreReseed(ctx context.Context, peerID string, entropyEpoch uint64, vmgenid, cloneNonceHW []byte, now time.Time) (bool, bool, error) {
+	if peerID == "" {
+		return false, false, errors.New("peer_id is required")
+	}
+	if entropyEpoch > math.MaxInt64 {
+		return false, false, errors.New("entropy_epoch exceeds int64 range")
+	}
+	if err := api.ValidateVMGenID(vmgenid); err != nil {
+		return false, false, err
+	}
+	if len(cloneNonceHW) != api.RestoreReseedNonceBytes || api.IsAllZeroBytes(cloneNonceHW) {
+		return false, false, fmt.Errorf("clone_nonce_hw must be %d non-zero bytes", api.RestoreReseedNonceBytes)
+	}
+	if now.IsZero() {
+		return false, false, errors.New("timestamp now is required")
+	}
+	nowMs := now.UnixMilli()
+	cutoffMs := now.Add(-restoreReseedRecordRetention).UnixMilli()
+	var (
+		cloneDetected  bool
+		duplicateNonce bool
+	)
+	err := s.inPeerSerializedWriteTx(ctx, peerID, func(q sqlExecQueryable) error {
+		// Peer-scoped prune avoids cross-peer lock contention while keeping
+		// node_last_reseed intact indefinitely for stale-epoch clone detection.
+		if _, err := q.ExecContext(ctx, s.rebind(`DELETE FROM restore_reseed_records WHERE peer_id = ? AND seen_at < ?`), peerID, cutoffMs); err != nil {
+			return err
+		}
+
+		var peerCount int
+		if err := q.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM restore_reseed_records WHERE peer_id = ?`), peerID).Scan(&peerCount); err != nil {
+			return err
+		}
+		if peerCount >= maxRestoreReseedRecordsPeer {
+			return ErrRestoreReseedRateLimited
+		}
+
+		var seenCount int
+		err := q.QueryRowContext(ctx, s.rebind(`SELECT seen_count FROM restore_reseed_records WHERE peer_id = ? AND entropy_epoch = ? AND clone_nonce_hw = ? LIMIT 1`),
+			peerID, int64(entropyEpoch), cloneNonceHW).Scan(&seenCount)
+		if err == nil {
+			if seenCount >= maxDuplicateReseedNonces {
+				return ErrRestoreReseedRateLimited
+			}
+			if _, uErr := q.ExecContext(ctx, s.rebind(`UPDATE restore_reseed_records SET seen_count = seen_count + 1, seen_at = ? WHERE peer_id = ? AND entropy_epoch = ? AND clone_nonce_hw = ?`),
+				nowMs, peerID, int64(entropyEpoch), cloneNonceHW); uErr != nil {
+				return uErr
+			}
+			cloneDetected = true
+			duplicateNonce = true
+			return nil
+		}
+		if err != sql.ErrNoRows {
+			return err
+		}
+
+		var sameEpochCount int
+		if err := q.QueryRowContext(ctx, s.rebind(`SELECT COUNT(*) FROM restore_reseed_records WHERE peer_id = ? AND entropy_epoch = ?`),
+			peerID, int64(entropyEpoch)).Scan(&sameEpochCount); err != nil {
+			return err
+		}
+		if sameEpochCount > 0 {
+			cloneDetected = true
+		}
+
+		var (
+			hasLast     bool
+			lastVMGenID []byte
+			lastEpoch   int64
+		)
+		err = q.QueryRowContext(ctx, s.rebind(`SELECT last_vmgenid, last_entropy_epoch FROM node_last_reseed WHERE peer_id = ?`),
+			peerID).Scan(&lastVMGenID, &lastEpoch)
+		if err == nil {
+			hasLast = true
+			if !bytes.Equal(lastVMGenID, vmgenid) || int64(entropyEpoch) <= lastEpoch {
+				cloneDetected = true
+			}
+		} else if err != sql.ErrNoRows {
+			return err
+		}
+
+		res, err := q.ExecContext(ctx, s.rebind(`INSERT INTO restore_reseed_records (peer_id, entropy_epoch, vmgenid, clone_nonce_hw, seen_at, seen_count) VALUES (?, ?, ?, ?, ?, 1) ON CONFLICT (peer_id, entropy_epoch, clone_nonce_hw) DO NOTHING`),
+			peerID, int64(entropyEpoch), vmgenid, cloneNonceHW, nowMs)
+		if err != nil {
+			return err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			cloneDetected = true
+			duplicateNonce = true
+			return nil
+		}
+
+		// Never allow a clone-flagged or stale-epoch request to overwrite
+		// last_vmgenid and poison the honest node's next sequential restore.
+		if !cloneDetected && (!hasLast || int64(entropyEpoch) > lastEpoch) {
+			var upsert string
+			if s.isPostgres() {
+				upsert = s.rebind(`INSERT INTO node_last_reseed (peer_id, last_vmgenid, last_entropy_epoch, updated_at)
+					VALUES (?, ?, ?, ?)
+					ON CONFLICT (peer_id) DO UPDATE SET
+						last_vmgenid = CASE WHEN EXCLUDED.last_entropy_epoch > node_last_reseed.last_entropy_epoch THEN EXCLUDED.last_vmgenid ELSE node_last_reseed.last_vmgenid END,
+						last_entropy_epoch = GREATEST(node_last_reseed.last_entropy_epoch, EXCLUDED.last_entropy_epoch),
+						updated_at = GREATEST(node_last_reseed.updated_at, EXCLUDED.updated_at)`)
+			} else {
+				upsert = s.rebind(`INSERT INTO node_last_reseed (peer_id, last_vmgenid, last_entropy_epoch, updated_at)
+					VALUES (?, ?, ?, ?)
+					ON CONFLICT (peer_id) DO UPDATE SET
+						last_vmgenid = CASE WHEN excluded.last_entropy_epoch > node_last_reseed.last_entropy_epoch THEN excluded.last_vmgenid ELSE node_last_reseed.last_vmgenid END,
+						last_entropy_epoch = MAX(node_last_reseed.last_entropy_epoch, excluded.last_entropy_epoch),
+						updated_at = MAX(node_last_reseed.updated_at, excluded.updated_at)`)
+			}
+			if _, err := q.ExecContext(ctx, upsert, peerID, vmgenid, int64(entropyEpoch), nowMs); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return false, false, err
+	}
+	return cloneDetected, duplicateNonce, nil
+}
+
+// GetPartitionEpochAnchor implements Store.
+func (s *SQLStore) GetPartitionEpochAnchor(ctx context.Context, quorumEpoch uint64) (time.Time, bool, error) {
+	if quorumEpoch == 0 || quorumEpoch > math.MaxInt64 {
+		return time.Time{}, false, errors.New("quorum_epoch must be in [1, MaxInt64]")
+	}
+	var anchorNS int64
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT anchor_at FROM partition_epoch_anchors WHERE quorum_epoch = ?`), int64(quorumEpoch)).Scan(&anchorNS)
+	if err == sql.ErrNoRows {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return time.Unix(0, anchorNS).UTC(), true, nil
+}
+
+// PinOrGetPartitionEpochAnchor implements Store.
+func (s *SQLStore) PinOrGetPartitionEpochAnchor(ctx context.Context, quorumEpoch uint64, candidate time.Time) (time.Time, error) {
+	if quorumEpoch == 0 || quorumEpoch > math.MaxInt64 {
+		return time.Time{}, errors.New("quorum_epoch must be in [1, MaxInt64]")
+	}
+	if candidate.IsZero() {
+		return time.Time{}, errors.New("candidate anchor timestamp is required")
+	}
+	var anchorNS int64
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, s.rebind(`INSERT INTO partition_epoch_anchors (quorum_epoch, anchor_at) VALUES (?, ?) ON CONFLICT (quorum_epoch) DO NOTHING`),
+			int64(quorumEpoch), candidate.UTC().UnixNano()); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, s.rebind(`SELECT anchor_at FROM partition_epoch_anchors WHERE quorum_epoch = ?`), int64(quorumEpoch)).Scan(&anchorNS)
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.Unix(0, anchorNS).UTC(), nil
+}
+
+// SaveRevokedHWKey implements Store.
+func (s *SQLStore) SaveRevokedHWKey(ctx context.Context, hwKeyHash []byte, expiresAt time.Time) error {
+	if len(hwKeyHash) != 32 {
+		return fmt.Errorf("hw_key_hash must be 32 bytes (got %d)", len(hwKeyHash))
+	}
+	var query string
+	if s.isPostgres() {
+		query = s.rebind(`INSERT INTO revoked_hw_keys (hw_key_hash, expires_at) VALUES (?, ?) ON CONFLICT (hw_key_hash) DO UPDATE SET expires_at = GREATEST(revoked_hw_keys.expires_at, EXCLUDED.expires_at)`)
+	} else {
+		query = s.rebind(`INSERT INTO revoked_hw_keys (hw_key_hash, expires_at) VALUES (?, ?) ON CONFLICT (hw_key_hash) DO UPDATE SET expires_at = MAX(revoked_hw_keys.expires_at, excluded.expires_at)`)
+	}
+	_, err := s.db.ExecContext(ctx, query, hwKeyHash, expiresAt.UnixMilli())
+	return err
+}
+
+// ListRevokedHWKeys implements Store.
+func (s *SQLStore) ListRevokedHWKeys(ctx context.Context, now time.Time) (map[[32]byte]time.Time, error) {
+	nowMs := now.UnixMilli()
+
+	rows, err := s.db.QueryContext(ctx, s.rebind(`SELECT hw_key_hash, expires_at FROM revoked_hw_keys WHERE expires_at > ?`), nowMs)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	res := make(map[[32]byte]time.Time)
+	for rows.Next() {
+		var raw []byte
+		var expMs int64
+		if err := rows.Scan(&raw, &expMs); err != nil {
+			return nil, err
+		}
+		if len(raw) != 32 {
+			continue
+		}
+		var h [32]byte
+		copy(h[:], raw)
+		res[h] = time.UnixMilli(expMs)
+	}
+	return res, rows.Err()
+}
+
+// DeleteExpiredRevokedHWKeys implements Store.
+func (s *SQLStore) DeleteExpiredRevokedHWKeys(ctx context.Context, before time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM revoked_hw_keys WHERE expires_at <= ?`), before.UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// IsHWKeyRevoked implements Store.
+func (s *SQLStore) IsHWKeyRevoked(ctx context.Context, hwKeyHash []byte, now time.Time) (bool, error) {
+	if len(hwKeyHash) != 32 {
+		return false, nil
+	}
+	var one int
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT 1 FROM revoked_hw_keys WHERE hw_key_hash = ? AND expires_at > ? LIMIT 1`), hwKeyHash, now.UnixMilli()).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// SetNodeAuditorTierFloor implements Store monotonically (a weaker/higher tier
+// floor is never overwritten backward by a concurrent stronger-tier write).
+func (s *SQLStore) SetNodeAuditorTierFloor(ctx context.Context, peerID string, tier api.HardwareTier) error {
+	if err := api.ValidateHardwareTier(tier); err != nil {
+		return err
+	}
+	var query string
+	if s.isPostgres() {
+		query = s.rebind(`UPDATE nodes SET auditor_tier_floor = CASE WHEN auditor_tier_floor = 0 THEN ? WHEN ? = 0 THEN auditor_tier_floor ELSE GREATEST(auditor_tier_floor, ?) END WHERE peer_id = ?`)
+	} else {
+		query = s.rebind(`UPDATE nodes SET auditor_tier_floor = CASE WHEN auditor_tier_floor = 0 THEN ? WHEN ? = 0 THEN auditor_tier_floor ELSE MAX(auditor_tier_floor, ?) END WHERE peer_id = ?`)
+	}
+	tVal := int32(tier)
+	res, err := s.db.ExecContext(ctx, query, tVal, tVal, tVal, peerID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// GetDirectoryEpochState implements Store.
+func (s *SQLStore) GetDirectoryEpochState(ctx context.Context) (*DirectoryEpochState, error) {
+	var epoch, seq int64
+	var salt, hash []byte
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT quorum_epoch, kademlia_epoch_salt, revocation_head_seq, revocation_head_hash FROM directory_epoch_state WHERE id = 1`)).
+		Scan(&epoch, &salt, &seq, &hash)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	st := &DirectoryEpochState{
+		QuorumEpoch:       uint64(epoch),
+		KademliaEpochSalt: append([]byte(nil), salt...),
+		RevocationHeadSeq: uint64(seq),
+	}
+	if len(hash) > 0 {
+		st.RevocationHeadHash = append([]byte(nil), hash...)
+	}
+	return st, nil
+}
+
+// SaveDirectoryEpochState implements Store.
+func (s *SQLStore) SaveDirectoryEpochState(ctx context.Context, state *DirectoryEpochState) error {
+	if state == nil {
+		return fmt.Errorf("directory epoch state is nil")
+	}
+	var query string
+	if s.isPostgres() {
+		query = s.rebind(`INSERT INTO directory_epoch_state (id, quorum_epoch, kademlia_epoch_salt, revocation_head_seq, revocation_head_hash)
+			VALUES (1, ?, ?, ?, ?)
+			ON CONFLICT (id) DO UPDATE SET quorum_epoch = EXCLUDED.quorum_epoch, kademlia_epoch_salt = EXCLUDED.kademlia_epoch_salt, revocation_head_seq = EXCLUDED.revocation_head_seq, revocation_head_hash = EXCLUDED.revocation_head_hash`)
+	} else {
+		query = s.rebind(`INSERT INTO directory_epoch_state (id, quorum_epoch, kademlia_epoch_salt, revocation_head_seq, revocation_head_hash)
+			VALUES (1, ?, ?, ?, ?)
+			ON CONFLICT (id) DO UPDATE SET quorum_epoch = excluded.quorum_epoch, kademlia_epoch_salt = excluded.kademlia_epoch_salt, revocation_head_seq = excluded.revocation_head_seq, revocation_head_hash = excluded.revocation_head_hash`)
+	}
+	var hashArg any
+	if len(state.RevocationHeadHash) > 0 {
+		hashArg = state.RevocationHeadHash
+	}
+	_, err := s.db.ExecContext(ctx, query, int64(state.QuorumEpoch), state.KademliaEpochSalt, int64(state.RevocationHeadSeq), hashArg)
+	return err
+}
+
+// InitDirectoryEpochStateIfAbsent implements Store.
+func (s *SQLStore) InitDirectoryEpochStateIfAbsent(ctx context.Context, initial *DirectoryEpochState) (*DirectoryEpochState, error) {
+	if initial == nil {
+		return nil, fmt.Errorf("directory epoch state is nil")
+	}
+	query := s.rebind(`INSERT INTO directory_epoch_state (id, quorum_epoch, kademlia_epoch_salt, revocation_head_seq, revocation_head_hash)
+		VALUES (1, ?, ?, ?, ?)
+		ON CONFLICT (id) DO NOTHING`)
+	var hashArg any
+	if len(initial.RevocationHeadHash) > 0 {
+		hashArg = initial.RevocationHeadHash
+	}
+	if _, err := s.db.ExecContext(ctx, query, int64(initial.QuorumEpoch), initial.KademliaEpochSalt, int64(initial.RevocationHeadSeq), hashArg); err != nil {
+		return nil, err
+	}
+	return s.GetDirectoryEpochState(ctx)
+}
+
+// CompareAndSwapDirectoryEpochState implements Store.
+func (s *SQLStore) CompareAndSwapDirectoryEpochState(ctx context.Context, expectedEpoch, expectedSeq uint64, next *DirectoryEpochState) (bool, error) {
+	if next == nil {
+		return false, fmt.Errorf("directory epoch state is nil")
+	}
+	query := s.rebind(`UPDATE directory_epoch_state
+		SET quorum_epoch = ?, kademlia_epoch_salt = ?, revocation_head_seq = ?, revocation_head_hash = ?
+		WHERE id = 1 AND quorum_epoch = ? AND revocation_head_seq = ?`)
+	var hashArg any
+	if len(next.RevocationHeadHash) > 0 {
+		hashArg = next.RevocationHeadHash
+	}
+	res, err := s.db.ExecContext(ctx, query, int64(next.QuorumEpoch), next.KademliaEpochSalt, int64(next.RevocationHeadSeq), hashArg, int64(expectedEpoch), int64(expectedSeq))
+	if err != nil {
+		return false, err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return rows == 1, nil
+}
+
+// UpsertRouterAuthorization implements Store.
+func (s *SQLStore) UpsertRouterAuthorization(ctx context.Context, auth *RouterAuthorization) error {
+	if auth == nil || auth.PeerID == "" {
+		return fmt.Errorf("router authorization requires peer_id")
+	}
+	var query string
+	if s.isPostgres() {
+		query = s.rebind(`INSERT INTO router_authorizations (peer_id, allowed_stratum, operator_domain, vrf_public_key_p256)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT (peer_id) DO UPDATE SET allowed_stratum = EXCLUDED.allowed_stratum, operator_domain = EXCLUDED.operator_domain, vrf_public_key_p256 = EXCLUDED.vrf_public_key_p256`)
+	} else {
+		query = s.rebind(`INSERT INTO router_authorizations (peer_id, allowed_stratum, operator_domain, vrf_public_key_p256)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT (peer_id) DO UPDATE SET allowed_stratum = excluded.allowed_stratum, operator_domain = excluded.operator_domain, vrf_public_key_p256 = excluded.vrf_public_key_p256`)
+	}
+	var vrfArg any
+	if len(auth.VRFPublicKeyP256) > 0 {
+		vrfArg = auth.VRFPublicKeyP256
+	}
+	_, err := s.db.ExecContext(ctx, query, auth.PeerID, int32(auth.AllowedStratum), auth.OperatorDomain, vrfArg)
+	return err
+}
+
+// GetRouterAuthorization implements Store.
+func (s *SQLStore) GetRouterAuthorization(ctx context.Context, peerID string) (*RouterAuthorization, error) {
+	var stratum int64
+	var opDomain sql.NullString
+	var vrfPub []byte
+	err := s.db.QueryRowContext(ctx, s.rebind(`SELECT allowed_stratum, operator_domain, vrf_public_key_p256 FROM router_authorizations WHERE peer_id = ?`), peerID).
+		Scan(&stratum, &opDomain, &vrfPub)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	auth := &RouterAuthorization{
+		PeerID:         peerID,
+		AllowedStratum: api.NetworkStratum(stratum),
+		OperatorDomain: opDomain.String,
+	}
+	if len(vrfPub) > 0 {
+		auth.VRFPublicKeyP256 = append([]byte(nil), vrfPub...)
+	}
+	return auth, nil
+}
+
+// DeleteRouterAuthorization implements Store.
+func (s *SQLStore) DeleteRouterAuthorization(ctx context.Context, peerID string) error {
+	_, err := s.db.ExecContext(ctx, s.rebind(`DELETE FROM router_authorizations WHERE peer_id = ?`), peerID)
+	return err
 }
 
 // Ping implements Store.

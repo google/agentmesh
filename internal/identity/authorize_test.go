@@ -219,7 +219,7 @@ func TestIngressEvalParamsMatchMeshRequest(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, viaIngress := runIngressAuthorizer(f.delegated(t, tc.email, f.otherPeer), tc.params)
+			_, viaIngress := runIngressAuthorizer(f.delegated(t, tc.email, f.otherPeer), tc.params, nil)
 			viaMesh := AuthorizeMeshRequest(f.delegated(t, tc.email, f.otherPeer), tc.params.meshRequest(), tc.params.meshPolicy())
 			if (viaIngress == nil) != (viaMesh == nil) {
 				t.Fatalf("ingress evaluator and mesh authorizer disagree: ingress err = %v, mesh err = %v", viaIngress, viaMesh)
