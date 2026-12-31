@@ -15,11 +15,14 @@
 package identity
 
 import (
+	stdcrypto "crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -67,94 +70,166 @@ func AuthorizerOptions(timeout time.Duration) []biscuit.AuthorizerOption {
 }
 
 // ErrAppendedBlocks is returned for a token that carries an invalid appended
-// attenuation block (more than api.MaxAttenuationBlocks blocks, or any block
-// that does not consist solely of 0 rules, 0 checks, and 1 valid tar_block fact).
-var ErrAppendedBlocks = errors.New("biscuit carries invalid appended blocks; only tar_block attenuation facts are permitted")
+// attenuation or third-party block (more than MaxTotalAppendedBlocks /
+// MaxTARBlocks / MaxThirdPartyBlocks, oversized block, any rules/checks/scopes,
+// unallowlisted predicate, revoked hardware key, or unpinned third-party key).
+var ErrAppendedBlocks = errors.New("biscuit carries invalid appended blocks; only tar_block and pinned fact-only third-party blocks are permitted")
 
 // UnmarshalInbound parses a token received from a peer or a client and
-// validates any appended attenuation blocks BEFORE building a Datalog
-// authorizer.
-//
-// Appending needs no root key, so appended blocks are the one place a token
-// holder could otherwise put Datalog of their own (such as a self-join rule or
-// check that pins a core for the evaluation budget and leaks a worker
-// goroutine). UnmarshalInbound inspects the raw pb.Biscuit envelope and block
-// sources first, admitting at most api.MaxAttenuationBlocks blocks and
-// requiring every appended block to contain 0 rules, 0 checks, and exactly 1
-// tar_block("<base64url-proto>") fact encoding a valid
-// api.TaskAuthorizationRule. It returns both the parsed Biscuit and the
-// decoded TaskAuthorizationRule chain so callers never parse twice.
+// validates any appended attenuation or third-party blocks BEFORE building a
+// Datalog authorizer.
 func UnmarshalInbound(biscuitData []byte) (*biscuit.Biscuit, []*api.TaskAuthorizationRule, error) {
-	b, err := biscuit.Unmarshal(biscuitData)
+	parsed, err := UnmarshalInboundWithOptions(biscuitData, InboundVerifyOptions{})
 	if err != nil {
-		return nil, nil, fmt.Errorf("malformed biscuit: %w", err)
+		return nil, nil, err
 	}
-	n := b.BlockCount()
-	if n == 0 {
-		return b, nil, nil
-	}
-	if n > api.MaxAttenuationBlocks {
-		return nil, nil, fmt.Errorf("%w: block count %d exceeds maximum %d", ErrAppendedBlocks, n, api.MaxAttenuationBlocks)
+	return parsed.Biscuit, parsed.TaskRules, nil
+}
+
+// UnmarshalInboundWithOptions executes pre-ECDSA structural validation and
+// mandatory key pinning across all appended blocks (<= 8 first-party tar_block
+// + <= 4 Biscuit v3.3 fact-only third-party blocks, <= 12 total, <= 4096 B/block,
+// strictly 0 rules, 0 checks, 0 scopes) BEFORE biscuit.Unmarshal, ECDSA
+// verification, or Authorizer creation.
+func UnmarshalInboundWithOptions(biscuitData []byte, opts InboundVerifyOptions) (*ParsedInboundBiscuit, error) {
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 
 	var container pb.Biscuit
 	if err := proto.Unmarshal(biscuitData, &container); err != nil {
-		return nil, nil, fmt.Errorf("malformed biscuit envelope: %w", err)
+		return nil, fmt.Errorf("malformed biscuit envelope: %w", err)
 	}
-	if len(container.GetBlocks()) != n {
-		return nil, nil, fmt.Errorf("%w: block count mismatch (%d != %d)", ErrAppendedBlocks, len(container.GetBlocks()), n)
+	if container.GetAuthority() == nil {
+		return nil, fmt.Errorf("malformed biscuit envelope: missing authority block")
+	}
+	if container.GetAuthority().GetExternalSignature() != nil {
+		return nil, fmt.Errorf("%w: authority block cannot carry an external signature", ErrAppendedBlocks)
+	}
+	n := len(container.GetBlocks())
+	if n > MaxTotalAppendedBlocks {
+		return nil, fmt.Errorf("%w: block count %d exceeds maximum %d", ErrAppendedBlocks, n, MaxTotalAppendedBlocks)
 	}
 
+	var authHWKeys, authDeclassifierKeys [][sha256.Size]byte
+	if n > 0 {
+		var err error
+		authHWKeys, authDeclassifierKeys, err = extractAuthorityKeyPins(container.GetAuthority().GetBlock())
+		if err != nil {
+			return nil, fmt.Errorf("malformed biscuit authority block: %w", err)
+		}
+	}
+
+	tarSlots := make([]int, 0, n)
+	var tpBlocks []*ParsedThirdPartyBlock
+	tarCount := 0
+	tpCount := 0
+	hwPoPCount := 0
+
 	for i, sb := range container.GetBlocks() {
-		if sb.GetExternalSignature() != nil {
-			return nil, nil, fmt.Errorf("%w: block %d carries an external signature (not allowed)", ErrAppendedBlocks, i+1)
+		blockIdx := i + 1
+		if len(sb.GetBlock()) > MaxAppendedBlockBytes {
+			return nil, fmt.Errorf("%w: block %d size %d exceeds maximum %d bytes", ErrAppendedBlocks, blockIdx, len(sb.GetBlock()), MaxAppendedBlockBytes)
 		}
 		var blk pb.Block
 		if err := proto.Unmarshal(sb.GetBlock(), &blk); err != nil {
-			return nil, nil, fmt.Errorf("%w: block %d malformed: %w", ErrAppendedBlocks, i+1, err)
+			return nil, fmt.Errorf("%w: block %d malformed: %w", ErrAppendedBlocks, blockIdx, err)
 		}
 		if len(blk.GetRules()) != 0 {
-			return nil, nil, fmt.Errorf("%w: block %d contains %d rules (0 allowed)", ErrAppendedBlocks, i+1, len(blk.GetRules()))
+			return nil, fmt.Errorf("%w: block %d contains %d rules (0 allowed)", ErrAppendedBlocks, blockIdx, len(blk.GetRules()))
 		}
 		if len(blk.GetChecks()) != 0 {
-			return nil, nil, fmt.Errorf("%w: block %d contains %d checks (0 allowed)", ErrAppendedBlocks, i+1, len(blk.GetChecks()))
+			return nil, fmt.Errorf("%w: block %d contains %d checks (0 allowed)", ErrAppendedBlocks, blockIdx, len(blk.GetChecks()))
 		}
 		if len(blk.GetScope()) != 0 {
-			return nil, nil, fmt.Errorf("%w: block %d contains %d scopes (0 allowed)", ErrAppendedBlocks, i+1, len(blk.GetScope()))
+			return nil, fmt.Errorf("%w: block %d contains %d scopes (0 allowed)", ErrAppendedBlocks, blockIdx, len(blk.GetScope()))
 		}
 		if len(blk.GetPublicKeys()) != 0 {
-			return nil, nil, fmt.Errorf("%w: block %d contains %d public keys (0 allowed)", ErrAppendedBlocks, i+1, len(blk.GetPublicKeys()))
+			return nil, fmt.Errorf("%w: block %d contains %d public keys (0 allowed)", ErrAppendedBlocks, blockIdx, len(blk.GetPublicKeys()))
+		}
+		if blk.GetContext() != "" {
+			return nil, fmt.Errorf("%w: block %d contains non-empty context (empty required)", ErrAppendedBlocks, blockIdx)
+		}
+
+		if sb.GetExternalSignature() != nil {
+			tpCount++
+			if tpCount > MaxThirdPartyBlocks {
+				return nil, fmt.Errorf("%w: third-party block count %d exceeds maximum %d", ErrAppendedBlocks, tpCount, MaxThirdPartyBlocks)
+			}
+			parsedTP, err := parseAndPinThirdPartyBlock(blockIdx, sb, &blk, authHWKeys, authDeclassifierKeys, opts, now)
+			if err != nil {
+				return nil, err
+			}
+			if parsedTP.Kind == api.FactTPHWPoP {
+				hwPoPCount++
+				if hwPoPCount > 1 {
+					return nil, fmt.Errorf("%w: block %d duplicates %s (at most 1 allowed)", ErrAppendedBlocks, blockIdx, api.FactTPHWPoP)
+				}
+			}
+			tpBlocks = append(tpBlocks, parsedTP)
+			continue
+		}
+
+		tarCount++
+		if tarCount > MaxTARBlocks {
+			return nil, fmt.Errorf("%w: tar_block count %d exceeds maximum %d", ErrAppendedBlocks, tarCount, MaxTARBlocks)
+		}
+		if len(blk.GetSymbols()) > 2 {
+			return nil, fmt.Errorf("%w: block %d contains %d symbols (at most 2 allowed)", ErrAppendedBlocks, blockIdx, len(blk.GetSymbols()))
 		}
 		if len(blk.GetFacts()) != 1 {
-			return nil, nil, fmt.Errorf("%w: block %d contains %d facts (1 tar_block fact required)", ErrAppendedBlocks, i+1, len(blk.GetFacts()))
+			return nil, fmt.Errorf("%w: block %d contains %d facts (1 tar_block fact required)", ErrAppendedBlocks, blockIdx, len(blk.GetFacts()))
 		}
 		pred := blk.GetFacts()[0].GetPredicate()
 		if pred == nil || len(pred.GetTerms()) != 1 {
-			return nil, nil, fmt.Errorf("%w: block %d fact must have exactly 1 term", ErrAppendedBlocks, i+1)
+			return nil, fmt.Errorf("%w: block %d fact must have exactly 1 term", ErrAppendedBlocks, blockIdx)
 		}
 		if _, ok := pred.GetTerms()[0].GetContent().(*pb.Term_String_); !ok {
-			return nil, nil, fmt.Errorf("%w: block %d fact term must be a string", ErrAppendedBlocks, i+1)
+			return nil, fmt.Errorf("%w: block %d fact term must be a string", ErrAppendedBlocks, blockIdx)
+		}
+		tarSlots = append(tarSlots, i)
+	}
+
+	b, err := biscuit.Unmarshal(biscuitData)
+	if err != nil {
+		return nil, fmt.Errorf("malformed biscuit: %w", err)
+	}
+	if b.BlockCount() != n {
+		return nil, fmt.Errorf("%w: block count mismatch (%d != %d)", ErrAppendedBlocks, b.BlockCount(), n)
+	}
+
+	var rules []*api.TaskAuthorizationRule
+	var tarIndices []int
+	if len(tarSlots) > 0 {
+		codes := b.Code()
+		if len(codes) != n {
+			return nil, fmt.Errorf("%w: block code count mismatch (%d != %d)", ErrAppendedBlocks, len(codes), n)
+		}
+		rules = make([]*api.TaskAuthorizationRule, 0, len(tarSlots))
+		tarIndices = make([]int, 0, len(tarSlots))
+		for _, slot := range tarSlots {
+			inner := strings.TrimSpace(codes[slot])
+			inner = strings.TrimPrefix(inner, "Block {")
+			inner = strings.TrimSuffix(inner, "}")
+			inner = strings.TrimSpace(inner)
+			rule, err := api.ParseTARBlockSource(inner)
+			if err != nil {
+				return nil, fmt.Errorf("%w: block %d: %w", ErrAppendedBlocks, slot+1, err)
+			}
+			rules = append(rules, rule)
+			tarIndices = append(tarIndices, slot+1)
 		}
 	}
 
-	codes := b.Code()
-	if len(codes) != n {
-		return nil, nil, fmt.Errorf("%w: block code count mismatch (%d != %d)", ErrAppendedBlocks, len(codes), n)
-	}
-	rules := make([]*api.TaskAuthorizationRule, 0, n)
-	for i, rawCode := range codes {
-		inner := strings.TrimSpace(rawCode)
-		inner = strings.TrimPrefix(inner, "Block {")
-		inner = strings.TrimSuffix(inner, "}")
-		inner = strings.TrimSpace(inner)
-		rule, err := api.ParseTARBlockSource(inner)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%w: block %d: %w", ErrAppendedBlocks, i+1, err)
-		}
-		rules = append(rules, rule)
-	}
-
-	return b, rules, nil
+	return &ParsedInboundBiscuit{
+		Biscuit:                   b,
+		TaskRules:                 rules,
+		TARBlockIndices:           tarIndices,
+		ThirdPartyBlocks:          tpBlocks,
+		AuthorityHWKeyHashes:      authHWKeys,
+		AuthorityDeclassifierKeys: authDeclassifierKeys,
+	}, nil
 }
 
 // AttenuateBiscuit appends a validated TaskAuthorizationRule as a single
@@ -167,32 +242,102 @@ func AttenuateBiscuit(biscuitData []byte, rule *api.TaskAuthorizationRule) ([]by
 // AttenuateBiscuitWithRand is AttenuateBiscuit with an explicit random source
 // (used by deterministic conformance vector generators).
 func AttenuateBiscuitWithRand(rng io.Reader, biscuitData []byte, rule *api.TaskAuthorizationRule) ([]byte, error) {
+	return AttenuateBiscuitWithOptions(rng, biscuitData, rule, InboundVerifyOptions{})
+}
+
+// AttenuateBiscuitWithOptions appends a validated TaskAuthorizationRule block
+// to an unsealed Biscuit while supporting pre-existing Biscuit v3.3 third-party
+// blocks (such as re-tainting chronologically after a tp_declassify block).
+func AttenuateBiscuitWithOptions(rng io.Reader, biscuitData []byte, rule *api.TaskAuthorizationRule, opts InboundVerifyOptions) ([]byte, error) {
 	if rng == nil {
 		rng = rand.Reader
 	}
 	if rng != rand.Reader && fipsmode.Enforced() {
 		return nil, errors.New("FIPS 140-3 mode forbids custom non-FIPS RNG for Biscuit attenuation")
 	}
-	b, existingRules, err := UnmarshalInbound(biscuitData)
+	if sealed, err := IsBiscuitSealed(biscuitData); err != nil {
+		return nil, err
+	} else if sealed {
+		return nil, errors.New("cannot append tar_block to a sealed biscuit")
+	}
+	parsed, err := UnmarshalInboundWithOptions(biscuitData, opts)
 	if err != nil {
 		return nil, err
 	}
-	if len(existingRules) >= api.MaxAttenuationBlocks {
-		return nil, fmt.Errorf("%w: cannot append block %d (max %d)", ErrAppendedBlocks, len(existingRules)+1, api.MaxAttenuationBlocks)
+	if len(parsed.TaskRules) >= api.MaxAttenuationBlocks {
+		return nil, fmt.Errorf("%w: cannot append block %d (max %d)", ErrAppendedBlocks, len(parsed.TaskRules)+1, api.MaxAttenuationBlocks)
+	}
+	if len(parsed.TaskRules)+len(parsed.ThirdPartyBlocks) >= MaxTotalAppendedBlocks {
+		return nil, fmt.Errorf("%w: total appended blocks %d reached max %d", ErrAppendedBlocks, len(parsed.TaskRules)+len(parsed.ThirdPartyBlocks), MaxTotalAppendedBlocks)
 	}
 	fact, err := api.EncodeTARBlockFact(rule)
 	if err != nil {
 		return nil, err
 	}
-	blockBuilder := b.CreateBlock()
+	blockBuilder := parsed.Biscuit.CreateBlock()
 	if err := blockBuilder.AddFact(fact); err != nil {
 		return nil, fmt.Errorf("failed to add tar_block fact: %w", err)
 	}
-	attenuated, err := b.Append(rng, blockBuilder.Build())
+	attenuated, err := parsed.Biscuit.Append(rng, blockBuilder.Build())
 	if err != nil {
 		return nil, fmt.Errorf("failed to append tar_block to biscuit: %w", err)
 	}
 	return attenuated.Serialize()
+}
+
+// IsBiscuitSealed reports whether biscuitData carries a FinalSignature proof
+// (sealed, no further blocks may be appended) rather than NextSecret.
+// Fails closed on missing or unrecognized proof variants.
+func IsBiscuitSealed(biscuitData []byte) (bool, error) {
+	var container pb.Biscuit
+	if err := proto.Unmarshal(biscuitData, &container); err != nil {
+		return false, fmt.Errorf("unmarshal biscuit container: %w", err)
+	}
+	if container.GetProof() == nil {
+		return false, errors.New("biscuit missing proof")
+	}
+	switch container.GetProof().GetContent().(type) {
+	case *pb.Proof_FinalSignature:
+		return true, nil
+	case *pb.Proof_NextSecret:
+		return false, nil
+	default:
+		return false, errors.New("biscuit has malformed or empty proof content")
+	}
+}
+
+// SealBiscuitCopy returns a sealed outbound wire copy of biscuitData without
+// mutating the caller's unsealed working handle. If biscuitData is already
+// sealed, a fresh copy is returned unchanged. Preserves valid Biscuit v3.3
+// third-party blocks already attached to the token.
+func SealBiscuitCopy(biscuitData []byte) ([]byte, error) {
+	return SealBiscuitCopyWithRand(rand.Reader, biscuitData)
+}
+
+// SealBiscuitCopyWithRand is SealBiscuitCopy with an explicit rng.
+func SealBiscuitCopyWithRand(rng io.Reader, biscuitData []byte) ([]byte, error) {
+	if rng == nil {
+		rng = rand.Reader
+	}
+	if rng != rand.Reader && fipsmode.Enforced() {
+		return nil, errors.New("FIPS 140-3 mode forbids custom non-FIPS RNG for Biscuit sealing")
+	}
+	sealed, err := IsBiscuitSealed(biscuitData)
+	if err != nil {
+		return nil, err
+	}
+	if sealed {
+		return slices.Clone(biscuitData), nil
+	}
+	b, err := biscuit.Unmarshal(biscuitData)
+	if err != nil {
+		return nil, fmt.Errorf("unmarshal biscuit for wire sealing: %w", err)
+	}
+	out, err := b.Seal(rng)
+	if err != nil {
+		return nil, fmt.Errorf("failed to seal biscuit wire copy: %w", err)
+	}
+	return out.Serialize()
 }
 
 // SealBiscuit cryptographically seals a Biscuit token so no further blocks can
@@ -272,10 +417,21 @@ func ExtractTaskRules(biscuitData []byte) ([]*api.TaskAuthorizationRule, error) 
 // expiration before 1970, so the path must also check the expiration in Go
 // after the authorizer passes: see requireUnexpired.
 func EnforceExpiration(authorizer biscuit.Authorizer) {
+	EnforceExpirationAt(authorizer, time.Now())
+}
+
+// EnforceExpirationAt injects now (or time.Now() if zero) and the expiration
+// check into an authorizer so callers using an injected monotonic clock
+// (e.g., T_effective under partition clock-rollback protection) evaluate
+// expiration consistently.
+func EnforceExpirationAt(authorizer biscuit.Authorizer, now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
 	authorizer.AddFact(biscuit.Fact{
 		Predicate: biscuit.Predicate{
 			Name: api.FactTime,
-			IDs:  []biscuit.Term{biscuit.Date(time.Now())},
+			IDs:  []biscuit.Term{biscuit.Date(now)},
 		},
 	})
 	authorizer.AddCheck(api.ControlPlaneStaticTimeCheck)
@@ -395,6 +551,18 @@ func requireUnexpired(authorizer biscuit.Authorizer, now time.Time) error {
 	return nil
 }
 
+// HardwarePosture holds the control-plane-verified cryptographic hardware
+// assurance attributes minted into Block 0's non-declarable hw_* / actor_hw_*
+// namespace.
+type HardwarePosture struct {
+	Tier        api.HardwareTier
+	Family      string
+	CapMask     uint64
+	HWKeyHash   []byte
+	TupleDigest []byte
+	AttestedAt  time.Time
+}
+
 // MintBiscuitToken generates a signed Biscuit token for a peer with policy rules based on JWT claims.
 // labels are control-plane-attested key=value claims (canonical, pre-validated); empty means no claims.
 func MintBiscuitToken(signingKey ed25519.PrivateKey, claims jwt.MapClaims, token *oidc.IDToken, remotePeer peer.ID, biscuitExpiry time.Time, roles []string, policyRoles []*api.PolicyRole, labels map[string]string) ([]byte, []string, error) {
@@ -404,15 +572,27 @@ func MintBiscuitToken(signingKey ed25519.PrivateKey, claims jwt.MapClaims, token
 // MintBiscuitTokenWithClaims is MintBiscuitToken with additional verified OIDC
 // claims minted as authority claim(k, v) facts.
 func MintBiscuitTokenWithClaims(signingKey ed25519.PrivateKey, claims jwt.MapClaims, token *oidc.IDToken, remotePeer peer.ID, biscuitExpiry time.Time, roles []string, policyRoles []*api.PolicyRole, labels map[string]string, attestedClaims map[string][]string) ([]byte, []string, error) {
+	return MintBiscuitTokenWithHardware(signingKey, claims, token, remotePeer, biscuitExpiry, roles, policyRoles, labels, attestedClaims, nil)
+}
+
+// MintBiscuitTokenWithHardware is MintBiscuitTokenWithClaims that also mints
+// non-declarable Block-0 hardware posture facts and enforces role hardware floors.
+func MintBiscuitTokenWithHardware(signingKey ed25519.PrivateKey, claims jwt.MapClaims, token *oidc.IDToken, remotePeer peer.ID, biscuitExpiry time.Time, roles []string, policyRoles []*api.PolicyRole, labels map[string]string, attestedClaims map[string][]string, hw *HardwarePosture) ([]byte, []string, error) {
+	return MintBiscuitTokenWithSigner(signingKey, nil, claims, token, remotePeer, biscuitExpiry, roles, policyRoles, labels, attestedClaims, hw)
+}
+
+// MintBiscuitTokenWithSigner mints a Biscuit signed by an opaque crypto.Signer
+// (Ed25519 or P-256) with an optional unified 32-bit RootKeyID.
+func MintBiscuitTokenWithSigner(signer stdcrypto.Signer, rootKeyID *uint32, claims jwt.MapClaims, token *oidc.IDToken, remotePeer peer.ID, biscuitExpiry time.Time, roles []string, policyRoles []*api.PolicyRole, labels map[string]string, attestedClaims map[string][]string, hw *HardwarePosture) ([]byte, []string, error) {
 	if claims == nil {
 		return nil, nil, fmt.Errorf("claims cannot be nil")
 	}
 
-	biscuitBytes, err := mintBiscuitWithBinding(signingKey, remotePeer, false, roles, biscuitExpiry, claims, policyRoles, labels, attestedClaims)
+	biscuitBytes, mintedRoles, err := mintBiscuitWithBindingAndHardware(rand.Reader, signer, rootKeyID, remotePeer, false, roles, biscuitExpiry, claims, policyRoles, labels, attestedClaims, hw, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	return biscuitBytes, roles, nil
+	return biscuitBytes, mintedRoles, nil
 }
 
 // MintDelegatedBiscuitToken generates a stateless Delegated Session Biscuit for
@@ -428,20 +608,37 @@ func MintDelegatedBiscuitToken(signingKey ed25519.PrivateKey, claims jwt.MapClai
 // MintDelegatedBiscuitTokenWithClaims is MintDelegatedBiscuitToken that also
 // mints verified OIDC claims as authority claim(k, v) facts in Block 0.
 func MintDelegatedBiscuitTokenWithClaims(signingKey ed25519.PrivateKey, claims jwt.MapClaims, actorPeer peer.ID, biscuitExpiry time.Time, roles []string, policyRoles []*api.PolicyRole, attestedClaims map[string][]string, taskRule *api.TaskAuthorizationRule, seal bool) ([]byte, error) {
-	return mintDelegatedBiscuitWithRand(rand.Reader, signingKey, claims, actorPeer, biscuitExpiry, roles, policyRoles, attestedClaims, taskRule, seal)
+	return mintDelegatedBiscuitWithRand(rand.Reader, signingKey, claims, actorPeer, biscuitExpiry, roles, policyRoles, attestedClaims, nil, nil, taskRule, seal)
+}
+
+// MintDelegatedBiscuitTokenWithHardware is MintDelegatedBiscuitTokenWithClaims
+// that also embeds both subject hw_* and carrying-actor actor_hw_* posture
+// facts in Block 0 so verifiers compute the weakest-link meet offline.
+func MintDelegatedBiscuitTokenWithHardware(signingKey ed25519.PrivateKey, claims jwt.MapClaims, actorPeer peer.ID, biscuitExpiry time.Time, roles []string, policyRoles []*api.PolicyRole, attestedClaims map[string][]string, subjectHW, actorHW *HardwarePosture, taskRule *api.TaskAuthorizationRule, seal bool) ([]byte, error) {
+	return mintDelegatedBiscuitWithRand(rand.Reader, signingKey, claims, actorPeer, biscuitExpiry, roles, policyRoles, attestedClaims, subjectHW, actorHW, taskRule, seal)
+}
+
+// MintDelegatedBiscuitTokenWithSigner is MintDelegatedBiscuitTokenWithHardware
+// signed by an opaque crypto.Signer with an optional unified 32-bit RootKeyID.
+func MintDelegatedBiscuitTokenWithSigner(signer stdcrypto.Signer, rootKeyID *uint32, claims jwt.MapClaims, actorPeer peer.ID, biscuitExpiry time.Time, roles []string, policyRoles []*api.PolicyRole, attestedClaims map[string][]string, subjectHW, actorHW *HardwarePosture, taskRule *api.TaskAuthorizationRule, seal bool) ([]byte, error) {
+	return mintDelegatedBiscuitWithSigner(rand.Reader, signer, rootKeyID, claims, actorPeer, biscuitExpiry, roles, policyRoles, attestedClaims, subjectHW, actorHW, taskRule, seal)
 }
 
 // MintDelegatedBiscuitTokenWithRand is MintDelegatedBiscuitToken with an
 // explicit random source (used by deterministic conformance vector generators).
 func MintDelegatedBiscuitTokenWithRand(rng io.Reader, signingKey ed25519.PrivateKey, claims jwt.MapClaims, actorPeer peer.ID, biscuitExpiry time.Time, roles []string, policyRoles []*api.PolicyRole, taskRule *api.TaskAuthorizationRule, seal bool) ([]byte, error) {
-	return mintDelegatedBiscuitWithRand(rng, signingKey, claims, actorPeer, biscuitExpiry, roles, policyRoles, nil, taskRule, seal)
+	return mintDelegatedBiscuitWithRand(rng, signingKey, claims, actorPeer, biscuitExpiry, roles, policyRoles, nil, nil, nil, taskRule, seal)
 }
 
-func mintDelegatedBiscuitWithRand(rng io.Reader, signingKey ed25519.PrivateKey, claims jwt.MapClaims, actorPeer peer.ID, biscuitExpiry time.Time, roles []string, policyRoles []*api.PolicyRole, attestedClaims map[string][]string, taskRule *api.TaskAuthorizationRule, seal bool) ([]byte, error) {
+func mintDelegatedBiscuitWithRand(rng io.Reader, signingKey ed25519.PrivateKey, claims jwt.MapClaims, actorPeer peer.ID, biscuitExpiry time.Time, roles []string, policyRoles []*api.PolicyRole, attestedClaims map[string][]string, subjectHW, actorHW *HardwarePosture, taskRule *api.TaskAuthorizationRule, seal bool) ([]byte, error) {
+	return mintDelegatedBiscuitWithSigner(rng, signingKey, nil, claims, actorPeer, biscuitExpiry, roles, policyRoles, attestedClaims, subjectHW, actorHW, taskRule, seal)
+}
+
+func mintDelegatedBiscuitWithSigner(rng io.Reader, signer stdcrypto.Signer, rootKeyID *uint32, claims jwt.MapClaims, actorPeer peer.ID, biscuitExpiry time.Time, roles []string, policyRoles []*api.PolicyRole, attestedClaims map[string][]string, subjectHW, actorHW *HardwarePosture, taskRule *api.TaskAuthorizationRule, seal bool) ([]byte, error) {
 	if claims == nil {
 		return nil, fmt.Errorf("claims cannot be nil")
 	}
-	biscuitBytes, err := mintBiscuitWithBindingAndRand(rng, signingKey, actorPeer, true, roles, biscuitExpiry, claims, policyRoles, nil, attestedClaims)
+	biscuitBytes, _, err := mintBiscuitWithBindingAndHardware(rng, signer, rootKeyID, actorPeer, true, roles, biscuitExpiry, claims, policyRoles, nil, attestedClaims, subjectHW, actorHW)
 	if err != nil {
 		return nil, err
 	}
@@ -465,25 +662,89 @@ func mintBiscuit(signingKey ed25519.PrivateKey, remotePeer peer.ID, roles []stri
 }
 
 func mintBiscuitWithBinding(signingKey ed25519.PrivateKey, remotePeer peer.ID, delegated bool, roles []string, expiration time.Time, claims jwt.MapClaims, policyRoles []*api.PolicyRole, labels map[string]string, attestedClaims map[string][]string) ([]byte, error) {
-	return mintBiscuitWithBindingAndRand(rand.Reader, signingKey, remotePeer, delegated, roles, expiration, claims, policyRoles, labels, attestedClaims)
+	b, _, err := mintBiscuitWithBindingAndHardware(rand.Reader, signingKey, nil, remotePeer, delegated, roles, expiration, claims, policyRoles, labels, attestedClaims, nil, nil)
+	return b, err
+}
+
+func roleSatisfiesHardware(pr *api.PolicyRole, delegated bool, subjectHW, actorHW *HardwarePosture) bool {
+	if pr == nil {
+		return true
+	}
+	subTier := api.HardwareTier_HARDWARE_TIER_4_SOFTWARE_ONLY
+	var subCaps uint64
+	if subjectHW != nil {
+		subTier = subjectHW.Tier
+		subCaps = subjectHW.CapMask
+	}
+	actTier := subTier
+	actCaps := subCaps
+	if delegated {
+		actTier = api.HardwareTier_HARDWARE_TIER_4_SOFTWARE_ONLY
+		actCaps = 0
+		if actorHW != nil {
+			actTier = actorHW.Tier
+			actCaps = actorHW.CapMask
+		}
+	}
+	effRank := api.EffectiveHardwareRank(subTier, actTier, api.HardwareTier_HARDWARE_TIER_UNSPECIFIED, delegated)
+	actorRank := api.HardwareTierRank(actTier)
+	effCaps := subCaps
+	if delegated {
+		effCaps = subCaps & actCaps
+	}
+	if pr.MinHwTier != api.HardwareTier_HARDWARE_TIER_UNSPECIFIED && !api.HardwareTierMeetsMin(effRank, pr.MinHwTier) {
+		return false
+	}
+	if pr.MinActorHwTier != api.HardwareTier_HARDWARE_TIER_UNSPECIFIED && !api.HardwareTierMeetsMin(actorRank, pr.MinActorHwTier) {
+		return false
+	}
+	if pr.RequiredHwCaps != 0 && !api.HardwareCapMaskSatisfies(effCaps, pr.RequiredHwCaps) {
+		return false
+	}
+	if pr.RequiredActorHwCaps != 0 && !api.HardwareCapMaskSatisfies(actCaps, pr.RequiredActorHwCaps) {
+		return false
+	}
+	return true
 }
 
 func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey, remotePeer peer.ID, delegated bool, roles []string, expiration time.Time, claims jwt.MapClaims, policyRoles []*api.PolicyRole, labels map[string]string, attestedClaims map[string][]string) ([]byte, error) {
-	if err := validateExpiration(expiration); err != nil {
-		return nil, fmt.Errorf("cannot mint biscuit: %w", err)
-	}
+	b, _, err := mintBiscuitWithBindingAndHardware(rng, signingKey, nil, remotePeer, delegated, roles, expiration, claims, policyRoles, labels, attestedClaims, nil, nil)
+	return b, err
+}
 
+func mintBiscuitWithBindingAndHardware(rng io.Reader, signingKey stdcrypto.Signer, rootKeyID *uint32, remotePeer peer.ID, delegated bool, roles []string, expiration time.Time, claims jwt.MapClaims, policyRoles []*api.PolicyRole, labels map[string]string, attestedClaims map[string][]string, subjectHW, actorHW *HardwarePosture) ([]byte, []string, error) {
+	if api.IsNilInterfaceOrValue(signingKey) {
+		return nil, nil, errors.New("signing key cannot be nil")
+	}
+	if err := validateExpiration(expiration); err != nil {
+		return nil, nil, fmt.Errorf("cannot mint biscuit: %w", err)
+	}
+	isTier1 := false
+	if rootKeyID != nil {
+		if _, err := api.DecodeRootKeyID(*rootKeyID); err != nil {
+			return nil, nil, fmt.Errorf("invalid root_key_id: %w", err)
+		}
+		isTier1 = !api.IsTier0RootKeyID(*rootKeyID)
+	}
 	// biscuit-go's WithRNG wraps the reader in a private rngOption struct, which
 	// fails Go's fips140only.ApprovedRandomReader type check under GODEBUG=fips140=only.
 	// Omit WithRNG when using crypto/rand.Reader so biscuit-go uses rand.Reader directly.
 	var builder biscuit.Builder
 	if rng == nil || rng == rand.Reader {
-		builder = biscuit.NewBuilder(signingKey)
+		if rootKeyID != nil {
+			builder = biscuit.NewBuilderWithSigner(signingKey, biscuit.WithRootKeyID(*rootKeyID))
+		} else {
+			builder = biscuit.NewBuilderWithSigner(signingKey)
+		}
 	} else {
 		if fipsmode.Enforced() {
-			return nil, errors.New("FIPS 140-3 mode forbids custom non-FIPS RNG for Biscuit minting")
+			return nil, nil, errors.New("FIPS 140-3 mode forbids custom non-FIPS RNG for Biscuit minting")
 		}
-		builder = biscuit.NewBuilder(signingKey, biscuit.WithRNG(rng))
+		if rootKeyID != nil {
+			builder = biscuit.NewBuilderWithSigner(signingKey, biscuit.WithRNG(rng), biscuit.WithRootKeyID(*rootKeyID))
+		} else {
+			builder = biscuit.NewBuilderWithSigner(signingKey, biscuit.WithRNG(rng))
+		}
 	}
 	addedFacts := make(map[string]bool)
 	addFact := func(fact biscuit.Fact) error {
@@ -509,11 +770,20 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 		return nil
 	}
 
+	if rootKeyID != nil {
+		if err := addFact(biscuit.Fact{Predicate: biscuit.Predicate{
+			Name: api.FactIssuedBy,
+			IDs:  []biscuit.Term{biscuit.Integer(int64(*rootKeyID))},
+		}}); err != nil {
+			return nil, nil, fmt.Errorf("failed to add issued_by fact: %w", err)
+		}
+	}
+
 	if err := addFact(biscuit.Fact{Predicate: biscuit.Predicate{
 		Name: api.FactExpiration,
 		IDs:  []biscuit.Term{biscuit.Date(expiration)},
 	}}); err != nil {
-		return nil, fmt.Errorf("failed to add expiration fact: %w", err)
+		return nil, nil, fmt.Errorf("failed to add expiration fact: %w", err)
 	}
 
 	if delegated {
@@ -521,14 +791,14 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 			Name: api.FactActorNode,
 			IDs:  []biscuit.Term{biscuit.String(remotePeer.String())},
 		}}); err != nil {
-			return nil, fmt.Errorf("failed to add actor_node fact: %w", err)
+			return nil, nil, fmt.Errorf("failed to add actor_node fact: %w", err)
 		}
 	} else {
 		if err := addFact(biscuit.Fact{Predicate: biscuit.Predicate{
 			Name: api.FactNode,
 			IDs:  []biscuit.Term{biscuit.String(remotePeer.String())},
 		}}); err != nil {
-			return nil, fmt.Errorf("failed to add node fact: %w", err)
+			return nil, nil, fmt.Errorf("failed to add node fact: %w", err)
 		}
 	}
 
@@ -536,27 +806,73 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 		Name: api.FactClientPeerID,
 		IDs:  []biscuit.Term{biscuit.String(remotePeer.String())},
 	}}); err != nil {
-		return nil, fmt.Errorf("failed to add client_peer_id fact: %w", err)
+		return nil, nil, fmt.Errorf("failed to add client_peer_id fact: %w", err)
+	}
+
+	// Non-declarable Block-0 hardware posture facts.
+	if subjectHW != nil {
+		hwFacts, err := api.BuildHardwareFacts(subjectHW.Tier, subjectHW.Family, subjectHW.CapMask, subjectHW.HWKeyHash, subjectHW.TupleDigest, subjectHW.AttestedAt, false)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid subject hardware posture: %w", err)
+		}
+		for _, fact := range hwFacts {
+			if err := addFact(fact); err != nil {
+				return nil, nil, fmt.Errorf("failed to add hardware posture fact: %w", err)
+			}
+		}
+	}
+	if delegated && actorHW != nil {
+		actorFacts, err := api.BuildHardwareFacts(actorHW.Tier, actorHW.Family, actorHW.CapMask, actorHW.HWKeyHash, actorHW.TupleDigest, actorHW.AttestedAt, true)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid actor hardware posture: %w", err)
+		}
+		for _, fact := range actorFacts {
+			if err := addFact(fact); err != nil {
+				return nil, nil, fmt.Errorf("failed to add actor hardware posture fact: %w", err)
+			}
+		}
 	}
 
 	// One signed fact per declared label so a requirement is a single exact
 	// match (see api.FactLabel).
 	for _, fact := range api.LabelFacts(labels) {
 		if err := addFact(fact); err != nil {
-			return nil, fmt.Errorf("failed to add label fact: %w", err)
+			return nil, nil, fmt.Errorf("failed to add label fact: %w", err)
 		}
 	}
 
 	// Verified OIDC JWT claims configured via PolicyConfig (see api.FactClaim).
-	for _, fact := range api.ClaimFacts(attestedClaims) {
+	// Always include the verified token issuer claim("iss", ...) when present in
+	// OIDC/SPIFFE/K8s claims so offline verifiers and targeted SUBJECT_REVOKED
+	// enforcement can deterministically compute SHA-256(iss || 0x00 || sub).
+	effectiveClaims := attestedClaims
+	if claims != nil {
+		if iss, ok := claims["iss"].(string); ok {
+			iss = strings.TrimSpace(iss)
+			if iss != "" {
+				if err := api.ValidateClaimValue(iss); err != nil {
+					return nil, nil, fmt.Errorf("invalid issuer claim: %w", err)
+				}
+				if !slices.Contains(attestedClaims["iss"], iss) {
+					clonedClaims := make(map[string][]string, len(attestedClaims)+1)
+					for k, v := range attestedClaims {
+						clonedClaims[k] = append([]string(nil), v...)
+					}
+					clonedClaims["iss"] = append(clonedClaims["iss"], iss)
+					effectiveClaims = clonedClaims
+				}
+			}
+		}
+	}
+	for _, fact := range api.ClaimFacts(effectiveClaims) {
 		if err := addFact(fact); err != nil {
-			return nil, fmt.Errorf("failed to add claim fact: %w", err)
+			return nil, nil, fmt.Errorf("failed to add claim fact: %w", err)
 		}
 	}
 
 	if claims != nil {
 		if err := translateClaimsToFacts(addFact, claims); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -567,7 +883,9 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 		}
 	}
 
-	sort.Strings(roles)
+	sortedRoles := append([]string(nil), roles...)
+	sort.Strings(sortedRoles)
+	var mintedRoles []string
 	var errs []error
 	// Collected across every matched role and merged into Set facts once below: a token's
 	// authorization is the union of its resolved roles' grants, so exact entries don't need to
@@ -579,7 +897,12 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 	var allPublish []string
 	var allIngress []*api.IngressGrant
 	var allowIngressDocs bool
-	for _, role := range roles {
+	for _, role := range sortedRoles {
+		pr, hasPR := rolesMap[role]
+		if hasPR && !roleSatisfiesHardware(pr, delegated, subjectHW, actorHW) {
+			continue
+		}
+		mintedRoles = append(mintedRoles, role)
 		if err := addFact(biscuit.Fact{Predicate: biscuit.Predicate{
 			Name: api.FactRole,
 			IDs:  []biscuit.Term{biscuit.String(role)},
@@ -601,33 +924,54 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 			continue
 		}
 
-		if pr, ok := rolesMap[role]; ok {
-			plainServices, narrowed := api.SplitHTTPGrants(pr)
-			allServices = append(allServices, plainServices...)
-			for _, g := range narrowed {
-				grantRules, rErr := api.BuildRoleHTTPGrantRules(role, g)
-				if rErr != nil {
-					errs = append(errs, fmt.Errorf("failed to build http grant rules for role %s: %w", role, rErr))
-					continue
+		if hasPR {
+			if !isTier1 {
+				plainServices, narrowed := api.SplitHTTPGrants(pr)
+				allServices = append(allServices, plainServices...)
+				for _, g := range narrowed {
+					grantRules, rErr := api.BuildRoleHTTPGrantRules(role, g)
+					if rErr != nil {
+						errs = append(errs, fmt.Errorf("failed to build http grant rules for role %s: %w", role, rErr))
+						continue
+					}
+					for _, gr := range grantRules {
+						if err := addRule(gr); err != nil {
+							errs = append(errs, fmt.Errorf("failed to add http grant rule for role %s: %w", role, err))
+						}
+					}
 				}
-				for _, gr := range grantRules {
-					if err := addRule(gr); err != nil {
-						errs = append(errs, fmt.Errorf("failed to add http grant rule for role %s: %w", role, err))
+				allTargets = append(allTargets, pr.AllowedTargets...)
+				if !delegated {
+					allPublish = append(allPublish, pr.AllowedPublish...)
+					allIngress = append(allIngress, pr.AllowedIngress...)
+					if pr.GetAllowIngressDocuments() {
+						allowIngressDocs = true
 					}
 				}
 			}
-			allTargets = append(allTargets, pr.AllowedTargets...)
-			if !delegated {
-				allPublish = append(allPublish, pr.AllowedPublish...)
-				allIngress = append(allIngress, pr.AllowedIngress...)
-				if pr.GetAllowIngressDocuments() {
-					allowIngressDocs = true
+			for _, dk := range pr.AllowedDeclassifierKeyHashes {
+				if len(dk) != sha256.Size {
+					errs = append(errs, fmt.Errorf("invalid allowed_declassifier_key_hash length %d in role %s", len(dk), role))
+					continue
+				}
+				if err := addFact(biscuit.Fact{Predicate: biscuit.Predicate{
+					Name: api.FactDeclassifierKey,
+					IDs:  []biscuit.Term{biscuit.Bytes(slices.Clone(dk))},
+				}}); err != nil {
+					errs = append(errs, fmt.Errorf("failed to add declassifier_key fact for role %s: %w", role, err))
 				}
 			}
 
 			for _, customEntry := range pr.CustomDatalog {
+				if isTier1 {
+					continue
+				}
 				trimmed := strings.TrimRight(strings.TrimSpace(customEntry), ";")
 				if trimmed == "" {
+					continue
+				}
+				if err := api.ValidateCustomDatalogEntry(trimmed); err != nil {
+					errs = append(errs, fmt.Errorf("rejected custom Datalog entry %q for role %s: %w", customEntry, role, err))
 					continue
 				}
 				fact, err := parser.FromStringFact(trimmed)
@@ -648,29 +992,34 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 		}
 	}
 
-	for _, fact := range api.BuildServiceDatalogFacts(allServices) {
-		if err := addFact(fact); err != nil {
-			errs = append(errs, fmt.Errorf("failed to add service fact: %w", err))
+	// Tier-1 intermediate issuers never emit pre-materialized granted_* or
+	// target_* facts in Block 0; verifiers derive grants solely from signed
+	// /policies Datalog rules keyed on role(...), preventing ceiling bypass.
+	if !isTier1 {
+		for _, fact := range api.BuildServiceDatalogFacts(allServices) {
+			if err := addFact(fact); err != nil {
+				errs = append(errs, fmt.Errorf("failed to add service fact: %w", err))
+			}
 		}
-	}
-	for _, fact := range api.BuildTargetDatalogFacts(allTargets) {
-		if err := addFact(fact); err != nil {
-			errs = append(errs, fmt.Errorf("failed to add target fact: %w", err))
+		for _, fact := range api.BuildTargetDatalogFacts(allTargets) {
+			if err := addFact(fact); err != nil {
+				errs = append(errs, fmt.Errorf("failed to add target fact: %w", err))
+			}
 		}
-	}
-	for _, fact := range api.BuildPublishDatalogFacts(allPublish) {
-		if err := addFact(fact); err != nil {
-			errs = append(errs, fmt.Errorf("failed to add publish fact: %w", err))
+		for _, fact := range api.BuildPublishDatalogFacts(allPublish) {
+			if err := addFact(fact); err != nil {
+				errs = append(errs, fmt.Errorf("failed to add publish fact: %w", err))
+			}
 		}
-	}
-	for _, fact := range api.BuildIngressDatalogFacts(allIngress) {
-		if err := addFact(fact); err != nil {
-			errs = append(errs, fmt.Errorf("failed to add ingress fact: %w", err))
+		for _, fact := range api.BuildIngressDatalogFacts(allIngress) {
+			if err := addFact(fact); err != nil {
+				errs = append(errs, fmt.Errorf("failed to add ingress fact: %w", err))
+			}
 		}
-	}
-	if allowIngressDocs {
-		if err := addFact(api.MarkerFact(api.FactGrantedIngressDocuments)); err != nil {
-			errs = append(errs, fmt.Errorf("failed to add ingress documents grant fact: %w", err))
+		if allowIngressDocs {
+			if err := addFact(api.MarkerFact(api.FactGrantedIngressDocuments)); err != nil {
+				errs = append(errs, fmt.Errorf("failed to add ingress documents grant fact: %w", err))
+			}
 		}
 	}
 
@@ -680,20 +1029,20 @@ func mintBiscuitWithBindingAndRand(rng io.Reader, signingKey ed25519.PrivateKey,
 	// is. Deny by default: the operator posts a policy, then nodes can talk.
 
 	if len(errs) > 0 {
-		return nil, fmt.Errorf("biscuit policy validation failed: %w", errors.Join(errs...))
+		return nil, nil, fmt.Errorf("biscuit policy validation failed: %w", errors.Join(errs...))
 	}
 
 	t, err := builder.Build()
 	if err != nil {
-		return nil, fmt.Errorf("failed to build biscuit: %w", err)
+		return nil, nil, fmt.Errorf("failed to build biscuit: %w", err)
 	}
 
 	bBytes, err := t.Serialize()
 	if err != nil {
-		return nil, fmt.Errorf("failed to serialize biscuit: %w", err)
+		return nil, nil, fmt.Errorf("failed to serialize biscuit: %w", err)
 	}
 
-	return bBytes, nil
+	return bBytes, mintedRoles, nil
 }
 
 // VerifyBiscuit verifies the validity of a Biscuit token.
@@ -846,6 +1195,31 @@ func MintBootstrapBiscuitToken(signingKey ed25519.PrivateKey, remotePeer peer.ID
 	return mintBiscuit(signingKey, remotePeer, []string{role}, expiration, nil, policyRoles, labels)
 }
 
+// ErrHardwarePostureInsufficient is returned when a principal's verified
+// hardware posture does not satisfy the hardware floor of its required role.
+var ErrHardwarePostureInsufficient = errors.New("hardware posture does not satisfy role hardware floor")
+
+// MintBootstrapBiscuitTokenWithHardware is MintBootstrapBiscuitToken with
+// verified Block-0 hardware posture facts. It fails closed with
+// ErrHardwarePostureInsufficient if the primary role's hardware floor is not
+// satisfied rather than returning a role-less Biscuit.
+func MintBootstrapBiscuitTokenWithHardware(signingKey ed25519.PrivateKey, remotePeer peer.ID, role string, expiration time.Time, policyRoles []*api.PolicyRole, labels map[string]string, hw *HardwarePosture) ([]byte, error) {
+	return MintBootstrapBiscuitTokenWithSigner(signingKey, nil, remotePeer, role, expiration, policyRoles, labels, hw)
+}
+
+// MintBootstrapBiscuitTokenWithSigner is MintBootstrapBiscuitTokenWithHardware
+// signed by an opaque crypto.Signer with an optional unified 32-bit RootKeyID.
+func MintBootstrapBiscuitTokenWithSigner(signer stdcrypto.Signer, rootKeyID *uint32, remotePeer peer.ID, role string, expiration time.Time, policyRoles []*api.PolicyRole, labels map[string]string, hw *HardwarePosture) ([]byte, error) {
+	b, mintedRoles, err := mintBiscuitWithBindingAndHardware(rand.Reader, signer, rootKeyID, remotePeer, false, []string{role}, expiration, nil, policyRoles, labels, nil, hw, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(mintedRoles, role) {
+		return nil, fmt.Errorf("%w: role %q requires stronger hardware posture", ErrHardwarePostureInsufficient, role)
+	}
+	return b, nil
+}
+
 // VerifyExpiredAndExtractPeerID checks that the biscuit is signed by one of the
 // trusted keys and returns the peer ID, deliberately WITHOUT enforcing expiry.
 // Only the refresh flow may use it: a node refreshes precisely because its token
@@ -912,7 +1286,15 @@ func extractPeerID(trustedPublicKeys []ed25519.PublicKey, biscuitData []byte, ti
 		}
 	}
 
-	// Extract the peer ID using Datalog query
+	return ExtractPeerIDFromAuthorizer(authorizer)
+}
+
+// ExtractPeerIDFromAuthorizer queries the unique authority node() fact from an
+// already-verified Authorizer, rejecting missing or ambiguous duplicate facts.
+func ExtractPeerIDFromAuthorizer(authorizer biscuit.Authorizer) (peer.ID, error) {
+	if authorizer == nil {
+		return "", errors.New("nil authorizer")
+	}
 	facts, err := authorizer.Query(biscuit.Rule{
 		Head: biscuit.Predicate{Name: "get_peer", IDs: []biscuit.Term{biscuit.Variable("p")}},
 		Body: []biscuit.Predicate{{Name: api.FactNode, IDs: []biscuit.Term{biscuit.Variable("p")}}},
@@ -920,27 +1302,24 @@ func extractPeerID(trustedPublicKeys []ed25519.PublicKey, biscuitData []byte, ti
 	if err != nil {
 		return "", fmt.Errorf("query failed: %w", err)
 	}
-
 	if len(facts) == 0 {
 		return "", fmt.Errorf("no %s fact found in biscuit", api.FactNode)
 	}
-
-	// Extract value from fact
+	if len(facts) != 1 {
+		return "", fmt.Errorf("ambiguous %s facts in biscuit (%d found, expected 1)", api.FactNode, len(facts))
+	}
 	pred := facts[0].Predicate
 	if len(pred.IDs) != 1 {
 		return "", fmt.Errorf("unexpected fact structure")
 	}
-
 	strVal, ok := pred.IDs[0].(biscuit.String)
 	if !ok {
 		return "", fmt.Errorf("node fact value is not a string")
 	}
-
 	pID, err := peer.Decode(string(strVal))
 	if err != nil {
 		return "", fmt.Errorf("invalid peer ID in biscuit: %w", err)
 	}
-
 	return pID, nil
 }
 
@@ -977,12 +1356,33 @@ func newAuthorizer(b *biscuit.Biscuit, key ed25519.PublicKey, timeout time.Durat
 	return fresh.Authorizer(key, AuthorizerOptions(timeout)...)
 }
 
+func newAuthorizerWithKey(b *biscuit.Biscuit, key stdcrypto.PublicKey, timeout time.Duration) (biscuit.Authorizer, error) {
+	if b == nil {
+		return nil, errors.New("nil biscuit")
+	}
+	raw, err := b.Serialize()
+	if err != nil {
+		return nil, err
+	}
+	fresh, err := biscuit.Unmarshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	return fresh.AuthorizerFrom(key, AuthorizerOptions(timeout)...)
+}
+
 // RequireRole checks that the token carries role(expectedRole) under the given
 // key. It checks nothing else: a token received from a peer must already have
 // passed VerifyBiscuitAndGetKey, which is where expiry and the peer binding are
 // enforced, and key must be the key that verified it.
 func RequireRole(b *biscuit.Biscuit, key ed25519.PublicKey, expectedRole string, timeout time.Duration) error {
-	authorizer, err := newAuthorizer(b, key, timeout)
+	return RequireRoleWithKey(b, key, expectedRole, timeout)
+}
+
+// RequireRoleWithKey is RequireRole supporting any Biscuit v3.3 crypto.PublicKey
+// (Ed25519 or P-256).
+func RequireRoleWithKey(b *biscuit.Biscuit, key stdcrypto.PublicKey, expectedRole string, timeout time.Duration) error {
+	authorizer, err := newAuthorizerWithKey(b, key, timeout)
 	if err != nil {
 		return fmt.Errorf("failed to create authorizer: %w", err)
 	}
@@ -1010,11 +1410,45 @@ func RequireRole(b *biscuit.Biscuit, key ed25519.PublicKey, expectedRole string,
 // have passed verification and key must be the key that verified it; what
 // is decided here is the grant alone.
 func RequirePublish(b *biscuit.Biscuit, key ed25519.PublicKey, svcType, svcName string, policyRules []biscuit.Rule, timeout time.Duration) error {
-	authorizer, err := newAuthorizer(b, key, timeout)
+	return RequirePublishWithFloor(b, key, svcType, svcName, policyRules, 0, timeout)
+}
+
+// NewScopedAuthorizer constructs a fresh Authorizer for b under key (Ed25519
+// or P-256) and attaches AttachTier1RoleCeilingCheck whenever tier1Scope is
+// non-nil so caller-loaded mesh rules cannot derive roles outside a Tier-1
+// cell's IssuerScopeConstraints.
+func NewScopedAuthorizer(b *biscuit.Biscuit, key stdcrypto.PublicKey, tier1Scope *api.IssuerScopeConstraints, timeout time.Duration) (biscuit.Authorizer, error) {
+	auth, err := newAuthorizerWithKey(b, key, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if tier1Scope != nil {
+		AttachTier1RoleCeilingCheck(auth, tier1Scope)
+	}
+	return auth, nil
+}
+
+// RequirePublishWithFloor evaluates RequirePublish while enforcing a dynamic
+// auditor_tier_floor downgrade rank against server/role hardware constraints.
+func RequirePublishWithFloor(b *biscuit.Biscuit, key ed25519.PublicKey, svcType, svcName string, policyRules []biscuit.Rule, auditorTierFloorRank int64, timeout time.Duration) error {
+	return RequirePublishWithKey(b, key, svcType, svcName, policyRules, auditorTierFloorRank, timeout, nil)
+}
+
+// RequirePublishWithKey is RequirePublishWithFloor supporting any Ed25519 or
+// P-256 verifying public key and optional Tier-1 IssuerScopeConstraints.
+func RequirePublishWithKey(b *biscuit.Biscuit, key stdcrypto.PublicKey, svcType, svcName string, policyRules []biscuit.Rule, auditorTierFloorRank int64, timeout time.Duration, tier1Scope *api.IssuerScopeConstraints) error {
+	authorizer, err := NewScopedAuthorizer(b, key, tier1Scope, timeout)
 	if err != nil {
 		return fmt.Errorf("failed to create authorizer: %w", err)
 	}
+	if err := injectHardwareAuthorizerContext(authorizer, auditorTierFloorRank); err != nil {
+		return fmt.Errorf("failed to prepare hardware context: %w", err)
+	}
 	authorizer.AddFact(api.PublishFact(svcType, svcName))
+	for _, r := range api.BaselineHWRules {
+		authorizer.AddRule(r)
+	}
+	authorizer.AddCheck(api.BaselineHWPolicyCheck)
 	for _, r := range policyRules {
 		authorizer.AddRule(r)
 	}
@@ -1034,11 +1468,30 @@ func RequirePublish(b *biscuit.Biscuit, key ed25519.PublicKey, svcType, svcName 
 // and an ingress() fact. b must have passed verification and key must be the
 // key that verified it.
 func RequireIngress(b *biscuit.Biscuit, key ed25519.PublicKey, svcType, svcName, mode string, policyRules []biscuit.Rule, timeout time.Duration) error {
-	authorizer, err := newAuthorizer(b, key, timeout)
+	return RequireIngressWithFloor(b, key, svcType, svcName, mode, policyRules, 0, timeout)
+}
+
+// RequireIngressWithFloor evaluates RequireIngress while enforcing a dynamic
+// auditor_tier_floor downgrade rank against role hardware constraints.
+func RequireIngressWithFloor(b *biscuit.Biscuit, key ed25519.PublicKey, svcType, svcName, mode string, policyRules []biscuit.Rule, auditorTierFloorRank int64, timeout time.Duration) error {
+	return RequireIngressWithKey(b, key, svcType, svcName, mode, policyRules, auditorTierFloorRank, timeout, nil)
+}
+
+// RequireIngressWithKey is RequireIngressWithFloor supporting any Ed25519 or
+// P-256 verifying public key and optional Tier-1 IssuerScopeConstraints.
+func RequireIngressWithKey(b *biscuit.Biscuit, key stdcrypto.PublicKey, svcType, svcName, mode string, policyRules []biscuit.Rule, auditorTierFloorRank int64, timeout time.Duration, tier1Scope *api.IssuerScopeConstraints) error {
+	authorizer, err := NewScopedAuthorizer(b, key, tier1Scope, timeout)
 	if err != nil {
 		return fmt.Errorf("failed to create authorizer: %w", err)
 	}
+	if err := injectHardwareAuthorizerContext(authorizer, auditorTierFloorRank); err != nil {
+		return fmt.Errorf("failed to prepare hardware context: %w", err)
+	}
 	authorizer.AddFact(api.IngressFact(svcType, svcName, mode))
+	for _, r := range api.BaselineHWRules {
+		authorizer.AddRule(r)
+	}
+	authorizer.AddCheck(api.BaselineHWPolicyCheck)
 	for _, r := range policyRules {
 		authorizer.AddRule(r)
 	}
@@ -1056,10 +1509,24 @@ func RequireIngress(b *biscuit.Biscuit, key ed25519.PublicKey, svcType, svcName,
 // over the token's granted_ingress_documents(true) fact or mesh policy rules
 // derived from PolicyRole.allow_ingress_documents or EgressDestination.
 func RequireIngressDocuments(b *biscuit.Biscuit, key ed25519.PublicKey, policyRules []biscuit.Rule, timeout time.Duration) error {
-	authorizer, err := newAuthorizer(b, key, timeout)
+	return RequireIngressDocumentsWithKey(b, key, policyRules, 0, timeout, nil)
+}
+
+// RequireIngressDocumentsWithKey is RequireIngressDocuments supporting any
+// Ed25519 or P-256 verifying public key, dynamic auditor_tier_floor downgrade rank,
+// and optional Tier-1 IssuerScopeConstraints.
+func RequireIngressDocumentsWithKey(b *biscuit.Biscuit, key stdcrypto.PublicKey, policyRules []biscuit.Rule, auditorTierFloorRank int64, timeout time.Duration, tier1Scope *api.IssuerScopeConstraints) error {
+	authorizer, err := NewScopedAuthorizer(b, key, tier1Scope, timeout)
 	if err != nil {
 		return fmt.Errorf("failed to create authorizer: %w", err)
 	}
+	if err := injectHardwareAuthorizerContext(authorizer, auditorTierFloorRank); err != nil {
+		return fmt.Errorf("failed to prepare hardware context: %w", err)
+	}
+	for _, r := range api.BaselineHWRules {
+		authorizer.AddRule(r)
+	}
+	authorizer.AddCheck(api.BaselineHWPolicyCheck)
 	for _, r := range policyRules {
 		authorizer.AddRule(r)
 	}
@@ -1072,25 +1539,147 @@ func RequireIngressDocuments(b *biscuit.Biscuit, key ed25519.PublicKey, policyRu
 	return nil
 }
 
-// VerifiedBiscuitClaims holds the authority facts, effective expiration,
-// revocation IDs, and TaskAuthorizationRule chain extracted from a verified
-// Biscuit token.
+// VerifiedBiscuitClaims holds the authority facts, hardware posture, effective
+// expiration, revocation IDs, TaskAuthorizationRule chain, and parsed
+// third-party blocks extracted from a verified Biscuit token.
 type VerifiedBiscuitClaims struct {
-	Biscuit         *biscuit.Biscuit
-	VerifyingKey    ed25519.PublicKey
-	User            string
-	Email           string
-	Groups          []string
-	IdpRoles        []string
-	Roles           []string
-	Labels          map[string]string
-	Claims          map[string][]string
-	NodePeerID      string
-	ActorNodePeerID string
-	ClientPeerID    string
-	Expiration      time.Time
-	RevocationIDs   [][]byte
-	TaskRules       []*api.TaskAuthorizationRule
+	Biscuit            *biscuit.Biscuit
+	Parsed             *ParsedInboundBiscuit
+	VerifyingKey       ed25519.PublicKey
+	VerifyingPublicKey stdcrypto.PublicKey
+	// Tier1Scope carries a cloned IssuerScopeConstraints whenever the token was
+	// verified under a Tier-1 intermediate issuer cert (0x1/0x2), so callers
+	// constructing an Authorizer via NewAuthorizer automatically re-attach
+	// AttachTier1RoleCeilingCheck before loading mesh Datalog rules.
+	Tier1Scope         *api.IssuerScopeConstraints
+	User               string
+	Email              string
+	Groups             []string
+	IdpRoles           []string
+	Roles              []string
+	Labels             map[string]string
+	Claims             map[string][]string
+	NodePeerID         string
+	ActorNodePeerID    string
+	ClientPeerID       string
+	HWTier             api.HardwareTier
+	HWRank             int64
+	HasHWTier          bool
+	HWFamily           string
+	HWCapMask          uint64
+	HWKeyHash          []byte
+	TupleDigest        []byte
+	ActorHWTier        api.HardwareTier
+	ActorHWRank        int64
+	HasActorHWTier     bool
+	ActorHWFamily      string
+	ActorHWCapMask     uint64
+	ActorHWKeyHash     []byte
+	ActorTupleDigest   []byte
+	EffectiveHWRank    int64
+	EffectiveHWTier    api.HardwareTier
+	EffectiveHWCapMask uint64
+	Expiration         time.Time
+	RevocationIDs      [][]byte
+	TaskRules          []*api.TaskAuthorizationRule
+
+	allUsers       []string
+	allPeerIDs     []string
+	allHWKeyHashes [][sha256.Size]byte
+}
+
+// PeerIDs returns the deduplicated canonical peer IDs bound to this token
+// across node, actor_node, and client_peer_id.
+func (c *VerifiedBiscuitClaims) PeerIDs() []string {
+	if c == nil {
+		return nil
+	}
+	out := make([]string, 0, 3+len(c.allPeerIDs))
+	for _, pid := range []string{c.NodePeerID, c.ActorNodePeerID, c.ClientPeerID} {
+		if pid != "" && !slices.Contains(out, pid) {
+			out = append(out, pid)
+		}
+	}
+	for _, pid := range c.allPeerIDs {
+		if pid != "" && !slices.Contains(out, pid) {
+			out = append(out, pid)
+		}
+	}
+	return out
+}
+
+// SubjectDigests returns the deduplicated canonical 32-byte
+// SHA-256(issuer || 0x00 || subject) digests bound to this token.
+func (c *VerifiedBiscuitClaims) SubjectDigests() [][sha256.Size]byte {
+	if c == nil {
+		return nil
+	}
+	issuers := c.Claims["iss"]
+	if len(issuers) == 0 {
+		return nil
+	}
+	subjects := make([]string, 0, 1+len(c.allUsers)+len(c.Claims["sub"]))
+	if c.User != "" {
+		subjects = append(subjects, c.User)
+	}
+	for _, u := range c.allUsers {
+		if u != "" && !slices.Contains(subjects, u) {
+			subjects = append(subjects, u)
+		}
+	}
+	for _, sub := range c.Claims["sub"] {
+		if sub != "" && !slices.Contains(subjects, sub) {
+			subjects = append(subjects, sub)
+		}
+	}
+	if len(subjects) == 0 {
+		return nil
+	}
+	var out [][sha256.Size]byte
+	for _, iss := range issuers {
+		for _, sub := range subjects {
+			if d, err := api.SubjectRevocationDigest(iss, sub); err == nil && !slices.Contains(out, d) {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+// HWKeyHashes returns the deduplicated 32-byte hardware key hashes bound to
+// this token across hw_key_hash, actor_hw_key_hash, and verified third-party
+// block signers (e.g. tp_hw_pop, tp_declassify, tp_attest, tp_auditor_verdict).
+func (c *VerifiedBiscuitClaims) HWKeyHashes() [][sha256.Size]byte {
+	if c == nil {
+		return nil
+	}
+	capHint := 2 + len(c.allHWKeyHashes)
+	if c.Parsed != nil {
+		capHint += len(c.Parsed.ThirdPartyBlocks)
+	}
+	out := make([][sha256.Size]byte, 0, capHint)
+	for _, raw := range [][]byte{c.HWKeyHash, c.ActorHWKeyHash} {
+		if len(raw) == sha256.Size {
+			var h [sha256.Size]byte
+			copy(h[:], raw)
+			if !slices.Contains(out, h) {
+				out = append(out, h)
+			}
+		}
+	}
+	for _, h := range c.allHWKeyHashes {
+		if !slices.Contains(out, h) {
+			out = append(out, h)
+		}
+	}
+	if c.Parsed != nil {
+		for _, tp := range c.Parsed.ThirdPartyBlocks {
+			if tp.KeyHash != ([sha256.Size]byte{}) && !slices.Contains(out, tp.KeyHash) {
+				out = append(out, tp.KeyHash)
+			}
+		}
+	}
+	return out
 }
 
 // IdentityClaimsMap returns the attested identity claims keyed by Datalog fact
@@ -1144,13 +1733,21 @@ func (c *VerifiedBiscuitClaims) InnermostTaskName() string {
 }
 
 // InspectVerifiedBiscuit parses a Biscuit, validates its appended tar_block
-// chain, verifies its signature and expiration against trustedPublicKeys, and
-// extracts its authority claims and effective expiration.
+// and third-party block chain, verifies its signature and expiration against
+// trustedPublicKeys, and extracts its authority claims, hardware posture, and
+// effective expiration.
 func InspectVerifiedBiscuit(biscuitData []byte, trustedPublicKeys []ed25519.PublicKey, timeout time.Duration) (*VerifiedBiscuitClaims, error) {
-	b, rules, err := UnmarshalInbound(biscuitData)
+	return InspectVerifiedBiscuitWithOptions(biscuitData, trustedPublicKeys, timeout, InboundVerifyOptions{})
+}
+
+// InspectVerifiedBiscuitWithOptions is InspectVerifiedBiscuit with explicit
+// pre-ECDSA third-party verification and hardware-key revocation options.
+func InspectVerifiedBiscuitWithOptions(biscuitData []byte, trustedPublicKeys []ed25519.PublicKey, timeout time.Duration, opts InboundVerifyOptions) (*VerifiedBiscuitClaims, error) {
+	parsed, err := UnmarshalInboundWithOptions(biscuitData, opts)
 	if err != nil {
 		return nil, err
 	}
+	b := parsed.Biscuit
 
 	authOpts := AuthorizerOptions(timeout)
 	var authorizer biscuit.Authorizer
@@ -1175,23 +1772,79 @@ func InspectVerifiedBiscuit(biscuitData []byte, trustedPublicKeys []ed25519.Publ
 	if authorizer == nil {
 		return nil, fmt.Errorf("signature or expiration verification failed: %v", lastErr)
 	}
+	return extractVerifiedClaims(parsed, authorizer, verifyingKey, time.Now(), false)
+}
+
+// InspectVerifiedBiscuitWithScope verifies biscuitData once via
+// VerifyBiscuitWithScopeAuthorizer (honoring opts.Now, opts.Inbound, RootKeyID
+// dispatch, Ed25519/P-256 keys, and Tier-1 ceilings) and extracts its claims.
+func InspectVerifiedBiscuitWithScope(biscuitData []byte, timeout time.Duration, opts ScopedVerifyOptions) (*VerifiedBiscuitClaims, error) {
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	opts.Now = now
+	parsed, authorizer, verifyingKey, _, _, tier1Cert, err := VerifyBiscuitWithScopeAuthorizer(biscuitData, "", timeout, opts)
+	if err != nil {
+		return nil, err
+	}
+	claims, err := extractVerifiedClaims(parsed, authorizer, verifyingKey, now, opts.AllowExpired)
+	if err != nil {
+		return nil, err
+	}
+	if tier1Cert != nil && tier1Cert.GetScope() != nil {
+		claims.Tier1Scope = proto.Clone(tier1Cert.GetScope()).(*api.IssuerScopeConstraints)
+	}
+	return claims, nil
+}
+
+// NewAuthorizer constructs a fresh, race-safe Authorizer for c using either
+// VerifyingPublicKey (Ed25519 or P-256) or legacy VerifyingKey, and
+// automatically attaches AttachTier1RoleCeilingCheck whenever c was minted by
+// a Tier-1 intermediate cell so caller-loaded mesh rules cannot derive roles
+// outside the cell's IssuerScopeConstraints.
+func (c *VerifiedBiscuitClaims) NewAuthorizer(timeout time.Duration) (biscuit.Authorizer, error) {
+	if c == nil || c.Biscuit == nil {
+		return nil, errors.New("missing verified biscuit claims")
+	}
+	pub := c.VerifyingPublicKey
+	if api.IsNilInterfaceOrValue(pub) && len(c.VerifyingKey) > 0 {
+		pub = c.VerifyingKey
+	}
+	if api.IsNilInterfaceOrValue(pub) {
+		return nil, errors.New("missing verifying public key on verified biscuit claims")
+	}
+	auth, err := newAuthorizerWithKey(c.Biscuit, pub, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if c.Tier1Scope != nil {
+		AttachTier1RoleCeilingCheck(auth, c.Tier1Scope)
+	}
+	return auth, nil
+}
+
+func extractVerifiedClaims(parsed *ParsedInboundBiscuit, authorizer biscuit.Authorizer, verifyingPub stdcrypto.PublicKey, now time.Time, allowExpired bool) (*VerifiedBiscuitClaims, error) {
+	b := parsed.Biscuit
+	rules := parsed.TaskRules
+	edPub, _ := verifyingPub.(ed25519.PublicKey)
 
 	expiry, err := expirationOf(authorizer)
 	if err != nil {
 		return nil, err
 	}
 	expiry = api.EffectiveTARExpiration(expiry, rules)
-	if !time.Now().Before(expiry) {
+	if !allowExpired && !now.Before(expiry) {
 		return nil, fmt.Errorf("token tar_block expired at %s", expiry.UTC().Format(time.RFC3339))
 	}
 
-	queryStrings := func(factName string) []string {
+	queryStrings := func(factName string) ([]string, error) {
 		facts, err := authorizer.Query(biscuit.Rule{
 			Head: biscuit.Predicate{Name: "q", IDs: []biscuit.Term{biscuit.Variable("v")}},
 			Body: []biscuit.Predicate{{Name: factName, IDs: []biscuit.Term{biscuit.Variable("v")}}},
 		})
 		if err != nil {
-			return nil
+			return nil, fmt.Errorf("query %s facts failed: %w", factName, err)
 		}
 		var out []string
 		for _, f := range facts {
@@ -1202,96 +1855,278 @@ func InspectVerifiedBiscuit(biscuitData []byte, trustedPublicKeys []ed25519.Publ
 			}
 		}
 		sort.Strings(out)
-		return out
+		return out, nil
 	}
-	firstString := func(factName string) string {
-		vals := queryStrings(factName)
+	firstOf := func(vals []string) string {
 		if len(vals) == 0 {
 			return ""
 		}
 		return vals[0]
 	}
 
-	canonicalPeer := func(factName string) (string, error) {
-		raw := firstString(factName)
-		if raw == "" {
-			return "", nil
-		}
-		p, err := peer.Decode(raw)
+	queryCanonicalPeers := func(factName string) ([]string, error) {
+		raws, err := queryStrings(factName)
 		if err != nil {
-			return "", fmt.Errorf("invalid %s peer ID in biscuit: %w", factName, err)
+			return nil, err
 		}
-		return p.String(), nil
+		out := make([]string, 0, len(raws))
+		for _, raw := range raws {
+			if raw == "" {
+				continue
+			}
+			p, err := peer.Decode(raw)
+			if err != nil {
+				return nil, fmt.Errorf("invalid %s peer ID in biscuit: %w", factName, err)
+			}
+			canonical := p.String()
+			if !slices.Contains(out, canonical) {
+				out = append(out, canonical)
+			}
+		}
+		return out, nil
 	}
-	nodePeerID, err := canonicalPeer(api.FactNode)
+
+	users, err := queryStrings(api.FactUser)
 	if err != nil {
 		return nil, err
 	}
-	actorNodePeerID, err := canonicalPeer(api.FactActorNode)
+	emails, err := queryStrings(api.FactEmail)
 	if err != nil {
 		return nil, err
 	}
-	clientPeerID, err := canonicalPeer(api.FactClientPeerID)
+	groups, err := queryStrings(api.FactGroup)
 	if err != nil {
 		return nil, err
+	}
+	idpRoles, err := queryStrings(api.FactIdpRole)
+	if err != nil {
+		return nil, err
+	}
+	roles, err := queryStrings(api.FactRole)
+	if err != nil {
+		return nil, err
+	}
+	nodePeerIDs, err := queryCanonicalPeers(api.FactNode)
+	if err != nil {
+		return nil, err
+	}
+	actorNodePeerIDs, err := queryCanonicalPeers(api.FactActorNode)
+	if err != nil {
+		return nil, err
+	}
+	clientPeerIDs, err := queryCanonicalPeers(api.FactClientPeerID)
+	if err != nil {
+		return nil, err
+	}
+	var allPeerIDs []string
+	for _, list := range [][]string{nodePeerIDs, actorNodePeerIDs, clientPeerIDs} {
+		for _, pid := range list {
+			if !slices.Contains(allPeerIDs, pid) {
+				allPeerIDs = append(allPeerIDs, pid)
+			}
+		}
 	}
 
 	var labels map[string]string
-	if labelFacts, lErr := authorizer.Query(biscuit.Rule{
+	labelFacts, lErr := authorizer.Query(biscuit.Rule{
 		Head: biscuit.Predicate{Name: "q", IDs: []biscuit.Term{biscuit.Variable("k"), biscuit.Variable("v")}},
 		Body: []biscuit.Predicate{{Name: api.FactLabel, IDs: []biscuit.Term{biscuit.Variable("k"), biscuit.Variable("v")}}},
-	}); lErr == nil {
-		for _, f := range labelFacts {
-			if len(f.IDs) == 2 {
-				k, okK := f.IDs[0].(biscuit.String)
-				v, okV := f.IDs[1].(biscuit.String)
-				if okK && okV {
-					if labels == nil {
-						labels = make(map[string]string)
-					}
-					labels[string(k)] = string(v)
+	})
+	if lErr != nil {
+		return nil, fmt.Errorf("query %s facts failed: %w", api.FactLabel, lErr)
+	}
+	for _, f := range labelFacts {
+		if len(f.IDs) == 2 {
+			k, okK := f.IDs[0].(biscuit.String)
+			v, okV := f.IDs[1].(biscuit.String)
+			if okK && okV {
+				if labels == nil {
+					labels = make(map[string]string)
 				}
+				labels[string(k)] = string(v)
 			}
 		}
 	}
 
 	var attestedClaims map[string][]string
-	if claimFacts, cErr := authorizer.Query(biscuit.Rule{
+	claimFacts, cErr := authorizer.Query(biscuit.Rule{
 		Head: biscuit.Predicate{Name: "q", IDs: []biscuit.Term{biscuit.Variable("k"), biscuit.Variable("v")}},
 		Body: []biscuit.Predicate{{Name: api.FactClaim, IDs: []biscuit.Term{biscuit.Variable("k"), biscuit.Variable("v")}}},
-	}); cErr == nil {
-		for _, f := range claimFacts {
-			if len(f.IDs) == 2 {
-				k, okK := f.IDs[0].(biscuit.String)
-				v, okV := f.IDs[1].(biscuit.String)
-				if okK && okV {
-					if attestedClaims == nil {
-						attestedClaims = make(map[string][]string)
+	})
+	if cErr != nil {
+		return nil, fmt.Errorf("query %s facts failed: %w", api.FactClaim, cErr)
+	}
+	for _, f := range claimFacts {
+		if len(f.IDs) == 2 {
+			k, okK := f.IDs[0].(biscuit.String)
+			v, okV := f.IDs[1].(biscuit.String)
+			if okK && okV {
+				if attestedClaims == nil {
+					attestedClaims = make(map[string][]string)
+				}
+				attestedClaims[string(k)] = append(attestedClaims[string(k)], string(v))
+			}
+		}
+	}
+	for k := range attestedClaims {
+		sort.Strings(attestedClaims[k])
+	}
+
+	queryBytes32 := func(factName string) ([][sha256.Size]byte, error) {
+		facts, err := authorizer.Query(biscuit.Rule{
+			Head: biscuit.Predicate{Name: "q", IDs: []biscuit.Term{biscuit.Variable("v")}},
+			Body: []biscuit.Predicate{{Name: factName, IDs: []biscuit.Term{biscuit.Variable("v")}}},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("query %s facts failed: %w", factName, err)
+		}
+		var out [][sha256.Size]byte
+		for _, f := range facts {
+			if len(f.IDs) == 1 {
+				if bVal, ok := f.IDs[0].(biscuit.Bytes); ok && len(bVal) == sha256.Size {
+					var h [sha256.Size]byte
+					copy(h[:], bVal)
+					if !slices.Contains(out, h) {
+						out = append(out, h)
 					}
-					attestedClaims[string(k)] = append(attestedClaims[string(k)], string(v))
 				}
 			}
 		}
-		for k := range attestedClaims {
-			sort.Strings(attestedClaims[k])
+		sort.Slice(out, func(i, j int) bool {
+			return string(out[i][:]) < string(out[j][:])
+		})
+		return out, nil
+	}
+
+	hwKeyHashes, err := queryBytes32(api.FactHWKeyHash)
+	if err != nil {
+		return nil, err
+	}
+	actorHWKeyHashes, err := queryBytes32(api.FactActorHWKeyHash)
+	if err != nil {
+		return nil, err
+	}
+	tupleDigests, err := queryBytes32(api.FactTupleDigest)
+	if err != nil {
+		return nil, err
+	}
+	actorTupleDigests, err := queryBytes32(api.FactActorTupleDigest)
+	if err != nil {
+		return nil, err
+	}
+	var allHWKeyHashes [][sha256.Size]byte
+	for _, list := range [][][sha256.Size]byte{hwKeyHashes, actorHWKeyHashes} {
+		for _, h := range list {
+			if !slices.Contains(allHWKeyHashes, h) {
+				allHWKeyHashes = append(allHWKeyHashes, h)
+			}
 		}
+	}
+	var hwKeyHash, actorHWKeyHash, tupleDigest, actorTupleDigest []byte
+	if len(hwKeyHashes) > 0 {
+		hwKeyHash = slices.Clone(hwKeyHashes[0][:])
+	}
+	if len(actorHWKeyHashes) > 0 {
+		actorHWKeyHash = slices.Clone(actorHWKeyHashes[0][:])
+	}
+	if len(tupleDigests) > 0 {
+		tupleDigest = slices.Clone(tupleDigests[0][:])
+	}
+	if len(actorTupleDigests) > 0 {
+		actorTupleDigest = slices.Clone(actorTupleDigests[0][:])
+	}
+
+	hwFamilies, err := queryStrings(api.FactHWFamily)
+	if err != nil {
+		return nil, err
+	}
+	actorHWFamilies, err := queryStrings(api.FactActorHWFamily)
+	if err != nil {
+		return nil, err
+	}
+	hwRank, hasHWTier, err := queryHardwareTierRank(authorizer, api.FactHWTier)
+	if err != nil {
+		return nil, err
+	}
+	actorHWRank, hasActorHWTier, err := queryHardwareTierRank(authorizer, api.FactActorHWTier)
+	if err != nil {
+		return nil, err
+	}
+	hwCaps, err := queryHardwareCapMask(authorizer, api.FactHWCap)
+	if err != nil {
+		return nil, err
+	}
+	actorHWCaps, err := queryHardwareCapMask(authorizer, api.FactActorHWCap)
+	if err != nil {
+		return nil, err
+	}
+
+	hwTier, err := api.HardwareTierFromRank(hwRank)
+	if err != nil {
+		hwTier = api.HardwareTier_HARDWARE_TIER_4_SOFTWARE_ONLY
+		hwRank = api.HardwareRankSoftwareOnly
+	}
+	delegated := len(actorNodePeerIDs) > 0 && len(nodePeerIDs) == 0
+	actorHWTier := hwTier
+	if delegated {
+		if t, tErr := api.HardwareTierFromRank(actorHWRank); tErr == nil {
+			actorHWTier = t
+		} else {
+			actorHWTier = api.HardwareTier_HARDWARE_TIER_4_SOFTWARE_ONLY
+			actorHWRank = api.HardwareRankSoftwareOnly
+		}
+	} else {
+		actorHWRank = hwRank
+		actorHWCaps = hwCaps
+	}
+	effRank := api.EffectiveHardwareRank(hwTier, actorHWTier, api.HardwareTier_HARDWARE_TIER_UNSPECIFIED, delegated)
+	effTier, err := api.HardwareTierFromRank(effRank)
+	if err != nil {
+		effTier = api.HardwareTier_HARDWARE_TIER_4_SOFTWARE_ONLY
+		effRank = api.HardwareRankSoftwareOnly
+	}
+	effCaps := hwCaps
+	if delegated {
+		effCaps = hwCaps & actorHWCaps
 	}
 
 	return &VerifiedBiscuitClaims{
-		Biscuit:         b,
-		VerifyingKey:    verifyingKey,
-		User:            firstString(api.FactUser),
-		Email:           firstString(api.FactEmail),
-		Groups:          queryStrings(api.FactGroup),
-		IdpRoles:        queryStrings(api.FactIdpRole),
-		Roles:           queryStrings(api.FactRole),
-		Labels:          labels,
-		Claims:          attestedClaims,
-		NodePeerID:      nodePeerID,
-		ActorNodePeerID: actorNodePeerID,
-		ClientPeerID:    clientPeerID,
-		Expiration:      expiry,
-		RevocationIDs:   b.RevocationIds(),
-		TaskRules:       rules,
+		Biscuit:            b,
+		Parsed:             parsed,
+		VerifyingKey:       edPub,
+		VerifyingPublicKey: verifyingPub,
+		User:               firstOf(users),
+		Email:              firstOf(emails),
+		Groups:             groups,
+		IdpRoles:           idpRoles,
+		Roles:              roles,
+		Labels:             labels,
+		Claims:             attestedClaims,
+		NodePeerID:         firstOf(nodePeerIDs),
+		ActorNodePeerID:    firstOf(actorNodePeerIDs),
+		ClientPeerID:       firstOf(clientPeerIDs),
+		HWTier:             hwTier,
+		HWRank:             hwRank,
+		HasHWTier:          hasHWTier,
+		HWFamily:           firstOf(hwFamilies),
+		HWCapMask:          hwCaps,
+		HWKeyHash:          hwKeyHash,
+		TupleDigest:        tupleDigest,
+		ActorHWTier:        actorHWTier,
+		ActorHWRank:        actorHWRank,
+		HasActorHWTier:     hasActorHWTier,
+		ActorHWFamily:      firstOf(actorHWFamilies),
+		ActorHWCapMask:     actorHWCaps,
+		ActorHWKeyHash:     actorHWKeyHash,
+		ActorTupleDigest:   actorTupleDigest,
+		EffectiveHWRank:    effRank,
+		EffectiveHWTier:    effTier,
+		EffectiveHWCapMask: effCaps,
+		Expiration:         expiry,
+		RevocationIDs:      b.RevocationIds(),
+		allUsers:           users,
+		allPeerIDs:         allPeerIDs,
+		allHWKeyHashes:     allHWKeyHashes,
+		TaskRules:          rules,
 	}, nil
 }

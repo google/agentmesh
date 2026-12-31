@@ -15,6 +15,8 @@
 package ratelimit
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -71,4 +73,101 @@ func TestPeerRateLimiter(t *testing.T) {
 	if !prl.Allow(peer1) {
 		t.Error("Expected evicted peer1 to be allowed again with new limiter")
 	}
+}
+
+func TestPeerRateLimiterTryReserve(t *testing.T) {
+	tests := []struct {
+		name      string
+		consume   int
+		wantToken bool
+	}{
+		{name: "unseen key reserves token", consume: 0, wantToken: true},
+		{name: "partially consumed burst reserves token", consume: 1, wantToken: true},
+		{name: "exhausted burst denies reservation", consume: 2, wantToken: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prl, err := NewPeerRateLimiterWithRate(16, 0.001, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 0; i < tc.consume; i++ {
+				if !prl.Allow("k") {
+					t.Fatalf("Allow call %d failed unexpectedly", i)
+				}
+			}
+			refund, ok := prl.TryReserve("k")
+			if ok != tc.wantToken {
+				t.Fatalf("TryReserve() ok = %v, want %v", ok, tc.wantToken)
+			}
+			if !tc.wantToken {
+				if refund != nil {
+					t.Fatalf("expected nil refund when reservation failed")
+				}
+				return
+			}
+			if refund == nil {
+				t.Fatal("expected non-nil refund function on successful reservation")
+			}
+			// Refunding restores the exact token once (idempotent on duplicate calls).
+			refund()
+			refund()
+			refund2, ok2 := prl.TryReserve("k")
+			if !ok2 {
+				t.Fatal("TryReserve() after refund failed unexpectedly")
+			}
+			// On consume==1 with burst==2, consuming the single refunded token
+			// must leave 0 tokens available (duplicate refund must not credit +2).
+			if tc.consume == 1 {
+				if extraRefund, extraOK := prl.TryReserve("k"); extraOK {
+					extraRefund()
+					t.Fatal("duplicate refund() over-credited burst beyond ceiling")
+				}
+			}
+			refund2()
+		})
+	}
+
+	t.Run("concurrent wave stays within burst", func(t *testing.T) {
+		const burst = 3
+		const workers = 20
+		prl, err := NewPeerRateLimiterWithRate(16, 0.001, burst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var reserved atomic.Int32
+		refunds := make(chan func(), workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if refund, ok := prl.TryReserve("wave"); ok {
+					reserved.Add(1)
+					refunds <- refund
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(refunds)
+		if got := reserved.Load(); got != burst {
+			t.Fatalf("concurrent TryReserve() succeeded %d times, want %d", got, burst)
+		}
+		for refund := range refunds {
+			refund()
+		}
+		for i := 0; i < burst; i++ {
+			refund, ok := prl.TryReserve("wave")
+			if !ok {
+				t.Fatalf("TryReserve() after refund %d failed", i)
+			}
+			_ = refund
+		}
+		if _, ok := prl.TryReserve("wave"); ok {
+			t.Fatal("TryReserve() exceeded burst after re-consuming refunded tokens")
+		}
+	})
 }

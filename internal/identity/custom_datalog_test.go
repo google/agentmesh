@@ -46,12 +46,18 @@ func TestMintSkipsRuleFormCustomDatalog(t *testing.T) {
 	}
 
 	t.Run("rule-form entries are skipped, not fatal", func(t *testing.T) {
-		token, err := mint(t, []string{`role("escalated") <- group("developers")`})
+		token, err := mint(t, []string{`env("prod") <- group("developers")`})
 		if err != nil {
 			t.Fatalf("minting failed on a rule-form entry, so enroll and refresh 500 for this role: %v", err)
 		}
 		if len(token) == 0 {
 			t.Fatal("no token minted")
+		}
+	})
+
+	t.Run("reserved authority rule-form entries are rejected", func(t *testing.T) {
+		if _, err := mint(t, []string{`role("escalated") <- group("developers")`}); err == nil {
+			t.Fatal("minting accepted a rule-form entry deriving reserved predicate role()")
 		}
 	})
 
@@ -69,7 +75,7 @@ func TestMintSkipsRuleFormCustomDatalog(t *testing.T) {
 	// beside it must survive rather than be lost with it.
 	t.Run("a rule does not discard the facts around it", func(t *testing.T) {
 		token, err := mint(t, []string{
-			`role("escalated") <- group("developers")`,
+			`env("prod") <- group("developers")`,
 			`region("apac")`,
 		})
 		if err != nil {
