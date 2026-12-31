@@ -654,6 +654,7 @@ class MeshSession:
             if redial.error is not None:
                 raise ConnectionError(f"redial of router {router.peer_id} failed: {redial.error}") from redial.error
         if ID.from_base58(router.peer_id) in self.host.get_connected_peers():
+            logger.debug("router %s is already connected, skipping redial", router.peer_id)
             return
         redial = self._redials[router.peer_id] = _Redial()
         try:
