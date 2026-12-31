@@ -44,6 +44,7 @@ import (
 
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/eclipse-biscuit/biscuit-go/v2/parser"
+	jose "github.com/go-jose/go-jose/v4"
 	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/google/agentmesh/api"
 	fipsp2p "github.com/google/agentmesh/internal/fipsmode/p2p"
@@ -174,32 +175,45 @@ func NewLocalES256SignerWithStore(store storage.Store) (*LocalES256Signer, error
 	return &LocalES256Signer{store: store, current: entry, loadedAt: time.Now()}, nil
 }
 
+func es256PublicJWK(pub *ecdsa.PublicKey, kid string) (JSONWebKey, error) {
+	if pub == nil || pub.Curve != elliptic.P256() {
+		return JSONWebKey{}, errors.New("invalid P-256 public key")
+	}
+	raw, err := (jose.JSONWebKey{
+		Key:       pub,
+		KeyID:     kid,
+		Use:       "sig",
+		Algorithm: "ES256",
+	}).MarshalJSON()
+	if err != nil {
+		return JSONWebKey{}, fmt.Errorf("marshal ES256 JWK: %w", err)
+	}
+	var jwk JSONWebKey
+	if err := json.Unmarshal(raw, &jwk); err != nil {
+		return JSONWebKey{}, fmt.Errorf("decode ES256 JWK: %w", err)
+	}
+	return jwk, nil
+}
+
 func decodeOIDCKeyPair(k storage.OIDCKeyPair) (es256KeyEntry, error) {
 	priv, err := x509.ParseECPrivateKey(k.PrivateKey)
 	if err != nil {
 		return es256KeyEntry{}, err
 	}
-	uncompressed := k.PublicKey
-	if len(uncompressed) != 65 {
-		uncompressed, err = priv.PublicKey.Bytes()
-		if err != nil || len(uncompressed) != 65 {
-			return es256KeyEntry{}, fmt.Errorf("invalid P-256 public key bytes")
+	pub := &priv.PublicKey
+	if len(k.PublicKey) == 65 {
+		if parsed, pErr := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), k.PublicKey); pErr == nil {
+			pub = parsed
 		}
 	}
-	xBytes := uncompressed[1:33]
-	yBytes := uncompressed[33:65]
+	jwk, err := es256PublicJWK(pub, k.Kid)
+	if err != nil {
+		return es256KeyEntry{}, err
+	}
 	return es256KeyEntry{
-		kid:  k.Kid,
-		priv: priv,
-		jwk: JSONWebKey{
-			Kty: "EC",
-			Crv: "P-256",
-			Use: "sig",
-			Alg: "ES256",
-			Kid: k.Kid,
-			X:   base64.RawURLEncoding.EncodeToString(xBytes),
-			Y:   base64.RawURLEncoding.EncodeToString(yBytes),
-		},
+		kid:       k.Kid,
+		priv:      priv,
+		jwk:       jwk,
 		expiresAt: k.Expiration,
 	}, nil
 }
@@ -221,21 +235,15 @@ func generateES256KeyEntry() (es256KeyEntry, error) {
 	if err != nil || len(uncompressed) != 65 {
 		return es256KeyEntry{}, fmt.Errorf("encode P-256 public key: %w", err)
 	}
-	xBytes := uncompressed[1:33]
-	yBytes := uncompressed[33:65]
 	kid := es256Kid(uncompressed)
+	jwk, err := es256PublicJWK(&priv.PublicKey, kid)
+	if err != nil {
+		return es256KeyEntry{}, err
+	}
 	return es256KeyEntry{
 		kid:  kid,
 		priv: priv,
-		jwk: JSONWebKey{
-			Kty: "EC",
-			Crv: "P-256",
-			Use: "sig",
-			Alg: "ES256",
-			Kid: kid,
-			X:   base64.RawURLEncoding.EncodeToString(xBytes),
-			Y:   base64.RawURLEncoding.EncodeToString(yBytes),
-		},
+		jwk:  jwk,
 	}, nil
 }
 

@@ -889,19 +889,8 @@ func TestBrokerExchangerBypassCache(t *testing.T) {
 	var awsCalls atomic.Int32
 	awsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		n := awsCalls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"AssumeRoleWithWebIdentityResponse": map[string]any{
-				"AssumeRoleWithWebIdentityResult": map[string]any{
-					"Credentials": map[string]any{
-						"AccessKeyId":     "AKIA" + string(rune('0'+n)),
-						"SecretAccessKey": "sec",
-						"SessionToken":    "sess-" + string(rune('0'+n)),
-						"Expiration":      float64(time.Now().Add(15 * time.Minute).Unix()),
-					},
-				},
-			},
-		})
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = w.Write([]byte(`<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>AKIA` + string(rune('0'+n)) + `</AccessKeyId><SecretAccessKey>sec</SecretAccessKey><SessionToken>sess-` + string(rune('0'+n)) + `</SessionToken><Expiration>` + time.Now().Add(15*time.Minute).UTC().Format(time.RFC3339) + `</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`))
 	}))
 	defer awsSrv.Close()
 

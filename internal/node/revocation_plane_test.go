@@ -308,10 +308,10 @@ func TestRevocationPlaneFloodExemptAndSTSCachePurge(t *testing.T) {
 		t.Fatal(err)
 	}
 	awsSTSServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		awsSTSCalls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
+		n := awsSTSCalls.Add(1)
+		w.Header().Set("Content-Type", "text/xml")
 		exp := time.Now().Add(5 * time.Minute).UTC().Format(time.RFC3339)
-		_, _ = fmt.Fprintf(w, `{"AssumeRoleWithWebIdentityResponse":{"AssumeRoleWithWebIdentityResult":{"Credentials":{"SessionToken":"aws-tok-%d","Expiration":%q}}}}`, awsSTSCalls.Load(), exp)
+		_, _ = fmt.Fprintf(w, `<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>ASIA%d</AccessKeyId><SecretAccessKey>secret</SecretAccessKey><SessionToken>aws-tok-%d</SessionToken><Expiration>%s</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`, n, n, exp)
 	}))
 	t.Cleanup(awsSTSServer.Close)
 	awsTransport := awsSTSServer.Client().Transport.(*http.Transport).Clone()

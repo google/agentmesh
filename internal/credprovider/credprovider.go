@@ -25,7 +25,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +39,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awssts "github.com/aws/aws-sdk-go-v2/service/sts"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"google.golang.org/protobuf/proto"
 
@@ -575,43 +576,40 @@ func (e *AWSAssumeRoleExchanger) Exchange(ctx context.Context, principal string,
 		return "", time.Time{}, fmt.Errorf("mint border JWT for AWS %s: %w", e.destName, err)
 	}
 
-	form := url.Values{}
-	form.Set("Action", "AssumeRoleWithWebIdentity")
-	form.Set("Version", "2011-06-15")
-	form.Set("RoleArn", roleARN)
-	form.Set("RoleSessionName", sanitizeAWSSessionName(principal))
-	form.Set("WebIdentityToken", borderJWT)
-	if sessionPolicy != "" {
-		form.Set("Policy", sessionPolicy)
-	}
-
 	endpoint := strings.TrimSpace(e.stsEndpoint)
 	if endpoint == "" {
 		endpoint = defaultAWSSTSEndpoint
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
-	if err != nil {
-		return "", time.Time{}, err
+	bc := &boundedHTTPClient{client: e.httpClient, limit: maxSTSResponseBytes}
+	stsClient := awssts.New(awssts.Options{
+		Region:       "us-east-1",
+		BaseEndpoint: aws.String(endpoint),
+		HTTPClient:   bc,
+		Credentials:  aws.AnonymousCredentials{},
+		Retryer:      aws.NopRetryer{},
+	})
+	input := &awssts.AssumeRoleWithWebIdentityInput{
+		RoleArn:          aws.String(roleARN),
+		RoleSessionName:  aws.String(sanitizeAWSSessionName(principal)),
+		WebIdentityToken: aws.String(borderJWT),
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		return "", time.Time{}, fmt.Errorf("AWS STS AssumeRoleWithWebIdentity failed: %w", err)
+	if sessionPolicy != "" {
+		input.Policy = aws.String(sessionPolicy)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSTSResponseBytes))
+	out, err := stsClient.AssumeRoleWithWebIdentity(ctx, input)
 	if err != nil {
-		return "", time.Time{}, err
+		return "", time.Time{}, formatAWSSTSError(err, bc.lastStatus, bc.errSnippet.Bytes())
 	}
-	if resp.StatusCode != http.StatusOK {
-		return "", time.Time{}, fmt.Errorf("AWS STS returned %d: %s", resp.StatusCode, truncateErrorBody(body))
+	if out == nil || out.Credentials == nil {
+		return "", time.Time{}, errors.New("AWS STS AssumeRoleWithWebIdentity response missing session token")
 	}
-
-	token, expiry, err := parseAWSAssumeRoleResponse(body)
-	if err != nil {
-		return "", time.Time{}, err
+	token := strings.TrimSpace(aws.ToString(out.Credentials.SessionToken))
+	if token == "" {
+		return "", time.Time{}, errors.New("AWS STS AssumeRoleWithWebIdentity response missing session token")
+	}
+	var expiry time.Time
+	if out.Credentials.Expiration != nil {
+		expiry = *out.Credentials.Expiration
 	}
 	if expiry.IsZero() {
 		expiry = time.Now().Add(15 * time.Minute)
@@ -634,6 +632,75 @@ func (e *AWSAssumeRoleExchanger) Exchange(ctx context.Context, principal string,
 	return token, expiry, nil
 }
 
+type boundedReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (b boundedReadCloser) Close() error {
+	return b.closer.Close()
+}
+
+// limitedSnippetBuffer captures at most max bytes written to it so error
+// reporting can include a bounded snippet without buffering large responses.
+type limitedSnippetBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedSnippetBuffer) Write(p []byte) (int, error) {
+	if rem := b.max - b.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			b.buf.Write(p[:rem])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedSnippetBuffer) Bytes() []byte {
+	return b.buf.Bytes()
+}
+
+type boundedHTTPClient struct {
+	client     *http.Client
+	limit      int64
+	lastStatus int
+	errSnippet limitedSnippetBuffer
+}
+
+// Do honors the standard http.Client.Do / aws.HTTPClient contract by returning
+// (resp, nil) on non-200 HTTP responses with resp.Body capped at c.limit so
+// the AWS SDK can deserialize structured STS XML error types.
+func (c *boundedHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	resp, err := c.client.Do(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+	c.lastStatus = resp.StatusCode
+	limited := io.LimitReader(resp.Body, c.limit)
+	if resp.StatusCode != http.StatusOK {
+		c.errSnippet = limitedSnippetBuffer{max: maxSTSErrorSnippetBytes + 1}
+		limited = io.TeeReader(limited, &c.errSnippet)
+	}
+	resp.Body = boundedReadCloser{
+		Reader: limited,
+		closer: resp.Body,
+	}
+	return resp, nil
+}
+
+func formatAWSSTSError(err error, statusCode int, snippet []byte) error {
+	if len(err.Error()) > maxSTSErrorSnippetBytes+128 {
+		return fmt.Errorf("AWS STS AssumeRoleWithWebIdentity failed (status %d): %s", statusCode, truncateErrorBody([]byte(err.Error())))
+	}
+	if statusCode != 0 && statusCode != http.StatusOK && len(snippet) > maxSTSErrorSnippetBytes {
+		return fmt.Errorf("AWS STS AssumeRoleWithWebIdentity failed (%s): %w", truncateErrorBody(snippet), err)
+	}
+	return fmt.Errorf("AWS STS AssumeRoleWithWebIdentity failed: %w", err)
+}
+
 func sanitizeAWSSessionName(principal string) string {
 	if principal == "" {
 		return "mesh-session"
@@ -653,59 +720,6 @@ func sanitizeAWSSessionName(principal string) string {
 		return "mesh-session"
 	}
 	return b.String()
-}
-
-func parseAWSAssumeRoleResponse(body []byte) (string, time.Time, error) {
-	var jsonResp struct {
-		AssumeRoleWithWebIdentityResponse struct {
-			AssumeRoleWithWebIdentityResult struct {
-				Credentials struct {
-					AccessKeyID     string `json:"AccessKeyId"`
-					SecretAccessKey string `json:"SecretAccessKey"`
-					SessionToken    string `json:"SessionToken"`
-					Expiration      any    `json:"Expiration"`
-				} `json:"Credentials"`
-			} `json:"AssumeRoleWithWebIdentityResult"`
-		} `json:"AssumeRoleWithWebIdentityResponse"`
-		SessionToken string `json:"SessionToken"`
-		AccessToken  string `json:"access_token"`
-	}
-	if err := json.Unmarshal(body, &jsonResp); err == nil {
-		creds := jsonResp.AssumeRoleWithWebIdentityResponse.AssumeRoleWithWebIdentityResult.Credentials
-		if creds.SessionToken != "" {
-			var exp time.Time
-			switch v := creds.Expiration.(type) {
-			case string:
-				exp, _ = time.Parse(time.RFC3339, v)
-			case float64:
-				exp = time.Unix(int64(v), 0)
-			}
-			return creds.SessionToken, exp, nil
-		}
-		if jsonResp.SessionToken != "" {
-			return jsonResp.SessionToken, time.Time{}, nil
-		}
-		if jsonResp.AccessToken != "" {
-			return jsonResp.AccessToken, time.Time{}, nil
-		}
-	}
-
-	var xmlResp struct {
-		XMLName xml.Name `xml:"AssumeRoleWithWebIdentityResponse"`
-		Result  struct {
-			Credentials struct {
-				AccessKeyID     string `xml:"AccessKeyId"`
-				SecretAccessKey string `xml:"SecretAccessKey"`
-				SessionToken    string `xml:"SessionToken"`
-				Expiration      string `xml:"Expiration"`
-			} `xml:"Credentials"`
-		} `xml:"AssumeRoleWithWebIdentityResult"`
-	}
-	if err := xml.Unmarshal(body, &xmlResp); err == nil && xmlResp.Result.Credentials.SessionToken != "" {
-		exp, _ := time.Parse(time.RFC3339, strings.TrimSpace(xmlResp.Result.Credentials.Expiration))
-		return strings.TrimSpace(xmlResp.Result.Credentials.SessionToken), exp, nil
-	}
-	return "", time.Time{}, errors.New("unable to parse AWS AssumeRoleWithWebIdentity response")
 }
 
 // PlatformIdentityExchanger fetches an access token from the node's own cloud
