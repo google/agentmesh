@@ -1403,24 +1403,11 @@ func decodeStrictInspectableObject(body []byte) (doc map[string]any, dupErr erro
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, nil, false
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, nil, false
-	}
-	delim, isDelim := tok.(json.Delim)
-	if !isDelim || delim != '{' {
-		return nil, nil, false
-	}
-	obj, err := decodeInspectableStrictMap(dec, 0)
+	obj, err := decodeStrictJSONObjectWithErr(trimmed, errModelArmorBadRequest)
 	if err != nil {
 		if errors.Is(err, errModelArmorBadRequest) {
 			return nil, err, false
 		}
-		return nil, nil, false
-	}
-	if _, err := dec.Token(); err != io.EOF {
 		return nil, nil, false
 	}
 	return obj, nil, true
@@ -1449,76 +1436,6 @@ func canonicalCaseFoldKey(s string) string {
 		b.WriteRune(minR)
 	}
 	return b.String()
-}
-
-func decodeInspectableStrictMap(dec *json.Decoder, depth int) (map[string]any, error) {
-	if depth > maxStrictJSONDepth {
-		return nil, errors.New("JSON nesting depth exceeded")
-	}
-	m := make(map[string]any)
-	seenFold := make(map[string]string)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, errors.New("expected string object key")
-		}
-		foldKey := canonicalCaseFoldKey(key)
-		if prev, dup := seenFold[foldKey]; dup {
-			return nil, fmt.Errorf("%w: duplicate JSON key %q (conflicts with %q)", errModelArmorBadRequest, key, prev)
-		}
-		seenFold[foldKey] = key
-		val, err := decodeInspectableStrictValue(dec, depth+1)
-		if err != nil {
-			return nil, err
-		}
-		m[key] = val
-	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	if d, ok := endTok.(json.Delim); !ok || d != '}' {
-		return nil, errors.New("expected closing '}'")
-	}
-	return m, nil
-}
-
-func decodeInspectableStrictValue(dec *json.Decoder, depth int) (any, error) {
-	if depth > maxStrictJSONDepth {
-		return nil, errors.New("JSON nesting depth exceeded")
-	}
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	if d, ok := tok.(json.Delim); ok {
-		switch d {
-		case '{':
-			return decodeInspectableStrictMap(dec, depth)
-		case '[':
-			arr := make([]any, 0)
-			for dec.More() {
-				elem, err := decodeInspectableStrictValue(dec, depth+1)
-				if err != nil {
-					return nil, err
-				}
-				arr = append(arr, elem)
-			}
-			endTok, err := dec.Token()
-			if err != nil {
-				return nil, err
-			}
-			if endD, ok := endTok.(json.Delim); !ok || endD != ']' {
-				return nil, errors.New("expected closing ']'")
-			}
-			return arr, nil
-		}
-	}
-	return tok, nil
 }
 
 func extractRequestInspectableText(body []byte) (string, error) {

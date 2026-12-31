@@ -302,12 +302,7 @@ type AgentMeshNode struct {
 	nodeConfig              *NodeConfigComplete
 	revocations             revocation.Store
 	revocationStrikes       revocation.StrikeTracker
-	revPushMu               sync.Mutex
-	revPushInFlight         map[string]int
-	revReplayOnce           sync.Once
-	revReplayLimiter        *ratelimit.PeerRateLimiter
-	revUnknownKeySyncMu     sync.Mutex
-	lastUnknownKeySync      time.Time
+	revPushGuard            revocation.PushGuard
 	activeStreams           activeStreamTracker
 	taintCtrl               TaintEnclaveController
 	cloneGen                atomic.Uint64

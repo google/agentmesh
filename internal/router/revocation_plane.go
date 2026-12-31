@@ -17,17 +17,16 @@ package router
 import (
 	"bytes"
 	"context"
+	stdcrypto "crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"slices"
 	"time"
 
 	"github.com/eclipse-biscuit/biscuit-go/v2"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
-	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/google/agentmesh/internal/revocation"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -37,12 +36,8 @@ import (
 )
 
 const (
-	revocationPushDialTimeout          = 2 * time.Second
-	revocationPushReadTimeout          = 5 * time.Second
-	revocationPushMaxBytes             = 64 * 1024
-	revocationPushMaxConcurrentPerPeer = 4
-	maxConcurrentRevocationPushes      = 32
-	unknownKeySyncCooldown             = 5 * time.Second
+	revocationPushDialTimeout     = 2 * time.Second
+	maxConcurrentRevocationPushes = 32
 )
 
 // IsPeerBanned reports whether p is currently banned in the router's
@@ -111,89 +106,24 @@ func (r *Router) isPeerRouter(p peer.ID) bool {
 }
 
 func (r *Router) checkClaimsNotRevoked(claims *identity.VerifiedBiscuitClaims, now time.Time) error {
-	if r == nil || claims == nil {
+	if r == nil {
 		return nil
 	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	if claims.Biscuit != nil {
-		if rkid := claims.Biscuit.RootKeyID(); rkid != nil && r.revocations.IsIntermediateKeyRevoked(*rkid, now) {
-			return errors.New("intermediate issuer key is revoked")
-		}
-	}
-	if r.revocations.IsAnyBiscuitIDRevoked(claims.RevocationIDs, now) {
-		return errors.New("biscuit is revoked")
-	}
-	for _, pid := range claims.PeerIDs() {
-		if r.revocations.IsPeerBanned(pid) {
-			return fmt.Errorf("peer %s is banned", pid)
-		}
-	}
-	for _, d := range claims.SubjectDigests() {
-		if r.revocations.IsSubjectDigestRevoked(d, now) {
-			return errors.New("subject is revoked")
-		}
-	}
-	for _, h := range claims.HWKeyHashes() {
-		if r.revocations.IsHWKeyRevoked(h, now) {
-			return errors.New("hardware key is revoked")
-		}
-	}
-	return nil
+	return r.revocations.CheckClaimsNotRevoked(claims, now)
 }
 
 func (r *Router) allowRevocationReplay(p peer.ID) bool {
-	if r == nil || p == "" {
+	if r == nil {
 		return true
 	}
-	r.revReplayOnce.Do(func() {
-		rl, err := ratelimit.NewPeerRateLimiterWithRate(1024, 10, 20)
-		if err == nil {
-			r.revReplayLimiter = rl
-		}
-	})
-	if r.revReplayLimiter == nil {
-		return true
-	}
-	return r.revReplayLimiter.Allow(p.String())
-}
-
-func (r *Router) acquireRevocationPushSlot(p peer.ID) (func(), bool) {
-	key := p.String()
-	r.revPushMu.Lock()
-	if r.revPushInFlight == nil {
-		r.revPushInFlight = make(map[string]int)
-	}
-	if r.revPushInFlight[key] >= revocationPushMaxConcurrentPerPeer {
-		r.revPushMu.Unlock()
-		return nil, false
-	}
-	r.revPushInFlight[key]++
-	r.revPushMu.Unlock()
-	return func() {
-		r.revPushMu.Lock()
-		if r.revPushInFlight[key] <= 1 {
-			delete(r.revPushInFlight, key)
-		} else {
-			r.revPushInFlight[key]--
-		}
-		r.revPushMu.Unlock()
-	}, true
+	return r.revPushGuard.AllowReplay(p)
 }
 
 func (r *Router) triggerUnknownKeySync(now time.Time) {
 	if r == nil || r.syncTrigger == nil {
 		return
 	}
-	r.revUnknownKeySyncMu.Lock()
-	if !r.lastUnknownKeySync.IsZero() && now.Sub(r.lastUnknownKeySync) < unknownKeySyncCooldown {
-		r.revUnknownKeySyncMu.Unlock()
-		return
-	}
-	r.lastUnknownKeySync = now
-	r.revUnknownKeySyncMu.Unlock()
-	r.triggerSync()
+	r.revPushGuard.TriggerUnknownKeySync(now, r.triggerSync)
 }
 
 // validateMeshEvent is the GossipSub validator for api.GossipEvents: reject
@@ -299,87 +229,30 @@ func (r *Router) recordRevocationStrike(target peer.ID, now time.Time, structura
 // pushes over api.RevocationPushProtocolID, providing a PubSub-bypass fallback
 // between federated routers. Non-router members are rejected immediately.
 func (r *Router) HandleRevocationPush(s network.Stream) {
-	remotePeer := s.Conn().RemotePeer()
-	if !r.isPeerRouter(remotePeer) {
-		_ = s.Reset()
-		return
-	}
-	now := time.Now()
-	if r.revocationStrikes.IsBlocked(remotePeer.String(), now) {
-		_ = s.Reset()
-		return
-	}
-	releaseSlot, ok := r.acquireRevocationPushSlot(remotePeer)
-	if !ok {
-		r.recordRevocationStrike(remotePeer, now, true)
-		_ = s.Reset()
-		return
-	}
-	defer releaseSlot()
-
-	_ = s.SetReadDeadline(now.Add(revocationPushReadTimeout))
-	reader := msgio.NewVarintReaderSize(s, revocationPushMaxBytes)
-	raw, err := reader.ReadMsg()
-	if err != nil {
-		r.recordRevocationStrike(remotePeer, time.Now(), true)
-		_ = s.Reset()
-		return
-	}
-	defer reader.ReleaseMsg(raw)
-
-	var event api.MeshEvent
-	if err := proto.Unmarshal(raw, &event); err != nil {
-		r.recordRevocationStrike(remotePeer, time.Now(), true)
-		_ = s.Reset()
-		return
-	}
-	if !api.IsPriorityRevocationEvent(event.Type) {
-		r.recordRevocationStrike(remotePeer, time.Now(), true)
-		_ = s.Reset()
-		return
-	}
-	verifyNow := time.Now()
-	if evHash, hErr := api.MeshEventHash(&event); hErr == nil && r.revocations.HasSeenEventHash(evHash, verifyNow) {
-		if !r.allowRevocationReplay(remotePeer) {
-			r.recordRevocationStrike(remotePeer, verifyNow, true)
-			_ = s.Reset()
-			return
-		}
-		_ = s.Close()
-		return
-	}
-	tier0 := r.getTrustedTier0Keys()
-	var legacy []ed25519.PublicKey
-	if len(tier0) == 0 {
-		legacy = r.getTrustedPublicKeys()
-	}
-	if err := api.VerifyMeshEvent(&event, legacy, tier0, verifyNow, meshEventFreshness); err != nil {
-		if errors.Is(err, api.ErrStaleMeshEvent) {
-			if !r.allowRevocationReplay(remotePeer) {
-				r.recordRevocationStrike(remotePeer, verifyNow, true)
+	revocation.HandlePushStream(s, revocation.PushStreamConfig{
+		Store:     &r.revocations,
+		Strikes:   &r.revocationStrikes,
+		Guard:     &r.revPushGuard,
+		Freshness: meshEventFreshness,
+		AllowPeer: r.isPeerRouter,
+		TrustedKeys: func() ([]ed25519.PublicKey, map[uint32]stdcrypto.PublicKey) {
+			tier0 := r.getTrustedTier0Keys()
+			if len(tier0) > 0 {
+				return nil, tier0
 			}
-			_ = s.Reset()
-			return
-		}
-		if errors.Is(err, api.ErrUnknownMeshEventKey) {
-			r.triggerUnknownKeySync(verifyNow)
-			if !r.allowRevocationReplay(remotePeer) {
-				r.recordRevocationStrike(remotePeer, verifyNow, true)
+			return r.getTrustedPublicKeys(), nil
+		},
+		OnUnknownKeySync: r.triggerUnknownKeySync,
+		OnStrike:         r.recordRevocationStrike,
+		OnVerifiedEvent: func(remotePeer peer.ID, event *api.MeshEvent) {
+			applied, err := r.applyVerifiedRevocationEvent(event)
+			if err != nil {
+				logger.Warnf("[Router Revocation Push] Dropped invalid event from %s: %v", remotePeer, err)
+			} else if applied {
+				r.pushRevocationToPeers(event, remotePeer)
 			}
-			_ = s.Reset()
-			return
-		}
-		r.recordRevocationStrike(remotePeer, verifyNow, true)
-		_ = s.Reset()
-		return
-	}
-	applied, err := r.applyVerifiedRevocationEvent(&event)
-	if err != nil {
-		logger.Warnf("[Router Revocation Push] Dropped invalid event from %s: %v", remotePeer, err)
-	} else if applied {
-		r.pushRevocationToPeers(&event, remotePeer)
-	}
-	_ = s.Close()
+		},
+	})
 }
 
 func (r *Router) listenForRevocationEvents(ctx context.Context) {
@@ -418,10 +291,7 @@ func (r *Router) listenForRevocationEvents(ctx context.Context) {
 }
 
 func routerEventExpiry(event *api.MeshEvent, now time.Time) time.Time {
-	if ts := event.GetRevocationExpireTime(); ts != nil && ts.IsValid() && ts.AsTime().After(now) {
-		return ts.AsTime()
-	}
-	return now.Add(api.BiscuitTokenTTL)
+	return revocation.EventExpiry(event, now)
 }
 
 func (r *Router) applyVerifiedRevocationEvent(event *api.MeshEvent) (bool, error) {

@@ -527,15 +527,11 @@ type Router struct {
 
 	revocations             revocation.Store
 	revocationStrikes       revocation.StrikeTracker
+	revPushGuard            revocation.PushGuard
 	revPushMu               sync.Mutex
 	revPushClosed           bool
-	revPushInFlight         map[string]int
 	revPushSemOnce          sync.Once
 	revPushSem              chan struct{}
-	revReplayOnce           sync.Once
-	revReplayLimiter        *ratelimit.PeerRateLimiter
-	revUnknownKeySyncMu     sync.Mutex
-	lastUnknownKeySync      time.Time
 	revSyncMu               sync.Mutex
 	hasRevocationsWatermark bool
 	lastRevocationsSignTime time.Time

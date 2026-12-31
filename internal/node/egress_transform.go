@@ -133,49 +133,67 @@ func decodeStrictJSONObject(body []byte) (map[string]any, error) {
 	if bytes.HasPrefix(body, []byte{0xEF, 0xBB, 0xBF}) {
 		return nil, fmt.Errorf("%w: unexpected UTF-8 BOM", errEgressTransformBadRequest)
 	}
+	obj, err := decodeStrictJSONObjectWithErr(body, errEgressTransformBadRequest)
+	if err != nil {
+		if errors.Is(err, errEgressTransformBadRequest) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %v", errEgressTransformBadRequest, err)
+	}
+	return obj, nil
+}
+
+// decodeStrictJSONObjectWithErr decodes a single top-level JSON object while
+// rejecting case-folded duplicate keys at every nesting depth (wrapping
+// dupKeyErr when non-nil). Structural and syntax errors stay unwrapped so
+// callers can distinguish duplicate-key smuggling from non-JSON payloads.
+func decodeStrictJSONObjectWithErr(body []byte, dupKeyErr error) (map[string]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errEgressTransformBadRequest, err)
+		return nil, err
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok || delim != '{' {
-		return nil, fmt.Errorf("%w: top-level JSON value must be an object", errEgressTransformBadRequest)
+		return nil, errors.New("top-level JSON value must be an object")
 	}
-	obj, err := decodeStrictJSONMap(dec, 0)
+	obj, err := decodeStrictJSONMap(dec, 0, dupKeyErr)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, fmt.Errorf("%w: trailing tokens after JSON object", errEgressTransformBadRequest)
+		return nil, errors.New("trailing tokens after JSON object")
 	}
 	return obj, nil
 }
 
 const maxStrictJSONDepth = 64
 
-func decodeStrictJSONMap(dec *json.Decoder, depth int) (map[string]any, error) {
+func decodeStrictJSONMap(dec *json.Decoder, depth int, dupKeyErr error) (map[string]any, error) {
 	if depth > maxStrictJSONDepth {
-		return nil, fmt.Errorf("%w: JSON nesting depth exceeds %d", errEgressTransformBadRequest, maxStrictJSONDepth)
+		return nil, fmt.Errorf("JSON nesting depth exceeds %d", maxStrictJSONDepth)
 	}
 	m := make(map[string]any)
 	seenFold := make(map[string]string)
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", errEgressTransformBadRequest, err)
+			return nil, err
 		}
 		key, ok := keyTok.(string)
 		if !ok {
-			return nil, fmt.Errorf("%w: expected string object key", errEgressTransformBadRequest)
+			return nil, errors.New("expected string object key")
 		}
 		foldKey := canonicalCaseFoldKey(key)
 		if prev, dup := seenFold[foldKey]; dup {
-			return nil, fmt.Errorf("%w: duplicate JSON key %q (conflicts with %q)", errEgressTransformBadRequest, key, prev)
+			if dupKeyErr != nil {
+				return nil, fmt.Errorf("%w: duplicate JSON key %q (conflicts with %q)", dupKeyErr, key, prev)
+			}
+			return nil, fmt.Errorf("duplicate JSON key %q (conflicts with %q)", key, prev)
 		}
 		seenFold[foldKey] = key
-		val, err := decodeStrictJSONValue(dec, depth+1)
+		val, err := decodeStrictJSONValue(dec, depth+1, dupKeyErr)
 		if err != nil {
 			return nil, err
 		}
@@ -183,30 +201,30 @@ func decodeStrictJSONMap(dec *json.Decoder, depth int) (map[string]any, error) {
 	}
 	endTok, err := dec.Token()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errEgressTransformBadRequest, err)
+		return nil, err
 	}
 	if d, ok := endTok.(json.Delim); !ok || d != '}' {
-		return nil, fmt.Errorf("%w: expected closing '}'", errEgressTransformBadRequest)
+		return nil, errors.New("expected closing '}'")
 	}
 	return m, nil
 }
 
-func decodeStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
+func decodeStrictJSONValue(dec *json.Decoder, depth int, dupKeyErr error) (any, error) {
 	if depth > maxStrictJSONDepth {
-		return nil, fmt.Errorf("%w: JSON nesting depth exceeds %d", errEgressTransformBadRequest, maxStrictJSONDepth)
+		return nil, fmt.Errorf("JSON nesting depth exceeds %d", maxStrictJSONDepth)
 	}
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errEgressTransformBadRequest, err)
+		return nil, err
 	}
 	if d, ok := tok.(json.Delim); ok {
 		switch d {
 		case '{':
-			return decodeStrictJSONMap(dec, depth)
+			return decodeStrictJSONMap(dec, depth, dupKeyErr)
 		case '[':
-			var arr []any
+			arr := make([]any, 0)
 			for dec.More() {
-				elem, err := decodeStrictJSONValue(dec, depth+1)
+				elem, err := decodeStrictJSONValue(dec, depth+1, dupKeyErr)
 				if err != nil {
 					return nil, err
 				}
@@ -214,17 +232,14 @@ func decodeStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
 			}
 			endTok, err := dec.Token()
 			if err != nil {
-				return nil, fmt.Errorf("%w: %v", errEgressTransformBadRequest, err)
+				return nil, err
 			}
 			if ed, ok := endTok.(json.Delim); !ok || ed != ']' {
-				return nil, fmt.Errorf("%w: expected closing ']'", errEgressTransformBadRequest)
-			}
-			if arr == nil {
-				arr = []any{}
+				return nil, errors.New("expected closing ']'")
 			}
 			return arr, nil
 		default:
-			return nil, fmt.Errorf("%w: unexpected delimiter %q", errEgressTransformBadRequest, d)
+			return nil, fmt.Errorf("unexpected delimiter %q", d)
 		}
 	}
 	return tok, nil
@@ -443,7 +458,7 @@ func applyEgressJSONMutation(root map[string]any, mut *api.EgressJSONMutation, v
 	if mut.GetRawJson() {
 		dec := json.NewDecoder(strings.NewReader(expanded))
 		dec.UseNumber()
-		parsed, err := decodeStrictJSONValue(dec, 0)
+		parsed, err := decodeStrictJSONValue(dec, 0, nil)
 		if err != nil {
 			return false, fmt.Errorf("JSON transform raw_json at %v: %w", path, err)
 		}
