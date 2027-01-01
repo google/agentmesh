@@ -557,24 +557,43 @@ func buildOpenAIResponsesParams(req *CanonicalRequest, privateZone bool) respons
 				},
 			}
 		case "json_schema":
+			// The API requires the schema, so a json_schema format built
+			// without one is a 400 this gateway wrote itself. Each arm below
+			// would have produced exactly that, so it reports and leaves the
+			// request unconstrained -- the same answer the caller got before
+			// this was carried at all, now with a line saying why.
 			var schemaObj map[string]any
+			var err error
 			if len(req.ResponseFormat.Schema) > 0 {
-				_ = json.Unmarshal(req.ResponseFormat.Schema, &schemaObj)
+				err = json.Unmarshal(req.ResponseFormat.Schema, &schemaObj)
 			}
-			// The API requires a name and the other dialects do not all carry
-			// one, so an unnamed schema gets the same default the Chat builder
-			// uses rather than a rejected request.
-			name := req.ResponseFormat.SchemaName
-			if name == "" {
-				name = "response"
-			}
-			params.Text = responses.ResponseTextConfigParam{
-				Format: responses.ResponseFormatTextConfigUnionParam{
-					OfJSONSchema: &responses.ResponseFormatTextJSONSchemaConfigParam{
-						Name:   name,
-						Schema: schemaObj,
+			if len(req.ResponseFormat.Schema) == 0 {
+				logger.Warnw("[Gateway] json_schema response format carries no schema; sending the Responses request unconstrained", "model", req.Model, "schema_name", req.ResponseFormat.SchemaName)
+			} else if err != nil {
+				// A bare array or string is valid JSON and still lands here,
+				// so the line faults it for not being an object. The error
+				// says where it is malformed, which is what an operator needs.
+				logger.Warnw("[Gateway] json_schema response format is not a JSON object; sending the Responses request unconstrained", "model", req.Model, "schema_name", req.ResponseFormat.SchemaName, "error", err)
+			} else if len(schemaObj) == 0 {
+				// null parses without error into a nil map and {} into an
+				// empty one. Neither constrains anything.
+				logger.Warnw("[Gateway] json_schema response format carries an empty schema; sending the Responses request unconstrained", "model", req.Model, "schema_name", req.ResponseFormat.SchemaName)
+			} else {
+				// The API requires a name and the other dialects do not all
+				// carry one, so an unnamed schema gets the same default the
+				// Chat builder uses rather than a rejected request.
+				name := req.ResponseFormat.SchemaName
+				if name == "" {
+					name = "response"
+				}
+				params.Text = responses.ResponseTextConfigParam{
+					Format: responses.ResponseFormatTextConfigUnionParam{
+						OfJSONSchema: &responses.ResponseFormatTextJSONSchemaConfigParam{
+							Name:   name,
+							Schema: schemaObj,
+						},
 					},
-				},
+				}
 			}
 		}
 	}

@@ -16,9 +16,12 @@ package llmgateway
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/logging"
+	golog "github.com/ipfs/go-log/v2"
 )
 
 // The Responses API carries a structured-output request in text.format, which
@@ -162,5 +165,74 @@ func TestResponsesUpstreamNamesAnUnnamedSchema(t *testing.T) {
 func TestResponsesUpstreamLeavesFormatAloneWhenUnasked(t *testing.T) {
 	if _, _, _, set := responsesTextFormat(t, &CanonicalRequest{Model: "gpt-x"}); set {
 		t.Errorf("text.format: got one, want none for a request that asked for no format")
+	}
+}
+
+// A json_schema format needs the schema the API requires. Built without one
+// it is a 400 the gateway wrote itself, so each shape that cannot produce one
+// has to report and leave the request unconstrained instead.
+func TestResponsesUnsendableSchemasAreTraced(t *testing.T) {
+	prev := golog.GetConfig()
+	logging.Setup(logging.Options{RingBuffer: true})
+	t.Cleanup(func() { golog.SetupLogging(prev) })
+
+	const marker = "sending the Responses request unconstrained"
+	lines := func() []string {
+		var out []string
+		for _, l := range logging.RecentLogs() {
+			if strings.Contains(l, marker) {
+				out = append(out, l)
+			}
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name       string
+		schema     string
+		wantLog    bool
+		wantInLine string
+	}{
+		{name: "a usable schema is sent", schema: `{"type":"object"}`},
+		{name: "no schema", wantLog: true, wantInLine: "carries no schema"},
+		{name: "a schema that is not JSON", schema: `{"type":`, wantLog: true, wantInLine: "not a JSON object"},
+		{name: "a schema that is a JSON array", schema: `[]`, wantLog: true, wantInLine: "not a JSON object"},
+		{name: "a null schema", schema: `null`, wantLog: true, wantInLine: "empty schema"},
+		{name: "an empty schema", schema: `{}`, wantLog: true, wantInLine: "empty schema"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(lines())
+			_, _, _, set := responsesTextFormat(t, &CanonicalRequest{
+				Model: "gpt-under-test-4c1b",
+				ResponseFormat: &ResponseFormat{
+					Type:       "json_schema",
+					SchemaName: "invoice",
+					Schema:     json.RawMessage(tc.schema),
+				},
+			})
+			if set == tc.wantLog {
+				t.Fatalf("text.format sent: got %t, want %t -- a format without a schema is a request the API rejects", set, !tc.wantLog)
+			}
+
+			got := lines()
+			want := 0
+			if tc.wantLog {
+				want = 1
+			}
+			if traced := len(got) - before; traced != want {
+				t.Fatalf("traces emitted: got %d, want %d", traced, want)
+			}
+			if !tc.wantLog {
+				return
+			}
+			last := got[len(got)-1]
+			// Styleguide 6.4: a line says what happened to whom.
+			if !strings.Contains(last, "gpt-under-test-4c1b") {
+				t.Errorf("trace line: got %q, want it to name the model %q it is about", last, "gpt-under-test-4c1b")
+			}
+			if !strings.Contains(last, tc.wantInLine) {
+				t.Errorf("trace line: got %q, want one containing %q", last, tc.wantInLine)
+			}
+		})
 	}
 }
