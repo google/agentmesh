@@ -1,0 +1,10 @@
+{
+  "roles": [
+    { "name": "mesh:role:node", "allowed_targets": ["*"], "allowed_publish": ["mcp://calculator"] },
+    { "name": "calc-user", "allowed_services": ["mcp://calculator"], "allowed_targets": ["*"] }
+  ],
+  "bindings": [
+    { "role": "mesh:role:node", "members": ["user:system:serviceaccount:agentmesh:edge-agentmesh-node", "user:system:serviceaccount:remote:calc-agentmesh-node"] },
+    { "role": "calc-user", "members": ["user:system:serviceaccount:sandboxes:agent-a"] }
+  ]
+}

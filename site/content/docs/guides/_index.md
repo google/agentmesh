@@ -15,7 +15,7 @@ node, use Keycloak as the identity provider, use SPIFFE/SPIRE for workload
 identity, put agentgateway, kgateway, or
 Google Cloud Agent Gateway in front of the mesh, enforce IdP-attested device
 posture and workload isolation, configure [high-assurance security controls](high-assurance-deployment/),
-put an agent in an OpenShell sandbox, a
+put an agent in an OpenShell sandbox, a Kubernetes Agent Sandbox, a
 Substrate actor, a Wasmtime sandbox, or `a2a-serve` on the mesh, and deploy a
 control plane on Kubernetes, Cloud Run, SkyPilot or a GitHub codespace. Each
 page assumes that you have read the [quick start](../getting-started/quickstart/).
