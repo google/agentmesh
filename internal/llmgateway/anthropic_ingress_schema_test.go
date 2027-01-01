@@ -124,3 +124,42 @@ func TestAnthropicIngressIgnoresEffortAlone(t *testing.T) {
 		t.Errorf("decoded response format: got %+v, want none for a request that asked for no format", req.ResponseFormat)
 	}
 }
+
+// An empty format object says nothing: no type, no schema. Carried anyway it
+// becomes a schema format with no schema, which the OpenAI builders send and
+// the upstream rejects -- a 400 this gateway would have invented for a client
+// that asked for nothing.
+func TestAnthropicIngressIgnoresAnEmptyFormat(t *testing.T) {
+	const body = `{"model":"claude-x","max_tokens":64,` +
+		`"messages":[{"role":"user","content":"hi"}],` +
+		`"output_config":{"format":{}}}`
+	req, err := DecodeRequest(api.GatewayProtocolAnthropic, "claude-x", []byte(body))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if req.ResponseFormat != nil {
+		t.Errorf("decoded response format: got %+v, want none for a format that names nothing", req.ResponseFormat)
+	}
+}
+
+// A client that named the type but sent no schema did ask for something, so
+// the ask is carried and the builders report that they cannot honour it. That
+// is a different case from the empty object above, which asked for nothing.
+func TestAnthropicIngressCarriesATypeWithoutASchema(t *testing.T) {
+	const body = `{"model":"claude-x","max_tokens":64,` +
+		`"messages":[{"role":"user","content":"hi"}],` +
+		`"output_config":{"format":{"type":"json_schema"}}}`
+	req, err := DecodeRequest(api.GatewayProtocolAnthropic, "claude-x", []byte(body))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if req.ResponseFormat == nil {
+		t.Fatalf("decoded response format: got none, want the json_schema the client named")
+	}
+	if req.ResponseFormat.Type != "json_schema" {
+		t.Errorf("decoded format type: got %q, want %q", req.ResponseFormat.Type, "json_schema")
+	}
+	if len(req.ResponseFormat.Schema) != 0 {
+		t.Errorf("decoded schema: got %s, want none, since the client sent none", req.ResponseFormat.Schema)
+	}
+}
