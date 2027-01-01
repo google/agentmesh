@@ -430,6 +430,16 @@ type anthropicReq struct {
 		Type         string `json:"type"`
 		BudgetTokens int    `json:"budget_tokens"`
 	} `json:"thinking"`
+	OutputConfig *struct {
+		// Anthropic carries a structured-output request here, with the
+		// schema beside its type and no name for it. Effort is a separate
+		// ask about how hard to work and is not a response format, so it
+		// is not read here.
+		Format *struct {
+			Type   string          `json:"type"`
+			Schema json.RawMessage `json:"schema"`
+		} `json:"format"`
+	} `json:"output_config"`
 }
 
 type anthropicMsg struct {
@@ -461,6 +471,18 @@ func decodeAnthropicRequest(body []byte) (*CanonicalRequest, error) {
 	}
 	if raw.Thinking != nil && raw.Thinking.Type == "enabled" {
 		req.Reasoning = &ReasoningConfig{BudgetToken: raw.Thinking.BudgetTokens}
+	}
+	if raw.OutputConfig != nil && raw.OutputConfig.Format != nil {
+		format := raw.OutputConfig.Format.Type
+		if format == "" {
+			// json_schema is the only output format Anthropic has, and the
+			// API treats the field as defaulting to it, so a client that
+			// left it out still asked for a schema.
+			format = "json_schema"
+		}
+		// Anthropic has no name for the schema. The builders that need one
+		// supply their own default rather than send a nameless request.
+		req.ResponseFormat = &ResponseFormat{Type: format, Schema: raw.OutputConfig.Format.Schema}
 	}
 	if len(raw.System) > 0 && string(raw.System) != "null" {
 		blocks, err := decodeAnthropicBlocks(raw.System)
