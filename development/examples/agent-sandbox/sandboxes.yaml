@@ -1,11 +1,8 @@
-# Two sandboxes that differ only in their service account. policy.json binds
-# agent-a and not agent-b.
 apiVersion: v1
 kind: Namespace
 metadata:
   name: sandboxes
 ---
-# A sandbox reaches the edge node and DNS, and nothing reaches a sandbox.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -17,19 +14,26 @@ spec:
   egress:
     - to:
         - namespaceSelector:
-            matchLabels: { kubernetes.io/metadata.name: agentmesh }
+            matchLabels:
+              kubernetes.io/metadata.name: agentmesh
           podSelector:
-            matchLabels: { app.kubernetes.io/instance: edge }
+            matchLabels:
+              app.kubernetes.io/instance: edge
       ports:
-        - { protocol: TCP, port: 8080 }
+        - protocol: TCP
+          port: 8080
     - to:
         - namespaceSelector:
-            matchLabels: { kubernetes.io/metadata.name: kube-system }
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
           podSelector:
-            matchLabels: { k8s-app: kube-dns }
+            matchLabels:
+              k8s-app: kube-dns
       ports:
-        - { protocol: UDP, port: 53 }
-        - { protocol: TCP, port: 53 }
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -46,21 +50,24 @@ spec:
   podTemplate:
     spec:
       serviceAccountName: agent-a
-      # The pod holds the mesh token below and none for the Kubernetes API.
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 100
-        seccompProfile: { type: RuntimeDefault }
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: agent
           image: curlimages/curl:8.24.0
-          command: ["sleep", "infinity"]
+          command: [sleep, infinity]
           securityContext:
             allowPrivilegeEscalation: false
-            capabilities: { drop: [ALL] }
+            capabilities:
+              drop: [ALL]
           volumeMounts:
-            - { name: mesh-token, mountPath: /var/run/secrets/mesh, readOnly: true }
+            - name: mesh-token
+              mountPath: /var/run/secrets/mesh
+              readOnly: true
       volumes:
         - name: mesh-token
           projected:
@@ -90,16 +97,20 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 100
-        seccompProfile: { type: RuntimeDefault }
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: agent
           image: curlimages/curl:8.24.0
-          command: ["sleep", "infinity"]
+          command: [sleep, infinity]
           securityContext:
             allowPrivilegeEscalation: false
-            capabilities: { drop: [ALL] }
+            capabilities:
+              drop: [ALL]
           volumeMounts:
-            - { name: mesh-token, mountPath: /var/run/secrets/mesh, readOnly: true }
+            - name: mesh-token
+              mountPath: /var/run/secrets/mesh
+              readOnly: true
       volumes:
         - name: mesh-token
           projected:

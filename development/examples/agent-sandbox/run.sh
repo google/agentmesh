@@ -13,11 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Two Kubernetes Agent Sandboxes on the mesh, each under its own service
-# account. Sets everything up in a kind cluster and runs the cases in README.md.
-#
-#   ./run.sh        create everything and run every case
-#   ./run.sh down   delete the kind cluster and .run/
+# Runs the cases in README.md in a kind cluster. ./run.sh down removes it.
 
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
@@ -49,7 +45,7 @@ fi
 
 failures=0
 
-# expect NAME WANT GOT prints one result line and counts a mismatch.
+# expect NAME WANT GOT
 expect() {
   if [[ "$3" == "$2" ]]; then
     printf '  PASS  %-66s %s\n' "$1" "$3"
@@ -59,16 +55,14 @@ expect() {
   fi
 }
 
-# logged NAME COMMAND... keeps the output of a slow step in .run/NAME.log and
-# prints the end of it if the step fails.
+# logged NAME COMMAND...
 logged() {
   local log="${RUN_DIR}/$1.log"
   shift
   "$@" >"${log}" 2>&1 || { tail -n 20 "${log}" >&2; exit 1; }
 }
 
-# node RELEASE NAMESPACE [HELM ARGS] installs an agentmesh-node that enrolls
-# with its own service account token.
+# node RELEASE NAMESPACE [HELM ARGS]
 node() {
   local release=$1 namespace=$2
   shift 2
@@ -83,8 +77,8 @@ sandboxes() {
   "${K[@]}" -n sandboxes wait --for=condition=Ready sandbox/agent-a sandbox/agent-b --timeout=180s >/dev/null
 }
 
-# to_tools NAME TEXT writes TEXT to /tmp/NAME in the tools pod. kubectl exec
-# can lose a short stdin, so an empty file is written again.
+# to_tools NAME TEXT
+# kubectl exec can lose a short stdin, so an empty file is written again.
 to_tools() {
   for _ in 1 2 3; do
     # shellcheck disable=SC2016 # expanded by the shell in the pod
@@ -96,9 +90,8 @@ to_tools() {
   exit 1
 }
 
-# call_calc NAMESPACE POD [TOKEN_FILE] calls add(2, 3) on mcp://calculator
-# through the edge node, as the owner of the token in TOKEN_FILE. Prints the
-# result, "refused" if the provider turned the caller away, or the HTTP status.
+# call_calc NAMESPACE POD [TOKEN_FILE]
+# curl reads the token from stdin to keep it out of the process arguments.
 call_calc() {
   local out status text
   # shellcheck disable=SC2016 # expanded by the shell in the pod
@@ -120,13 +113,13 @@ call_calc() {
   fi
 }
 
-# reach NAMESPACE POD ADDRESS prints reached or blocked.
+# reach NAMESPACE POD ADDRESS
 reach() {
   local status=0
   "${K[@]}" -n "$1" exec "$2" -- curl -s -o /dev/null --connect-timeout 5 "http://$3/" 2>/dev/null || status=$?
   case "${status}" in
     0) echo reached ;;
-    28) echo blocked ;; # a timeout: the packets were dropped
+    28) echo blocked ;; # timeout
     *) echo "curl exit ${status}" ;;
   esac
 }
