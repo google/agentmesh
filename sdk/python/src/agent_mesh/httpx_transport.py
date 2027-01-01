@@ -28,10 +28,13 @@ works."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, AsyncIterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, AsyncIterator, Iterator
 
+import h11
 import httpx
 import trio
+from libp2p.exceptions import BaseLibp2pError
 
 from .biscuit import NotABiscuitError, seal_biscuit_for_wire
 from .host import HANGUP_GRACE
@@ -59,6 +62,23 @@ def split_mesh_url(url: httpx.URL) -> tuple[str, str, str]:
     return peer_id, f"{parts[0]}://{parts[1]}", "/" + rest + (f"?{query}" if query else "")
 
 
+@contextmanager
+def _httpx_errors(
+    request: httpx.Request, network_error: type[httpx.NetworkError], timeout_error: type[httpx.TimeoutException], timed_out: str
+) -> Iterator[None]:
+    """Raises what fails below httpx as httpx's own exceptions, the ones a
+    client written for httpx handles or retries on. The refusals of the mesh
+    itself, such as a ban or a label floor, pass through as they are."""
+    try:
+        yield
+    except trio.TooSlowError as err:
+        raise timeout_error(timed_out, request=request) from err
+    except h11.RemoteProtocolError as err:
+        raise httpx.RemoteProtocolError(str(err), request=request) from err
+    except (ConnectionError, BaseLibp2pError) as err:
+        raise network_error(str(err) or type(err).__name__, request=request) from err
+
+
 class _BodyStream(httpx.AsyncByteStream):
     def __init__(self, response: StreamedResponse, request: httpx.Request) -> None:
         self._response = response
@@ -73,12 +93,11 @@ class _BodyStream(httpx.AsyncByteStream):
         body = self._response.iter_body()
         while True:
             try:
-                with trio.fail_after(self._read_timeout):
-                    chunk = await anext(body)
+                with _httpx_errors(self._request, httpx.ReadError, httpx.ReadTimeout, "timed out reading the mesh response body"):
+                    with trio.fail_after(self._read_timeout):
+                        chunk = await anext(body)
             except StopAsyncIteration:
                 return
-            except trio.TooSlowError as err:
-                raise httpx.ReadTimeout("timed out reading the mesh response body", request=self._request) from err
             yield chunk
 
     async def aclose(self) -> None:
@@ -98,7 +117,8 @@ class MeshTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         peer_text, service, target = split_mesh_url(request.url)
-        peer_id = await self._session._egress_peer(peer_text, service)  # noqa: SLF001 - the session's verified egress path, not a caller option
+        with _httpx_errors(request, httpx.ConnectError, httpx.ConnectTimeout, "timed out connecting to the peer"):
+            peer_id = await self._session._egress_peer(peer_text, service)  # noqa: SLF001 - the session's verified egress path, not a caller option
         body = await request.aread()
         headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in request.headers.raw]
         biscuit = getattr(self._session, "biscuit", None)
@@ -112,16 +132,19 @@ class MeshTransport(httpx.AsyncBaseTransport):
                     biscuit = seal_biscuit_for_wire(raw)
                 except NotABiscuitError:
                     biscuit = raw
-        response = await open_http_request(
-            self._session.host,
-            peer_id,
-            biscuit,
-            request.method,
-            target,
-            headers=headers,
-            body=body,
-            timeout=self._timeout,
-        )
+        # ReadError even for a stream that never opened: unlike ConnectError, it does
+        # not tell the caller that a retry is safe.
+        with _httpx_errors(request, httpx.ReadError, httpx.ReadTimeout, "timed out waiting for the mesh response"):
+            response = await open_http_request(
+                self._session.host,
+                peer_id,
+                biscuit,
+                request.method,
+                target,
+                headers=headers,
+                body=body,
+                timeout=self._timeout,
+            )
         return httpx.Response(response.status, headers=response.raw_headers, stream=_BodyStream(response, request), request=request)
 
 
