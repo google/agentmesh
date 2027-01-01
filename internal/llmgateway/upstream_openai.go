@@ -544,6 +544,40 @@ func buildOpenAIResponsesParams(req *CanonicalRequest, privateZone bool) respons
 			}
 		}
 	}
+	// The Responses API spells a structured-output request text.format. The
+	// Chat builder has always sent its own spelling (:204), so without this a
+	// client asking for a schema kept working until routing picked a Responses
+	// upstream, and then got prose back with a 200.
+	if req.ResponseFormat != nil {
+		switch req.ResponseFormat.Type {
+		case "json_object":
+			params.Text = responses.ResponseTextConfigParam{
+				Format: responses.ResponseFormatTextConfigUnionParam{
+					OfJSONObject: &shared.ResponseFormatJSONObjectParam{},
+				},
+			}
+		case "json_schema":
+			var schemaObj map[string]any
+			if len(req.ResponseFormat.Schema) > 0 {
+				_ = json.Unmarshal(req.ResponseFormat.Schema, &schemaObj)
+			}
+			// The API requires a name and the other dialects do not all carry
+			// one, so an unnamed schema gets the same default the Chat builder
+			// uses rather than a rejected request.
+			name := req.ResponseFormat.SchemaName
+			if name == "" {
+				name = "response"
+			}
+			params.Text = responses.ResponseTextConfigParam{
+				Format: responses.ResponseFormatTextConfigUnionParam{
+					OfJSONSchema: &responses.ResponseFormatTextJSONSchemaConfigParam{
+						Name:   name,
+						Schema: schemaObj,
+					},
+				},
+			}
+		}
+	}
 	return params
 }
 
