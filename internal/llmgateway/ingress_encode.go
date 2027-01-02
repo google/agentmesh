@@ -178,7 +178,7 @@ func encodeOpenAIChatResponse(resp *CanonicalResponse) map[string]any {
 
 func encodeOpenAIResponsesResponse(resp *CanonicalResponse) map[string]any {
 	id := fallbackID(resp.ID, "resp")
-	var output []map[string]any
+	output := make([]map[string]any, 0, len(resp.Content))
 	var textBlocks []map[string]any
 	for _, b := range resp.Content {
 		switch b.Type {
@@ -881,7 +881,7 @@ func (e *StreamEncoder) writeOpenAIResponsesEvent(ev StreamEvent) error {
 }
 
 func (e *StreamEncoder) finishOpenAIResponses() error {
-	var output []map[string]any
+	output := []map[string]any{}
 	if txt := e.accumText.String(); txt != "" {
 		itemID := fallbackID(e.textItemID, "msg")
 		outIdx := e.textOutputIndex
