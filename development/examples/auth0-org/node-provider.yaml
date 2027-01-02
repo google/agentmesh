@@ -1,0 +1,13 @@
+# The node that publishes the two services of policy.json. Both are MCP
+# servers in demo-server.
+version: "v1alpha1"
+
+services:
+  - type: mcp
+    name: status
+    description: "account status"
+    target_url: "http://127.0.0.1:18980/mcp/status"
+  - type: mcp
+    name: calc
+    description: "calculator"
+    target_url: "http://127.0.0.1:18980/mcp/calc"
