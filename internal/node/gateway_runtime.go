@@ -2234,6 +2234,9 @@ func newPipeResponseWriter() (*pipeResponse, *pipeResponseWriter) {
 func (w *pipeResponseWriter) Header() http.Header { return w.resp.header }
 
 func (w *pipeResponseWriter) WriteHeader(code int) {
+	if isInterimStatus(code) {
+		return
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.wroteHeader || w.closed {

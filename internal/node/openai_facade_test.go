@@ -22,6 +22,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -888,6 +890,45 @@ func TestAttemptWriter(t *testing.T) {
 			t.Errorf("passthrough: code %d, body %q", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+// A backend may answer with 100 Continue or 103 Early Hints first, and
+// ReverseProxy passes those to the writer like any other status.
+func TestInterimResponseIsNotTheFinalOne(t *testing.T) {
+	for _, final := range []int{http.StatusOK, http.StatusBadRequest, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(final), func(t *testing.T) {
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusEarlyHints)
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(final)
+			}))
+			defer backend.Close()
+			target, err := url.Parse(backend.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy := httputil.NewSingleHostReverseProxy(target)
+
+			rec := httptest.NewRecorder()
+			aw := newAttemptWriter(rec)
+			proxy.ServeHTTP(aw, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+			if aw.status != final || aw.retryable != retryableStatus(final) {
+				t.Errorf("attempt: status %d, retryable %v, want %d, %v", aw.status, aw.retryable, final, retryableStatus(final))
+			}
+			if !aw.retryable && (rec.Code != final || rec.Header().Get("Content-Type") != "text/event-stream") {
+				t.Errorf("client: status %d, headers %v, want %d and the backend's Content-Type", rec.Code, rec.Header(), final)
+			}
+
+			resp, err := runLocalHandlerRoundTrip(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil), proxy, "", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != final || resp.Header.Get("Content-Type") != "text/event-stream" {
+				t.Errorf("local round trip: status %d, headers %v, want %d and the backend's Content-Type", resp.StatusCode, resp.Header, final)
+			}
+		})
+	}
 }
 
 // A local service has no biscuit, so the label gate can never speak for it and

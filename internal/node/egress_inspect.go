@@ -71,11 +71,17 @@ func (r *boundedResponseRecorder) Header() http.Header {
 	return r.header
 }
 
+// isInterimStatus reports whether a 1xx response precedes the final one.
+// 101 is final: the connection switches protocols after it.
+func isInterimStatus(statusCode int) bool {
+	return statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols
+}
+
 func (r *boundedResponseRecorder) WriteHeader(statusCode int) {
 	// Ignore interim 1xx status codes (e.g. 100 Continue, 103 Early Hints)
 	// forwarded by ReverseProxy's Got1xxResponse hook so the final upstream
 	// status is preserved for buffered inspection (R3-S09-03).
-	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+	if isInterimStatus(statusCode) {
 		return
 	}
 	if r.wroteHeader {
