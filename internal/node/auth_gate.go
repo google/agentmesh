@@ -70,6 +70,40 @@ func (h *meshHost) NewStream(ctx context.Context, p peer.ID, pids ...protocol.ID
 	return h.Host.NewStream(ctx, p, pids...)
 }
 
+// gossipHost is meshHost for gossip. Pubsub opens one stream per peer when
+// it connects; if that fails it forgets the peer until the next connection,
+// and the router, never told of the subscription, delivers no mesh events. So
+// a stream to a router waits for the handshake that admits this node, be it a
+// retry after a refusal or the redial of a dropped session, for as long as
+// the connection lasts. A router closes one that never authenticates.
+//
+// It also notes when a router's own stream ends, which ReconcilePubSub reads.
+type gossipHost struct {
+	meshHost
+}
+
+func (h *gossipHost) SetStreamHandler(pid protocol.ID, handler network.StreamHandler) {
+	h.meshHost.SetStreamHandler(pid, h.n.recordGossipEnd(handler))
+}
+
+func (h *gossipHost) SetStreamHandlerMatch(pid protocol.ID, match func(protocol.ID) bool, handler network.StreamHandler) {
+	h.meshHost.SetStreamHandlerMatch(pid, match, h.n.recordGossipEnd(handler))
+}
+
+func (h *gossipHost) NewStream(ctx context.Context, p peer.ID, pids ...protocol.ID) (network.Stream, error) {
+	if err := h.n.ensurePeerAuthenticated(ctx, p); err != nil {
+		if ctx.Err() != nil || !h.n.isCatalogRouter(p) {
+			return nil, err
+		}
+		logger.Infof("[Mesh Event] Router %s has not admitted this node yet (%v); its mesh events start once it does", p, err)
+		if err := h.n.pollPeerAuthenticated(ctx, p); err != nil {
+			logger.Infof("[Mesh Event] No mesh events from router %s on this connection: %v", p, err)
+			return nil, err
+		}
+	}
+	return h.Host.NewStream(ctx, p, pids...)
+}
+
 // routerHost is meshHost for a protocol only routers speak to a member, such
 // as external HTTP ingress forwarding. A handler installed through it is
 // served only to a peer that authenticated as mesh:role:router: a router this
@@ -178,21 +212,27 @@ func (n *AgentMeshNode) isCatalogRouter(p peer.ID) bool {
 // awaitPeerAuthenticated returns once p is authenticated, or with an error
 // when ctx ends, p's connections are gone, or authWait passes.
 func (n *AgentMeshNode) awaitPeerAuthenticated(ctx context.Context, p peer.ID) error {
+	waitCtx, cancel := context.WithTimeout(ctx, authWait)
+	defer cancel()
+	err := n.pollPeerAuthenticated(waitCtx, p)
+	if err != nil && ctx.Err() == nil {
+		return errNotAuthenticated
+	}
+	return err
+}
+
+// pollPeerAuthenticated returns once p is authenticated, or with an error
+// when ctx ends or p's connections are gone.
+func (n *AgentMeshNode) pollPeerAuthenticated(ctx context.Context, p peer.ID) error {
 	if n.isPeerAuthenticated(p) {
 		return nil
 	}
-	parent := ctx
-	ctx, cancel := context.WithTimeout(ctx, authWait)
-	defer cancel()
 	tick := time.NewTicker(authPollInterval)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			if parent.Err() != nil {
-				return parent.Err()
-			}
-			return errNotAuthenticated
+			return ctx.Err()
 		case <-tick.C:
 		}
 		if n.isPeerAuthenticated(p) {

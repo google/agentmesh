@@ -37,6 +37,13 @@ var goAwayReceivedTotal = promauto.NewCounterVec(
 	[]string{"reason"},
 )
 
+// gossipRedialsTotal counts the router sessions this node closed because the
+// router delivered no mesh events on them (ReconcilePubSub).
+var gossipRedialsTotal = promauto.NewCounter(prometheus.CounterOpts{
+	Name: "agentmesh_node_router_gossip_redials_total",
+	Help: "Router sessions this node closed and redialed because the router delivered no mesh events on them",
+})
+
 func init() {
 	for _, reason := range []api.RouterGoAway_Reason{api.RouterGoAway_DRAINING, api.RouterGoAway_OVERLOADED} {
 		goAwayReceivedTotal.WithLabelValues(reason.String())

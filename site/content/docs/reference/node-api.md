@@ -79,9 +79,11 @@ the gauges `/debug/mesh-info` answers on demand, `/metrics` carries
 `agentmesh_node_inbound_connections_refused_total{reason}`, the inbound
 connections the node turned away before the handshake,
 `agentmesh_node_conns_per_source_ip_limit`, the per-address cap they are
-read against, and `agentmesh_node_streams_refused_total{scope,protocol}`,
-the streams it refused on an admitted connection; see the scalability
-guide.
+read against, `agentmesh_node_streams_refused_total{scope,protocol}`,
+the streams it refused on an admitted connection, and
+`agentmesh_node_router_gossip_redials_total`, the router sessions it closed
+and redialed because the router delivered no mesh events on them; see the
+scalability guide.
 
 ## Token endpoint (`/oauth/token`) and revocation (`/oauth/revoke`)
 

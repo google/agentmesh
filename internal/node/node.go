@@ -281,6 +281,12 @@ type AgentMeshNode struct {
 	transitCatalogRefreshedAt time.Time
 	attached                  map[peer.ID]bool
 	shunned                   map[peer.ID]time.Time
+	// gossipEnded is when a router's last gossip stream to this node ended;
+	// gossipSilent are the routers that delivered no mesh events on the last
+	// check, gossipRedialed when one was last closed for it (ReconcilePubSub).
+	gossipEnded    map[peer.ID]time.Time
+	gossipSilent   map[peer.ID]bool
+	gossipRedialed map[peer.ID]time.Time
 	// directory is how the mesh keeps its DHT, as the control plane publishes
 	// it on /info (syncMeshInfo); the api defaults until it has answered.
 	directory               api.DirectorySettings
@@ -767,6 +773,9 @@ func NewAgentMeshNode(cfg Options) (*AgentMeshNode, error) {
 		Store:                   cfg.Store,
 		trustedKeys:             trustedKeys,
 		authenticatedRouters:    make(map[peer.ID]bool),
+		gossipEnded:             make(map[peer.ID]time.Time),
+		gossipSilent:            make(map[peer.ID]bool),
+		gossipRedialed:          make(map[peer.ID]time.Time),
 		directory:               api.DefaultDirectorySettings(),
 		seenSignedInfo:          seenSignedInfo,
 		lastInfoSignTime:        lastInfoSignTime,
@@ -1043,6 +1052,7 @@ func (n *AgentMeshNode) Start(ctx context.Context) (startErr error) {
 			n.mu.Lock()
 			_, wasAuthenticated := n.authenticatedRouters[remotePeer]
 			delete(n.authenticatedRouters, remotePeer)
+			delete(n.gossipSilent, remotePeer)
 			attached := n.attached[remotePeer]
 			n.mu.Unlock()
 			if wasAuthenticated {
@@ -1108,7 +1118,7 @@ func (n *AgentMeshNode) Start(ctx context.Context) (startErr error) {
 	// routers' gossipsub mesh, its heartbeats, grafts and peer exchange.
 	ps, err := pubsub.NewFloodSub(
 		nodeCtx,
-		gated,
+		&gossipHost{*gated},
 		pubsub.WithMessageSignaturePolicy(pubsub.StrictSign),
 		pubsub.WithValidateQueueSize(1024),
 		pubsub.WithPeerOutboundQueueSize(1024),
