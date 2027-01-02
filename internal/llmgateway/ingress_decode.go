@@ -292,6 +292,18 @@ type oaiResponsesReq struct {
 	Reasoning          *struct {
 		Effort string `json:"effort"`
 	} `json:"reasoning"`
+	Text *oaiResponsesText `json:"text"`
+}
+
+// The Responses API carries a structured-output request in text.format, and
+// spells it flatter than Chat does: the name and schema sit beside the type
+// rather than under a json_schema object.
+type oaiResponsesText struct {
+	Format *struct {
+		Type   string          `json:"type"`
+		Name   string          `json:"name"`
+		Schema json.RawMessage `json:"schema"`
+	} `json:"format"`
 }
 
 type oaiRespTool struct {
@@ -323,6 +335,13 @@ func decodeOpenAIResponsesRequest(body []byte) (*CanonicalRequest, error) {
 	}
 	if raw.Reasoning != nil && raw.Reasoning.Effort != "" {
 		req.Reasoning = &ReasoningConfig{Effort: raw.Reasoning.Effort}
+	}
+	if raw.Text != nil && raw.Text.Format != nil {
+		req.ResponseFormat = &ResponseFormat{
+			Type:       raw.Text.Format.Type,
+			SchemaName: raw.Text.Format.Name,
+			Schema:     raw.Text.Format.Schema,
+		}
 	}
 
 	if len(raw.Input) > 0 && string(raw.Input) != "null" {
