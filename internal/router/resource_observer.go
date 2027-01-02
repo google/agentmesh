@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/internal/p2plimits"
+	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -99,29 +100,22 @@ func effectiveConnsPerSourceIP(configured int) int {
 	return DefaultConnsPerSourceIP(DefaultHighWaterMark)
 }
 
-// perPeerLogLimiter admits one log line per peer per interval. Entries older
-// than the interval are dropped on the way, so it holds only recent peers.
+// perPeerLogLimiter admits one log line per peer per interval using a bounded
+// TTL LRU cache so high peer churn cannot grow memory unboundedly.
 type perPeerLogLimiter struct {
-	mu     sync.Mutex
-	lastAt map[peer.ID]time.Time
+	once  sync.Once
+	cache *ratelimit.TTLCache[peer.ID, struct{}]
 }
 
-const perPeerLogInterval = time.Minute
+const (
+	perPeerLogInterval   = time.Minute
+	perPeerLogMaxEntries = 4096
+)
 
 func (l *perPeerLogLimiter) allow(p peer.ID, now time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.lastAt == nil {
-		l.lastAt = map[peer.ID]time.Time{}
-	}
-	if last, ok := l.lastAt[p]; ok && now.Sub(last) < perPeerLogInterval {
-		return false
-	}
-	for k, t := range l.lastAt {
-		if now.Sub(t) >= perPeerLogInterval {
-			delete(l.lastAt, k)
-		}
-	}
-	l.lastAt[p] = now
-	return true
+	l.once.Do(func() {
+		l.cache, _ = ratelimit.NewTTLCache[peer.ID, struct{}](perPeerLogMaxEntries, perPeerLogInterval, nil)
+	})
+	_, recent := l.cache.AddIfAbsentAt(p, struct{}{}, now)
+	return !recent
 }

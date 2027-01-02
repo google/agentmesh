@@ -65,8 +65,8 @@ func TestEnrollmentPinsIdentityKeySet(t *testing.T) {
 		ExpireTime:            timestamppb.New(time.Now().Add(24 * time.Hour)),
 	}))
 	mux.HandleFunc("/keys", keysHandler(t, []ed25519.PublicKey{gracePub, currentPub}, []ed25519.PrivateKey{gracePriv, currentPriv}))
-	mux.HandleFunc("/info", protoHandler(t, &api.ControlPlaneInfoResponse{}))
-	mux.HandleFunc("/policies", protoHandler(t, &api.PolicyConfigGetResponse{}))
+	mux.HandleFunc("/info", signedInfoHandler(t, currentPriv, &api.ControlPlaneInfoResponse{}))
+	mux.HandleFunc("/policies", signedPolicyHandler(t, currentPriv, &api.PolicyConfigGetResponse{}))
 	mux.HandleFunc("/refresh", func(w http.ResponseWriter, request *http.Request) {
 		t.Error("freshly enrolled credential must not be refreshed")
 		http.Error(w, "unexpected refresh", http.StatusInternalServerError)

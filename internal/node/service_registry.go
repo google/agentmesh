@@ -134,6 +134,11 @@ type ServiceRegistry struct {
 	// at construction (see NewServiceRegistry); never mutated afterwards, so
 	// reading it needs no lock.
 	backendProbeTimeout time.Duration
+
+	// node optionally points back to the owning AgentMeshNode so registered
+	// services (such as InferenceService) inherit the post-restore entropy gate
+	// and programmatic FIPS settings.
+	node *AgentMeshNode
 }
 
 // NewServiceRegistry constructs a registry bounding backend probes by
@@ -191,6 +196,9 @@ func (r *ServiceRegistry) Register(ctx context.Context, svc Service) error {
 		return fmt.Errorf("service name %q is already registered as %s; a name cannot serve two types", info.Name, existing.Info().Type)
 	}
 
+	if isvc, ok := svc.(*InferenceService); ok && isvc.node == nil && r.node != nil {
+		isvc.node = r.node
+	}
 	if err := svc.Init(ctx); err != nil {
 		return fmt.Errorf("init %s: %w", info.Name, err)
 	}
@@ -210,7 +218,7 @@ func (r *ServiceRegistry) Register(ctx context.Context, svc Service) error {
 	if !skipAnnounce {
 		probeErr = advertisable(ctx, svc, r.backendProbeTimeout)
 		if probeErr != nil {
-			logger.Warnf("[ServiceRegistry] Registered %s/%s but not advertising it: backend did not answer: %v", info.Type, info.Name, probeErr)
+			logger.Warnw("[ServiceRegistry] Registered but not advertising: backend did not answer", "service_type", info.Type, "service", info.Name, "error", probeErr)
 		} else {
 			ingressAnnounced = r.announceServiceKeys(ctx, info, nameKey, typeKey)
 		}
@@ -228,7 +236,7 @@ func (r *ServiceRegistry) Register(ctx context.Context, svc Service) error {
 			r.withdraw(ctx, info.Type, info.Name)
 		}
 		if err := svc.Teardown(); err != nil {
-			logger.Errorf("[ServiceRegistry] Teardown conflicting %s: %v", info.Name, err)
+			logger.Errorw("[ServiceRegistry] Teardown of conflicting service failed", "service", info.Name, "error", err)
 		}
 		return fmt.Errorf("service name %q is already registered as %s; a name cannot serve two types", info.Name, existingType)
 	}
@@ -237,7 +245,7 @@ func (r *ServiceRegistry) Register(ctx context.Context, svc Service) error {
 
 	if replaced != nil && replaced != svc {
 		if err := replaced.Teardown(); err != nil {
-			logger.Errorf("[ServiceRegistry] Teardown replaced %s: %v", info.Name, err)
+			logger.Errorw("[ServiceRegistry] Teardown of replaced service failed", "service", info.Name, "error", err)
 		}
 	}
 
@@ -287,9 +295,9 @@ func (r *ServiceRegistry) Unregister(ctx context.Context, name string) error {
 		}
 	}
 	if err := svc.Teardown(); err != nil {
-		logger.Errorf("[ServiceRegistry] Teardown %s: %v", name, err)
+		logger.Errorw("[ServiceRegistry] Teardown failed", "service", name, "error", err)
 	}
-	logger.Infof("[ServiceRegistry] Unregistered %s", name)
+	logger.Infow("[ServiceRegistry] Unregistered", "service", name)
 	return nil
 }
 
@@ -314,14 +322,14 @@ func (r *ServiceRegistry) announceServiceKeys(ctx context.Context, info *api.Ser
 			} else {
 				if ctx.Err() == nil {
 					serviceProvideFailuresTotal.WithLabelValues(provideFailureScopeIngress).Inc()
-					logger.Errorf("[ServiceRegistry] External ingress announcement for %s/%s failed; falling back to internal-only directory announcement: %v", info.Type, info.Name, err)
+					logger.Errorw("[ServiceRegistry] External ingress announcement failed; falling back to internal-only directory announcement", "service_type", info.Type, "service", info.Name, "error", err)
 				}
 				nameCtx, nameCancel := context.WithTimeout(ctx, 5*time.Second)
 				fallbackErr := r.dht.Provide(nameCtx, nameKey, target)
 				nameCancel()
 				if fallbackErr != nil && ctx.Err() == nil {
 					serviceProvideFailuresTotal.WithLabelValues(provideFailureScopeName).Inc()
-					logger.Errorf("[ServiceRegistry] Announcing %s/%s by name (internal fallback): %v", info.Type, info.Name, fallbackErr)
+					logger.Errorw("[ServiceRegistry] Announcing by name failed (internal fallback)", "service_type", info.Type, "service", info.Name, "error", fallbackErr)
 				}
 			}
 		} else {
@@ -330,7 +338,7 @@ func (r *ServiceRegistry) announceServiceKeys(ctx context.Context, info *api.Ser
 			nameCancel()
 			if err != nil && ctx.Err() == nil {
 				serviceProvideFailuresTotal.WithLabelValues(provideFailureScopeName).Inc()
-				logger.Errorf("[ServiceRegistry] Announcing %s/%s by name: %v", info.Type, info.Name, err)
+				logger.Errorw("[ServiceRegistry] Announcing by name failed", "service_type", info.Type, "service", info.Name, "error", err)
 			}
 		}
 	} else {
@@ -339,7 +347,7 @@ func (r *ServiceRegistry) announceServiceKeys(ctx context.Context, info *api.Ser
 		nameCancel()
 		if err != nil && ctx.Err() == nil {
 			serviceProvideFailuresTotal.WithLabelValues(provideFailureScopeName).Inc()
-			logger.Errorf("[ServiceRegistry] Announcing %s/%s by name: %v", info.Type, info.Name, err)
+			logger.Errorw("[ServiceRegistry] Announcing by name failed", "service_type", info.Type, "service", info.Name, "error", err)
 		}
 	}
 
@@ -348,7 +356,7 @@ func (r *ServiceRegistry) announceServiceKeys(ctx context.Context, info *api.Ser
 	typeCancel()
 	if typeErr != nil && ctx.Err() == nil {
 		serviceProvideFailuresTotal.WithLabelValues(provideFailureScopeType).Inc()
-		logger.Errorf("[ServiceRegistry] Announcing %s/%s by type: %v", info.Type, info.Name, typeErr)
+		logger.Errorw("[ServiceRegistry] Announcing by type failed", "service_type", info.Type, "service", info.Name, "error", typeErr)
 	}
 
 	return ingressAnnounced
@@ -369,16 +377,16 @@ func serviceTarget(info *api.ServiceInfo) string {
 func (r *ServiceRegistry) withdraw(ctx context.Context, serviceType api.ServiceType, name string) {
 	key, err := api.ServiceKey(serviceType, name)
 	if err != nil {
-		logger.Warnf("[ServiceRegistry] Invalid service key for %s/%s: %v", serviceType, name, err)
+		logger.Warnw("[ServiceRegistry] Invalid service key", "service_type", serviceType, "service", name, "error", err)
 		return
 	}
 	withdrawCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := r.dht.Withdraw(withdrawCtx, key); err != nil {
 		if errors.Is(err, errNoDirectoryRouter) {
-			logger.Debugf("[ServiceRegistry] Skipping withdraw of %s/%s: %v", serviceType, name, err)
+			logger.Debugw("[ServiceRegistry] Skipping withdraw", "service_type", serviceType, "service", name, "error", err)
 		} else {
-			logger.Warnf("[ServiceRegistry] Withdrawing %s/%s from the directory: %v", serviceType, name, err)
+			logger.Warnw("[ServiceRegistry] Withdrawing from the directory failed", "service_type", serviceType, "service", name, "error", err)
 		}
 	}
 }
@@ -536,6 +544,23 @@ func (r *ServiceRegistry) ResolveMCPByHostPath(normHost, reqPath string) (name s
 	return name, false
 }
 
+// ForEachService invokes fn on a snapshot of every currently registered
+// service without holding r.mu during the callback.
+func (r *ServiceRegistry) ForEachService(fn func(Service)) {
+	if r == nil || fn == nil {
+		return
+	}
+	r.mu.RLock()
+	svcs := make([]Service, 0, len(r.services))
+	for _, svc := range r.services {
+		svcs = append(svcs, svc)
+	}
+	r.mu.RUnlock()
+	for _, svc := range svcs {
+		fn(svc)
+	}
+}
+
 // insertService inserts a service into the registry without calling Init or
 // advertising on the DHT. For tests only.
 func (r *ServiceRegistry) insertService(svc Service) {
@@ -553,7 +578,7 @@ func (r *ServiceRegistry) TeardownAll() {
 	r.mu.Unlock()
 	for name, svc := range svcs {
 		if err := svc.Teardown(); err != nil {
-			logger.Errorf("[ServiceRegistry] Teardown %s: %v", name, err)
+			logger.Errorw("[ServiceRegistry] Teardown failed", "service", name, "error", err)
 		}
 	}
 }
@@ -602,19 +627,19 @@ Loop:
 					if obs, ok := svc.(IngressStateObserver); ok {
 						obs.SetIngressActive(false)
 					}
-					logger.Warnf("[ServiceRegistry] Withholding %s/%s from the directory: backend did not answer: %v", info.Type, info.Name, err)
+					logger.Warnw("[ServiceRegistry] Withholding from the directory: backend did not answer", "service_type", info.Type, "service", info.Name, "error", err)
 				}
 				return
 			}
 
 			nameKey, err := api.ServiceKey(info.Type, info.Name)
 			if err != nil {
-				logger.Warnf("[ServiceRegistry] Invalid service key for %s/%s: %v", info.Type, info.Name, err)
+				logger.Warnw("[ServiceRegistry] Invalid service key", "service_type", info.Type, "service", info.Name, "error", err)
 				return
 			}
 			typeKey, err := api.ServiceKey(info.Type, "")
 			if err != nil {
-				logger.Warnf("[ServiceRegistry] Invalid service type key for %s: %v", info.Type, err)
+				logger.Warnw("[ServiceRegistry] Invalid service type key", "service_type", info.Type, "error", err)
 				return
 			}
 			ingressAnnounced := r.announceServiceKeys(ctx, info, nameKey, typeKey)

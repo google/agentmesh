@@ -36,6 +36,7 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/google/agentmesh/api"
 	cpclient "github.com/google/agentmesh/internal/controlplane/client"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/google/agentmesh/internal/version"
 	"golang.org/x/oauth2"
@@ -110,10 +111,11 @@ func (s *Server) secureCookies(r *http.Request) bool {
 }
 
 type Server struct {
-	cfg      Config
-	mux      *http.ServeMux
-	provider *oidc.Provider
-	clientID string
+	cfg           Config
+	mux           *http.ServeMux
+	provider      *oidc.Provider
+	clientID      string
+	httpTransport http.RoundTripper
 	// external is the parsed Config.ExternalURL, nil when unset.
 	external *url.URL
 }
@@ -165,14 +167,23 @@ func NewServer(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cpTLSConfig != nil {
+		cpTLSConfig, err = fipsmode.TLSConfig(cpTLSConfig)
+		if err != nil {
+			return nil, fmt.Errorf("console control-plane TLS config: %w", err)
+		}
+	}
 	cpTransport := cpclient.NewBaseTransport(cpTLSConfig)
 
 	var provider *oidc.Provider
 	var clientID string
 
+	httpTransport := fipsmode.HTTPTransport(nil)
+
 	const maxControlPlaneInfoBytes = 1 << 20
 	client := &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:   10 * time.Second,
+		Transport: httpTransport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -208,7 +219,7 @@ func NewServer(cfg Config) (*Server, error) {
 			fmt.Fprintf(os.Stderr, "Warning: ignoring unsafe OIDC issuer %q: %v\n", info.OidcIssuer, err)
 		} else {
 			// Bound the discovery client so an unresponsive issuer can't hang startup.
-			oidcClient := &http.Client{Timeout: 10 * time.Second}
+			oidcClient := &http.Client{Timeout: 10 * time.Second, Transport: httpTransport}
 			discoveryCtx := oidc.ClientContext(context.Background(), oidcClient)
 			provider, err = discoverProviderWithRetry(discoveryCtx, info.OidcIssuer, oidcDiscoveryMaxAttempts, oidcDiscoveryBaseDelay, oidcDiscoveryMaxDelay)
 			if err != nil {
@@ -231,14 +242,16 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:      cfg,
-		mux:      http.NewServeMux(),
-		provider: provider,
-		clientID: clientID,
-		external: external,
+		cfg:           cfg,
+		mux:           http.NewServeMux(),
+		provider:      provider,
+		clientID:      clientID,
+		httpTransport: httpTransport,
+		external:      external,
 	}
 	// Create reverse proxy to the control plane
 	proxy := &httputil.ReverseProxy{
+		Transport: httpTransport,
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(controlPlaneURL)
 			// Preserve the upstream control plane host so virtual-hosted, Cloud Run,
@@ -525,7 +538,8 @@ func (s *Server) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	// Disable HTTP redirects during OAuth2 token exchange so authorization
 	// codes and PKCE verifiers are never replayed to an unexpected host.
 	exchangeHTTPClient := &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout:   10 * time.Second,
+		Transport: s.httpTransport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/usage"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -40,6 +41,7 @@ const backendProbeTTL = 30 * time.Second
 // and token usage tracking for OpenAI-compatible endpoints.
 type InferenceService struct {
 	baseService
+	node        *AgentMeshNode
 	backendURL  *url.URL
 	backendAuth backendTarget
 	engine      InferenceEngine
@@ -48,6 +50,14 @@ type InferenceService struct {
 	modelsMu      sync.Mutex
 	cachedModels  []string
 	modelsExpires time.Time
+}
+
+type inferenceErrRoundTripper struct {
+	err error
+}
+
+func (e inferenceErrRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, e.err
 }
 
 func (s *InferenceService) Init(ctx context.Context) error {
@@ -190,6 +200,67 @@ func (s *InferenceService) newInferenceProxy() http.Handler {
 	if s.info != nil && s.info.GetName() != "" {
 		serviceName = s.info.GetName()
 	}
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	dialGuarded := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		meta, hasMeta := outboundFlowMetaFromContext(ctx)
+		if (s.node != nil && s.node.restoreFrozen.Load()) || (hasMeta && meta.node != nil && meta.node.restoreFrozen.Load()) {
+			return nil, ErrRestoreGateFrozen
+		}
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if s.node != nil && s.node.restoreFrozen.Load() {
+			HardRSTConn(conn)
+			return nil, ErrRestoreGateFrozen
+		}
+		if hasMeta && meta.node != nil {
+			if meta.hasLocalDomain && len(meta.flowRoles) > 0 {
+				gc, gErr := newTaintGuardedConn(conn, &meta.node.taintCtrl, &meta.node.activeStreams, meta, meta.node.inboundVerifyOptions())
+				if gErr != nil {
+					return nil, gErr
+				}
+				if meta.node.restoreFrozen.Load() || (s.node != nil && s.node.restoreFrozen.Load()) {
+					HardRSTConn(conn)
+					_ = gc.Close()
+					return nil, ErrRestoreGateFrozen
+				}
+				return gc, nil
+			}
+			if meta.node.restoreFrozen.Load() {
+				HardRSTConn(conn)
+				return nil, ErrRestoreGateFrozen
+			}
+		}
+		return conn, nil
+	}
+	var pooledBase *http.Transport
+	var baseTransport http.RoundTripper
+	fipsActive := (s.node != nil && s.node.config.FIPS) || fipsmode.Active()
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := dt.Clone()
+		tlsCfg, err := fipsmode.TLSConfigForMode(cloned.TLSClientConfig, fipsActive)
+		if err != nil {
+			baseTransport = inferenceErrRoundTripper{err: fmt.Errorf("inference TLS config: %w", err)}
+		} else {
+			cloned.TLSClientConfig = tlsCfg
+			cloned.DialContext = dialGuarded
+			pooledBase = cloned
+		}
+	} else {
+		tlsCfg, err := fipsmode.TLSConfigForMode(nil, fipsActive)
+		if err != nil {
+			baseTransport = inferenceErrRoundTripper{err: fmt.Errorf("inference TLS config: %w", err)}
+		} else {
+			pooledBase = &http.Transport{
+				TLSClientConfig: tlsCfg,
+				DialContext:     dialGuarded,
+			}
+		}
+	}
+	if baseTransport == nil {
+		baseTransport = &egressSplitTransport{pooled: pooledBase, dialGuarded: dialGuarded}
+	}
 	return &httputil.ReverseProxy{
 		// The transport addresses the backend; the proxy itself strips the
 		// inbound Forwarded and X-Forwarded-* headers and blanks a missing
@@ -199,7 +270,7 @@ func (s *InferenceService) newInferenceProxy() http.Handler {
 			service: serviceName,
 			backend: s.backendURL,
 			auth:    s.backendAuth,
-			base:    http.DefaultTransport,
+			base:    baseTransport,
 		},
 	}
 }
@@ -214,6 +285,9 @@ type inferenceTransport struct {
 func (t *inferenceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	attemptReq := req.Clone(req.Context())
 	attemptReq.Header.Del("Accept-Encoding") // Prevent gzipped response from breaking token tracking
+	if meta, ok := outboundFlowMetaFromContext(req.Context()); ok && meta.hasLocalDomain && len(meta.flowRoles) > 0 {
+		attemptReq.Close = true
+	}
 	t.auth.apply(attemptReq.Header)
 
 	attemptReq.URL.Scheme = t.backend.Scheme

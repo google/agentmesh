@@ -175,11 +175,15 @@ func TestMigrationCreatesIndexes(t *testing.T) {
 		got = append(got, name)
 	}
 	want := []string{
+		"idx_consumed_admin_approvals_expires_at",
 		"idx_enrollment_requests_created_at",
 		"idx_nodes_banned_expires_at",
 		"idx_nodes_enrolled_at",
 		"idx_nodes_owner_id",
+		"idx_restore_reseed_records_seen_at",
 		"idx_revoked_biscuits_expires_at",
+		"idx_revoked_hw_keys_expires_at",
+		"idx_router_authorizations_vrf_pk",
 		"idx_routers_expires_at",
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -419,5 +423,104 @@ func TestPostgresMigrationSavepointRecoversIdempotentErrors(t *testing.T) {
 	// Non-idempotent errors must still fail loudly.
 	if err := execIdempotentPostgresMigrationStmt(tx, 3, "ALTER TABLE nodes ADD COLUMN broken BADTYPE"); err == nil || !strings.Contains(err.Error(), "badtype") {
 		t.Fatalf("non-idempotent error = %v, want badtype error", err)
+	}
+}
+
+func TestMigrationV24ToV28PreservesExistingRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cp.db")
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	db := openAtSchemaVersion(t, path, 24)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	exec(`INSERT INTO roles (name, description, created_at) VALUES ('mesh:role:node', 'default', ?)`, now.UnixMilli())
+	exec(`INSERT INTO role_bindings (role_name, member) VALUES ('mesh:role:node', 'mesh:system:authenticated')`)
+	exec(`INSERT INTO nodes (peer_id, public_key, biscuit_token, role, enrollment_type, enrolled_at, expires_at, banned)
+		VALUES ('12D3KooWV24Node', X'01', X'02', 'mesh:role:node', 'OIDC', ?, ?, 0)`, now.UnixMilli(), now.Add(time.Hour).UnixMilli())
+	exec(`INSERT INTO bootstrap_tokens (id, token_hash, role, max_usages, usages_count, description, created_at, expires_at)
+		VALUES ('tok-v24', 'tok-v24', 'mesh:role:node', 1, 0, 'v24 token', ?, ?)`, now.UnixMilli(), now.Add(time.Hour).UnixMilli())
+	exec(`INSERT INTO enrollment_requests (id, peer_id, public_key, token_id, status, created_at, resolved_by)
+		VALUES ('req-v24', '12D3KooWV24Req', X'03', 'tok-v24', ?, ?, '')`, int(api.EnrollmentStatus_ENROLLMENT_STATUS_PENDING), now.UnixMilli())
+	exec(`INSERT INTO routers (peer_id, multiaddresses, last_lease_renewal, expires_at, connected_peers, dht_size, connections, connection_limit)
+		VALUES ('12D3KooWV24Router', '["/ip4/127.0.0.1/tcp/4001"]', ?, ?, '[]', 0, 0, 100)`, now.UnixMilli(), now.Add(time.Hour).UnixMilli())
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewSQLStore("sqlite", path)
+	if err != nil {
+		t.Fatalf("NewSQLStore(v24->latest): %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	ctx := context.Background()
+
+	node, err := store.GetNode(ctx, "12D3KooWV24Node")
+	if err != nil {
+		t.Fatalf("GetNode post-v24 migration: %v", err)
+	}
+	if node.HWTier != api.HardwareTier_HARDWARE_TIER_UNSPECIFIED || node.AuditorTierFloor != api.HardwareTier_HARDWARE_TIER_UNSPECIFIED {
+		t.Fatalf("unexpected default HW fields: tier=%v floor=%v", node.HWTier, node.AuditorTierFloor)
+	}
+	req, err := store.GetEnrollmentRequestByID(ctx, "req-v24")
+	if err != nil {
+		t.Fatalf("GetEnrollmentRequestByID post-v24 migration: %v", err)
+	}
+	if req.HWTier != api.HardwareTier_HARDWARE_TIER_UNSPECIFIED || req.HWFamily != "" {
+		t.Fatalf("unexpected enrollment request HW defaults: %+v", req)
+	}
+	routers, err := store.GetActiveRouters(ctx)
+	if err != nil || len(routers) != 1 || routers[0].Stratum != api.NetworkStratum_NETWORK_STRATUM_UNSPECIFIED {
+		t.Fatalf("GetActiveRouters post-v24 migration: routers=%+v err=%v", routers, err)
+	}
+	roles, bindings, _, _, epoch, err := store.GetPolicySnapshot(ctx)
+	if err != nil || len(roles) != 1 || len(bindings) != 1 || epoch != 1 {
+		t.Fatalf("GetPolicySnapshot post-v24 migration: roles=%d bindings=%d epoch=%d err=%v", len(roles), len(bindings), epoch, err)
+	}
+	if err := store.SaveMeshPolicy(ctx, roles, bindings); err != nil {
+		t.Fatalf("SaveMeshPolicy: %v", err)
+	}
+	ep2, err := store.GetPolicyEpoch(ctx)
+	if err != nil || ep2 <= epoch {
+		t.Fatalf("SaveMeshPolicy did not bump policy_epoch: got %d, prev %d, err=%v", ep2, epoch, err)
+	}
+	if err := store.SaveEgressDestinations(ctx, nil); err != nil {
+		t.Fatalf("SaveEgressDestinations: %v", err)
+	}
+	ep3, err := store.GetPolicyEpoch(ctx)
+	if err != nil || ep3 <= ep2 {
+		t.Fatalf("SaveEgressDestinations did not bump policy_epoch: got %d, prev %d, err=%v", ep3, ep2, err)
+	}
+	vmgen := make([]byte, 16)
+	vmgen[0] = 0x22
+	cloneNonce := make([]byte, 32)
+	cloneNonce[0] = 0x11
+	clone, dup, err := store.RecordRestoreReseed(ctx, "12D3KooWV24Node", 1, vmgen, cloneNonce, now)
+	if err != nil || clone || dup {
+		t.Fatalf("RecordRestoreReseed post-v24 migration: clone=%v dup=%v err=%v", clone, dup, err)
+	}
+	anchor, err := store.PinOrGetPartitionEpochAnchor(ctx, 1, now)
+	if err != nil || !anchor.Equal(now) {
+		t.Fatalf("PinOrGetPartitionEpochAnchor post-v24 migration: anchor=%v err=%v", anchor, err)
+	}
+	if err := store.SetIdentityBanned(ctx, "https://idp.example|alice", true); err != nil {
+		t.Fatalf("SetIdentityBanned: %v", err)
+	}
+	bannedIDs, err := store.ListBannedIdentities(ctx)
+	if err != nil || !reflect.DeepEqual(bannedIDs, []string{"https://idp.example|alice"}) {
+		t.Fatalf("ListBannedIdentities = %v, err=%v", bannedIDs, err)
+	}
+	var hwHash [32]byte
+	hwHash[0] = 0xAB
+	if err := store.SaveRevokedHWKey(ctx, hwHash[:], now.Add(-time.Second)); err != nil {
+		t.Fatalf("SaveRevokedHWKey: %v", err)
+	}
+	if listed, err := store.ListRevokedHWKeys(ctx, now); err != nil || len(listed) != 0 {
+		t.Fatalf("ListRevokedHWKeys(expired) = %v, err=%v", listed, err)
+	}
+	if pruned, err := store.DeleteExpiredRevokedHWKeys(ctx, now); err != nil || pruned != 1 {
+		t.Fatalf("DeleteExpiredRevokedHWKeys = %d, err=%v", pruned, err)
 	}
 }

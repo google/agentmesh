@@ -315,7 +315,7 @@ func encodeGeminiResponse(resp *CanonicalResponse) *genai.GenerateContentRespons
 			FinishReason: geminiFinishReason(resp.StopReason),
 		}},
 		UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
-			PromptTokenCount:        int32(resp.Usage.InputTokens + resp.Usage.CacheReadTokens),
+			PromptTokenCount:        int32(resp.Usage.InputTokens + resp.Usage.CacheReadTokens + resp.Usage.CacheCreationTokens),
 			CandidatesTokenCount:    int32(resp.Usage.OutputTokens),
 			CachedContentTokenCount: int32(resp.Usage.CacheReadTokens),
 			ThoughtsTokenCount:      int32(resp.Usage.ReasoningTokens),
@@ -507,7 +507,7 @@ func (e *StreamEncoder) Finish() error {
 				FinishReason: geminiFinishReason(e.lastStopReason),
 			}},
 			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
-				PromptTokenCount:        int32(e.lastUsage.InputTokens + e.lastUsage.CacheReadTokens),
+				PromptTokenCount:        int32(e.lastUsage.InputTokens + e.lastUsage.CacheReadTokens + e.lastUsage.CacheCreationTokens),
 				CandidatesTokenCount:    int32(e.lastUsage.OutputTokens),
 				CachedContentTokenCount: int32(e.lastUsage.CacheReadTokens),
 				ThoughtsTokenCount:      int32(e.lastUsage.ReasoningTokens),
@@ -1050,7 +1050,10 @@ func (e *StreamEncoder) writeGeminiEvent(ev StreamEvent) error {
 // --- helpers ---
 
 func encodeOpenAIChatUsage(u usage.TokenUsage) map[string]any {
-	prompt := u.InputTokens + u.CacheReadTokens
+	// InputTokens excludes every cached category (see the Anthropic reader),
+	// so the prompt total OpenAI reports as prompt_tokens must add both cache
+	// reads and cache writes back.
+	prompt := u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens
 	completion := u.OutputTokens + u.ReasoningTokens
 	return map[string]any{
 		"prompt_tokens":     prompt,
@@ -1066,7 +1069,7 @@ func encodeOpenAIChatUsage(u usage.TokenUsage) map[string]any {
 }
 
 func encodeOpenAIResponsesUsage(u usage.TokenUsage) map[string]any {
-	in := u.InputTokens + u.CacheReadTokens
+	in := u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens
 	out := u.OutputTokens + u.ReasoningTokens
 	return map[string]any{
 		"input_tokens":  in,

@@ -321,7 +321,9 @@ export class ControlPlaneClient {
 
   /**
    * POST /enroll with a bootstrap token, then GET /enroll/status until an
-   * operator approves the request if the mesh is not on auto-approve.
+   * operator approves the request if the mesh is not on auto-approve. A poll
+   * that fails is logged and tried again, as agentmesh-node does; only a refusal
+   * or `signal` ends the wait.
    */
   async enrollBootstrap(params: EnrollBootstrapParams): Promise<Enrollment> {
     const { identity, signal } = params;
@@ -351,7 +353,14 @@ export class ControlPlaneClient {
       const clampedSec = Math.min(MAX_POLL_INTERVAL_SECONDS, Math.max(1, suggestedSec));
       const waitMs = Math.min(MAX_TIMEOUT_MS, params.pollIntervalMs ?? clampedSec * 1000);
       await sleep(waitMs, signal);
-      resp = await this.#enrollStatus(identity, signal);
+      try {
+        resp = await this.#enrollStatus(identity, signal);
+      } catch (err) {
+        if (signal?.aborted || isRefusal(err)) {
+          throw err;
+        }
+        console.warn(`enrollment status check for ${identity.peerId} failed, polling again: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     return enrollmentFromBootstrapResponse(resp);
   }
@@ -539,6 +548,14 @@ export class ControlPlaneClient {
     }
     return outcome.buf;
   }
+}
+
+/**
+ * Whether the control plane answered with a status that asking again does not
+ * change; 429 and 5xx pass, and so does a request that got no answer.
+ */
+function isRefusal(err: unknown): boolean {
+  return err instanceof ControlPlaneError && err.status < 500 && err.status !== 429;
 }
 
 function enrollmentFromBootstrapResponse(resp: BootstrapEnrollResponse): Enrollment {

@@ -20,6 +20,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -421,5 +422,75 @@ func TestRouterAddrInfo(t *testing.T) {
 	}
 	if _, err := routerAddrInfo(storage.RouterLease{PeerID: pid.String(), Addresses: []string{"/ip4/10.0.0.2/tcp/4501/p2p/" + other.String()}}); err == nil {
 		t.Error("a lease with no address for its own peer must be rejected")
+	}
+}
+
+func TestMeshPublisherAuthenticateQuorumMinEpoch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	store, err := storage.NewSQLStore("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveInitialKey(ctx, priv, pub); err != nil {
+		t.Fatal(err)
+	}
+	salt := bytes.Repeat([]byte{0x3c}, api.KademliaEpochSaltBytes)
+	if _, err := store.InitDirectoryEpochStateIfAbsent(ctx, &storage.DirectoryEpochState{
+		QuorumEpoch:       7,
+		KademliaEpochSalt: salt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	routerHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = routerHost.Close() }()
+
+	var (
+		seenEpoch  atomic.Uint64
+		replyEpoch atomic.Uint64
+	)
+	replyEpoch.Store(6)
+	routerHost.SetStreamHandler(api.AuthProtocolID, func(s network.Stream) {
+		defer func() { _ = s.Close() }()
+		msg, rErr := msgio.NewVarintReaderSize(s, 64*1024).ReadMsg()
+		if rErr != nil {
+			return
+		}
+		var frame api.AuthFrame
+		if uErr := proto.Unmarshal(msg, &frame); uErr != nil {
+			return
+		}
+		seenEpoch.Store(frame.GetQuorumMinEpoch())
+		out, _ := proto.Marshal(&api.AuthResponse{Success: true, QuorumMinEpoch: replyEpoch.Load()})
+		_ = msgio.NewVarintWriter(s).WriteMsg(out)
+	})
+
+	publisher, err := NewMeshPublisher(ctx, store, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = publisher.Close() }()
+	if err := publisher.host.Connect(ctx, peer.AddrInfo{ID: routerHost.ID(), Addrs: routerHost.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := publisher.authenticate(ctx, routerHost.ID()); err == nil {
+		t.Fatal("expected authenticate to reject router quorum_min_epoch 6 < 7")
+	}
+	if got := seenEpoch.Load(); got != 7 {
+		t.Fatalf("AuthFrame.QuorumMinEpoch = %d, want 7", got)
+	}
+	replyEpoch.Store(7)
+	if err := publisher.authenticate(ctx, routerHost.ID()); err != nil {
+		t.Fatalf("authenticate with matching quorum_min_epoch 7: %v", err)
 	}
 }

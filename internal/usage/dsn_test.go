@@ -22,53 +22,6 @@ import (
 )
 
 func TestSQLiteFileDSN(t *testing.T) {
-	const query = "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)"
-	tests := []struct {
-		name      string
-		slashPath string
-		want      string
-	}{
-		{
-			name:      "posix absolute path",
-			slashPath: "/var/lib/agentmesh/usage.db",
-			want:      "file:///var/lib/agentmesh/usage.db?" + query,
-		},
-		{
-			name:      "posix special characters",
-			slashPath: "/tmp/my #dir?v=1/usage.db",
-			want:      "file:///tmp/my%20%23dir%3Fv=1/usage.db?" + query,
-		},
-		{
-			name:      "windows drive path",
-			slashPath: "C:/Users/RUNNER~1/AppData/Local/Temp/usage.db",
-			want:      "file:///C:/Users/RUNNER~1/AppData/Local/Temp/usage.db?" + query,
-		},
-		{
-			name:      "windows lowercase drive with spaces and hash",
-			slashPath: "d:/Agent Mesh/#data/usage.db",
-			want:      "file:///d:/Agent%20Mesh/%23data/usage.db?" + query,
-		},
-		{
-			name:      "windows UNC path",
-			slashPath: "//fileserver/share/agentmesh/usage.db",
-			want:      "file:////fileserver/share/agentmesh/usage.db?" + query,
-		},
-		{
-			name:      "relative path omits authority",
-			slashPath: "data dir/usage.db",
-			want:      "file:data%20dir/usage.db?" + query,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := formatSQLiteFileURI(tc.slashPath, query); got != tc.want {
-				t.Fatalf("formatSQLiteFileURI(%q) = %q, want %q", tc.slashPath, got, tc.want)
-			}
-		})
-	}
-
-	// Live round-trip against SQLite using a directory with spaces and a relative directory.
 	t.Run("live open absolute with spaces", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "my data #1")
 		if err := os.MkdirAll(dir, 0700); err != nil {

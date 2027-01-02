@@ -36,7 +36,6 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/ratelimit"
-	lru "github.com/hashicorp/golang-lru/v2"
 	golog "github.com/ipfs/go-log/v2"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -662,17 +661,15 @@ func TestRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cache, _ := lru.New[string, int64](10000)
 	rl, _ := ratelimit.NewPeerRateLimiter(100)
 	node := &AgentMeshNode{
 		trustedKeys:    []TrustedKey{{Key: pub, ReceivedAt: time.Now()}},
-		revokedPeers:   cache,
 		rateLimiter:    rl,
 		BiscuitTimeout: 500 * time.Millisecond,
 	}
 
 	// Mark as revoked
-	node.revokedPeers.Add(dummyPeer.String(), time.Now().Unix())
+	node.BanPeer(dummyPeer, time.Now())
 
 	pr1, pw1 := io.Pipe()
 	pr2, pw2 := io.Pipe()
@@ -1316,7 +1313,7 @@ func TestVerifyBiscuitPreservesPolicyDenialAcrossMultipleTrustedKeys(t *testing.
 		BiscuitTimeout: 500 * time.Millisecond,
 	}
 
-	_, err = node.verifyBiscuitTokenWithRules(tokenBytes, RequestContext{
+	_, _, err = node.verifyBiscuitTokenWithRules(tokenBytes, RequestContext{
 		PeerID:   callerPeer,
 		Protocol: "/denied/proto",
 	})

@@ -27,6 +27,7 @@ import (
 	"cloud.google.com/go/auth/credentials"
 	"cloud.google.com/go/auth/httptransport"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/usage"
 	"google.golang.org/genai"
 )
@@ -52,6 +53,7 @@ func buildGeminiClient(ctx context.Context, cfg api.GatewayProviderConfig, apiKe
 			var err error
 			creds, err = credentials.DetectDefault(&credentials.DetectOptions{
 				Scopes: []string{"https://www.googleapis.com/auth/cloud-platform"},
+				Client: cloudCredentialHTTPClient(),
 			})
 			if err != nil {
 				return nil, fmt.Errorf("vertex credentials: %w", err)
@@ -80,7 +82,7 @@ func buildGeminiClient(ctx context.Context, cfg api.GatewayProviderConfig, apiKe
 				cloned := *httpClient
 				baseRT := cloned.Transport
 				if baseRT == nil {
-					baseRT = http.DefaultTransport
+					baseRT = fipsmode.HTTPTransport(nil)
 				}
 				cloned.Transport = &stripHeaderRoundTripper{base: baseRT, header: "x-goog-api-key"}
 				cc.HTTPClient = &cloned
@@ -140,9 +142,22 @@ func buildGeminiContentsAndConfig(req *CanonicalRequest, cache *CorrelationCache
 	if len(req.StopSequences) > 0 {
 		genCfg.StopSequences = req.StopSequences
 	}
-	if req.Reasoning != nil && req.Reasoning.BudgetToken > 0 {
-		b := int32(req.Reasoning.BudgetToken)
-		genCfg.ThinkingConfig = &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &b}
+	if r := req.Reasoning; r != nil && r.BudgetToken != nil {
+		switch budget := *r.BudgetToken; {
+		case budget > 0:
+			b := int32(budget)
+			genCfg.ThinkingConfig = &genai.ThinkingConfig{IncludeThoughts: true, ThinkingBudget: &b}
+		case budget == 0:
+			// A Gemini client turns thinking off by asking for a budget of
+			// zero. Leaving ThinkingConfig unset does not say that: the
+			// model then applies its own default, which on 2.5 Flash is to
+			// think, and bills the caller for thoughts it declined.
+			off := int32(0)
+			genCfg.ThinkingConfig = &genai.ThinkingConfig{ThinkingBudget: &off}
+		default:
+			// A negative budget leaves the size to the model, which is what
+			// an unset ThinkingConfig already asks for.
+		}
 	}
 
 	if len(req.Tools) > 0 {
@@ -352,8 +367,17 @@ func convertGeminiResponse(resp *genai.GenerateContentResponse, reqModel string,
 		if sawToolCall && out.StopReason == StopEndTurn {
 			out.StopReason = StopToolUse
 		}
+	} else if geminiPromptBlocked(resp) {
+		out.StopReason = StopContentFilter
 	}
 	return out
+}
+
+// geminiPromptBlocked reports whether Gemini refused the prompt itself. It then
+// returns no candidate, so there is no finishReason to map and the refusal is
+// only in promptFeedback.
+func geminiPromptBlocked(resp *genai.GenerateContentResponse) bool {
+	return resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != ""
 }
 
 func convertGeminiUsage(u *genai.GenerateContentResponseUsageMetadata) usage.TokenUsage {
@@ -502,6 +526,12 @@ func (s *geminiStream) Next() bool {
 					StopReason: stop,
 				})
 			}
+		} else if geminiPromptBlocked(resp) {
+			s.pending = append(s.pending, StreamEvent{
+				Type:       EventMessageDelta,
+				Model:      s.model,
+				StopReason: StopContentFilter,
+			})
 		}
 		if resp.UsageMetadata != nil {
 			u := convertGeminiUsage(resp.UsageMetadata)
@@ -540,21 +570,40 @@ func mapGeminiFinishReason(r genai.FinishReason) StopReason {
 		// does not carry the continuation token, so a client told "end_turn"
 		// here would treat a half-written answer as the whole of it.
 		return StopMaxTokens
+	case genai.FinishReasonTooManyToolCalls:
+		// The server-side tool loop stopped before the model returned a final
+		// answer, so the turn is cut short rather than finished. That is the
+		// truncation the IR models as StopMaxTokens and the other dialects
+		// spell "length" (OpenAI) and max_tokens (Anthropic), the same
+		// reasoning as CONTINUATION above.
+		return StopMaxTokens
 	case genai.FinishReasonSafety, genai.FinishReasonRecitation,
 		genai.FinishReasonBlocklist, genai.FinishReasonProhibitedContent,
 		genai.FinishReasonSPII, genai.FinishReasonModelArmor,
 		genai.FinishReasonImageSafety, genai.FinishReasonImageProhibitedContent,
-		genai.FinishReasonImageRecitation:
+		genai.FinishReasonImageRecitation, genai.FinishReasonLanguage:
 		// Each of these is Gemini refusing to return what it generated: a
 		// blocklist term, prohibited content, sensitive personal information,
-		// a Model Armor block, or the image equivalents of safety, prohibited
-		// content and recitation. They are the same termination the IR already
-		// models for SAFETY and RECITATION, and that the other dialects spell
-		// "content_filter" (OpenAI) and "refusal" (Anthropic). Leaving them in
-		// the default arm tells a cross-protocol client the answer completed
-		// normally, which is the defect fixed for Anthropic in #1021.
+		// a Model Armor block, the image equivalents of safety, prohibited
+		// content and recitation, or LANGUAGE, which the API documents as
+		// content "flagged for using an unsupported language". They are the
+		// same termination the IR already models for SAFETY and RECITATION,
+		// and that the other dialects spell "content_filter" (OpenAI) and
+		// "refusal" (Anthropic). Leaving them in the default arm tells a
+		// cross-protocol client the answer completed normally, which is the
+		// defect fixed for Anthropic in #1021.
 		return StopContentFilter
+	case genai.FinishReasonStop:
+		// A turn that finished normally, named here so the default arm is
+		// left holding only values this gateway does not know.
+		return StopEndTurn
 	default:
+		// See the note in mapAnthropicStopReason: an unmapped value defaults
+		// to a finished turn, so it has to leave a trace or the next new
+		// finishReason is found by reading the SDK rather than from here.
+		if r != "" && r != genai.FinishReasonUnspecified {
+			logger.Warnw("[Gateway] unmapped Gemini finishReason; treating the turn as finished", "finish_reason", string(r))
+		}
 		return StopEndTurn
 	}
 }

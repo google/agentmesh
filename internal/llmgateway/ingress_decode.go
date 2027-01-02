@@ -427,8 +427,10 @@ type anthropicReq struct {
 	TopP          *float64        `json:"top_p"`
 	StopSequences []string        `json:"stop_sequences"`
 	Thinking      *struct {
-		Type         string `json:"type"`
-		BudgetTokens int    `json:"budget_tokens"`
+		Type string `json:"type"`
+		// A pointer, so that thinking enabled without a budget stays
+		// distinct from a budget of zero, which asks for no thinking.
+		BudgetTokens *int `json:"budget_tokens"`
 	} `json:"thinking"`
 }
 
@@ -627,7 +629,8 @@ func decodeGeminiRequest(pathModel string, body []byte) (*CanonicalRequest, erro
 			req.StopSequences = gc.StopSequences
 		}
 		if gc.ThinkingConfig != nil && gc.ThinkingConfig.ThinkingBudget != nil {
-			req.Reasoning = &ReasoningConfig{BudgetToken: int(*gc.ThinkingConfig.ThinkingBudget)}
+			budget := int(*gc.ThinkingConfig.ThinkingBudget)
+			req.Reasoning = &ReasoningConfig{BudgetToken: &budget}
 		}
 	}
 

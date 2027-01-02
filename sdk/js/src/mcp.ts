@@ -89,7 +89,14 @@ export class StreamTransport implements Transport {
     try {
       while (!this.#closed) {
         const frame = await this.#lp.read();
-        const message = JSONRPCMessageSchema.parse(JSON.parse(decoder.decode(frame.subarray())));
+        let message: JSONRPCMessage;
+        try {
+          message = JSONRPCMessageSchema.parse(JSON.parse(decoder.decode(frame.subarray())));
+        } catch (err) {
+          // The length prefix still says where the next message starts.
+          this.onerror?.(err instanceof Error ? err : new Error(String(err)));
+          continue;
+        }
         this.onmessage?.(message);
       }
     } catch (err) {

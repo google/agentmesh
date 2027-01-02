@@ -34,6 +34,8 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 )
 
 const (
@@ -42,10 +44,11 @@ const (
 	// public and mesh mode) so connected agents receive notifications/tools/list_changed.
 	DefaultWatchInterval = 2 * time.Second
 
-	maxStdioLineBytes   = 16 << 20
-	wrapLLMTokenPrefix  = "amw_llm_"
-	defaultHTTPTimeout  = 60 * time.Second
-	watchRequestTimeout = 3 * time.Second
+	maxStdioLineBytes        = 16 << 20
+	wrapLLMTokenPrefix       = "amw_llm_"
+	defaultHTTPTimeout       = 60 * time.Second
+	watchRequestTimeout      = 3 * time.Second
+	maxConcurrentStdioFrames = 64
 )
 
 // Options configures a Bridge.
@@ -105,9 +108,10 @@ func New(opts Options) (*Bridge, error) {
 	}
 	var client *http.Client
 	if opts.Client == nil {
-		client = &http.Client{Timeout: defaultHTTPTimeout}
+		client = &http.Client{Timeout: defaultHTTPTimeout, Transport: fipsmode.HTTPTransport(nil)}
 	} else {
 		cloned := *opts.Client
+		cloned.Transport = fipsmode.HTTPTransport(cloned.Transport)
 		client = &cloned
 	}
 	// Never follow HTTP redirects automatically so bearer credentials in
@@ -153,11 +157,11 @@ func ResolveWrapSessionToken(env []string) string {
 	return ""
 }
 
-const maxConcurrentStdioFrames = 64
-
-// Run reads newline-delimited JSON-RPC messages from stdin, forwards them to
-// the daemon's Streamable HTTP /mcp endpoint, and writes replies and live tool
-// change notifications to stdout until stdin reaches EOF or ctx is canceled.
+// Run reads newline-delimited JSON-RPC messages from stdin, forwards raw frames
+// verbatim to the daemon's Streamable HTTP /mcp endpoint (preserving arbitrary
+// JSON-RPC IDs, "id": null error responses, batches, and whitespace), and writes
+// replies and live tool change notifications to stdout until stdin reaches EOF
+// or ctx is canceled.
 func (b *Bridge) Run(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	defer cancelWatch()
@@ -493,20 +497,16 @@ func hasRequestID(id json.RawMessage) bool {
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
-func buildJSONRPCError(id json.RawMessage, code int, message string) []byte {
+func buildJSONRPCError(id json.RawMessage, code int64, message string) []byte {
 	payload := struct {
 		JSONRPC string          `json:"jsonrpc"`
 		ID      json.RawMessage `json:"id"`
-		Error   struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
+		Error   *jsonrpc.Error  `json:"error"`
 	}{
 		JSONRPC: "2.0",
 		ID:      id,
+		Error:   &jsonrpc.Error{Code: code, Message: message},
 	}
-	payload.Error.Code = code
-	payload.Error.Message = message
 	b, _ := json.Marshal(payload)
 	return b
 }

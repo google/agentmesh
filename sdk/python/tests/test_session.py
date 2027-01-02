@@ -42,6 +42,7 @@ from libp2p.stream_muxer.yamux.yamux import Yamux
 from libp2p.utils.varint import encode_varint_prefixed, read_varint_prefixed_bytes
 
 from agent_mesh._proto import agentmesh_pb2 as pb
+from agent_mesh._proto import circuit_pb2 as circuit
 from agent_mesh.auth import (
     AUTH_PROTOCOL,
     GOAWAY_MAX_RETRY_AFTER,
@@ -58,6 +59,7 @@ from agent_mesh.identity import Identity
 from agent_mesh.libp2p_http import HTTP_PROTOCOL
 from agent_mesh.mcp_client import LabelsNotSatisfiedError
 from agent_mesh.mesh import AgentMesh
+from agent_mesh.relay import HOP_PROTOCOL
 from agent_mesh.session import AdmittedRouter, MeshSession, candidates_from_router_infos, refresh_delay, select_routers
 from google.protobuf.duration_pb2 import Duration
 from google.protobuf.timestamp_pb2 import Timestamp
@@ -77,13 +79,13 @@ def _ts_s(seconds: int) -> Timestamp:
     return t
 
 # The control plane's signing key, as an Identity so a test can sign /keys
-# with it and as the biscuit key pair that mints credentials.
+# with it and as the biscuit private key that mints credentials.
 CP_IDENTITY = Identity.generate()
-CP = ba.KeyPair.from_private_key(ba.PrivateKey.from_bytes(CP_IDENTITY.seed, ba.Algorithm.Ed25519))
+CP = ba.PrivateKey.from_bytes(CP_IDENTITY.seed, ba.Algorithm.Ed25519)
 CP_KEY = CP.public_key.to_bytes()
 
 
-def mint(peer_id: str, role: str, expiration: str = "2035-01-01T00:00:00Z", labels: dict[str, str] | None = None, signer: ba.KeyPair = CP) -> bytes:
+def mint(peer_id: str, role: str, expiration: str = "2035-01-01T00:00:00Z", labels: dict[str, str] | None = None, signer: ba.PrivateKey = CP) -> bytes:
     code = "node({p}); client_peer_id({p}); expiration(" + expiration + "); role({r});"
     if role == ROLE_NODE:
         # The node role of these meshes serves everything.
@@ -93,7 +95,7 @@ def mint(peer_id: str, role: str, expiration: str = "2035-01-01T00:00:00Z", labe
         code += f" label({{k{i}}}, {{v{i}}});"
         params[f"k{i}"] = k
         params[f"v{i}"] = v
-    return ba.BiscuitBuilder(code, params).build(signer.private_key).to_bytes()
+    return ba.BiscuitBuilder(code, params).build(signer).to_bytes()
 
 
 def fake_control_plane(router_addresses, routers=None):
@@ -286,7 +288,7 @@ def test_a_resumed_member_adopts_a_rotated_key_before_admitting_routers(tmp_path
     state directory holds only the key the member enrolled under. join pulls
     /keys, signed by the retiring key too, before it authenticates a router."""
     rotated_identity = Identity.generate()
-    rotated = ba.KeyPair.from_private_key(ba.PrivateKey.from_bytes(rotated_identity.seed, ba.Algorithm.Ed25519))
+    rotated = ba.PrivateKey.from_bytes(rotated_identity.seed, ba.Algorithm.Ed25519)
     rotated_key = rotated_identity.public_key_raw
 
     def control_plane_after_rotation():
@@ -345,7 +347,7 @@ def test_join_reports_a_router_that_refuses_the_handshake():
     async def main():
         async with trio.open_nursery() as nursery:
             # Trusts a different control plane, so our credential never verifies.
-            _, addr = await start_router(nursery, trusted=(ba.KeyPair().public_key.to_bytes(),))
+            _, addr = await start_router(nursery, trusted=(ba.PrivateKey.random().public_key.to_bytes(),))
             mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([addr]))
             with pytest.raises(RuntimeError, match="no router admitted this member"):
                 async with mesh.join():
@@ -558,6 +560,40 @@ def test_a_replaced_peer_costs_connect_one_dial_timeout_per_step(monkeypatch):
     trio.run(main, clock=trio.testing.MockClock(autojump_threshold=0))
 
 
+def test_connect_skips_an_advertised_address_it_cannot_parse(monkeypatch):
+    """The addresses are the provider's word: one this libp2p cannot parse
+    must not keep the caller from the others."""
+    from agent_mesh import session as session_module
+
+    target = "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB"
+    good, bad = "/ip4/10.0.0.1/tcp/5002", "/ip4/10.0.0.1/tcp/443/no-such-protocol"
+    dials: list[list[str]] = []
+
+    class Host:
+        def get_connected_peers(self):
+            return []
+
+    async def answers(_host, info):
+        dials.append([str(a) for a in info.addrs])
+
+    async def nothing(_target):
+        return [], []
+
+    monkeypatch.setattr(session_module, "dial", answers)
+    session = MeshSession(mesh=None, host=Host(), routers=[])  # type: ignore[arg-type]
+    session._routed_addresses = nothing  # type: ignore[method-assign]
+    session._unjoined_routers = lambda _target: []  # type: ignore[method-assign]
+
+    async def main():
+        assert await session.connect(DiscoveredProvider(peer_id=target, addrs=[bad, f"{good}/p2p/{target}"])) == ID.from_base58(target)
+        assert dials == [[good]]
+        # With nothing else to try, the error names the address and why.
+        with pytest.raises(ConnectionError, match="no-such-protocol"):
+            await session.connect(DiscoveredProvider(peer_id=target, addrs=[bad]))
+
+    trio.run(main)
+
+
 def test_a_dropped_router_connection_is_redialed():
     """A router restart takes the connection. The member notices within the
     check interval, dials the router again and authenticates anew."""
@@ -583,6 +619,180 @@ def test_a_dropped_router_connection_is_redialed():
             nursery.cancel_scope.cancel()
 
     trio.run(with_timeout, 60, main)
+
+
+async def start_relaying_router(nursery, refuse=None):
+    """A router that, as the real one's relay does, refuses a circuit to a
+    source that has not passed the handshake on its current connection. The
+    destination never has a reservation, so an admitted source is told
+    NO_RESERVATION. Returns the router, its address, the events ("auth" and
+    the status each CONNECT got) and a function that drops a member as a
+    router restart does, and leaves it the circuits as its only way to a
+    peer: the fake router keeps no directory."""
+    events: list[str] = []
+    admitted: set[str] = set()
+
+    def on_authenticated(peer, _verified):
+        admitted.add(peer)
+        events.append("auth")
+
+    router, addr = await start_router(nursery, refuse=refuse, on_authenticated=on_authenticated)
+
+    async def hop(stream):
+        await read_varint_prefixed_bytes(stream)
+        status = circuit.NO_RESERVATION if str(stream.muxed_conn.peer_id) in admitted else circuit.PERMISSION_DENIED
+        events.append(circuit.Status.Name(status))
+        await stream.write(encode_varint_prefixed(circuit.HopMessage(type=circuit.HopMessage.STATUS, status=status).SerializeToString()))
+        await stream.close()
+
+    router.set_stream_handler(HOP_PROTOCOL, hop)
+
+    async def nothing(_target):
+        return [], []
+
+    async def drop(session):
+        session._routed_addresses = nothing
+        member = session.host.get_id()
+        await router.disconnect(member)
+        while member in router.get_connected_peers() or router.get_id() in session.host.get_connected_peers():
+            await trio.sleep(0.05)
+        admitted.discard(str(member))
+        events.clear()
+
+    return router, addr, events, drop
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["held router", "router admitted by connect"])
+def test_a_circuit_through_a_dropped_router_authenticates_first(held):
+    """A router forgets a member once its connection closes and opens a
+    circuit only for a source it authenticated. A connect that finds the
+    connection gone runs the handshake again before it asks for a circuit;
+    for a router connect admitted on the way nothing else ever would."""
+    target = Identity.generate().peer_id
+
+    async def main():
+        async with trio.open_nursery() as nursery:
+            _, home_addr = await start_router(nursery)
+            router, addr, events, drop = await start_relaying_router(nursery)
+            mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([addr if held else home_addr]))
+            async with mesh.join(router_check_interval=3600) as session:
+                if not held:
+                    await session._admit_router(multiaddr.Multiaddr(addr))  # noqa: SLF001
+                assert session.is_held_router(str(router.get_id())) is held
+                await drop(session)
+
+                with pytest.raises(ConnectionError, match="NO_RESERVATION"):
+                    await session.connect(target)
+                assert events == ["auth", "NO_RESERVATION"]
+            nursery.cancel_scope.cancel()
+
+    trio.run(with_timeout, 30, main)
+
+
+def test_connects_at_once_through_a_dropped_router_share_its_handshake():
+    """The connection is up before the handshake on it is done. A second
+    connect in that window waits for the handshake rather than ask the
+    router for a circuit it would refuse."""
+
+    async def main():
+        async with trio.open_nursery() as nursery:
+            _, addr, events, drop = await start_relaying_router(nursery)
+            mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([addr]))
+            async with mesh.join(router_check_interval=3600) as session:
+                await drop(session)
+
+                async def connect():
+                    with pytest.raises(ConnectionError, match="NO_RESERVATION"):
+                        await session.connect(Identity.generate().peer_id)
+
+                async with trio.open_nursery() as calls:
+                    for _ in range(3):
+                        calls.start_soon(connect)
+                assert events == ["auth"] + ["NO_RESERVATION"] * 3
+            nursery.cancel_scope.cancel()
+
+    trio.run(with_timeout, 30, main)
+
+
+def test_connects_at_once_through_a_dead_router_cost_one_dial_timeout(monkeypatch):
+    """The router is gone for good. Connects made at once wait for one redial
+    of it together, not one after the other; a redial its caller gave up on
+    is taken over by the next in line."""
+    from agent_mesh import session as session_module
+    from agent_mesh.host import DIAL_TIMEOUT
+
+    router_id = "12D3KooWG1pA6goegCncqwbZLSr8pnjUZ6JMAAe6SmnHTgUNCk88"
+    addr = multiaddr.Multiaddr(f"/ip4/10.0.0.1/tcp/4501/p2p/{router_id}")
+    circuit_addr = multiaddr.Multiaddr(f"{addr}/p2p-circuit/p2p/12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB")
+    redials: list[float] = []
+
+    class Host:
+        def get_connected_peers(self):
+            return []
+
+    async def nobody_answers(_host, _mesh, router):
+        redials.append(trio.current_time())
+        await trio.sleep(DIAL_TIMEOUT)
+        raise ConnectionError(f"no connection to {router.peer_id}")
+
+    monkeypatch.setattr(session_module, "_redial_router", nobody_answers)
+    session = MeshSession(mesh=None, host=Host(), routers=[AdmittedRouter(peer_id=router_id, addr=addr, credential=None)])  # type: ignore[arg-type]
+    failed: list[float] = []
+
+    async def connect():
+        with pytest.raises(ConnectionError, match="no connection to"):
+            await session.connect(circuit_addr)
+        failed.append(trio.current_time())
+
+    async def main():
+        started = trio.current_time()
+        async with trio.open_nursery() as calls:
+            for _ in range(3):
+                calls.start_soon(connect)
+        assert len(redials) == 1
+        assert failed == [pytest.approx(started + DIAL_TIMEOUT)] * 3
+
+        redials.clear()
+        failed.clear()
+        started = trio.current_time()
+
+        async def give_up():
+            with trio.move_on_after(1):
+                await session.connect(circuit_addr)
+
+        async with trio.open_nursery() as calls:
+            calls.start_soon(give_up)
+            await trio.testing.wait_all_tasks_blocked()
+            calls.start_soon(connect)
+        assert redials == [pytest.approx(started), pytest.approx(started + 1)]
+        assert failed == [pytest.approx(started + 1 + DIAL_TIMEOUT)]
+
+    trio.run(main, clock=trio.testing.MockClock(autojump_threshold=0))
+
+
+def test_a_dropped_router_that_refuses_the_handshake_is_not_kept_connected():
+    """A connection the handshake failed on is hung up. Left open it would
+    read as a router in good standing, and no later connect would
+    authenticate on it."""
+
+    async def main():
+        async with trio.open_nursery() as nursery:
+            router, addr, events, drop = await start_relaying_router(nursery, refuse=lambda count, _stream: count == 2)
+            mesh = AgentMesh.enroll("http://127.0.0.1:1", bootstrap_token="sbt", transport=fake_control_plane([addr]))
+            async with mesh.join(router_check_interval=3600) as session:
+                await drop(session)
+                target = Identity.generate().peer_id
+                with pytest.raises(ConnectionError):
+                    await session.connect(target)
+                assert events == []
+                assert router.get_id() not in session.host.get_connected_peers()
+
+                with pytest.raises(ConnectionError, match="NO_RESERVATION"):
+                    await session.connect(target)
+                assert events == ["auth", "NO_RESERVATION"]
+            nursery.cancel_scope.cancel()
+
+    trio.run(with_timeout, 30, main)
 
 
 def test_a_router_that_came_back_on_another_address_is_redialed_there(monkeypatch):
@@ -733,9 +943,9 @@ def test_an_egress_floor_stated_at_join_is_held_on_the_http_path():
             handshakes: list[str] = []
             provider, provider_addr = await start_provider(nursery, lambda p: mint(p, ROLE_NODE, labels={"region": "eu"}), handshakes)
             # Enrolled nowhere: a credential no trusted key signed.
-            forged = ba.KeyPair()
+            forged = ba.PrivateKey.random()
             _, impostor_addr = await start_provider(
-                nursery, lambda p: ba.BiscuitBuilder("node({p}); expiration(2035-01-01T00:00:00Z);", {"p": p}).build(forged.private_key).to_bytes(), handshakes
+                nursery, lambda p: ba.BiscuitBuilder("node({p}); expiration(2035-01-01T00:00:00Z);", {"p": p}).build(forged).to_bytes(), handshakes
             )
             # Enrolled and attesting the floor, but not a node: a router hosts no service.
             _, not_a_node_addr = await start_provider(nursery, lambda p: mint(p, ROLE_ROUTER, labels={"region": "eu"}), handshakes)
@@ -1035,7 +1245,7 @@ def test_join_holds_two_routers_handles_go_away_and_redials_before_failover():
                 # Now make r3 refuse future auth handshakes and drop the connection so redial fails and shuns r3.
                 r3.set_stream_handler(
                     AUTH_PROTOCOL,
-                    auth_stream_handler(lambda: b"", lambda: [ba.KeyPair().public_key.to_bytes()]),
+                    auth_stream_handler(lambda: b"", lambda: [ba.PrivateKey.random().public_key.to_bytes()]),
                 )
                 await r3.disconnect(session.host.get_id())
                 await wait_for(lambda: pid3 in session.shunned_routers)

@@ -31,7 +31,6 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/ratelimit"
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -306,16 +305,12 @@ func TestVerifyPeerLabelsDoesNotShortCircuit(t *testing.T) {
 	node := &AgentMeshNode{
 		BiscuitTimeout: 500 * time.Millisecond,
 		nodeConfig:     &NodeConfigComplete{EgressRequireLabels: map[string]string{"jurisdiction": "eu"}},
+		peerLabelGate:  newIndexedTokenCache[struct{}](8),
 	}
-	cache, err := lru.New[string, time.Time](8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	node.peerLabelGate = cache
 
 	// No identity, so the biscuit fetch cannot succeed. Reaching that failure
 	// is the proof the gate ran at all; returning nil would mean it skipped.
-	err = node.VerifyPeerLabels(context.Background(), peer.ID("some-peer"), nil)
+	err := node.VerifyPeerLabels(context.Background(), peer.ID("some-peer"), nil)
 	if err == nil {
 		t.Fatal("a caller requiring nothing must still be gated when a floor is configured")
 	}
@@ -334,16 +329,15 @@ func TestVerifyPeerLabelsDoesNotShortCircuit(t *testing.T) {
 // provider that was down, or too busy to answer in time, was told
 // "destination is not an enrolled peer".
 func TestLabelGateTellsUnreachableFromDenied(t *testing.T) {
-	node := &AgentMeshNode{BiscuitTimeout: 500 * time.Millisecond, nodeConfig: &NodeConfigComplete{}}
-	cache, err := lru.New[string, time.Time](8)
-	if err != nil {
-		t.Fatal(err)
+	node := &AgentMeshNode{
+		BiscuitTimeout: 500 * time.Millisecond,
+		nodeConfig:     &NodeConfigComplete{},
+		peerLabelGate:  newIndexedTokenCache[struct{}](8),
 	}
-	node.peerLabelGate = cache
 
 	// No host, no identity: the biscuit fetch fails before any credential
 	// is read, which is the unreachable case.
-	err = node.VerifyPeerLabels(context.Background(), peer.ID("some-peer"), nil)
+	err := node.VerifyPeerLabels(context.Background(), peer.ID("some-peer"), nil)
 	if !errors.Is(err, ErrProviderUnreachable) {
 		t.Fatalf("fetch failure: err = %v, want ErrProviderUnreachable", err)
 	}
@@ -782,14 +776,12 @@ func TestFilterDiscoveredProvidersByLabels_OrderDedupAndInvalid(t *testing.T) {
 	p2 := newPeerID()
 	p3 := newPeerID()
 
-	cache, err := lru.New[string, time.Time](16)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cache := newIndexedTokenCache[struct{}](16)
 	floor := map[string]string{"residency": "eu"}
 	required := map[string]string{"tier": "prod"}
-	cache.Add(labelGateKey(p1, required, floor)+"=svc=", time.Now().Add(time.Minute))
-	cache.Add(labelGateKey(p3, required, floor)+"=svc=", time.Now().Add(time.Minute))
+	now := time.Now()
+	cache.Add(labelGateKey(p1, required, floor)+"=svc=", struct{}{}, now.Add(time.Minute), tokenCacheTags{PeerIDs: []string{p1.String()}}, now)
+	cache.Add(labelGateKey(p3, required, floor)+"=svc=", struct{}{}, now.Add(time.Minute), tokenCacheTags{PeerIDs: []string{p3.String()}}, now)
 
 	node := &AgentMeshNode{
 		BiscuitTimeout: 500 * time.Millisecond,

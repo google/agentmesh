@@ -132,14 +132,14 @@ test("a tar_block expire_time caps the token's expiration", async () => {
 
 test("tokens minted here verify and report their facts", async () => {
   const wasm = await loadBiscuit();
-  const kp = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+  const kp = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
   const builder = wasm.Biscuit.builder();
   builder.addFact(wasm.Fact.fromString('node("12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB")'));
   builder.addFact(wasm.Fact.fromString("expiration(2035-01-01T00:00:00Z)"));
   builder.addFact(wasm.Fact.fromString("expiration(2034-06-01T00:00:00Z)"));
   builder.addFact(wasm.Fact.fromString('role("mesh:role:node")'));
   builder.addFact(wasm.Fact.fromString('label("team", "plat\\"form")'));
-  const token = builder.build(kp.getPrivateKey());
+  const token = builder.build(kp);
   const key = new Uint8Array(Buffer.from(kp.getPublicKey().toString().replace(/^ed25519\//, ""), "hex"));
 
   const verified = await verifyPeerBiscuit(token.toBytes(), "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB", [key], NOW);
@@ -151,11 +151,11 @@ test("tokens minted here verify and report their facts", async () => {
 
 test("a fact-generation pass longer than biscuit-wasm's own 1 ms budget still completes", async () => {
   const wasm = await loadBiscuit();
-  const kp = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
-  const token = wasm.Biscuit.builder().build(kp.getPrivateKey());
+  const kp = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
+  const token = wasm.Biscuit.builder().build(kp);
   // A join over a few hundred facts takes well over a millisecond in wasm;
-  // before withinLimits the fixpoint was cut short there and the request
-  // refused with RunLimit Timeout however generous AUTHORIZER_LIMITS were.
+  // with a 1 ms per-call timeout, withinLimits must recognize the run_limit
+  // timeout error and drive the pass to completion within AUTHORIZER_LIMITS.
   const b = new wasm.AuthorizerBuilder();
   for (let i = 0; i < 300; i++) {
     b.addFact(wasm.Fact.fromString(`f(${i})`));
@@ -164,11 +164,19 @@ test("a fact-generation pass longer than biscuit-wasm's own 1 ms budget still co
   b.addCheck(wasm.Check.fromString("check if g(298, 299)"));
   b.addPolicy(wasm.Policy.fromString("allow if true"));
   const authorizer = b.buildAuthenticated(token);
-  const limits = { ...AUTHORIZER_LIMITS, max_facts: 100_000 };
+  const limits = { ...AUTHORIZER_LIMITS, max_facts: 100_000, max_time_micro: 1_000, max_steps: 10_000_000 };
 
+  let attempts = 0;
   const start = performance.now();
-  assert.equal(withinLimits(() => authorizer.authorizeWithLimits(limits)), 0);
+  assert.equal(
+    withinLimits(() => {
+      attempts++;
+      return authorizer.authorizeWithLimits(limits);
+    }),
+    0,
+  );
   assert.ok(performance.now() - start > 1, "the pass has to be slow enough to exercise the retry");
+  assert.ok(attempts > 1, `expected withinLimits to retry on timeout, got ${attempts} attempt(s)`);
 
   // Only the budget is retried; a denial after the same slow pass stands.
   const denied = new wasm.AuthorizerBuilder();
@@ -179,13 +187,16 @@ test("a fact-generation pass longer than biscuit-wasm's own 1 ms budget still co
   denied.addCheck(wasm.Check.fromString("check if g(299, 298)"));
   denied.addPolicy(wasm.Policy.fromString("allow if true"));
   const a2 = denied.buildAuthenticated(token);
-  assert.throws(() => withinLimits(() => a2.authorizeWithLimits(limits)), (err: unknown) => "FailedLogic" in (err as object));
+  assert.throws(
+    () => withinLimits(() => a2.authorizeWithLimits(limits)),
+    (err: unknown) => typeof err === "object" && err !== null && (err as { type?: unknown }).type === "failed_logic",
+  );
 });
 
 test("sealBiscuitForWire seals idempotently and distinguishes non-biscuits from untrusted biscuits", async () => {
   const wasm = await loadBiscuit();
-  const kp = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
-  const other = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+  const kp = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
+  const other = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
   const pub = new Uint8Array(32);
   kp.getPublicKey().toBytes(pub);
   const otherPub = new Uint8Array(32);
@@ -196,7 +207,7 @@ test("sealBiscuitForWire seals idempotently and distinguishes non-biscuits from 
   b.addFact(wasm.Fact.fromString(`node(${JSON.stringify(peerId)})`));
   b.addFact(wasm.Fact.fromString("expiration(2035-01-01T00:00:00Z)"));
   b.addFact(wasm.Fact.fromString('role("mesh:role:node")'));
-  const raw = b.build(kp.getPrivateKey()).toBytes();
+  const raw = b.build(kp).toBytes();
 
   // Unsealed biscuit accepts tar_block attenuation locally.
   const attenuated = await attenuateBiscuit(raw, { name: "local", rules: [{ allowedServices: ["mcp://calc"] }] }, [pub]);

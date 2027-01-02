@@ -17,7 +17,7 @@ AGENT_SRC="${AGENT_SRC:-development/examples/agent-harness}"
 
 echo "Building Alpine rootfs: python and ${AGENT_SRC}..."
 cat << EOF > Dockerfile
-FROM golang:1.26.5 AS init
+FROM golang:1.27.5 AS init
 WORKDIR /src
 COPY cmd/nano-init/go.mod cmd/nano-init/go.sum ./
 RUN go mod download

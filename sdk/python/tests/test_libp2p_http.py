@@ -50,7 +50,7 @@ from .test_session import CP, CP_KEY, libp2p_host, read_http_request
 def mint(peer_id: str, role: str) -> bytes:
     return ba.BiscuitBuilder(
         "node({p}); client_peer_id({p}); expiration(2035-01-01T00:00:00Z); role({r});", {"p": peer_id, "r": role}
-    ).build(CP.private_key).to_bytes()
+    ).build(CP).to_bytes()
 
 
 STOCK_CARD = {

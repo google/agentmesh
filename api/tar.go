@@ -15,6 +15,7 @@
 package api
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"regexp"
@@ -70,7 +71,112 @@ const (
 var (
 	// TARBlockSourceRegex matches the Datalog source of a valid tar_block.
 	TARBlockSourceRegex = regexp.MustCompile(TARBlockSourcePattern)
+
+	// taintLabelSyntax restricts runtime taint labels to canonical lowercase
+	// dot/slash/colon/hyphen/underscore tokens without whitespace or controls.
+	taintLabelSyntax = regexp.MustCompile(`^[a-z0-9][a-z0-9_.:/-]{0,127}$`)
 )
+
+// ValidateFlowRole checks that r is a known, non-unspecified FlowRole enum.
+func ValidateFlowRole(r FlowRole) error {
+	switch r {
+	case FlowRole_FLOW_ROLE_INTERNAL_CONTROL,
+		FlowRole_FLOW_ROLE_PRIVATE_DATA,
+		FlowRole_FLOW_ROLE_UNTRUSTED_INPUT,
+		FlowRole_FLOW_ROLE_EXTERNAL_EGRESS,
+		FlowRole_FLOW_ROLE_PRIVILEGED_WRITE:
+		return nil
+	default:
+		return fmt.Errorf("invalid flow_role %v", r)
+	}
+}
+
+// FlowRoleName returns the canonical short string name for a known FlowRole.
+func FlowRoleName(r FlowRole) (string, bool) {
+	switch r {
+	case FlowRole_FLOW_ROLE_INTERNAL_CONTROL:
+		return "internal_control", true
+	case FlowRole_FLOW_ROLE_PRIVATE_DATA:
+		return "private_data", true
+	case FlowRole_FLOW_ROLE_UNTRUSTED_INPUT:
+		return "untrusted_input", true
+	case FlowRole_FLOW_ROLE_EXTERNAL_EGRESS:
+		return "external_egress", true
+	case FlowRole_FLOW_ROLE_PRIVILEGED_WRITE:
+		return "privileged_write", true
+	default:
+		return "", false
+	}
+}
+
+// ParseFlowRole parses either a canonical short name ("external_egress") or
+// proto enum name ("FLOW_ROLE_EXTERNAL_EGRESS") into a validated FlowRole.
+func ParseFlowRole(s string) (FlowRole, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "internal_control", "flow_role_internal_control":
+		return FlowRole_FLOW_ROLE_INTERNAL_CONTROL, nil
+	case "private_data", "flow_role_private_data":
+		return FlowRole_FLOW_ROLE_PRIVATE_DATA, nil
+	case "untrusted_input", "flow_role_untrusted_input":
+		return FlowRole_FLOW_ROLE_UNTRUSTED_INPUT, nil
+	case "external_egress", "flow_role_external_egress":
+		return FlowRole_FLOW_ROLE_EXTERNAL_EGRESS, nil
+	case "privileged_write", "flow_role_privileged_write":
+		return FlowRole_FLOW_ROLE_PRIVILEGED_WRITE, nil
+	default:
+		return FlowRole_FLOW_ROLE_UNSPECIFIED, fmt.Errorf("unknown flow_role %q", s)
+	}
+}
+
+// ValidateTaintLabel checks that a taint label is canonical and bounded.
+func ValidateTaintLabel(label string) error {
+	if !taintLabelSyntax.MatchString(label) {
+		return fmt.Errorf("invalid taint_label %q: must match %s", label, taintLabelSyntax.String())
+	}
+	return nil
+}
+
+// CanonicalServiceKey returns the canonical lowercase "<type>://<name>" form
+// of a service identifier (also normalizing egress hostnames via
+// NormalizeMeshHost) so manifest-pinning and flow-role lookups are invariant to
+// scheme/host casing (e.g. "MCP://docs" -> "mcp://docs").
+func CanonicalServiceKey(service string) string {
+	service = strings.TrimSpace(service)
+	if service == "" {
+		return ""
+	}
+	svcType, svcName := ParseServiceTarget(service)
+	if svcType == "" {
+		return service
+	}
+	svcType = strings.ToLower(svcType)
+	if svcType == ServiceTypeStringEgress {
+		svcName = NormalizeMeshHost(svcName)
+	}
+	if svcName == "" {
+		return svcType + "://"
+	}
+	return svcType + "://" + svcName
+}
+
+// ValidatePinnedToolManifestKey checks that key names an exact canonical MCP
+// service ("mcp://<service-name>", no wildcards or paths).
+func ValidatePinnedToolManifestKey(key string) error {
+	if key == "" || len(key) > MaxTARNameLength {
+		return fmt.Errorf("pinned_tool_manifests key %q out of bounds", key)
+	}
+	if !strings.HasPrefix(key, MCPServicePrefix) {
+		return fmt.Errorf("pinned_tool_manifests key %q must use %q prefix", key, MCPServicePrefix)
+	}
+	svcName := strings.TrimPrefix(key, MCPServicePrefix)
+	if svcName == "" || strings.ContainsAny(svcName, "*?#/ \t\r\n") || !isPrintableASCIIString(svcName) {
+		return fmt.Errorf("pinned_tool_manifests key %q must name an exact MCP service", key)
+	}
+	if err := ValidateServiceFormat(key); err != nil {
+		return err
+	}
+	return nil
+}
 
 // HTTPMethodSyntaxPattern returns the regular expression string used to
 // validate HTTP methods in PolicyRole.http and TaskOperation.allowed_methods.
@@ -177,6 +283,34 @@ func ValidateTaskAuthorizationRule(rule *TaskAuthorizationRule) error {
 	for i, r := range rule.GetRules() {
 		if err := validateTaskRule(i, r); err != nil {
 			return err
+		}
+	}
+	// Runtime information-flow tainting & MCP manifest-pinning fields (5..8).
+	if len(rule.GetTaintLabels()) > MaxEntriesPerTARList {
+		return fmt.Errorf("taint_labels count %d exceeds max %d", len(rule.GetTaintLabels()), MaxEntriesPerTARList)
+	}
+	for i, lbl := range rule.GetTaintLabels() {
+		if err := ValidateTaintLabel(lbl); err != nil {
+			return fmt.Errorf("taint_labels[%d]: %w", i, err)
+		}
+	}
+	if len(rule.GetDeniedRoles()) > MaxEntriesPerTARList {
+		return fmt.Errorf("denied_roles count %d exceeds max %d", len(rule.GetDeniedRoles()), MaxEntriesPerTARList)
+	}
+	for i, dr := range rule.GetDeniedRoles() {
+		if err := ValidateFlowRole(dr); err != nil {
+			return fmt.Errorf("denied_roles[%d]: %w", i, err)
+		}
+	}
+	if len(rule.GetPinnedToolManifests()) > MaxEntriesPerTARList {
+		return fmt.Errorf("pinned_tool_manifests count %d exceeds max %d", len(rule.GetPinnedToolManifests()), MaxEntriesPerTARList)
+	}
+	for svc, digest := range rule.GetPinnedToolManifests() {
+		if err := ValidatePinnedToolManifestKey(svc); err != nil {
+			return fmt.Errorf("pinned_tool_manifests[%q]: %w", svc, err)
+		}
+		if len(digest) != sha256.Size {
+			return fmt.Errorf("pinned_tool_manifests[%q]: digest must be %d bytes (got %d)", svc, sha256.Size, len(digest))
 		}
 	}
 	return nil

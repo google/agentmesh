@@ -260,6 +260,13 @@ func (n *AgentMeshNode) refreshRouterCatalog(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	accepted, err := n.applyControlPlaneInfo(info, time.Now())
+	if err != nil {
+		return err
+	}
+	if !accepted {
+		return nil
+	}
 	if len(info.GetRouterAddresses()) == 0 && len(info.GetRouters()) == 0 {
 		return errors.New("control plane lists no routers")
 	}

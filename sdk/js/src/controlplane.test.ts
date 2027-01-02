@@ -151,6 +151,33 @@ test("enrollBootstrap sends a bound proof of possession and polls until approved
   assert.equal(enrollment.expiration, 1_800_000_000);
 });
 
+test("enrollBootstrap keeps polling through transient failures", async () => {
+  const id = Identity.generate();
+  const answer = (init: Parameters<typeof create<typeof BootstrapEnrollResponseSchema>>[1]) =>
+    proto(toBinary(BootstrapEnrollResponseSchema, create(BootstrapEnrollResponseSchema, init)));
+  const answers: (() => Response)[] = [
+    () => new Response("Rate limit exceeded", { status: 429 }),
+    () => new Response("", { status: 503 }),
+    () => {
+      throw new TypeError("fetch failed");
+    },
+    () => answer({ status: EnrollmentStatus.APPROVED, biscuitToken: biscuit, controlPlanePublicKey: cpKey.publicKeyRaw, expireTime: timestampFromMs(1_800_000_000_000) }),
+    // The control plane no longer knows the request: polling on would never end.
+    () => new Response("Unauthorized", { status: 401 }),
+  ];
+  const client = new ControlPlaneClient({
+    url: "http://127.0.0.1:1",
+    fetch: fakeFetch({
+      "POST /enroll": () => answer({ status: EnrollmentStatus.PENDING }),
+      "GET /enroll/status": () => (answers.shift() as () => Response)(),
+    }),
+  });
+  const enrollment = await client.enrollBootstrap({ identity: id, bootstrapToken: "x", pollIntervalMs: 1 });
+  assert.deepEqual(enrollment.biscuit, biscuit);
+  assert.equal(answers.length, 1);
+  await assert.rejects(client.enrollBootstrap({ identity: id, bootstrapToken: "x", pollIntervalMs: 1 }), (err: unknown) => err instanceof ControlPlaneError && err.status === 401);
+});
+
 test("enrollBootstrap surfaces a rejection and an HTTP error distinctly", async () => {
   const id = Identity.generate();
   const rejected = new ControlPlaneClient({

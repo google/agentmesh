@@ -69,7 +69,7 @@ func TestRelayACLAllowConnectRequiresAuthenticatedSource(t *testing.T) {
 	}
 
 	r.authenticatedPeers.Store(dest, true)
-	r.bannedPeers.Store(src, time.Now())
+	r.revocations.BanPeer(src.String(), time.Now())
 	if acl.AllowConnect(src, addr, dest) {
 		t.Error("a banned source must not connect even while still marked authenticated")
 	}
@@ -108,7 +108,7 @@ func TestRouterConnGateRejectsBannedPeers(t *testing.T) {
 	r := &Router{}
 	gate := &routerConnGate{r: r}
 	allowedPeer, bannedPeer := newTestPeerID(t), newTestPeerID(t)
-	r.bannedPeers.Store(bannedPeer, time.Now())
+	r.revocations.BanPeer(bannedPeer.String(), time.Now())
 
 	if !gate.InterceptPeerDial(allowedPeer) {
 		t.Error("expected allowed peer dial to succeed")
@@ -136,7 +136,7 @@ func TestRouterValidateMeshEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &Router{trustedPublicKeys: []ed25519.PublicKey{cpPub}}
-	from, target := newTestPeerID(t), newTestPeerID(t)
+	target := newTestPeerID(t)
 
 	signed := func(key ed25519.PrivateKey, at time.Time) []byte {
 		event := &api.MeshEvent{Type: api.MeshEvent_BANNED, PeerId: target.String(), EventTime: timestamppb.New(at)}
@@ -164,10 +164,38 @@ func TestRouterValidateMeshEvent(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			msg := &pubsub.Message{Message: &pubsub_pb.Message{From: []byte(from), Data: tt.data}}
-			if got := r.validateMeshEvent(context.Background(), from, msg); got != tt.want {
+			sender := newTestPeerID(t)
+			msg := &pubsub.Message{Message: &pubsub_pb.Message{From: []byte(sender), Data: tt.data}}
+			if got := r.validateMeshEvent(context.Background(), sender, msg); got != tt.want {
 				t.Errorf("validateMeshEvent = %v, want %v", got, tt.want)
 			}
 		})
 	}
+
+	t.Run("blocked sender is rejected immediately at entry", func(t *testing.T) {
+		flooder := newTestPeerID(t)
+		badMsg := &pubsub.Message{Message: &pubsub_pb.Message{From: []byte(flooder), Data: []byte("junk")}}
+		_ = r.validateMeshEvent(context.Background(), flooder, badMsg)
+		_ = r.validateMeshEvent(context.Background(), flooder, badMsg)
+		staleMsg := &pubsub.Message{Message: &pubsub_pb.Message{From: []byte(flooder), Data: signed(cpPriv, time.Now().Add(-2*meshEventFreshness))}}
+		if got := r.validateMeshEvent(context.Background(), flooder, staleMsg); got != pubsub.ValidationReject {
+			t.Errorf("blocked sender validateMeshEvent = %v, want ValidationReject", got)
+		}
+	})
+
+	t.Run("unsigned legacy event from peer router strikes and does not get rotation grace", func(t *testing.T) {
+		rogueRouter := newTestPeerID(t)
+		r.peerRouters.Store(rogueRouter, true)
+		unsignedEv, err := proto.Marshal(&api.MeshEvent{Type: api.MeshEvent_BANNED, PeerId: target.String(), EventTime: timestamppb.Now()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := &pubsub.Message{Message: &pubsub_pb.Message{From: []byte(rogueRouter), Data: unsignedEv}}
+		if got := r.validateRevocationEvent(context.Background(), rogueRouter, msg); got != pubsub.ValidationReject {
+			t.Errorf("unsigned legacy event = %v, want ValidationReject", got)
+		}
+		if strikes := r.revocationStrikes.StrikeCount(rogueRouter.String(), time.Now()); strikes != 1 {
+			t.Fatalf("unsigned legacy event from peer router strikes = %d, want 1", strikes)
+		}
+	})
 }

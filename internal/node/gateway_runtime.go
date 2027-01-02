@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +36,10 @@ import (
 	"cloud.google.com/go/auth"
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/credprovider"
+	"github.com/google/agentmesh/internal/fipsmode"
+	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/llmgateway"
+	"github.com/google/agentmesh/internal/ratelimit"
 	"github.com/google/agentmesh/internal/usage"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -148,9 +152,9 @@ type GatewayRuntime struct {
 	wrapperPIDs   map[int]int // wrapper/subreaper pid -> refcount (strict descendants blocked)
 	spawnInFlight int         // count of children between cmd.Start and BindPID
 
-	uiMu       sync.Mutex
-	uiHandoffs map[[32]byte]time.Time
-	uiCookies  map[[32]byte]time.Time
+	uiCachesOnce sync.Once
+	uiHandoffs   *ratelimit.TTLCache[[32]byte, struct{}]
+	uiCookies    *ratelimit.TTLCache[[32]byte, struct{}]
 
 	acpCtrlMu sync.RWMutex
 	acpCtrl   ACPController
@@ -202,7 +206,7 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 		if err != nil {
 			// Degrade gracefully rather than bricking daemon startup if disk is
 			// read-only or usage.db cannot be created.
-			logger.Errorf("[Gateway] usage ledger unavailable (continuing without SQLite persistence): %v", err)
+			logger.Errorw("[Gateway] Usage ledger unavailable; continuing without SQLite persistence", "error", err)
 			ledger = nil
 		}
 	}
@@ -252,36 +256,39 @@ func NewGatewayRuntime(ctx context.Context, opts GatewayRuntimeOptions) (*Gatewa
 	}
 	effPolicy := api.EffectiveGatewayPolicy(opts.ManagedPolicy, cpPolicy)
 
-	rt := &GatewayRuntime{
-		baseCtx:       ctx,
-		dataDir:       opts.DataDir,
-		homeDir:       opts.HomeDir,
-		store:         opts.Store,
-		nodeConfig:    opts.NodeConfig,
-		managedPolicy: opts.ManagedPolicy,
-		ledger:        ledger,
-		otlp:          otlpSink,
-		sink:          sink,
-		pricer:        pricer,
-		forwardTransport: &http.Transport{
-			DialContext: func(dialCtx context.Context, _, addr string) (net.Conn, error) {
-				return dialSafeEgressTCP(dialCtx, addr, false)
-			},
-			MaxIdleConns:          32,
-			MaxIdleConnsPerHost:   8,
-			IdleConnTimeout:       60 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
+	forwardTransport := &http.Transport{
+		DialContext: func(dialCtx context.Context, _, addr string) (net.Conn, error) {
+			return dialSafeEgressTCP(dialCtx, addr, false)
 		},
-		attachFn:    opts.AttachFn,
-		sessions:    map[string]*wrapSession{},
-		llmTokens:   map[[32]byte]*wrapSession{},
-		proxyTokens: map[[32]byte]*wrapSession{},
-		wrappedPIDs: map[int]int{},
-		wrapperPIDs: map[int]int{},
-		uiHandoffs:  map[[32]byte]time.Time{},
-		uiCookies:   map[[32]byte]time.Time{},
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
 	}
+	if tlsCfg, err := fipsmode.TLSConfig(nil); err == nil {
+		forwardTransport.TLSClientConfig = tlsCfg
+	}
+	rt := &GatewayRuntime{
+		baseCtx:          ctx,
+		dataDir:          opts.DataDir,
+		homeDir:          opts.HomeDir,
+		store:            opts.Store,
+		nodeConfig:       opts.NodeConfig,
+		managedPolicy:    opts.ManagedPolicy,
+		ledger:           ledger,
+		otlp:             otlpSink,
+		sink:             sink,
+		pricer:           pricer,
+		forwardTransport: forwardTransport,
+		attachFn:         opts.AttachFn,
+		sessions:         map[string]*wrapSession{},
+		llmTokens:        map[[32]byte]*wrapSession{},
+		proxyTokens:      map[[32]byte]*wrapSession{},
+		wrappedPIDs:      map[int]int{},
+		wrapperPIDs:      map[int]int{},
+	}
+	rt.ensureUICaches()
 
 	var allowedModes []string
 	if opts.ManagedPolicy != nil {
@@ -466,7 +473,11 @@ func (rt *GatewayRuntime) attachNodeWithCancel(n *AgentMeshNode, initialMode api
 	facade := newOpenAIFacade(n, egress)
 	var transport http.RoundTripper
 	if n.Host != nil {
-		transport = newLibp2pHTTPTransport(n.Host)
+		transport = &libp2pSplitTransport{
+			node:   n,
+			base:   n.Host,
+			shared: newLibp2pHTTPTransport(&taintGuardedHost{Host: n.Host, node: n}),
+		}
 	}
 	ms := &meshSession{
 		node:      n,
@@ -626,7 +637,7 @@ func (rt *GatewayRuntime) drainAndTeardown(ms *meshSession) {
 	}
 	if ms.node != nil {
 		if err := ms.node.Teardown(); err != nil {
-			logger.Warnf("[Gateway] mesh teardown error: %v", err)
+			logger.Warnw("[Gateway] Mesh teardown error", "error", err)
 		}
 	}
 }
@@ -779,7 +790,7 @@ func (rt *GatewayRuntime) ResolveTargets(ctx context.Context, model string, requ
 
 		// Remote mesh peer: fail-closed attested Biscuit + label verification BEFORE sending prompt data.
 		if err := ms.facade.verifyPeerLabels(ctx, canonical, p.service, requiredLabels); err != nil {
-			logger.Warnf("[Gateway] mesh peer %s/%s failed label/biscuit verification: %v", canonical, p.service, err)
+			logger.Warnw("[Gateway] Mesh peer failed label/biscuit verification", "peer_id", canonical, "service", p.service, "error", err)
 			continue
 		}
 		out = append(out, llmgateway.MeshTarget{
@@ -789,9 +800,11 @@ func (rt *GatewayRuntime) ResolveTargets(ctx context.Context, model string, requ
 			Labels:      p.labels,
 			Client: &http.Client{
 				Transport: &meshPeerRoundTripper{
-					rt:      rt,
-					pid:     pid,
-					biscuit: identity,
+					rt:            rt,
+					pid:           pid,
+					serviceName:   p.service,
+					callerBiscuit: callerBiscuit,
+					biscuit:       identity,
 				},
 				CheckRedirect: func(*http.Request, []*http.Request) error {
 					return http.ErrUseLastResponse
@@ -832,19 +845,98 @@ func (b *borderJWTTokenProvider) Token(ctx context.Context) (*auth.Token, error)
 		return nil, errors.New("mesh is not attached for border_jwt credentials")
 	}
 	defer b.rt.releaseMesh(ms)
-
-	biscuit := ms.node.GetRequestIdentity(ctx)
-	if len(biscuit) == 0 {
-		return nil, errors.New("missing mesh identity for border JWT minting")
+	if ms.node.IsRestoreFrozen() {
+		return nil, ErrRestoreGateFrozen
 	}
 
 	es := findFederatedEgressService(ms.node, b.destination)
 	if es == nil {
 		return nil, fmt.Errorf("border_jwt for %q requires an assigned egress://%s destination configured with an oidc_federation credential broker", b.destination, b.destination)
 	}
+
+	destName := es.info.GetName()
+	target := api.EgressServicePrefix + destName
+	flowRoles, _ := ms.node.GetServiceFlowMetadata(target)
+	for _, r := range es.info.GetFlowRoles() {
+		if r != api.FlowRole_FLOW_ROLE_UNSPECIFIED && !slices.Contains(flowRoles, r) {
+			flowRoles = append(flowRoles, r)
+		}
+	}
+	flowRoles = defaultEgressFlowRoles(flowRoles)
+	allowedScopes := []string{target, destName}
+	if localPID, pErr := ms.node.localPeerID(); pErr == nil && localPID != "" {
+		allowedScopes = append([]string{target + "@" + localPID.String()}, allowedScopes...)
+	}
+	payloadDigest, consumedNonces := declassifiedPayloadFromContext(ctx)
+
+	biscuit, domainID, hasLocalDomain, idErr := ms.node.outboundBiscuitForTarget(ctx, target, flowRoles, allowedScopes, payloadDigest)
+	if idErr != nil {
+		if errors.Is(idErr, identity.ErrNotABiscuit) {
+			biscuit = ms.node.GetRequestIdentity(ctx)
+		} else {
+			return nil, fmt.Errorf("border_jwt for %q blocked: %w", destName, idErr)
+		}
+	}
+	if len(biscuit) == 0 {
+		return nil, errors.New("missing mesh identity for border JWT minting")
+	}
+
+	// Enforce monotonic enclave taint floor and chronological TAR/declassify
+	// chain BEFORE consulting the cloud credential broker cache so a tainted
+	// domain or replayed tp_declassify Biscuit can never obtain a cached cloud
+	// access token.
+	if ms.node.hasTrustedControlPlaneKeys() {
+		claims, vErr := ms.node.VerifyLocalBiscuit(biscuit)
+		if vErr != nil {
+			return nil, fmt.Errorf("border_jwt for %q blocked: %w", destName, vErr)
+		}
+		var enclaveFloor *identity.TaintFloor
+		if hasLocalDomain {
+			enclaveFloor = ms.node.taintCtrl.Floor(domainID)
+		}
+		if enclaveFloor != nil || (claims.Parsed != nil && (len(claims.Parsed.TaskRules) > 0 || len(claims.Parsed.ThirdPartyBlocks) > 0)) {
+			authz, aErr := claims.NewAuthorizer(ms.node.BiscuitTimeout)
+			if aErr != nil {
+				return nil, fmt.Errorf("border_jwt for %q authorizer: %w", destName, aErr)
+			}
+			evalRes, tErr := identity.EvaluateTaskAndTaintChain(claims.Parsed, identity.TaintEvaluationRequest{
+				TaskRequest: api.TaskRequestContext{
+					ServiceType: api.ServiceTypeStringEgress,
+					ServiceName: destName,
+				},
+				DestinationOnly:       true,
+				TargetFlowRoles:       flowRoles,
+				TargetScope:           target,
+				AllowedTargetScopes:   allowedScopes,
+				PayloadSHA256:         payloadDigest,
+				EnclaveFloor:          enclaveFloor,
+				DeclassifyNonceCache:  ms.node.getDeclassifyNonceCache(),
+				PreCheckOnly:          true,
+				AllowedConsumedNonces: consumedNonces,
+				Authorizer:            authz,
+				Now:                   time.Now(),
+			})
+			if tErr != nil {
+				return nil, fmt.Errorf("border_jwt for %q blocked: %w", destName, tErr)
+			}
+			if hasLocalDomain && len(flowRoles) > 0 && (evalRes == nil || !evalRes.UsedDeclassify) {
+				if cErr := ms.node.taintCtrl.CheckOutboundFlow(domainID, flowRoles); cErr != nil {
+					return nil, fmt.Errorf("border_jwt for %q blocked: %w", destName, cErr)
+				}
+			}
+		} else if hasLocalDomain && len(flowRoles) > 0 {
+			if cErr := ms.node.taintCtrl.CheckOutboundFlow(domainID, flowRoles); cErr != nil {
+				return nil, fmt.Errorf("border_jwt for %q blocked: %w", destName, cErr)
+			}
+		}
+	} else if hasLocalDomain && len(flowRoles) > 0 {
+		if cErr := ms.node.taintCtrl.CheckOutboundFlow(domainID, flowRoles); cErr != nil {
+			return nil, fmt.Errorf("border_jwt for %q blocked: %w", destName, cErr)
+		}
+	}
+
 	callCtx := WithCallerBiscuit(ctx, biscuit)
-	ec := es.extractCallerContext(callCtx)
-	tok, exp, err := es.exchanger.Exchange(callCtx, ec.principal, ec.rules)
+	tok, exp, _, err := es.exchangeToken(callCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -910,9 +1002,11 @@ func (b *releaseOnCloseBody) Close() error {
 }
 
 type meshPeerRoundTripper struct {
-	rt      *GatewayRuntime
-	pid     peer.ID
-	biscuit []byte
+	rt            *GatewayRuntime
+	pid           peer.ID
+	serviceName   string
+	callerBiscuit []byte
+	biscuit       []byte
 }
 
 func (m *meshPeerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -923,6 +1017,10 @@ func (m *meshPeerRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 		}
 		return nil, errors.New("mesh detached before remote inference request")
 	}
+	if ms.node.IsRestoreFrozen() {
+		m.rt.releaseMesh(ms)
+		return nil, ErrRestoreGateFrozen
+	}
 	if req.URL == nil || req.URL.Host != m.pid.String() {
 		m.rt.releaseMesh(ms)
 		host := ""
@@ -931,20 +1029,173 @@ func (m *meshPeerRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 		}
 		return nil, fmt.Errorf("refusing cross-peer request to %q (expected %s)", host, m.pid.String())
 	}
-	ctx := network.WithAllowLimitedConn(req.Context(), "gateway-mesh-inference")
-	if cond := ms.node.Host.Network().Connectedness(m.pid); cond != network.Connected && cond != network.Limited {
-		ms.node.preparePeerAddrs(ctx, m.pid)
+	authCtx := req.Context()
+	if len(m.callerBiscuit) > 0 {
+		authCtx = WithCallerBiscuit(authCtx, m.callerBiscuit)
 	}
-	cloned := req.Clone(ctx)
-	cloned.Header.Set(api.HeaderMeshBiscuit, base64.StdEncoding.EncodeToString(m.biscuit))
+	var domainID uint64
+	hasLocalDomain := false
+	if attr, ok := CallerAttributionFromContext(authCtx); ok && attr.TaintDomainID != 0 {
+		domainID = attr.TaintDomainID
+		hasLocalDomain = true
+	}
+	target := api.CanonicalServiceKey(api.InferenceServicePrefix + m.serviceName)
+	var flowRoles []api.FlowRole
+	var taintLabels []string
+	if hasLocalDomain && m.serviceName != "" {
+		var mErr error
+		flowRoles, taintLabels, mErr = ms.node.ensureRemoteServiceFlowMetadata(authCtx, m.pid, api.ServiceTypeStringInference, target)
+		if mErr != nil {
+			m.rt.releaseMesh(ms)
+			return nil, fmt.Errorf("remote mesh service %q flow metadata unavailable on %s: %w", m.serviceName, m.pid, mErr)
+		}
+	} else if m.serviceName != "" {
+		flowRoles, taintLabels = ms.node.GetServiceFlowMetadataForPeer(m.pid, target)
+	}
+	allowedScopes := []string{target + "@" + m.pid.String(), target}
+	wireBiscuit, targetDomainID, targetHasDomain, idErr := ms.node.outboundBiscuitForTarget(authCtx, target, flowRoles, allowedScopes, nil)
+	if idErr != nil {
+		m.rt.releaseMesh(ms)
+		return nil, fmt.Errorf("remote mesh service %q blocked: %w", m.serviceName, idErr)
+	}
+	if len(wireBiscuit) == 0 {
+		wireBiscuit = m.biscuit
+	}
+	if targetHasDomain {
+		domainID = targetDomainID
+		hasLocalDomain = true
+	}
+
+	// Enforce local chronological TAR / taint evaluation BEFORE opening a
+	// remote stream even when hasLocalDomain == false (e.g. an already-tainted
+	// Task Biscuit arriving over TCP/mTLS or on non-Linux hosts).
+	if len(wireBiscuit) > 0 && ms.node.hasTrustedControlPlaneKeys() {
+		claims, vErr := ms.node.VerifyLocalBiscuit(wireBiscuit)
+		if vErr != nil {
+			m.rt.releaseMesh(ms)
+			return nil, fmt.Errorf("remote mesh service %q blocked: %w", m.serviceName, vErr)
+		}
+		hasTAROrTP := claims.Parsed != nil && (len(claims.Parsed.TaskRules) > 0 || len(claims.Parsed.ThirdPartyBlocks) > 0)
+		if !hasLocalDomain && hasTAROrTP && m.serviceName != "" && len(flowRoles) == 0 {
+			var mErr error
+			flowRoles, taintLabels, mErr = ms.node.ensureRemoteServiceFlowMetadata(authCtx, m.pid, api.ServiceTypeStringInference, target)
+			if mErr != nil {
+				m.rt.releaseMesh(ms)
+				return nil, fmt.Errorf("remote mesh service %q flow metadata unavailable on %s: %w", m.serviceName, m.pid, mErr)
+			}
+		}
+		var enclaveFloor *identity.TaintFloor
+		if hasLocalDomain {
+			enclaveFloor = ms.node.taintCtrl.Floor(domainID)
+		}
+		if enclaveFloor != nil || hasTAROrTP {
+			authz, aErr := claims.NewAuthorizer(ms.node.BiscuitTimeout)
+			if aErr != nil {
+				m.rt.releaseMesh(ms)
+				return nil, fmt.Errorf("remote mesh service %q authorizer: %w", m.serviceName, aErr)
+			}
+			taskPath := req.URL.Path
+			if m.serviceName != "" {
+				prefix := "/" + api.ServiceTypeStringInference + "/" + m.serviceName
+				if taskPath == prefix {
+					taskPath = "/"
+				} else if strings.HasPrefix(taskPath, prefix+"/") {
+					taskPath = strings.TrimPrefix(taskPath, prefix)
+				}
+			}
+			if _, tErr := identity.EvaluateTaskAndTaintChain(claims.Parsed, identity.TaintEvaluationRequest{
+				TaskRequest: api.TaskRequestContext{
+					ServiceType: api.ServiceTypeStringInference,
+					ServiceName: m.serviceName,
+					Method:      req.Method,
+					Path:        taskPath,
+				},
+				TargetFlowRoles:      flowRoles,
+				TargetScope:          target,
+				AllowedTargetScopes:  allowedScopes,
+				EnclaveFloor:         enclaveFloor,
+				DeclassifyNonceCache: ms.node.getDeclassifyNonceCache(),
+				PreCheckOnly:         true,
+				Authorizer:           authz,
+				Now:                  time.Now(),
+			}); tErr != nil {
+				m.rt.releaseMesh(ms)
+				return nil, fmt.Errorf("remote mesh service %q blocked: %w", m.serviceName, tErr)
+			}
+		}
+	}
+
+	localPID, _ := ms.node.localPeerID()
+	streamTags, tagErr := ms.node.streamTagsForBiscuit(wireBiscuit, m.pid)
+	if tagErr != nil {
+		if len(wireBiscuit) > 0 && ms.node.hasTrustedControlPlaneKeys() {
+			m.rt.releaseMesh(ms)
+			return nil, fmt.Errorf("remote mesh service %q blocked: %w", m.serviceName, tagErr)
+		}
+		var fallbackPeers []string
+		if localPID != "" {
+			fallbackPeers = append(fallbackPeers, localPID.String())
+		}
+		if m.pid != "" && !slices.Contains(fallbackPeers, m.pid.String()) {
+			fallbackPeers = append(fallbackPeers, m.pid.String())
+		}
+		streamTags = tokenCacheTags{PeerIDs: fallbackPeers}
+	}
+	authStartedAt := time.Now()
+	callCtx, callCancel := context.WithCancel(network.WithAllowLimitedConn(authCtx, "gateway-mesh-inference"))
+	var unreg func()
+	if hasLocalDomain && len(flowRoles) > 0 {
+		var flowErr error
+		unreg, flowErr = ms.node.taintCtrl.BeginOutboundFlow(domainID, flowRoles, &ms.node.activeStreams, streamTags, callCancel)
+		if flowErr != nil {
+			callCancel()
+			m.rt.releaseMesh(ms)
+			return nil, fmt.Errorf("remote mesh service %q blocked by taint barrier: %w", m.serviceName, flowErr)
+		}
+	} else {
+		unreg = ms.node.activeStreams.Register(streamTags, callCancel)
+	}
+	cleanup := func() {
+		unreg()
+		callCancel()
+		m.rt.releaseMesh(ms)
+	}
+	if ms.node.IsRestoreFrozen() || ms.node.isTokenCacheTagsRevoked(streamTags, authStartedAt, time.Now()) {
+		cleanup()
+		return nil, fmt.Errorf("remote mesh service %q blocked: credential revoked or restore gate frozen", m.serviceName)
+	}
+	callCtx = withOutboundFlowMeta(callCtx, outboundFlowMeta{
+		node:           ms.node,
+		domainID:       domainID,
+		hasLocalDomain: hasLocalDomain,
+		flowRoles:      flowRoles,
+		taintLabels:    taintLabels,
+		tags:           streamTags,
+	})
+	if cond := ms.node.Host.Network().Connectedness(m.pid); cond != network.Connected && cond != network.Limited {
+		ms.node.preparePeerAddrs(callCtx, m.pid)
+	}
+	cloned := req.Clone(callCtx)
+	if hasLocalDomain && len(flowRoles) > 0 && cloned.Body != nil && cloned.Body != http.NoBody {
+		cloned.Body = &taintGuardedReadCloser{
+			ReadCloser: cloned.Body,
+			ctrl:       &ms.node.taintCtrl,
+			domainID:   domainID,
+			flowRoles:  flowRoles,
+		}
+	}
+	cloned.Header.Set(api.HeaderMeshBiscuit, base64.StdEncoding.EncodeToString(wireBiscuit))
 	cloned.Header.Del("Authorization")
 	cloned.Header.Del("Accept-Encoding")
 	resp, err := ms.transport.RoundTrip(cloned)
 	if err != nil {
-		m.rt.releaseMesh(ms)
+		cleanup()
 		return nil, err
 	}
-	resp.Body = newReleaseOnCloseBody(resp.Body, func() { m.rt.releaseMesh(ms) })
+	// Note: ms.transport wraps taintGuardedHost -> taintGuardedStream, whose
+	// Read already executed OnInboundDataBeforeDelivery synchronously before
+	// returning byte 0 of resp headers from RoundTrip.
+	resp.Body = newReleaseOnCloseBody(resp.Body, cleanup)
 	return resp, nil
 }
 
@@ -963,6 +1214,10 @@ func (l *localHandlerRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 		}
 		return nil, errors.New("mesh detached before local inference call")
 	}
+	if ms.node.IsRestoreFrozen() {
+		l.rt.releaseMesh(ms)
+		return nil, ErrRestoreGateFrozen
+	}
 	if ms.facade == nil || ms.facade.authorizeLocal == nil {
 		l.rt.releaseMesh(ms)
 		return nil, fmt.Errorf("local mesh service %q authorization unavailable", l.serviceName)
@@ -971,6 +1226,7 @@ func (l *localHandlerRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 	if len(l.callerBiscuit) > 0 {
 		authCtx = WithCallerBiscuit(authCtx, l.callerBiscuit)
 	}
+	authStartedAt := time.Now()
 	if err := ms.facade.authorizeLocal(authCtx, l.serviceName, req.Method, req.URL.Path); err != nil {
 		l.rt.releaseMesh(ms)
 		return nil, fmt.Errorf("local mesh service %q unauthorized for %s %s: %w", l.serviceName, req.Method, req.URL.Path, err)
@@ -980,7 +1236,100 @@ func (l *localHandlerRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 		l.rt.releaseMesh(ms)
 		return nil, fmt.Errorf("local mesh service %q is no longer available", l.serviceName)
 	}
-	return runLocalHandlerRoundTrip(req, svc.Handler(), l.peerID, func() { l.rt.releaseMesh(ms) })
+	var flowRoles []api.FlowRole
+	var taintLabels []string
+	if svc.Info() != nil {
+		target := api.CanonicalServiceKey(api.InferenceServicePrefix + l.serviceName)
+		flowRoles, taintLabels = ms.node.GetServiceFlowMetadata(target)
+		for _, role := range svc.Info().GetFlowRoles() {
+			if role != api.FlowRole_FLOW_ROLE_UNSPECIFIED && !slices.Contains(flowRoles, role) {
+				flowRoles = append(flowRoles, role)
+			}
+		}
+		for _, lbl := range svc.Info().GetTaintLabels() {
+			if lbl != "" && !slices.Contains(taintLabels, lbl) {
+				taintLabels = append(taintLabels, lbl)
+			}
+		}
+	}
+	var domainID uint64
+	hasLocalDomain := false
+	if attr, ok := CallerAttributionFromContext(authCtx); ok && attr.TaintDomainID != 0 {
+		domainID = attr.TaintDomainID
+		hasLocalDomain = true
+	}
+	tok := l.callerBiscuit
+	if len(tok) == 0 {
+		tok = ms.node.GetOutboundRequestIdentity(authCtx)
+	}
+	localPID, _ := ms.node.localPeerID()
+	streamTags, tagErr := ms.node.streamTagsForBiscuit(tok, localPID)
+	if tagErr != nil {
+		if len(tok) > 0 && ms.node.hasTrustedControlPlaneKeys() {
+			l.rt.releaseMesh(ms)
+			return nil, fmt.Errorf("local mesh service %q blocked: %w", l.serviceName, tagErr)
+		}
+		if localPID != "" {
+			streamTags = tokenCacheTags{PeerIDs: []string{localPID.String()}}
+		}
+	}
+	callCtx, callCancel := context.WithCancel(authCtx)
+	var unreg func()
+	if hasLocalDomain && len(flowRoles) > 0 {
+		var flowErr error
+		unreg, flowErr = ms.node.taintCtrl.BeginOutboundFlow(domainID, flowRoles, &ms.node.activeStreams, streamTags, callCancel)
+		if flowErr != nil {
+			callCancel()
+			l.rt.releaseMesh(ms)
+			return nil, fmt.Errorf("local mesh service %q blocked by taint barrier: %w", l.serviceName, flowErr)
+		}
+	} else {
+		unreg = ms.node.activeStreams.Register(streamTags, callCancel)
+	}
+	cleanup := func() {
+		unreg()
+		callCancel()
+		l.rt.releaseMesh(ms)
+	}
+	if ms.node.IsRestoreFrozen() || ms.node.isTokenCacheTagsRevoked(streamTags, authStartedAt, time.Now()) {
+		cleanup()
+		return nil, fmt.Errorf("local mesh service %q blocked: credential revoked or restore gate frozen", l.serviceName)
+	}
+	callCtx = withOutboundFlowMeta(callCtx, outboundFlowMeta{
+		node:           ms.node,
+		domainID:       domainID,
+		hasLocalDomain: hasLocalDomain,
+		flowRoles:      flowRoles,
+		taintLabels:    taintLabels,
+		tags:           streamTags,
+	})
+	handler := svc.Handler()
+	if hasLocalDomain && hasTaintTriggerRole(flowRoles) {
+		baseHandler := handler
+		handler = http.HandlerFunc(func(hw http.ResponseWriter, hr *http.Request) {
+			bw := &taintBarrierResponseWriter{
+				w:         hw,
+				ctrl:      &ms.node.taintCtrl,
+				streams:   &ms.node.activeStreams,
+				opts:      ms.node.inboundVerifyOptions(),
+				domainID:  domainID,
+				srcRoles:  flowRoles,
+				srcLabels: taintLabels,
+			}
+			baseHandler.ServeHTTP(bw, hr)
+			bw.EnsureBarrierAfterHandler()
+		})
+	}
+	callReq := req.WithContext(callCtx)
+	if hasLocalDomain && len(flowRoles) > 0 && callReq.Body != nil && callReq.Body != http.NoBody {
+		callReq.Body = &taintGuardedReadCloser{
+			ReadCloser: callReq.Body,
+			ctrl:       &ms.node.taintCtrl,
+			domainID:   domainID,
+			flowRoles:  flowRoles,
+		}
+	}
+	return runLocalHandlerRoundTrip(callReq, handler, l.peerID, cleanup)
 }
 
 func runLocalHandlerRoundTrip(req *http.Request, handler http.Handler, peerID string, onClose func()) (*http.Response, error) {
@@ -1839,14 +2188,9 @@ func (c *gatewayStateCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(c.wrapSessionsDesc, prometheus.GaugeValue, float64(activeSess))
 	ch <- prometheus.MustNewConstMetric(c.wrappedPIDsDesc, prometheus.GaugeValue, float64(pidCount))
 
-	c.rt.uiMu.Lock()
-	uiCount := 0
-	for _, exp := range c.rt.uiCookies {
-		if !now.After(exp) {
-			uiCount++
-		}
-	}
-	c.rt.uiMu.Unlock()
+	c.rt.ensureUICaches()
+	c.rt.uiCookies.PruneAt(now)
+	uiCount := c.rt.uiCookies.Len()
 	ch <- prometheus.MustNewConstMetric(c.uiSessionsDesc, prometheus.GaugeValue, float64(uiCount))
 }
 

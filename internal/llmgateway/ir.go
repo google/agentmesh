@@ -104,8 +104,15 @@ type ToolChoice struct {
 
 // ReasoningConfig conveys extended thinking / reasoning effort across dialects.
 type ReasoningConfig struct {
-	Effort      string // low | medium | high
-	BudgetToken int
+	Effort string // low | medium | high
+	// BudgetToken is the thinking budget the caller asked for, in tokens.
+	//
+	// Nil means the caller named no budget at all. Zero means the caller
+	// asked for no thinking, which is a different request and has to stay
+	// distinguishable from the first: a Gemini client turns thinking off
+	// with thinkingBudget: 0, and read as "unnamed" that request is lost.
+	// A negative budget asks the model to pick the size itself.
+	BudgetToken *int
 }
 
 // ResponseFormat requests structured JSON output.

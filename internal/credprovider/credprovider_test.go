@@ -16,6 +16,7 @@ package credprovider
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -802,5 +803,151 @@ func TestIntersectTaskClauses_BlowupCapAndUnconstrainedRuleNarrowing(t *testing.
 	}
 	if !narrowed || len(clauses) != 1 || len(clauses[0].actions) != 1 || clauses[0].actions[0] != "s3:GetObject" {
 		t.Fatalf("multiTAR unconstrained second block = (%+v, narrowed=%v), want s3:GetObject narrowing preserved", clauses, narrowed)
+	}
+}
+
+func TestBrokerExchangerTargetedPurgeAndRevocationCheck(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "tok-" + string(rune('0'+n)),
+			"expires_in":   300,
+		})
+	}))
+	defer srv.Close()
+
+	mintFn := func(_ context.Context, _, _ string) (string, time.Time, error) {
+		return "border-jwt", time.Now().Add(5 * time.Minute), nil
+	}
+	ex := NewOIDCFederationExchanger("api.cloud.example", &api.OIDCFederation{
+		TokenEndpoint: srv.URL,
+		Audience:      "aud-1",
+	}, mintFn, srv.Client())
+
+	aliceDigest := sha256.Sum256([]byte("https://idp.example\x00alice"))
+	bobDigest := sha256.Sum256([]byte("https://idp.example\x00bob"))
+
+	aliceCtx := WithCallerRevocationTags(WithCallerBiscuit(context.Background(), []byte("alice-biscuit")), CallerRevocationTags{
+		SubjectDigests: [][sha256.Size]byte{aliceDigest},
+	})
+	bobCtx := WithCallerRevocationTags(WithCallerBiscuit(context.Background(), []byte("bob-biscuit")), CallerRevocationTags{
+		SubjectDigests: [][sha256.Size]byte{bobDigest},
+	})
+
+	tokA1, _, err := ex.Exchange(aliceCtx, "alice", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokB1, _, err := ex.Exchange(bobCtx, "bob", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ex.Exchange(aliceCtx, "alice", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ex.Exchange(bobCtx, "bob", nil); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 STS calls before purge, got %d", calls.Load())
+	}
+
+	purged := ex.PurgeMatching(func(tags CallerRevocationTags) bool {
+		return slices.Contains(tags.SubjectDigests, aliceDigest)
+	})
+	if purged != 1 {
+		t.Fatalf("PurgeMatching(alice) = %d, want 1", purged)
+	}
+
+	tokB2, _, err := ex.Exchange(bobCtx, "bob", nil)
+	if err != nil || tokB2 != tokB1 {
+		t.Fatalf("bob cache disturbed: err=%v tok=%q want=%q", err, tokB2, tokB1)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("bob suffered cache miss after alice purge: calls=%d", calls.Load())
+	}
+	tokA2, _, err := ex.Exchange(aliceCtx, "alice", nil)
+	if err != nil || tokA2 == tokA1 || calls.Load() != 3 {
+		t.Fatalf("expected alice cache miss after purge: err=%v tokA2=%q calls=%d", err, tokA2, calls.Load())
+	}
+}
+
+func TestBrokerExchangerBypassCache(t *testing.T) {
+	var oidcCalls atomic.Int32
+	oidcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := oidcCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "oidc-tok-" + string(rune('0'+n)),
+			"expires_in":   300,
+		})
+	}))
+	defer oidcSrv.Close()
+
+	var awsCalls atomic.Int32
+	awsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := awsCalls.Add(1)
+		w.Header().Set("Content-Type", "text/xml")
+		_, _ = w.Write([]byte(`<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>AKIA` + string(rune('0'+n)) + `</AccessKeyId><SecretAccessKey>sec</SecretAccessKey><SessionToken>sess-` + string(rune('0'+n)) + `</SessionToken><Expiration>` + time.Now().Add(15*time.Minute).UTC().Format(time.RFC3339) + `</Expiration></Credentials></AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>`))
+	}))
+	defer awsSrv.Close()
+
+	mintFn := func(_ context.Context, _, _ string) (string, time.Time, error) {
+		return "border.jwt.tok", time.Now().Add(5 * time.Minute), nil
+	}
+
+	oidcEx := NewOIDCFederationExchanger("dest.example", &api.OIDCFederation{
+		TokenEndpoint: oidcSrv.URL,
+		Audience:      "aud",
+	}, mintFn, oidcSrv.Client())
+	awsEx := NewAWSAssumeRoleExchanger("s3.example", &api.AWSAssumeRole{
+		RoleArn: "arn:aws:iam::123456789012:role/test",
+	}, mintFn, awsSrv.Client())
+	awsEx.stsEndpoint = awsSrv.URL
+
+	baseCtx := WithCallerBiscuit(t.Context(), []byte("caller-biscuit"))
+	bypassCtx := WithBypassCache(baseCtx)
+
+	// 1. Bypass call MUST NOT populate cache, so a subsequent normal call still misses.
+	if _, _, err := oidcEx.Exchange(bypassCtx, "alice", nil); err != nil {
+		t.Fatalf("OIDC bypass exchange 1: %v", err)
+	}
+	if oidcEx.CacheLen() != 0 {
+		t.Fatalf("OIDC cache len after bypass = %d, want 0", oidcEx.CacheLen())
+	}
+	if _, _, err := oidcEx.Exchange(baseCtx, "alice", nil); err != nil {
+		t.Fatalf("OIDC normal exchange: %v", err)
+	}
+	if oidcCalls.Load() != 2 || oidcEx.CacheLen() != 1 {
+		t.Fatalf("OIDC calls=%d cacheLen=%d, want 2/1", oidcCalls.Load(), oidcEx.CacheLen())
+	}
+	// 2. Subsequent bypass call MUST skip the populated cache entry.
+	if _, _, err := oidcEx.Exchange(bypassCtx, "alice", nil); err != nil {
+		t.Fatalf("OIDC bypass exchange 2: %v", err)
+	}
+	if oidcCalls.Load() != 3 {
+		t.Fatalf("OIDC bypass hit populated cache (calls=%d, want 3)", oidcCalls.Load())
+	}
+
+	// Same guarantees for AWSAssumeRoleExchanger.
+	if _, _, err := awsEx.Exchange(bypassCtx, "alice", nil); err != nil {
+		t.Fatalf("AWS bypass exchange 1: %v", err)
+	}
+	if awsEx.CacheLen() != 0 {
+		t.Fatalf("AWS cache len after bypass = %d, want 0", awsEx.CacheLen())
+	}
+	if _, _, err := awsEx.Exchange(baseCtx, "alice", nil); err != nil {
+		t.Fatalf("AWS normal exchange: %v", err)
+	}
+	if awsCalls.Load() != 2 || awsEx.CacheLen() != 1 {
+		t.Fatalf("AWS calls=%d cacheLen=%d, want 2/1", awsCalls.Load(), awsEx.CacheLen())
+	}
+	if _, _, err := awsEx.Exchange(bypassCtx, "alice", nil); err != nil {
+		t.Fatalf("AWS bypass exchange 2: %v", err)
+	}
+	if awsCalls.Load() != 3 {
+		t.Fatalf("AWS bypass hit populated cache (calls=%d, want 3)", awsCalls.Load())
 	}
 }

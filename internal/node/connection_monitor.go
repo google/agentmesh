@@ -68,7 +68,7 @@ func checkRouterConnection(ctx context.Context, mgr routerAttacher) (stable bool
 	have, want := mgr.AttachedRouters(), mgr.WantRouters()
 	if have > 0 {
 		if have < want {
-			logger.Infof("[Monitor] Attached to %d of %d routers; attaching to more", have, want)
+			logger.Infow("[Monitor] Attached to fewer routers than wanted; attaching to more", "attached", have, "wanted", want)
 			mgr.TopUp(ctx)
 		}
 		mgr.ReconcilePubSub()
@@ -79,9 +79,9 @@ func checkRouterConnection(ctx context.Context, mgr routerAttacher) (stable bool
 	if mgr.TopUp(ctx) > 0 {
 		return false, true
 	}
-	logger.Infof("[Monitor] No known router admitted this node. Re-reading the routers from the control plane...")
+	logger.Info("[Monitor] No known router admitted this node; re-reading the routers from the control plane")
 	if err := mgr.RefreshRouters(ctx); err != nil {
-		logger.Warnf("[Monitor] Could not re-read the routers: %v", err)
+		logger.Warnw("[Monitor] Could not re-read the routers", "error", err)
 		return false, false
 	}
 	if mgr.TopUp(ctx) > 0 {
@@ -119,16 +119,16 @@ func (n *AgentMeshNode) ReconcilePubSub() int {
 		switch {
 		case reason == "":
 		case redial:
-			logger.Warnf("[Monitor] Router %s delivers no mesh events to this node (%s); closing the session to open a new one", router, reason)
+			logger.Warnw("[Monitor] Router delivers no mesh events to this node; closing the session to open a new one", "router", router, "reason", reason)
 			gossipRedialsTotal.Inc()
 			if err := n.Host.Network().ClosePeer(router); err != nil {
-				logger.Warnf("[Monitor] Closing the session with router %s: %v", router, err)
+				logger.Warnw("[Monitor] Could not close the session with the router", "router", router, "error", err)
 			}
 			closed++
 		case !seenBefore:
-			logger.Infof("[Monitor] Router %s delivers no mesh events to this node (%s); checking again before closing the session", router, reason)
+			logger.Infow("[Monitor] Router delivers no mesh events to this node; checking again before closing the session", "router", router, "reason", reason)
 		default:
-			logger.Warnf("[Monitor] Router %s still delivers no mesh events to this node (%s); keeping the session for now", router, reason)
+			logger.Warnw("[Monitor] Router still delivers no mesh events to this node; keeping the session for now", "router", router, "reason", reason)
 		}
 	}
 	return closed

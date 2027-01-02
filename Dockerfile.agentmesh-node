@@ -1,5 +1,5 @@
 # Stage 1: Build
-FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS builder
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
@@ -7,9 +7,33 @@ COPY . .
 ARG VERSION=devel
 ARG TARGETOS=linux
 ARG TARGETARCH
+ARG FIPS=0
+ARG GOFIPS140_VERSION=v1.26.0
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -buildvcs=false -ldflags="-X github.com/google/agentmesh/internal/version.Version=${VERSION}" -o agentmesh-node ./cmd/agentmesh-node
+    set -eu; \
+    case "${FIPS}" in \
+      1) \
+        CGO_ENABLED=0 GOFIPS140="${GOFIPS140_VERSION}" GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+          go build -trimpath -tags fips -buildvcs=false \
+          -ldflags="-s -w -X github.com/google/agentmesh/internal/version.Version=${VERSION}" \
+          -o agentmesh-node ./cmd/agentmesh-node; \
+        meta="$(go version -m agentmesh-node)"; \
+        echo "${meta}" | grep -q "CGO_ENABLED=0"; \
+        echo "${meta}" | grep -q "GOFIPS140=${GOFIPS140_VERSION}"; \
+        echo "${meta}" | grep -q "fips140=only"; \
+        ;; \
+      0) \
+        CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+          go build -trimpath -buildvcs=false \
+          -ldflags="-s -w -X github.com/google/agentmesh/internal/version.Version=${VERSION}" \
+          -o agentmesh-node ./cmd/agentmesh-node; \
+        ;; \
+      *) \
+        echo "ERROR: invalid FIPS build-arg '${FIPS}' (must be 0 or 1)" >&2; \
+        exit 1; \
+        ;; \
+    esac
 # Pre-create the default data dir owned by the nonroot UID so that a fresh
 # named/anonymous volume mounted over it inherits writable ownership instead
 # of defaulting to root.
@@ -17,6 +41,17 @@ RUN mkdir -p /data-seed && chown 65532:65532 /data-seed
 
 # Stage 2: Final
 FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+ARG VERSION=devel
+ARG REVISION=unknown
+ARG CREATED=unknown
+LABEL org.opencontainers.image.title="agentmesh-node" \
+      org.opencontainers.image.description="Agent Mesh zero-trust P2P sidecar node" \
+      org.opencontainers.image.source="https://github.com/google/agentmesh" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.vendor="Google LLC" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.created="${CREATED}"
 WORKDIR /tmp
 COPY --from=builder --chown=nonroot:nonroot /app/agentmesh-node /
 COPY --from=builder --chown=nonroot:nonroot /data-seed /data

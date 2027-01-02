@@ -74,12 +74,12 @@ def test_no_trusted_keys_means_nothing_verifies():
 
 
 def test_tokens_minted_here_verify_and_report_their_facts():
-    kp = ba.KeyPair()
+    kp = ba.PrivateKey.random()
     token = ba.BiscuitBuilder(
         'node("12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB");'
         "expiration(2035-01-01T00:00:00Z); expiration(2034-06-01T00:00:00Z);"
         'role("mesh:role:node"); label("team", "plat\\"form");'
-    ).build(kp.private_key)
+    ).build(kp)
     verified = verify_peer_biscuit(token.to_bytes(), "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB", [kp.public_key.to_bytes()], NOW)
     # The earliest expiration binds.
     assert verified.expiration == datetime(2034, 6, 1, tzinfo=timezone.utc)
@@ -143,13 +143,13 @@ def test_tar_expire_datetime_handles_max_valid_protobuf_timestamp():
 def test_seal_biscuit_for_wire_is_idempotent_and_rejects_further_attenuation():
     from agent_mesh._proto import agentmesh_pb2
 
-    kp = ba.KeyPair()
+    kp = ba.PrivateKey.random()
     peer_id = "12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB"
     pub = kp.public_key.to_bytes()
     raw = ba.BiscuitBuilder(
         'node("12D3KooWA4Xop1JaT3MHxwYMkCepYsv4iPVopMXwCz5iHYdBfeSB");'
         'expiration(2035-01-01T00:00:00Z); role("mesh:role:node");'
-    ).build(kp.private_key).to_bytes()
+    ).build(kp).to_bytes()
 
     rule = agentmesh_pb2.TaskAuthorizationRule(
         name="tasks/hop",

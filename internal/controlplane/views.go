@@ -118,6 +118,13 @@ func enrolledNodeView(n *storage.EnrolledNode, withClaims bool) *api.EnrolledNod
 		Banned:             n.Banned,
 		AutonomousRecovery: n.AutonomousRecovery,
 		Ephemeral:          n.Ephemeral,
+		HwTier:             n.HWTier,
+		HwFamily:           n.HWFamily,
+		HwKeyHash:          n.HWKeyHash,
+		TupleDigest:        n.TupleDigest,
+		HwAttestedTime:     timestampOrNil(n.HWAttestedAt),
+		HwCapMask:          n.HWCapMask,
+		AuditorTierFloor:   n.AuditorTierFloor,
 	}
 	if withClaims {
 		v.ClaimsJson = n.ClaimsJSON

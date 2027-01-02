@@ -1,0 +1,5 @@
+# The company's model for the recording: Llama 3.2 3B with a context large
+# enough for Antigravity's prompt (about 19k tokens). record.sh creates it
+# with `ollama create llama3.2-3b-24k -f Modelfile` when it is missing.
+FROM llama3.2:3b
+PARAMETER num_ctx 24576

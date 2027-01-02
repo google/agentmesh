@@ -43,13 +43,13 @@ func TestSyncRecoversWhenControlPlaneForgotNode(t *testing.T) {
 		})
 		mux := http.NewServeMux()
 		mux.HandleFunc("/keys", keysHandler(t, []ed25519.PublicKey{harness.cpPub}, []ed25519.PrivateKey{harness.cpPriv}))
-		mux.HandleFunc("/info", protoHandler(t, &api.ControlPlaneInfoResponse{}))
+		mux.HandleFunc("/info", signedInfoHandler(t, harness.cpPriv, &api.ControlPlaneInfoResponse{}))
 		mux.HandleFunc("/policies", func(w http.ResponseWriter, r *http.Request) {
 			if !known.Load() {
 				http.Error(w, "Unauthorized: node credential required", http.StatusUnauthorized)
 				return
 			}
-			protoHandler(t, &api.PolicyConfigGetResponse{})(w, r)
+			signedPolicyHandler(t, harness.cpPriv, &api.PolicyConfigGetResponse{})(w, r)
 		})
 		server := httptest.NewServer(mux)
 		t.Cleanup(server.Close)
@@ -128,7 +128,7 @@ func TestRecoverEnrollmentTrustsOnlyKnownKeys(t *testing.T) {
 		})
 		mux := http.NewServeMux()
 		mux.HandleFunc("/keys", keysHandler(t, []ed25519.PublicKey{harness.cpPub}, []ed25519.PrivateKey{harness.cpPriv}))
-		mux.HandleFunc("/info", protoHandler(t, &api.ControlPlaneInfoResponse{}))
+		mux.HandleFunc("/info", signedInfoHandler(t, harness.cpPriv, &api.ControlPlaneInfoResponse{}))
 		mux.HandleFunc("/policies", func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Unauthorized: node credential required", http.StatusUnauthorized)
 		})

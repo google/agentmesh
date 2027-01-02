@@ -28,7 +28,6 @@ works."""
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING, AsyncIterator
 
 import httpx
@@ -42,6 +41,7 @@ if TYPE_CHECKING:
     from .session import MeshSession
 
 _REQUEST_TIMEOUT = 60.0
+_DEFAULT_READ_TIMEOUT = _REQUEST_TIMEOUT
 
 
 def split_mesh_url(url: httpx.URL) -> tuple[str, str, str]:
@@ -65,7 +65,9 @@ class _BodyStream(httpx.AsyncByteStream):
         self._request = request
         timeout_options = request.extensions.get("timeout")
         timeout = timeout_options.get("read") if isinstance(timeout_options, dict) else None
-        self._read_timeout = math.inf if timeout is None else timeout
+        # Bound the body read when httpx leaves read unset/disabled so a hung peer
+        # cannot hold the caller indefinitely.
+        self._read_timeout = _DEFAULT_READ_TIMEOUT if timeout is None else timeout
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         body = self._response.iter_body()

@@ -35,7 +35,7 @@ import { LabelsNotSatisfiedError } from "./mcp.ts";
 
 type Wasm = Awaited<ReturnType<typeof loadBiscuit>>;
 
-function makeSignedBiscuit(wasm: Wasm, cpKey: InstanceType<Wasm["KeyPair"]>, peerId: string, extraFacts: string[] = []): Uint8Array {
+function makeSignedBiscuit(wasm: Wasm, cpKey: InstanceType<Wasm["PrivateKey"]>, peerId: string, extraFacts: string[] = []): Uint8Array {
   const b = new wasm.BiscuitBuilder();
   const exp = new Date(Date.now() + 3600_000).toISOString().replace(/\.\d{3}Z$/, "Z");
   const lines = [
@@ -47,7 +47,7 @@ function makeSignedBiscuit(wasm: Wasm, cpKey: InstanceType<Wasm["KeyPair"]>, pee
     ...extraFacts,
   ];
   b.addCode(lines.join("\n"));
-  return b.build(cpKey.getPrivateKey()).toBytes();
+  return b.build(cpKey).toBytes();
 }
 
 describe("ACP service types", () => {
@@ -69,7 +69,7 @@ describe("ACP service types", () => {
 describe("ACP /mesh/acp/1.0.0 raw pass-through stream", () => {
   it("exchanges raw NDJSON lines and enforces requiredLabels", async () => {
     const wasm = await loadBiscuit();
-    const cpKey = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+    const cpKey = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
     const cpPub = new Uint8Array(32);
     cpKey.getPublicKey().toBytes(cpPub);
     const provId = await Identity.generate();
@@ -242,7 +242,7 @@ describe("ACP /mesh/acp/1.0.0 raw pass-through stream", () => {
 
   it("unwraps auth lpStream so >4.5 MiB cumulative traffic and coalesced early lines succeed", async () => {
     const wasm = await loadBiscuit();
-    const cpKey = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+    const cpKey = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
     const cpPub = new Uint8Array(32);
     cpKey.getPublicKey().toBytes(cpPub);
     const provId = await Identity.generate();

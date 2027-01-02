@@ -16,6 +16,7 @@ package node
 
 import (
 	"crypto/ed25519"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +44,15 @@ const (
 	// keyCredential holds the binary api.MemberCredential, the same message a
 	// state directory keeps as credential.json.
 	keyCredential = "member_credential"
+	// keyDirectorySeqNo holds a big-endian uint64 monotonic sequence number
+	// persisted across restarts for SignedProviderRecord and SignedWithdrawal.
+	keyDirectorySeqNo = "directory_seq_no"
+	// keyInfoWatermark holds 16 bytes: [signTimeUnixNano (8B)][quorumEpoch (8B)]
+	// preventing stale /info rollback across node restarts.
+	keyInfoWatermark = "info_watermark"
+	// keyRestoreState persists [quorumMinEpoch(8B)][entropyEpoch(8B)][cloneGen(8B)][vmgenidLen(1B)][vmgenid]
+	// so monotonic post-restore state survives clean restarts.
+	keyRestoreState = "restore_state"
 )
 
 // legacyKeys are the per-field entries the database held before the
@@ -464,8 +474,144 @@ func (s *Store) LoadControlPlaneURL() (string, error) {
 // the node's PeerID survives the switch.
 func (s *Store) ResetMeshIdentity() error {
 	return s.db.Update(func(tx *bbolt.Tx) error {
-		return tx.Bucket([]byte(bucketIdentity)).Delete([]byte(keyCredential))
+		b := tx.Bucket([]byte(bucketIdentity))
+		if err := b.Delete([]byte(keyCredential)); err != nil {
+			return err
+		}
+		return b.Delete([]byte(keyInfoWatermark))
 	})
+}
+
+// NextDirectorySeqNo atomically allocates and persists a strictly monotonic
+// sequence number >= max(stored+1, uint64(now.UnixNano()), 1) so provider
+// records and withdrawals cannot collide with or be superseded by pre-restart
+// tombstones after a node restart.
+func (s *Store) NextDirectorySeqNo(now time.Time) (uint64, error) {
+	var next uint64
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket([]byte(bucketIdentity))
+		var stored uint64
+		if raw := b.Get([]byte(keyDirectorySeqNo)); len(raw) == 8 {
+			stored = binary.BigEndian.Uint64(raw)
+		}
+		next = stored + 1
+		if next == 0 {
+			return errors.New("directory sequence number overflow")
+		}
+		if ns := now.UnixNano(); ns > 0 && uint64(ns) > next {
+			next = uint64(ns)
+		}
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], next)
+		return b.Put([]byte(keyDirectorySeqNo), buf[:])
+	})
+	return next, err
+}
+
+// SaveInfoWatermark persists the highest verified /info (sign_time, quorum_epoch).
+func (s *Store) SaveInfoWatermark(signTime time.Time, epoch uint64) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket([]byte(bucketIdentity))
+		ns := signTime.UTC().UnixNano()
+		if prev := b.Get([]byte(keyInfoWatermark)); len(prev) == 16 {
+			prevNS := int64(binary.BigEndian.Uint64(prev[:8]))
+			prevEpoch := binary.BigEndian.Uint64(prev[8:16])
+			if epoch < prevEpoch || ns < prevNS || (epoch == prevEpoch && ns == prevNS) {
+				return nil
+			}
+		}
+		var buf [16]byte
+		binary.BigEndian.PutUint64(buf[:8], uint64(ns))
+		binary.BigEndian.PutUint64(buf[8:16], epoch)
+		return b.Put([]byte(keyInfoWatermark), buf[:])
+	})
+}
+
+// LoadInfoWatermark loads the highest verified /info (sign_time, quorum_epoch).
+func (s *Store) LoadInfoWatermark() (time.Time, uint64, bool, error) {
+	var signTime time.Time
+	var epoch uint64
+	var ok bool
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		raw := tx.Bucket([]byte(bucketIdentity)).Get([]byte(keyInfoWatermark))
+		if len(raw) == 0 {
+			return nil
+		}
+		if len(raw) != 16 {
+			return fmt.Errorf("corrupt info watermark length %d", len(raw))
+		}
+		signTime = time.Unix(0, int64(binary.BigEndian.Uint64(raw[:8]))).UTC()
+		epoch = binary.BigEndian.Uint64(raw[8:16])
+		ok = true
+		return nil
+	})
+	return signTime, epoch, ok, err
+}
+
+// SaveRestoreState monotonically persists the node's post-restore entropy gate
+// state (quorumMinEpoch, entropyEpoch, cloneGen, lastVMGenID) across restarts.
+func (s *Store) SaveRestoreState(quorumMinEpoch, entropyEpoch, cloneGen uint64, vmgenid []byte) error {
+	if len(vmgenid) > 0 {
+		if err := api.ValidateVMGenID(vmgenid); err != nil {
+			return err
+		}
+	}
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		b := tx.Bucket([]byte(bucketIdentity))
+		if prev := b.Get([]byte(keyRestoreState)); len(prev) >= 25 {
+			prevQM := binary.BigEndian.Uint64(prev[0:8])
+			prevEE := binary.BigEndian.Uint64(prev[8:16])
+			prevCG := binary.BigEndian.Uint64(prev[16:24])
+			if quorumMinEpoch < prevQM {
+				quorumMinEpoch = prevQM
+			}
+			if entropyEpoch < prevEE {
+				entropyEpoch = prevEE
+				if prevVLen := int(prev[24]); len(prev) == 25+prevVLen {
+					vmgenid = append([]byte(nil), prev[25:]...)
+				}
+			}
+			if cloneGen < prevCG {
+				cloneGen = prevCG
+			}
+		}
+		buf := make([]byte, 25+len(vmgenid))
+		binary.BigEndian.PutUint64(buf[0:8], quorumMinEpoch)
+		binary.BigEndian.PutUint64(buf[8:16], entropyEpoch)
+		binary.BigEndian.PutUint64(buf[16:24], cloneGen)
+		buf[24] = byte(len(vmgenid))
+		copy(buf[25:], vmgenid)
+		return b.Put([]byte(keyRestoreState), buf)
+	})
+}
+
+// LoadRestoreState loads persisted post-restore entropy gate state if present.
+func (s *Store) LoadRestoreState() (quorumMinEpoch, entropyEpoch, cloneGen uint64, vmgenid []byte, ok bool, err error) {
+	err = s.db.View(func(tx *bbolt.Tx) error {
+		raw := tx.Bucket([]byte(bucketIdentity)).Get([]byte(keyRestoreState))
+		if len(raw) == 0 {
+			return nil
+		}
+		if len(raw) < 25 {
+			return fmt.Errorf("corrupt restore state length %d", len(raw))
+		}
+		vlen := int(raw[24])
+		if len(raw) != 25+vlen {
+			return fmt.Errorf("corrupt restore state vmgenid length %d", vlen)
+		}
+		quorumMinEpoch = binary.BigEndian.Uint64(raw[0:8])
+		entropyEpoch = binary.BigEndian.Uint64(raw[8:16])
+		cloneGen = binary.BigEndian.Uint64(raw[16:24])
+		if vlen > 0 {
+			if vErr := api.ValidateVMGenID(raw[25:]); vErr != nil {
+				return fmt.Errorf("corrupt restore state vmgenid: %w", vErr)
+			}
+			vmgenid = append([]byte(nil), raw[25:]...)
+		}
+		ok = true
+		return nil
+	})
+	return quorumMinEpoch, entropyEpoch, cloneGen, vmgenid, ok, err
 }
 
 func trustedKeysToProto(keys []TrustedKey) []*api.TrustedSigningKey {

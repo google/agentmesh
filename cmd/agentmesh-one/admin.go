@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/standalone"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/spf13/cobra"
@@ -184,7 +185,9 @@ func newAdminHTTPClient(server, caCertPath string, allowInsecure bool) (*http.Cl
 	if tlsCfg != nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.TLSClientConfig = tlsCfg
-		client.Transport = tr
+		client.Transport = fipsmode.HTTPTransport(tr)
+	} else {
+		client.Transport = fipsmode.HTTPTransport(nil)
 	}
 	return client, nil
 }

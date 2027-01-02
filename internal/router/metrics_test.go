@@ -88,7 +88,7 @@ func TestRouterMetricsListener(t *testing.T) {
 	r.records.put([]byte("k"), peer.ID("peer-a"), nil, time.Now())
 	r.authenticatedPeers.Store(peer.ID("peer-a"), true)
 	r.authenticatedPeers.Store(peer.ID("peer-b"), true)
-	r.bannedPeers.Store(peer.ID("peer-x"), true)
+	r.revocations.BanPeer("peer-x", time.Now())
 	r.recordRevokedBiscuitID("revoked-token-1", time.Now().Add(time.Hour))
 	// Two peer routers listed, of which one is authenticated.
 	r.peerRouters.Store(peer.ID("peer-a"), true)
@@ -176,5 +176,21 @@ func TestRouterMetricsListener(t *testing.T) {
 	}
 	if _, err := http.Get(base + "/healthz"); err == nil {
 		t.Error("metrics listener still answering after Close")
+	}
+}
+
+func TestSyncPassTrigger(t *testing.T) {
+	for _, tc := range []struct {
+		first, event bool
+		want         string
+	}{
+		{first: true, event: false, want: syncPassStartup},
+		{first: true, event: true, want: syncPassStartup},
+		{first: false, event: true, want: syncPassEvent},
+		{first: false, event: false, want: syncPassInterval},
+	} {
+		if got := syncPassTrigger(tc.first, tc.event); got != tc.want {
+			t.Errorf("syncPassTrigger(first=%v, event=%v) = %q, want %q", tc.first, tc.event, got, tc.want)
+		}
 	}
 }

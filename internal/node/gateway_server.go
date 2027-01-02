@@ -32,6 +32,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/envoy"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/llmgateway"
 	"github.com/google/agentmesh/internal/tlsconfig"
 	"github.com/google/agentmesh/internal/usage"
@@ -120,6 +121,10 @@ func StartGatewaySidecarServer(
 			return
 		}
 		defer rt.releaseMesh(ms)
+		if ms.node.IsRestoreFrozen() {
+			http.Error(w, "Service Unavailable: Post-Restore Entropy Gate Frozen", http.StatusServiceUnavailable)
+			return
+		}
 		handleNodeOAuthToken(ms.node, token, w, r)
 	})))
 	mux.Handle("/oauth/revoke", rejectWrappedAgentOnSocket(rt, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -132,6 +137,10 @@ func StartGatewaySidecarServer(
 			return
 		}
 		defer rt.releaseMesh(ms)
+		if ms.node.IsRestoreFrozen() {
+			http.Error(w, "Service Unavailable: Post-Restore Entropy Gate Frozen", http.StatusServiceUnavailable)
+			return
+		}
 		handleNodeOAuthRevoke(ms.node, token, w, r)
 	})))
 
@@ -209,6 +218,10 @@ func StartGatewaySidecarServer(
 			return
 		}
 		defer rt.releaseMesh(ms)
+		if ms.node.IsRestoreFrozen() {
+			http.Error(w, "Service Unavailable: Post-Restore Entropy Gate Frozen", http.StatusServiceUnavailable)
+			return
+		}
 		handleIdentityEvidence(ms.node, w, r)
 	})))))
 	mux.Handle("/mesh/identity/", rejectWrappedAgentOnSocket(rt, withAuth(token, true, requireIdentityEvidenceTransport(http.HandlerFunc(handleIdentityEvidenceNotFound)))))
@@ -222,6 +235,10 @@ func StartGatewaySidecarServer(
 			return
 		}
 		defer rt.releaseMesh(ms)
+		if ms.node.IsRestoreFrozen() {
+			http.Error(w, "Service Unavailable: Post-Restore Entropy Gate Frozen", http.StatusServiceUnavailable)
+			return
+		}
 		handlePeerEvidence(ms.node, w, r)
 	})))))
 	mux.Handle("/mesh/", withDynamicMeshAuth(rt, token, false, true, func(ms *meshSession, w http.ResponseWriter, r *http.Request) {
@@ -308,7 +325,7 @@ func StartGatewaySidecarServer(
 	var opSrv *http.Server
 	if operatorSocketPath != "" {
 		if len(operatorSocketPath) >= 104 && addr != "" {
-			logger.Warnf("Gateway operator socket disabled: path %q exceeds 103-byte Unix socket limit", operatorSocketPath)
+			logger.Warnw("Gateway operator socket disabled: path exceeds the 103-byte Unix socket limit", "path", operatorSocketPath)
 		} else {
 			opListener, err := listenOperatorSocket(operatorSocketPath)
 			if err != nil {
@@ -320,10 +337,10 @@ func StartGatewaySidecarServer(
 			}
 			rt.BoundOperatorSocketPath = operatorSocketPath
 			opSrv = buildOperatorServer(rt)
-			logger.Infof("Serving gateway operator API on Unix socket %s", operatorSocketPath)
+			logger.Infow("Serving gateway operator API on Unix socket", "path", operatorSocketPath)
 			go func() {
 				if err := opSrv.Serve(opListener); err != nil && err != http.ErrServerClosed {
-					logger.Errorf("Gateway operator socket server error: %v", err)
+					logger.Errorw("Gateway operator socket server error", "path", operatorSocketPath, "error", err)
 				}
 			}()
 		}
@@ -352,6 +369,15 @@ func prepareGatewayTCP(server *http.Server, rt *GatewayRuntime, addr, token, cer
 		if !isMTLS && token == "" {
 			return nil, nil, fmt.Errorf("token is mandatory when not using mTLS")
 		}
+		fipsActive := fipsmode.Active()
+		if activeNode, release := rt.ActiveNode(); activeNode != nil {
+			fipsActive = fipsActive || activeNode.config.FIPS
+			release()
+		}
+		hardenedTLS, err := fipsmode.TLSConfigForMode(tlsConfig, fipsActive)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to configure gateway TLS: %w", err)
+		}
 		listener, err := net.Listen("tcp", addr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to listen on %s: %w", addr, err)
@@ -359,7 +385,7 @@ func prepareGatewayTCP(server *http.Server, rt *GatewayRuntime, addr, token, cer
 		actualAddr := listener.Addr().String()
 		rt.BoundHTTPAddr = actualAddr
 		rt.BoundTLS = true
-		server.TLSConfig = tlsConfig
+		server.TLSConfig = hardenedTLS
 		reloaderCtx, cancelReloader := context.WithCancel(context.Background())
 		server.RegisterOnShutdown(cancelReloader)
 		start := func() {
@@ -368,7 +394,7 @@ func prepareGatewayTCP(server *http.Server, rt *GatewayRuntime, addr, token, cer
 			go func() {
 				defer cancelReloader()
 				if err := server.ServeTLS(listener, "", ""); err != nil && err != http.ErrServerClosed {
-					logger.Errorf("Gateway TCP server error: %v", err)
+					logger.Errorw("Gateway TCP server error", "address", actualAddr, "error", err)
 				}
 			}()
 		}
@@ -389,7 +415,7 @@ func prepareGatewayTCP(server *http.Server, rt *GatewayRuntime, addr, token, cer
 		logger.Infof("Starting MCP server on TCP address %s", actualAddr)
 		go func() {
 			if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-				logger.Errorf("Gateway TCP server error: %v", err)
+				logger.Errorw("Gateway TCP server error", "address", actualAddr, "error", err)
 			}
 		}()
 	}
@@ -1057,6 +1083,7 @@ func withDynamicMeshAuth(
 		if requireConnected {
 			h = withMeshConnection(ms.node, h)
 		}
+		h = withNotRestoreFrozen(ms.node, h)
 		withCallerOrTokenAuth(ms.node, token, allowAuthFallback, h).ServeHTTP(w, r)
 	})
 }

@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -53,6 +54,28 @@ type canaryVerdict struct {
 // while the last call succeeded; a failed discovery or call is reported by
 // the line that names the error.
 func TestSDKCanaryScript(t *testing.T) {
+	t.Run("configmap precedes deployments and pod templates carry script checksum", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join(repoRoot(t), sdkCanaryTemplate))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(raw)
+		cmIdx := strings.Index(text, "kind: ConfigMap")
+		depIdx := strings.Index(text, "kind: Deployment")
+		if cmIdx < 0 || depIdx < 0 || cmIdx > depIdx {
+			t.Fatalf("%s: ConfigMap (offset %d) must precede Deployment (offset %d) so pods do not mount a stale canary.sh", sdkCanaryTemplate, cmIdx, depIdx)
+		}
+		const wantAnno = `checksum/canary-script: "${CANARY_SCRIPT_SHA}"`
+		if got := strings.Count(text, wantAnno); got != 2 {
+			t.Fatalf("%s: found %d %q annotations, want 2 (one per canary Deployment)", sdkCanaryTemplate, got, wantAnno)
+		}
+	})
+
+	// The script runs in a Linux pod and needs GNU timeout and GNU sed, which
+	// macOS does not have.
+	if runtime.GOOS != "linux" {
+		t.Skipf("canary.sh needs the GNU tools of its Linux pod, not available on %s", runtime.GOOS)
+	}
 	script := canaryScript(t)
 
 	t.Run("a failure is reported by the line naming the error", func(t *testing.T) {

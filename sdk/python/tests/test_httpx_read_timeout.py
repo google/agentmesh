@@ -46,6 +46,9 @@ def test_mesh_transport_applies_httpx_read_timeout_to_body(monkeypatch):
         return peer
 
     monkeypatch.setattr(httpx_transport, "open_http_request", open_request)
+    # Keep the default read bound above the 2s body gap so timeout=None still succeeds,
+    # while staying finite (not math.inf) as required for hung-peer safety.
+    monkeypatch.setattr(httpx_transport, "_DEFAULT_READ_TIMEOUT", 5.0)
     session = SimpleNamespace(host=None, biscuit=b"fixture", _egress_peer=egress_peer)
 
     async def run():
@@ -58,5 +61,38 @@ def test_mesh_transport_applies_httpx_read_timeout_to_body(monkeypatch):
                 await client.get(path, timeout=httpx.Timeout(10, read=1))
             assert str(caught.value.request.url) == path
         assert closed == [True, True, True]
+
+    trio.run(run, clock=MockClock(autojump_threshold=0))
+
+
+def test_mesh_transport_bounds_missing_read_timeout(monkeypatch):
+    class Response:
+        status = 200
+        headers = {}
+        raw_headers = ()
+
+        async def iter_body(self):
+            yield b"first"
+            await trio.sleep(2)
+            yield b"second"
+
+        async def aclose(self):
+            return None
+
+    async def open_request(*args, **kwargs):
+        return Response()
+
+    async def egress_peer(peer, service):
+        return peer
+
+    monkeypatch.setattr(httpx_transport, "open_http_request", open_request)
+    monkeypatch.setattr(httpx_transport, "_DEFAULT_READ_TIMEOUT", 1.0)
+    session = SimpleNamespace(host=None, biscuit=b"fixture", _egress_peer=egress_peer)
+
+    async def run():
+        path = "http://mesh/mesh/peer/a2a/example"
+        async with httpx.AsyncClient(transport=MeshTransport(session)) as client:
+            with pytest.raises(httpx.ReadTimeout):
+                await client.get(path, timeout=None)
 
     trio.run(run, clock=MockClock(autojump_threshold=0))

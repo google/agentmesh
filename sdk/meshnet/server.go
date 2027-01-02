@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/node"
 	"github.com/libp2p/go-libp2p/core/crypto"
@@ -119,6 +120,11 @@ type Server struct {
 	// mesh control plane HTTPS and router /wss TLS certificates (custom-only pool).
 	CACertPath string
 
+	// FIPS enables strict FIPS 140-3 transport, TLS 1.3, and peer key-type
+	// enforcement for this embedded Server. Automatically activated when the
+	// binary is built with -tags fips or run under GODEBUG=fips140=only.
+	FIPS bool
+
 	// Registerer, when non-nil, registers per-Server state gauges and refusal
 	// counters wrapped with peer_id="<id>" so multiple Servers can share one
 	// Prometheus registry without colliding. Collectors are unregistered on
@@ -139,11 +145,12 @@ type Server struct {
 	renewalInitialBackoff time.Duration
 	renewalMaxBackoff     time.Duration
 
-	lifecycleMu sync.Mutex
-	started     bool
-	closed      bool
-	runCancel   context.CancelFunc
-	renewalWG   sync.WaitGroup
+	lifecycleMu  sync.Mutex
+	started      bool
+	closed       bool
+	fipsResolved bool
+	runCancel    context.CancelFunc
+	renewalWG    sync.WaitGroup
 
 	privKey        crypto.PrivKey
 	peerID         peer.ID
@@ -331,6 +338,14 @@ func (s *Server) Up(ctx context.Context) (*Status, error) {
 		return &st, nil
 	}
 
+	fipsRequired, err := fipsmode.ResolveFlag(s.FIPS || fipsmode.BuildStrict())
+	if err != nil {
+		return nil, fmt.Errorf("meshnet: %w", err)
+	}
+	if err := fipsmode.Validate(fipsRequired); err != nil {
+		return nil, fmt.Errorf("meshnet: %w", err)
+	}
+	s.fipsResolved = fipsRequired || fipsmode.Active()
 	if err := api.ValidateLabels(s.Labels); err != nil {
 		return nil, fmt.Errorf("meshnet: invalid Labels: %w", err)
 	}

@@ -65,7 +65,7 @@ def mint(peer_id: str, role: str, labels: dict[str, str] | None = None, publish:
             code += f" granted_publish_exact({{pt{i}}}, {{pn{i}}});"
             params[f"pt{i}"] = scheme
             params[f"pn{i}"] = name
-    return ba.BiscuitBuilder(code, params).build(CP.private_key).to_bytes()
+    return ba.BiscuitBuilder(code, params).build(CP).to_bytes()
 
 
 def calc_server() -> MCPServer:
@@ -228,11 +228,11 @@ def test_tools_over_the_mesh_stream():
 
                 # A provider whose credential the caller does not trust is rejected.
                 with pytest.raises(AuthRejectedError):
-                    async with open_mcp_session(caller, pid, frame(caller_biscuit, "mcp://calc"), [ba.KeyPair().public_key.to_bytes()]):
+                    async with open_mcp_session(caller, pid, frame(caller_biscuit, "mcp://calc"), [ba.PrivateKey.random().public_key.to_bytes()]):
                         pass
 
                 # A caller the provider cannot verify gets no session.
-                forged = ba.BiscuitBuilder("node({p}); expiration(2035-01-01T00:00:00Z);", {"p": caller_identity.peer_id}).build(ba.KeyPair().private_key).to_bytes()
+                forged = ba.BiscuitBuilder("node({p}); expiration(2035-01-01T00:00:00Z);", {"p": caller_identity.peer_id}).build(ba.PrivateKey.random()).to_bytes()
                 with pytest.raises(Exception):
                     async with open_mcp_session(caller, pid, frame(forged, "mcp://calc"), [CP_KEY]):
                         pass

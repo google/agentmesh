@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import email.utils
 import ipaddress
+import logging
 import threading
 import time
 import urllib.error
@@ -33,6 +34,8 @@ from google.protobuf.timestamp_pb2 import Timestamp
 from . import challenges
 from ._proto import agentmesh_pb2 as pb
 from .identity import PUBLIC_KEY_SIZE, Identity, verify_ed25519
+
+logger = logging.getLogger("agent_mesh")
 
 PROTOBUF_CONTENT_TYPE = "application/x-protobuf"
 HEADER_CHALLENGE_TIMESTAMP = "X-Mesh-Challenge-Ts"
@@ -235,7 +238,8 @@ class ControlPlaneClient:
     ) -> Enrollment:
         """POST /enroll with a bootstrap token, then GET /enroll/status until an
         operator approves the request if the mesh is not on auto-approve.
-        `cancel` bounds that wait; set it to stop polling."""
+        `cancel` bounds that wait; set it to stop polling. A poll that fails is
+        logged and tried again, as agentmesh-node does; only a refusal ends the wait."""
         raw = self._request_with_challenge(
             "POST",
             "/enroll",
@@ -260,7 +264,12 @@ class ControlPlaneClient:
                     raise TimeoutError("enrollment cancelled while pending approval")
             else:
                 time.sleep(wait)
-            resp = self._enroll_status(identity)
+            try:
+                resp = self._enroll_status(identity)
+            except Exception as err:  # noqa: BLE001 - the request is still pending; the next poll asks again
+                if _is_refusal(err):
+                    raise
+                logger.warning("enrollment status check for %s failed, polling again: %s", identity.peer_id, err)
         return _enrollment_from_bootstrap_response(resp)
 
     def _enroll_status(self, identity: Identity) -> pb.BootstrapEnrollResponse:
@@ -414,6 +423,12 @@ class ControlPlaneClient:
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _is_refusal(err: Exception) -> bool:
+    """Whether the control plane answered with a status that asking again does
+    not change; 429 and 5xx pass, and so does a request that got no answer."""
+    return isinstance(err, ControlPlaneError) and err.status < 500 and err.status != 429
 
 
 def _enrollment_from_bootstrap_response(resp: pb.BootstrapEnrollResponse) -> Enrollment:

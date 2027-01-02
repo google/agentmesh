@@ -28,7 +28,20 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
+	"github.com/google/agentmesh/internal/safedial"
 )
+
+// cloudCredentialHTTPClient builds an *http.Client for cloud SDK ADC / AWS
+// STS credential fetches. Unlike HardenedHTTPClient, it does not block link-local
+// GCE/EC2 IMDS (169.254.169.254), while enforcing FIPS 140-3 TLS 1.3 on every
+// HTTPS hop (such as oauth2.googleapis.com or AWS STS/SSO).
+func cloudCredentialHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: fipsmode.HTTPTransport(nil),
+	}
+}
 
 // HardenedHTTPClient builds an *http.Client that defends against credential
 // theft via HTTP redirects and post-DNS SSRF / DNS-rebinding into loopback,
@@ -48,6 +61,9 @@ func HardenedHTTPClient(allowLocal bool, stripTelemetry bool) *http.Client {
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return dialSafeUpstreamTCP(ctx, addr, allowLocal)
 		},
+	}
+	if tlsCfg, err := fipsmode.TLSConfig(nil); err == nil {
+		baseTransport.TLSClientConfig = tlsCfg
 	}
 
 	var rt http.RoundTripper = baseTransport
@@ -79,82 +95,22 @@ func (s *sanitizingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	return s.base.RoundTrip(cloned)
 }
 
+func upstreamDialPolicy(allowLocal bool) safedial.Policy {
+	if allowLocal {
+		return safedial.PolicyLoopbackOnly
+	}
+	return safedial.PolicyPublicOnly
+}
+
 func dialSafeUpstreamTCP(ctx context.Context, addr string, allowLocal bool) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	var ips []netip.Addr
-	if parsed, pErr := netip.ParseAddr(host); pErr == nil {
-		ips = []netip.Addr{parsed}
-	} else {
-		resolved, rErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-		if rErr != nil {
-			return nil, rErr
-		}
-		ips = resolved
-	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("no IP addresses resolved for %s", host)
-	}
-	var allowed []netip.Addr
-	for _, ip := range ips {
-		if !isForbiddenUpstreamAddr(ip, allowLocal) {
-			allowed = append(allowed, ip)
-		}
-	}
-	if len(allowed) == 0 {
-		return nil, fmt.Errorf("upstream dial to %s refused: resolved IP is in a forbidden range", host)
-	}
-	var d net.Dialer
-	d.Timeout = 15 * time.Second
-	d.KeepAlive = 30 * time.Second
-	var lastErr error
-	for _, ip := range allowed {
-		conn, dErr := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.Unmap().String(), port))
-		if dErr == nil {
-			return conn, nil
-		}
-		lastErr = dErr
-	}
-	return nil, lastErr
+	return safedial.DialTCP(ctx, addr, upstreamDialPolicy(allowLocal), net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	})
 }
 
 func isForbiddenUpstreamAddr(addr netip.Addr, allowLocal bool) bool {
-	ip := addr.Unmap()
-	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return true
-	}
-	if allowLocal {
-		// Loopback-scoped providers may dial loopback addresses only; reject
-		// RFC1918, CGNAT, and public IPs so DNS rebinding cannot pivot off-host.
-		return !ip.IsLoopback()
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || !ip.IsGlobalUnicast() {
-		return true
-	}
-	if ip.Is4() {
-		b := ip.As4()
-		if b[0] == 0 || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) || b[0] >= 240 {
-			return true
-		}
-	}
-	if ip.Is6() {
-		// Block NAT64 well-known prefix (64:ff9b::/96), 6to4 (2002::/16), and Teredo (2001::/32).
-		for _, pfx := range forbiddenIPv6Prefixes {
-			if pfx.Contains(ip) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-var forbiddenIPv6Prefixes = []netip.Prefix{
-	netip.MustParsePrefix("64:ff9b::/96"),
-	netip.MustParsePrefix("64:ff9b:1::/48"),
-	netip.MustParsePrefix("2002::/16"),
-	netip.MustParsePrefix("2001::/32"),
+	return safedial.IsForbidden(addr, upstreamDialPolicy(allowLocal))
 }
 
 // ValidateUpstreamBaseURL enforces HTTPS for non-loopback endpoints.

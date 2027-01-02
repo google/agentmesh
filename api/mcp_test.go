@@ -64,6 +64,18 @@ func TestInspectJSONRPCMCPBody(t *testing.T) {
 			wantAllow: true,
 		},
 		{
+			name:      "notifications/cancelled",
+			body:      `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`,
+			wantTool:  "",
+			wantAllow: true,
+		},
+		{
+			name:      "custom notifications method is not allowed",
+			body:      `{"jsonrpc":"2.0","method":"notifications/admin/delete-all","params":{}}`,
+			wantTool:  "",
+			wantAllow: false,
+		},
+		{
 			name:      "server/discover",
 			body:      `{"jsonrpc":"2.0","id":1,"method":"server/discover"}`,
 			wantTool:  "",
@@ -170,6 +182,30 @@ func TestInspectJSONRPCMCPBody(t *testing.T) {
 			gotTool, gotAllow := InspectJSONRPCMCPBody([]byte(tc.body))
 			if gotTool != tc.wantTool || gotAllow != tc.wantAllow {
 				t.Fatalf("InspectJSONRPCMCPBody(%q) = (%q, %v), want (%q, %v)", tc.body, gotTool, gotAllow, tc.wantTool, tc.wantAllow)
+			}
+		})
+	}
+}
+
+func TestMCPClientNotification(t *testing.T) {
+	tests := []struct {
+		name   string
+		method string
+		want   bool
+	}{
+		{name: "initialized", method: "notifications/initialized", want: true},
+		{name: "cancelled", method: "notifications/cancelled", want: true},
+		{name: "custom notification", method: "notifications/admin/delete-all", want: false},
+		{name: "progress notification", method: "notifications/progress", want: false},
+		{name: "roots list changed", method: "notifications/roots/list_changed", want: false},
+		{name: "server tools list changed", method: "notifications/tools/list_changed", want: false},
+		{name: "tools/call", method: "tools/call", want: false},
+		{name: "empty", method: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := MCPClientNotification(tt.method); got != tt.want {
+				t.Fatalf("MCPClientNotification(%q) = %v, want %v", tt.method, got, tt.want)
 			}
 		})
 	}

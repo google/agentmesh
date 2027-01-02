@@ -24,9 +24,11 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/logging"
 	"github.com/google/agentmesh/internal/pprofserver"
 	"github.com/google/agentmesh/internal/router"
+	"github.com/google/agentmesh/internal/secrets"
 	"github.com/google/agentmesh/internal/version"
 	golog "github.com/ipfs/go-log/v2"
 	madns "github.com/multiformats/go-multiaddr-dns"
@@ -83,17 +85,55 @@ var (
 	ingressTLSKeyPath        string
 	allowInsecureIngressHTTP bool
 	publicControlPlaneURL    string
+	fipsFlag                 bool
 )
 
 var logger = golog.Logger("agentmesh-router-cli")
+
+// resolveSecretFlag folds a --<name>-path file variant into its value flag
+// and warns when the secret was passed on the command line, where it leaks
+// via /proc/<pid>/cmdline, shell history, CI logs, and pod specs. Setting
+// both is an error rather than a silent preference for one of them.
+//
+// The error is returned rather than fatal here so the resolution is testable;
+// exiting is the caller's decision.
+func resolveSecretFlag(name, value, path string) (string, error) {
+	if value != "" {
+		logger.Warnw("Secret passed on the command line; prefer the -path flag", "flag", "--"+name, "use_instead", "--"+name+"-path")
+	}
+	return secrets.Resolve(name, value, path)
+}
 
 func main() {
 	rootCmd := &cobra.Command{
 		Use:     "agentmesh-router",
 		Short:   "Agent Mesh - libp2p Router Node",
-		Version: version.String(),
+		Version: version.FullString(),
 		Run: func(cmd *cobra.Command, args []string) {
 			logging.Setup(logging.Options{Level: logLevel, Format: logFormat})
+
+			fipsRequired, err := fipsmode.ResolveFlag(fipsFlag)
+			if err != nil {
+				logger.Fatalf("Invalid FIPS configuration: %v", err)
+			}
+			if err := fipsmode.Validate(fipsRequired); err != nil {
+				logger.Fatalf("FIPS 140-3 startup check failed: %v", err)
+			}
+			logger.Infof("Agent Mesh Router starting (version=%s, fips: %s)", version.String(), fipsmode.Summary())
+
+			// --jwt-path is not merely the file form of --oidc-token: the
+			// router keeps it as a live token source for refresh
+			// (NewFileTokenSource), so it is passed through rather than
+			// folded in here, and a file mounted a moment after start still
+			// works. Warn about the command-line form and leave it at that.
+			if oidcToken != "" {
+				logger.Warnw("Secret passed on the command line; prefer the -path flag", "flag", "--oidc-token", "use_instead", "--jwt-path")
+			}
+			resolvedBootstrapToken, err := resolveSecretFlag("bootstrap-token", bootstrapToken, bootstrapTokenPath)
+			if err != nil {
+				logger.Fatalf("%v", err)
+			}
+			bootstrapToken = resolvedBootstrapToken
 
 			opts := router.Options{
 				ControlPlaneURL:           controlPlaneURL,
@@ -124,6 +164,7 @@ func main() {
 				IngressTLSKeyPath:         ingressTLSKeyPath,
 				AllowInsecureIngressHTTP:  allowInsecureIngressHTTP,
 				PublicControlPlaneURL:     publicControlPlaneURL,
+				FIPS:                      fipsRequired,
 			}
 			labels, err := api.ParseLabelFlags(labelFlags)
 			if err != nil {
@@ -190,6 +231,7 @@ func main() {
 	rootCmd.Flags().StringVar(&ingressTLSKeyPath, "ingress-tls-key-path", "", "Path to TLS private key file for --ingress-addr")
 	rootCmd.Flags().BoolVar(&allowInsecureIngressHTTP, "allow-insecure-ingress-http", false, "Allow --ingress-addr on a non-loopback interface without TLS and allow http:// in --ingress-url. Risk: every caller's bearer Biscuit and request body then cross the network in plaintext between the client and this router; set it only when a TLS-terminating L7 load balancer in front of the router is the only thing that can reach --ingress-addr")
 	rootCmd.Flags().StringVar(&publicControlPlaneURL, "public-control-plane", "", "Optional public URL of the control plane advertised in RFC 9728 and A2A OAuth metadata when --control-plane uses a cluster-internal address")
+	rootCmd.Flags().BoolVar(&fipsFlag, "fips", fipsmode.BuildStrict(), "Require strict FIPS 140-3 runtime enforcement (or env AGENTMESH_FIPS=true); requires a validated Go cryptographic module (GOFIPS140=v1.26.0) and GODEBUG=fips140=only")
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

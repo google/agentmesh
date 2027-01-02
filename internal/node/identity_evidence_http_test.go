@@ -123,7 +123,7 @@ func TestIdentityEvidenceHandlersRejectUnavailableNode(t *testing.T) {
 
 func TestHandleIdentityEvidenceRejectsRevokedLocalPeer(t *testing.T) {
 	node, _, _ := newIdentityEvidenceTestNode(t, nil)
-	node.revokedPeers.Add(node.Host.ID().String(), time.Now().Unix())
+	node.BanPeer(node.Host.ID(), time.Now())
 
 	recorder := httptest.NewRecorder()
 	handleIdentityEvidence(node, recorder, localSocketRequest(http.MethodGet, "/mesh/identity"))
@@ -170,10 +170,10 @@ func TestHandlePeerEvidenceErrorContract(t *testing.T) {
 			method: http.MethodGet,
 			path:   validPath,
 			setup: func() {
-				node.revokedPeers.Add(provider.ID().String(), time.Now().Unix())
+				node.BanPeer(provider.ID(), time.Now())
 			},
 			cleanup: func() {
-				node.revokedPeers.Remove(provider.ID().String())
+				node.UnbanPeer(provider.ID())
 			},
 			wantStatus: http.StatusForbidden,
 			wantBody:   "Peer is revoked",

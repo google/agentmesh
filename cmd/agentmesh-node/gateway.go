@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/node"
 	"github.com/google/agentmesh/internal/service"
 	"github.com/google/agentmesh/internal/skill"
@@ -174,7 +175,8 @@ func sessionProtoJSON(ctx context.Context, gwURL, sessToken, path string, respMs
 	}
 	req.Header.Set(api.HeaderMeshAuthentication, "Bearer "+sessToken)
 	client := &http.Client{
-		Timeout: timeout,
+		Timeout:   timeout,
+		Transport: fipsmode.HTTPTransport(nil),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

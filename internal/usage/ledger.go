@@ -18,7 +18,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -29,6 +28,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/sqliteutil"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	_ "modernc.org/sqlite" // pure-Go SQLite driver
 )
@@ -126,18 +126,11 @@ func quarantineCorruptLedger(dbPath string) string {
 
 func openLedgerOnce(dbPath string, pricer *Pricer, retentionDays int) (*Ledger, error) {
 	// Pre-create with 0600 so permissions are restrictive from the first byte.
-	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0600) // #nosec G304 -- data dir chosen by operator
-	if err != nil {
+	if err := sqliteutil.EnsureRestrictedFile(dbPath); err != nil {
 		return nil, fmt.Errorf("creating usage ledger file: %w", err)
 	}
-	if err := f.Close(); err != nil {
-		return nil, fmt.Errorf("closing usage ledger file: %w", err)
-	}
-	if err := os.Chmod(dbPath, 0600); err != nil {
-		return nil, fmt.Errorf("securing usage ledger file permissions: %w", err)
-	}
 
-	writeDSN := sqliteFileDSN(dbPath, "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
+	writeDSN := sqliteutil.FileDSN(dbPath, "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
 	writeDB, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
 		return nil, fmt.Errorf("opening usage ledger writer: %w", err)
@@ -159,9 +152,11 @@ func openLedgerOnce(dbPath string, pricer *Pricer, retentionDays int) (*Ledger, 
 		_ = writeDB.Close()
 		return nil, err
 	}
-	tightenSQLiteSidecarPerms(dbPath)
+	if err := sqliteutil.TightenSidecarPerms(dbPath); err != nil {
+		logger.Warnw("[Usage] failed to set 0600 permissions on SQLite sidecar", "path", dbPath, "error", err)
+	}
 
-	readDSN := sqliteFileDSN(dbPath, "mode=ro&_pragma=busy_timeout(5000)")
+	readDSN := sqliteutil.FileDSN(dbPath, "mode=ro&_pragma=busy_timeout(5000)")
 	readDB, err := sql.Open("sqlite", readDSN)
 	if err != nil {
 		_ = writeDB.Close()
@@ -186,41 +181,6 @@ func openLedgerOnce(dbPath string, pricer *Pricer, retentionDays int) (*Ledger, 
 	}
 	go l.writerLoop()
 	return l, nil
-}
-
-func sqliteFileDSN(dbPath, rawQuery string) string {
-	return formatSQLiteFileURI(filepath.ToSlash(dbPath), rawQuery)
-}
-
-// formatSQLiteFileURI formats a forward-slash filesystem path as an RFC 8089 /
-// SQLite file: URI so Windows drive paths ("C:/...") and relative paths are not
-// misinterpreted by SQLite as a URI authority.
-func formatSQLiteFileURI(slashPath, rawQuery string) string {
-	u := &url.URL{
-		Scheme:   "file",
-		RawQuery: rawQuery,
-	}
-	switch {
-	case len(slashPath) >= 2 && ((slashPath[0] >= 'a' && slashPath[0] <= 'z') || (slashPath[0] >= 'A' && slashPath[0] <= 'Z')) && slashPath[1] == ':':
-		u.Path = "/" + slashPath
-	case strings.HasPrefix(slashPath, "/"):
-		u.Path = slashPath
-	default:
-		u.OmitHost = true
-		u.Path = slashPath
-	}
-	return u.String()
-}
-
-func tightenSQLiteSidecarPerms(dbPath string) {
-	for _, suffix := range []string{"-wal", "-shm"} {
-		sidecar := dbPath + suffix
-		if _, err := os.Stat(sidecar); err == nil {
-			if err := os.Chmod(sidecar, 0600); err != nil {
-				logger.Warnw("[Usage] failed to set 0600 permissions on SQLite sidecar", "path", sidecar, "error", err)
-			}
-		}
-	}
 }
 
 func initLedgerSchema(db *sql.DB) error {

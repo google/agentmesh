@@ -23,6 +23,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/agentmesh/internal/fipsmode"
 )
 
 // Codespaces publishes the target on the https URL GitHub Codespaces assigns
@@ -121,8 +123,9 @@ func (c *Codespaces) probe(ctx context.Context, base string, deadline time.Time,
 	if interval <= 0 {
 		interval = 2 * time.Second
 	}
+	tr := fipsmode.HTTPTransport(c.Transport)
 	client := &http.Client{
-		Transport: c.Transport,
+		Transport: tr,
 		Timeout:   5 * time.Second,
 		// The redirect target is GitHub's login page; following it would
 		// report the gate as a healthy answer.

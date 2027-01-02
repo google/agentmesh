@@ -25,6 +25,7 @@ import { tcp } from "@libp2p/tcp";
 import { tls } from "@libp2p/tls";
 import { lpStream } from "@libp2p/utils";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { createLibp2p } from "libp2p";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -41,7 +42,7 @@ import { LabelsNotSatisfiedError, StreamTransport, openMCPSession, requireEgress
 type Wasm = Awaited<ReturnType<typeof loadBiscuit>>;
 
 let wasm: Wasm;
-let cpKeyPair: InstanceType<Wasm["KeyPair"]>;
+let cpKeyPair: InstanceType<Wasm["PrivateKey"]>;
 let cpKey: Uint8Array;
 let provider: Libp2p;
 let providerBiscuit: Uint8Array;
@@ -70,7 +71,7 @@ function mint(peerId: string, role: string, labels: Record<string, string> = {},
       b.addFact(wasm.Fact.fromString(`granted_publish_exact(${JSON.stringify(m[1])}, ${JSON.stringify(m[2])})`));
     }
   }
-  return b.build(cpKeyPair.getPrivateKey()).toBytes();
+  return b.build(cpKeyPair).toBytes();
 }
 
 function newHost(): Promise<Libp2p> {
@@ -103,6 +104,7 @@ async function serveMCP(stream: Stream, connection: Connection): Promise<void> {
   servedTargets.push(frame.targetService);
   await auth.write(toBinary(AuthResponseSchema, create(AuthResponseSchema, { success: true, biscuit: providerBiscuit })));
   const rawStream = auth.unwrap();
+  const transport = new StreamTransport(rawStream);
 
   const server = new McpServer({ name: type === "" ? "catalog" : "calc", version: "0.0.1" });
   if (type === "") {
@@ -113,16 +115,22 @@ async function serveMCP(stream: Stream, connection: Connection): Promise<void> {
       content: [{ type: "text", text: String(a + b) }],
       structuredContent: { sum: a + b },
     }));
+    server.registerTool("malformed", {}, async () => {
+      // JSON-RPC's answer to a request it could not read, which the MCP schema refuses, then no JSON at all.
+      await transport.send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } } as unknown as JSONRPCMessage);
+      rawStream.send(Uint8Array.of(1, 0x7b));
+      return { content: [{ type: "text", text: "still here" }] };
+    });
     server.registerTool("blob", { inputSchema: { size: z.number() } }, async ({ size }) => ({
       content: [{ type: "text", text: "a".repeat(size) }],
     }));
   }
-  await server.connect(new StreamTransport(rawStream));
+  await server.connect(transport);
 }
 
 before(async () => {
   wasm = await loadBiscuit();
-  cpKeyPair = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+  cpKeyPair = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
   cpKey = new Uint8Array(Buffer.from(cpKeyPair.getPublicKey().toString().replace(/^ed25519\//, ""), "hex"));
   provider = await newHost();
   providerBiscuit = mint(provider.peerId.toString(), ROLE_NODE, { region: "eu" });
@@ -160,7 +168,7 @@ test("a tool is listed and called over the mesh stream, and the provider is veri
     assert.equal(mcp.provider.peerId, provider.peerId.toString());
     assert.deepEqual(mcp.provider.labels, { region: "eu" });
     const { tools } = await mcp.client.listTools();
-    assert.deepEqual(tools.map((t) => t.name).sort(), ["add", "blob"]);
+    assert.deepEqual(tools.map((t) => t.name).sort(), ["add", "blob", "malformed"]);
     const result = await mcp.client.callTool({ name: "add", arguments: { a: 2, b: 3 } });
     assert.deepEqual(result.content, [{ type: "text", text: "5" }]);
     assert.deepEqual(result.structuredContent, { sum: 5 });
@@ -235,16 +243,16 @@ test("the egress floor is held on the MCP path beside the caller's requirement",
 
 test("a caller the provider cannot verify gets no session", async () => {
   const conn = await caller.dial(provider.getMultiaddrs()[0] as Parameters<typeof caller.dial>[0]);
-  const forged = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+  const forged = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
   const fb = wasm.Biscuit.builder();
   fb.addFact(wasm.Fact.fromString(`node(${JSON.stringify(caller.peerId.toString())})`));
   fb.addFact(wasm.Fact.fromString("expiration(2035-01-01T00:00:00Z)"));
-  await assert.rejects(openMCPSession(conn, frame("mcp://calc", fb.build(forged.getPrivateKey()).toBytes()), [cpKey], { signal: AbortSignal.timeout(3000) }));
+  await assert.rejects(openMCPSession(conn, frame("mcp://calc", fb.build(forged).toBytes()), [cpKey], { signal: AbortSignal.timeout(3000) }));
 });
 
 test("a provider whose credential the caller does not trust is rejected", async () => {
   const conn = await caller.dial(provider.getMultiaddrs()[0] as Parameters<typeof caller.dial>[0]);
-  const other = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
+  const other = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
   const otherKey = new Uint8Array(Buffer.from(other.getPublicKey().toString().replace(/^ed25519\//, ""), "hex"));
   await assert.rejects(openMCPSession(conn, frame("mcp://calc"), [otherKey]), AuthRejectedError);
 });
@@ -316,6 +324,20 @@ test("openMCPSession unwraps auth lpStream and StreamTransport accepts 5 MiB MCP
   }
 });
 
+test("a message that does not parse is reported and does not end the session", async () => {
+  const conn = await caller.dial(provider.getMultiaddrs()[0] as Parameters<typeof caller.dial>[0]);
+  const mcp = await openMCPSession(conn, frame("mcp://calc"), [cpKey]);
+  try {
+    const errors: string[] = [];
+    mcp.client.onerror = (err) => errors.push(err.name);
+    const res = await mcp.client.callTool({ name: "malformed" });
+    assert.deepEqual(res.content, [{ type: "text", text: "still here" }]);
+    assert.deepEqual(errors, ["ZodError", "SyntaxError"]);
+  } finally {
+    await mcp.close();
+  }
+});
+
 test("StreamTransport closes underlying stream with timeout signal when read loop exits on error", async () => {
   const target = new EventTarget();
   let closeCalls = 0;
@@ -353,17 +375,13 @@ test("StreamTransport closes underlying stream with timeout signal when read loo
   };
   await transport.start();
 
-  // Deliver a valid varint-framed invalid JSON payload to trigger SyntaxError in #readLoop.
-  const bad = new TextEncoder().encode("{not-json");
-  const frameBytes = new Uint8Array(1 + bad.length);
-  frameBytes[0] = bad.length;
-  frameBytes.set(bad, 1);
-  target.dispatchEvent(Object.assign(new Event("message"), { data: frameBytes }));
+  // Announce a message over MAX_MCP_MESSAGE_BYTES: the varint for 16 MiB.
+  target.dispatchEvent(Object.assign(new Event("message"), { data: Uint8Array.of(0x80, 0x80, 0x80, 0x08) }));
 
   await closedDone;
   // Calling close() again afterwards must be a safe idempotent no-op.
   await transport.close();
-  assert.ok(errorSeen instanceof SyntaxError, `expected SyntaxError, got ${String(errorSeen)}`);
+  assert.equal(errorSeen?.name, "InvalidDataLengthError");
   assert.equal(closeCalls, 1, "readLoop finally must close the underlying stream once");
   assert.equal(sawSignal, true, "StreamTransport.close must pass AbortSignal.timeout to stream.close()");
   assert.equal(abortCalls, 1, "StreamTransport.close must fall back to abort when stream.close() rejects");

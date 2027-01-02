@@ -69,7 +69,7 @@ func InspectJSONRPCMCPBody(body []byte) (mcpTool string, allowStreamInit bool) {
 		return "", false
 	}
 	switch {
-	case MCPSessionMethod(method), method == "notifications/initialized", method == "notifications/cancelled":
+	case MCPSessionMethod(method), MCPClientNotification(method):
 		return "", true
 	case method == "tools/call":
 		name, err := MCPToolCallName(members["params"])
@@ -93,6 +93,19 @@ func InspectJSONRPCMCPBody(body []byte) (mcpTool string, allowStreamInit bool) {
 func MCPSessionMethod(method string) bool {
 	switch method {
 	case "initialize", "server/discover", "ping", "tools/list":
+		return true
+	}
+	return false
+}
+
+// MCPClientNotification reports whether method is an MCP client-to-server
+// session notification allowed without a tool check under a task rule with
+// allowed_tools. Every enforcement point (HTTP and /mesh/mcp streams) takes
+// the allowlist from here so unknown or custom notifications/* methods are
+// dropped consistently.
+func MCPClientNotification(method string) bool {
+	switch method {
+	case "notifications/initialized", "notifications/cancelled":
 		return true
 	}
 	return false

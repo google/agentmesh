@@ -32,7 +32,9 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/vertex"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/usage"
+	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
 
@@ -62,17 +64,27 @@ func buildAnthropicClient(ctx context.Context, cfg api.GatewayProviderConfig, ap
 			if cfg.Auth == api.GatewayAuthBorderJWT {
 				return anthropic.Client{}, fmt.Errorf("provider %q: border_jwt auth requires mesh border credentials (refusing ambient ADC fallback)", cfg.Name)
 			}
-			gCreds, err := google.FindDefaultCredentials(ctx, "https://www.googleapis.com/auth/cloud-platform")
+			credCtx := context.WithValue(ctx, oauth2.HTTPClient, cloudCredentialHTTPClient())
+			gCreds, err := google.FindDefaultCredentials(credCtx, "https://www.googleapis.com/auth/cloud-platform")
 			if err != nil {
 				return anthropic.Client{}, fmt.Errorf("vertex default credentials: %w", err)
 			}
-			opts = append(opts, vertex.WithCredentials(ctx, region, cfg.Project, gCreds))
+			opts = append(opts, vertex.WithCredentials(credCtx, region, cfg.Project, gCreds))
 		}
 	case api.GatewayBackendBedrock:
 		if cfg.Auth == api.GatewayAuthBorderJWT {
 			return anthropic.Client{}, fmt.Errorf("provider %q: border_jwt auth is not supported on bedrock backend (refusing ambient AWS credential fallback)", cfg.Name)
 		}
 		var awsOpts []func(*config.LoadOptions) error
+		// Enforce FIPS TLS 1.3 on AWS STS/SSO credential hops when no custom
+		// AWS CA bundle is configured. When AWS_CA_BUNDLE or profile ca_bundle
+		// is set, aws-sdk-go-v2/config's resolveCustomCABundle requires its
+		// internal *awshttp.BuildableClient (which already restricts TLS curves
+		// to NIST curves when crypto/fips140.Enabled() and runs under
+		// GODEBUG=fips140=only).
+		if fipsmode.Active() && !hasAWSCustomCABundle(ctx, cfg.AWSProfile) {
+			awsOpts = append(awsOpts, config.WithHTTPClient(cloudCredentialHTTPClient()))
+		}
 		if cfg.AWSRegion != "" {
 			awsOpts = append(awsOpts, config.WithRegion(cfg.AWSRegion))
 		}
@@ -95,6 +107,36 @@ func buildAnthropicClient(ctx context.Context, cfg api.GatewayProviderConfig, ap
 		}
 	}
 	return anthropic.NewClient(opts...), nil
+}
+
+// hasAWSCustomCABundle reports whether AWS_CA_BUNDLE or the active shared
+// config profile configures a custom CA bundle PEM file.
+func hasAWSCustomCABundle(ctx context.Context, profile string) bool {
+	envCfg, envErr := config.NewEnvConfig()
+	if envErr == nil && envCfg.CustomCABundle != "" {
+		return true
+	}
+	if profile == "" && envErr == nil {
+		profile = envCfg.SharedConfigProfile
+	}
+	if profile == "" {
+		profile = config.DefaultSharedConfigProfile
+	}
+	var sharedOpts []func(*config.LoadSharedConfigOptions)
+	if envErr == nil && (envCfg.SharedConfigFile != "" || envCfg.SharedCredentialsFile != "") {
+		sharedOpts = append(sharedOpts, func(o *config.LoadSharedConfigOptions) {
+			if envCfg.SharedConfigFile != "" {
+				o.ConfigFiles = []string{envCfg.SharedConfigFile}
+			}
+			if envCfg.SharedCredentialsFile != "" {
+				o.CredentialsFiles = []string{envCfg.SharedCredentialsFile}
+			}
+		})
+	}
+	if sharedCfg, err := config.LoadSharedConfigProfile(ctx, profile, sharedOpts...); err == nil && sharedCfg.CustomCABundle != "" {
+		return true
+	}
+	return false
 }
 
 func invokeAnthropic(ctx context.Context, client anthropic.Client, req *CanonicalRequest) (*CanonicalResponse, UpstreamStream, error) {
@@ -131,8 +173,12 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 	}
 	thinkingEnabled := false
 	if req.Reasoning != nil {
-		budget := req.Reasoning.BudgetToken
-		if budget <= 0 {
+		budget := 0
+		if req.Reasoning.BudgetToken == nil {
+			// Only a caller who named no budget falls back to effort. A
+			// budget of zero asks for no thinking and a negative one leaves
+			// the size to the model; reading either as "unnamed" would make
+			// this think for a caller who asked it not to.
 			switch strings.ToLower(req.Reasoning.Effort) {
 			case "low":
 				budget = 1024
@@ -141,6 +187,8 @@ func buildAnthropicParams(req *CanonicalRequest) anthropic.MessageNewParams {
 			case "high":
 				budget = 16384
 			}
+		} else {
+			budget = *req.Reasoning.BudgetToken
 		}
 		if budget > 0 {
 			if int64(budget) >= maxTok {
@@ -408,6 +456,25 @@ func mapAnthropicStopReason(r string) StopReason {
 		return StopMaxTokens
 	case "tool_use":
 		return StopToolUse
+	case "model_context_window_exceeded":
+		// Anthropic ends a turn this way when generation stopped because the
+		// model's context window filled up, not because the answer finished.
+		// That is a truncation, the same termination the IR models as
+		// StopMaxTokens and the other dialects spell "length" (OpenAI) and
+		// MAX_TOKENS (Gemini). Leaving it in the default arm tells a
+		// cross-protocol client a cut-off answer completed normally, which is
+		// the defect fixed for Gemini CONTINUATION in #1059.
+		return StopMaxTokens
+	case "pause_turn":
+		// pause_turn is the Anthropic analogue of Gemini CONTINUATION: the
+		// SDK documents it as "we paused a long-running turn. You may provide
+		// the response back as-is in a subsequent request to let the model
+		// continue". The turn is cut short rather than finished, and the
+		// gateway does not carry the paused message back to resume it, so a
+		// client told "end_turn" here would treat a half-written answer as
+		// the whole of it. That is the truncation the IR models as
+		// StopMaxTokens, the same reasoning as CONTINUATION in #1059.
+		return StopMaxTokens
 	case "refusal":
 		// Anthropic ends a turn with "refusal" when its own classifiers stop
 		// generation. That is the same termination the IR models as
@@ -415,7 +482,22 @@ func mapAnthropicStopReason(r string) StopReason {
 		// RECITATION); folding it into StopEndTurn would tell a cross-protocol
 		// client the answer completed normally.
 		return StopContentFilter
+	case "end_turn", "stop_sequence":
+		// The two ways an Anthropic turn finishes normally: the model stopped
+		// on its own, or it ran into a caller-supplied stop sequence. Both
+		// are named here rather than left to the default arm, which now
+		// reports anything it is handed.
+		return StopEndTurn
 	default:
+		// Whatever reaches here is a stop reason this gateway does not know,
+		// since normal completion is handled above. Three unmapped reasons
+		// have already been found by reading the provider's SDK rather than
+		// from a signal here (#1021, #1059 and #1118), so say so once per
+		// response: the next one is then a log line instead of a client being
+		// told a cut-off answer is complete.
+		if r != "" {
+			logger.Warnw("[Gateway] unmapped Anthropic stop_reason; treating the turn as finished", "stop_reason", r)
+		}
 		return StopEndTurn
 	}
 }

@@ -33,6 +33,7 @@ import (
 	"github.com/google/agentmesh/internal/usage"
 	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"google.golang.org/genai"
 )
 
 func testPeerID(t *testing.T) string {
@@ -558,6 +559,66 @@ func TestSecuritySSRFAndAuthScrubbing(t *testing.T) {
 	}
 }
 
+func TestNativePassthroughDropsHopByHopResponseHeaders(t *testing.T) {
+	// A passthrough response must not carry the upstream's connection-specific
+	// headers to the client. Connection names further such headers itself
+	// (RFC 9110 7.6.1), so the listed ones and the ones it names both go.
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Type", "application/json")
+		h.Set("Connection", "X-Upstream-Internal, Keep-Alive")
+		h.Set("X-Upstream-Internal", "upstream-only")
+		h.Set("Proxy-Connection", "keep-alive")
+		h.Set("Trailer", "X-Checksum")
+		h.Set("Keep-Alive", "timeout=5")
+		h.Set("X-Request-Id", "req-123")
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":11,"output_tokens":7}}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	t.Setenv("TEST_ANTH_KEY", "sk-ant-real")
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "anthropic",
+				Protocol:  api.GatewayProtocolAnthropic,
+				BaseURL:   upstream.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthAPIKey,
+				APIKeyEnv: "TEST_ANTH_KEY",
+				Models:    []string{"claude-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"anthropic:claude-sonnet-4-6","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+	rec := httptest.NewRecorder()
+	gw.HandleAnthropicMessages(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	for _, name := range []string{
+		"X-Upstream-Internal",
+		"Proxy-Connection",
+		"Trailer",
+		"Keep-Alive",
+		"Connection",
+	} {
+		if got := rec.Header().Get(name); got != "" {
+			t.Errorf("hop-by-hop header %s: got %q, want %q", name, got, "")
+		}
+	}
+	if got := rec.Header().Get("X-Request-Id"); got != "req-123" {
+		t.Errorf("X-Request-Id: got %q, want %q", got, "req-123")
+	}
+}
+
 func TestNativePassthroughRewriteAndUsage(t *testing.T) {
 	var (
 		mu            sync.Mutex
@@ -1011,6 +1072,144 @@ func TestCrossProtocolAnthropicRefusalSurfacesAsOpenAIContentFilter(t *testing.T
 	}
 }
 
+func TestCrossProtocolAnthropicContextWindowExceededSurfacesAsLength(t *testing.T) {
+	// Anthropic stops with "model_context_window_exceeded" when the context
+	// window filled up mid-answer. The turn is cut short, so an OpenAI client
+	// has to read finish_reason "length"; "stop" would present half an answer
+	// as the whole of it.
+	anthServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading anthropic request body: %v", err)
+			return
+		}
+		if bytes.Contains(b, []byte(`"stream":true`)) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(
+				"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n" +
+					"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+					"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"The first half of the ans"}],"stop_reason":"model_context_window_exceeded","usage":{"input_tokens":10,"output_tokens":2}}`))
+	}))
+	t.Cleanup(anthServer.Close)
+
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "anthropic",
+				Protocol:  api.GatewayProtocolAnthropic,
+				BaseURL:   anthServer.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"claude-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "non_streaming", body: `{"model":"anthropic:claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`},
+		{name: "streaming", body: `{"model":"anthropic:claude-sonnet-4-6","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			gw.HandleOpenAIChat(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			got := rec.Body.String()
+			if !strings.Contains(got, `"finish_reason":"length"`) {
+				t.Fatalf("Anthropic stop_reason=model_context_window_exceeded did not reach the OpenAI client as finish_reason=length, got:\n%s", got)
+			}
+			if strings.Contains(got, `"finish_reason":"stop"`) {
+				t.Fatalf("a truncated Anthropic turn reached the OpenAI client as finish_reason=stop, got:\n%s", got)
+			}
+		})
+	}
+}
+
+func TestCrossProtocolAnthropicPauseTurnSurfacesAsLength(t *testing.T) {
+	// Anthropic stops with "pause_turn" when it paused a long-running turn:
+	// the SDK documents the value as "we paused a long-running turn. You may
+	// provide the response back as-is in a subsequent request to let the model
+	// continue". The answer is unfinished and the gateway carries no way to
+	// resume it, so an OpenAI client has to read finish_reason "length" rather
+	// than "stop", which would present a paused answer as the whole of it.
+	// Same reasoning as Gemini CONTINUATION in #1059 and
+	// model_context_window_exceeded above.
+	anthServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading anthropic request body: %v", err)
+			return
+		}
+		if bytes.Contains(b, []byte(`"stream":true`)) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(
+				"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n" +
+					"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+					"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+			))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"Let me look that up."}],"stop_reason":"pause_turn","usage":{"input_tokens":10,"output_tokens":2}}`))
+	}))
+	t.Cleanup(anthServer.Close)
+
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "anthropic",
+				Protocol:  api.GatewayProtocolAnthropic,
+				BaseURL:   anthServer.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"claude-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "non_streaming", body: `{"model":"anthropic:claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`},
+		{name: "streaming", body: `{"model":"anthropic:claude-sonnet-4-6","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			gw.HandleOpenAIChat(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			got := rec.Body.String()
+			if !strings.Contains(got, `"finish_reason":"length"`) {
+				t.Fatalf("Anthropic stop_reason=pause_turn did not reach the OpenAI client as finish_reason=length, got:\n%s", got)
+			}
+			if strings.Contains(got, `"finish_reason":"stop"`) {
+				t.Fatalf("a paused Anthropic turn reached the OpenAI client as finish_reason=stop, got:\n%s", got)
+			}
+		})
+	}
+}
+
 func TestCrossProtocolOpenAIContentFilterSurfacesAsAnthropicRefusal(t *testing.T) {
 	oaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, err := io.ReadAll(r.Body)
@@ -1065,6 +1264,76 @@ func TestCrossProtocolOpenAIContentFilterSurfacesAsAnthropicRefusal(t *testing.T
 			}
 			if got := rec.Body.String(); !strings.Contains(got, `"stop_reason":"refusal"`) {
 				t.Fatalf("OpenAI finish_reason=content_filter did not reach the Anthropic client as stop_reason=refusal, got:\n%s", got)
+			}
+		})
+	}
+}
+
+func TestCrossProtocolOpenAIForcedToolCallSurfacesAsAnthropicToolUse(t *testing.T) {
+	// OpenAI-style servers report an ordinary "stop" for a forced named tool.
+	// Only that stop is renamed: a cut-off or blocked answer keeps its reason.
+	for _, tc := range []struct {
+		finishReason string
+		want         string
+	}{
+		{finishReason: "stop", want: `"stop_reason":"tool_use"`},
+		{finishReason: "length", want: `"stop_reason":"max_tokens"`},
+		{finishReason: "content_filter", want: `"stop_reason":"refusal"`},
+	} {
+		t.Run(tc.finishReason, func(t *testing.T) {
+			oaServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("reading openai request body: %v", err)
+					return
+				}
+				const call = `"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"k\":\"v\"}"}}]`
+				if bytes.Contains(b, []byte(`"stream":true`)) {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprintf(w, `data: {"id":"chatcmpl_1","model":"gpt-4.1","choices":[{"index":0,"delta":{"role":"assistant",%s}}]}
+
+data: {"id":"chatcmpl_1","model":"gpt-4.1","choices":[{"index":0,"delta":{},"finish_reason":%q}]}
+
+data: [DONE]
+
+`, call, tc.finishReason)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"id":"chatcmpl_1","model":"gpt-4.1","choices":[{"index":0,"finish_reason":%q,"message":{"role":"assistant",%s}}]}`, tc.finishReason, call)
+			}))
+			t.Cleanup(oaServer.Close)
+
+			gw, err := New(t.Context(), Options{
+				Config: api.GatewayConfig{
+					Mode: "public",
+					Providers: []api.GatewayProviderConfig{{
+						Name:      "openai",
+						Protocol:  api.GatewayProtocolOpenAIChat,
+						BaseURL:   oaServer.URL,
+						TrustZone: api.TrustZonePublic,
+						Auth:      api.GatewayAuthNone,
+						Models:    []string{"gpt-*"},
+					}},
+				},
+			})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			for _, stream := range []bool{false, true} {
+				t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+					body := fmt.Sprintf(`{"model":"openai:gpt-4.1","max_tokens":64,"stream":%t,"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"lookup"},"messages":[{"role":"user","content":"hi"}]}`, stream)
+					req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+					rec := httptest.NewRecorder()
+					gw.HandleAnthropicMessages(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+					}
+					if got := rec.Body.String(); !strings.Contains(got, tc.want) {
+						t.Fatalf("OpenAI finish_reason=%s with a tool call: want %s, got:\n%s", tc.finishReason, tc.want, got)
+					}
+				})
 			}
 		})
 	}
@@ -1153,6 +1422,89 @@ func TestCrossProtocolGeminiContinuationSurfacesAsTruncated(t *testing.T) {
 	}
 }
 
+func TestCrossProtocolGeminiTooManyToolCallsSurfacesAsTruncated(t *testing.T) {
+	// TOO_MANY_TOOL_CALLS means the server-side tool loop stopped before the
+	// model returned a final answer. The turn was cut short, so a client has
+	// to be told that and not that the answer ended normally.
+	gemServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// One line, so the streaming branch can send it as a single SSE frame.
+		body := `{"modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"Looked up three of the"}]},"finishReason":"TOO_MANY_TOOL_CALLS"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5}}`
+		if strings.Contains(r.URL.Path, "streamGenerateContent") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", body)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(gemServer.Close)
+
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "gemini",
+				Protocol:  api.GatewayProtocolGemini,
+				BaseURL:   gemServer.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gemini-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+		want string
+	}{
+		{
+			name: "openai_non_streaming",
+			path: "/v1/chat/completions",
+			body: `{"model":"gemini:gemini-2.5-pro","messages":[{"role":"user","content":"hi"}]}`,
+			want: `"finish_reason":"length"`,
+		},
+		{
+			name: "openai_streaming",
+			path: "/v1/chat/completions",
+			body: `{"model":"gemini:gemini-2.5-pro","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			want: `"finish_reason":"length"`,
+		},
+		{
+			name: "anthropic_non_streaming",
+			path: "/v1/messages",
+			body: `{"model":"gemini:gemini-2.5-pro","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+			want: `"stop_reason":"max_tokens"`,
+		},
+		{
+			name: "anthropic_streaming",
+			path: "/v1/messages",
+			body: `{"model":"gemini:gemini-2.5-pro","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+			want: `"stop_reason":"max_tokens"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			if tc.path == "/v1/messages" {
+				gw.HandleAnthropicMessages(rec, req)
+			} else {
+				gw.HandleOpenAIChat(rec, req)
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			if got := rec.Body.String(); !strings.Contains(got, tc.want) {
+				t.Fatalf("Gemini finishReason=TOO_MANY_TOOL_CALLS: want %s, got:\n%s", tc.want, got)
+			}
+		})
+	}
+}
+
 func TestCrossProtocolGeminiBlockedFinishReasonsSurfaceAsOpenAIContentFilter(t *testing.T) {
 	// Every Gemini finish reason that means "the content was blocked" has to
 	// reach a cross-protocol client as a filtered answer, not as a completed
@@ -1168,6 +1520,7 @@ func TestCrossProtocolGeminiBlockedFinishReasonsSurfaceAsOpenAIContentFilter(t *
 		"IMAGE_SAFETY",
 		"IMAGE_PROHIBITED_CONTENT",
 		"IMAGE_RECITATION",
+		"LANGUAGE",
 	} {
 		t.Run(reason, func(t *testing.T) {
 			gemServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1221,6 +1574,106 @@ func TestCrossProtocolGeminiBlockedFinishReasonsSurfaceAsOpenAIContentFilter(t *
 						t.Fatalf("Gemini finishReason=%s did not reach the OpenAI client as finish_reason=content_filter, got:\n%s", reason, got)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestCrossProtocolGeminiBlockedPromptSurfacesAsContentFilter(t *testing.T) {
+	// When Gemini blocks the prompt itself it answers 200 with a
+	// promptFeedback.blockReason and no candidate, so there is no finishReason
+	// to map. A client has to see that as a filtered answer and not as an empty
+	// turn that ended normally.
+	gemServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// One line, so the streaming branch can send it as a single SSE frame.
+		body := `{"modelVersion":"gemini-2.5-pro","promptFeedback":{"blockReason":"PROHIBITED_CONTENT"},"usageMetadata":{"promptTokenCount":10}}`
+		if strings.Contains(r.URL.Path, "streamGenerateContent") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", body)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(gemServer.Close)
+
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "gemini",
+				Protocol:  api.GatewayProtocolGemini,
+				BaseURL:   gemServer.URL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gemini-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+		want string
+	}{
+		{
+			name: "openai_non_streaming",
+			path: "/v1/chat/completions",
+			body: `{"model":"gemini:gemini-2.5-pro","messages":[{"role":"user","content":"hi"}]}`,
+			want: `"finish_reason":"content_filter"`,
+		},
+		{
+			name: "openai_streaming",
+			path: "/v1/chat/completions",
+			body: `{"model":"gemini:gemini-2.5-pro","stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+			want: `"finish_reason":"content_filter"`,
+		},
+		{
+			name: "anthropic_non_streaming",
+			path: "/v1/messages",
+			body: `{"model":"gemini:gemini-2.5-pro","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+			want: `"stop_reason":"refusal"`,
+		},
+		{
+			name: "anthropic_streaming",
+			path: "/v1/messages",
+			body: `{"model":"gemini:gemini-2.5-pro","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+			want: `"stop_reason":"refusal"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			if tc.path == "/v1/messages" {
+				gw.HandleAnthropicMessages(rec, req)
+			} else {
+				gw.HandleOpenAIChat(rec, req)
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			if got := rec.Body.String(); !strings.Contains(got, tc.want) {
+				t.Fatalf("Gemini blockReason=PROHIBITED_CONTENT: want %s, got:\n%s", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestConvertGeminiResponseWithoutBlockReasonIsNotFiltered(t *testing.T) {
+	// An answer with no candidate is only a filtered one when Gemini names a
+	// blockReason. Safety ratings alone do not mean the prompt was blocked.
+	for name, feedback := range map[string]*genai.GenerateContentResponsePromptFeedback{
+		"no_feedback":  nil,
+		"ratings_only": {SafetyRatings: []*genai.SafetyRating{{Category: genai.HarmCategoryHarassment}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp := &genai.GenerateContentResponse{PromptFeedback: feedback}
+			if got := convertGeminiResponse(resp, "gemini-2.5-pro", nil, "", "").StopReason; got != StopEndTurn {
+				t.Fatalf("StopReason: want %q, got %q", StopEndTurn, got)
 			}
 		})
 	}
@@ -1662,3 +2115,275 @@ type funcSink func(usage.Record)
 
 func (f funcSink) Record(r usage.Record)       { f(r) }
 func (f funcSink) Close(context.Context) error { return nil }
+
+// responsesStatusServer serves one OpenAI Responses answer document, streamed
+// or not. The streamed form carries it on the terminal event the document's
+// status implies, so the two paths are reading the same upstream answer.
+func responsesStatusServer(t *testing.T, body string, streamEvent string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var doc struct {
+			Stream bool `json:"stream"`
+		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading upstream request body: %v", err)
+			http.Error(w, "test server could not read the request", http.StatusInternalServerError)
+			return
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Errorf("decoding upstream request body %q: %v", raw, err)
+			http.Error(w, "test server could not decode the request", http.StatusInternalServerError)
+			return
+		}
+		if !doc.Stream {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "event: %s\ndata: {\"type\":%q,\"response\":%s}\n\n",
+			streamEvent, streamEvent, strings.Join(strings.Fields(body), " "))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// responsesStatusGateway routes gpt-* to one OpenAI Responses provider.
+func responsesStatusGateway(t *testing.T, baseURL string) *Gateway {
+	t.Helper()
+	gw, err := New(t.Context(), Options{
+		Config: api.GatewayConfig{
+			Mode: "public",
+			Providers: []api.GatewayProviderConfig{{
+				Name:      "openai",
+				Protocol:  api.GatewayProtocolOpenAIResponses,
+				BaseURL:   baseURL,
+				TrustZone: api.TrustZonePublic,
+				Auth:      api.GatewayAuthNone,
+				Models:    []string{"gpt-*"},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return gw
+}
+
+func responsesStatusDoc(status string, errDoc string) string {
+	if errDoc == "" {
+		errDoc = "null"
+	}
+	return fmt.Sprintf(`{
+		"id": "resp_1",
+		"object": "response",
+		"status": %q,
+		"model": "gpt-5",
+		"error": %s,
+		"output": [],
+		"usage": {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10}
+	}`, status, errDoc)
+}
+
+func TestCrossProtocolOpenAIResponsesUnfinishedAnswerIsNotASuccess(t *testing.T) {
+	// The HTTP call carrying a failed or cancelled Responses answer succeeds,
+	// so the SDK returns no error and the document reaches the converter,
+	// which reads a stop reason only from "incomplete". Without a status check
+	// a client is handed an ordinary finished turn with no content.
+	for _, tc := range []struct {
+		status string
+		errDoc string
+	}{
+		{status: "failed", errDoc: `{"code":"server_error","message":"the model failed"}`},
+		{status: "cancelled"},
+		{status: "queued"},
+		{status: "in_progress"},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			srv := responsesStatusServer(t, responsesStatusDoc(tc.status, tc.errDoc), "response.failed")
+			gw := responsesStatusGateway(t, srv.URL)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`))
+			rec := httptest.NewRecorder()
+			gw.HandleOpenAIChat(rec, req)
+
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("status %q reached the client as HTTP %d, want %d (body=%s)",
+					tc.status, rec.Code, http.StatusBadGateway, rec.Body.String())
+			}
+			if got := rec.Body.String(); strings.Contains(got, `"finish_reason"`) {
+				t.Fatalf("status %q reached the client as a finished turn: %s", tc.status, got)
+			}
+		})
+	}
+}
+
+func TestCrossProtocolOpenAIResponsesFailureReadsTheSameStreamedOrNot(t *testing.T) {
+	// A failed answer is the one unfinished status the streaming reader has
+	// always reported, on its "response.failed" event. The two paths must
+	// quote the same upstream code and message for the same document.
+	doc := responsesStatusDoc("failed", `{"code":"invalid_prompt","message":"the prompt was rejected"}`)
+	for _, mode := range []struct {
+		name string
+		body string
+	}{
+		{name: "non_streaming", body: `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`},
+		{name: "streaming", body: `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			srv := responsesStatusServer(t, doc, "response.failed")
+			gw := responsesStatusGateway(t, srv.URL)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(mode.body))
+			rec := httptest.NewRecorder()
+			gw.HandleOpenAIChat(rec, req)
+
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("HTTP %d, want %d (body=%s)", rec.Code, http.StatusBadGateway, rec.Body.String())
+			}
+			got := rec.Body.String()
+			for _, want := range []string{`"invalid_prompt"`, "the prompt was rejected"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("the upstream failure reached the client without %s, got:\n%s", want, got)
+				}
+			}
+		})
+	}
+}
+
+func TestCrossProtocolOpenAIResponsesAnswerStillReachesTheClient(t *testing.T) {
+	// The check must reject only a status this gateway knows is not an
+	// answer. A completed answer, an answer carrying no status at all, and a
+	// status a later API adds all still reach the client.
+	const output = `{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"hello","annotations":[]}]}`
+	for _, tc := range []struct {
+		name string
+		doc  string
+	}{
+		{name: "completed", doc: `{"id":"resp_1","object":"response","status":"completed","model":"gpt-5","output":[` + output + `]}`},
+		{name: "no_status", doc: `{"id":"resp_1","object":"response","model":"gpt-5","output":[` + output + `]}`},
+		{name: "a_status_from_a_later_api", doc: `{"id":"resp_1","object":"response","status":"deferred","model":"gpt-5","output":[` + output + `]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := responsesStatusServer(t, tc.doc, "response.completed")
+			gw := responsesStatusGateway(t, srv.URL)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+				strings.NewReader(`{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`))
+			rec := httptest.NewRecorder()
+			gw.HandleOpenAIChat(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("HTTP %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+			}
+			if got := rec.Body.String(); !strings.Contains(got, "hello") {
+				t.Fatalf("the answer did not reach the client, got:\n%s", got)
+			}
+		})
+	}
+}
+
+// responsesIncompleteDoc builds a Responses answer with status=incomplete and
+// the given incomplete_details.reason, around whatever the model managed to
+// emit first. It is the incomplete counterpart of responsesStatusDoc, which
+// covers the statuses that carry no output at all.
+func responsesIncompleteDoc(reason string, output string) string {
+	return fmt.Sprintf(`{
+		"id": "resp_1",
+		"object": "response",
+		"status": "incomplete",
+		"model": "gpt-5",
+		"incomplete_details": {"reason": %q},
+		"output": [%s],
+		"usage": {"input_tokens": 10, "output_tokens": 3, "total_tokens": 13}
+	}`, reason, output)
+}
+
+func TestCrossProtocolOpenAIResponsesIncompleteReasonReachesTheClient(t *testing.T) {
+	// A Responses answer says why it is incomplete in incomplete_details.
+	// content_filter is a policy stop, not a budget one: reading it as a
+	// truncation tells a client to retry with a larger budget for an answer
+	// that will be refused again. Every other reason is a cut-off answer.
+	for _, tc := range []struct {
+		reason string
+		want   string
+	}{
+		{reason: "content_filter", want: "content_filter"},
+		{reason: "max_output_tokens", want: "length"},
+		{reason: "max_messages", want: "length"},
+		{reason: "steered", want: "length"},
+		{reason: "a_reason_from_a_later_api", want: "length"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			srv := responsesStatusServer(t, responsesIncompleteDoc(tc.reason,
+				`{"id":"msg_1","type":"message","status":"incomplete","role":"assistant","content":[{"type":"output_text","text":"partial","annotations":[]}]}`),
+				"response.incomplete")
+			gw := responsesStatusGateway(t, srv.URL)
+
+			for _, mode := range []struct {
+				name string
+				body string
+			}{
+				{name: "non_streaming", body: `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`},
+				{name: "streaming", body: `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(mode.body))
+					rec := httptest.NewRecorder()
+					gw.HandleOpenAIChat(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+					}
+					want := fmt.Sprintf(`"finish_reason":%q`, tc.want)
+					if got := rec.Body.String(); !strings.Contains(got, want) {
+						t.Fatalf("incomplete_details.reason=%s reached the client without %s, got:\n%s", tc.reason, want, got)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestCrossProtocolOpenAIResponsesIncompleteOutranksAToolCall(t *testing.T) {
+	// A cut-off answer is cut off whatever it managed to emit first, so a
+	// function call in the output must not rename the stop. Streaming and
+	// non-streaming have to agree: the same upstream answer cannot reach a
+	// client as two different stop reasons depending on how it was read.
+	for _, tc := range []struct {
+		reason string
+		want   string
+	}{
+		{reason: "max_output_tokens", want: "length"},
+		{reason: "content_filter", want: "content_filter"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			srv := responsesStatusServer(t, responsesIncompleteDoc(tc.reason,
+				`{"id":"fc_1","type":"function_call","status":"incomplete","call_id":"call_1","name":"lookup","arguments":"{}"}`),
+				"response.incomplete")
+			gw := responsesStatusGateway(t, srv.URL)
+
+			for _, mode := range []struct {
+				name string
+				body string
+			}{
+				{name: "non_streaming", body: `{"model":"gpt-5","messages":[{"role":"user","content":"hi"}]}`},
+				{name: "streaming", body: `{"model":"gpt-5","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(mode.body))
+					rec := httptest.NewRecorder()
+					gw.HandleOpenAIChat(rec, req)
+					if rec.Code != http.StatusOK {
+						t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+					}
+					want := fmt.Sprintf(`"finish_reason":%q`, tc.want)
+					if got := rec.Body.String(); !strings.Contains(got, want) {
+						t.Fatalf("an incomplete answer (%s) carrying a tool call reached the client without %s, got:\n%s", tc.reason, want, got)
+					}
+				})
+			}
+		})
+	}
+}

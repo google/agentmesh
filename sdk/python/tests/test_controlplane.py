@@ -21,6 +21,7 @@ import base64
 import email.utils
 import threading
 import time
+import urllib.error
 import urllib.parse
 
 import pytest
@@ -135,6 +136,30 @@ def test_enroll_bootstrap_sends_bound_proof_and_polls_until_approved():
     assert enrollment.control_plane_public_key == CP_KEY.public_key_raw
     assert enrollment.router_addresses == router_addrs
     assert enrollment.expiration == 1_800_000_000
+
+
+def test_enroll_bootstrap_keeps_polling_through_transient_failures():
+    identity = Identity.generate()
+    pending = lambda *a: (200, pb.BootstrapEnrollResponse(status=pb.ENROLLMENT_STATUS_PENDING).SerializeToString())  # noqa: E731
+    approved = pb.BootstrapEnrollResponse(
+        status=pb.ENROLLMENT_STATUS_APPROVED, biscuit_token=BISCUIT, control_plane_public_key=CP_KEY.public_key_raw, expire_time=_ts_s(1_800_000_000)
+    )
+    answers = [(429, b"Rate limit exceeded"), (503, b""), urllib.error.URLError("connection refused"), (200, approved.SerializeToString())]
+
+    def status(parts, headers, body):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    client = ControlPlaneClient("http://127.0.0.1:1", transport=fake_transport({"POST /enroll": pending, "GET /enroll/status": status}))
+    assert client.enroll_bootstrap(identity, "x", poll_interval=0.001).biscuit == BISCUIT
+    assert answers == []
+
+    # The control plane no longer knows the request: polling on would never end.
+    answers.append((401, b"Unauthorized"))
+    with pytest.raises(ControlPlaneError, match="401"):
+        client.enroll_bootstrap(identity, "x", poll_interval=0.001)
 
 
 def test_enroll_bootstrap_surfaces_rejection_http_error_and_empty_biscuit():

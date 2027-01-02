@@ -778,7 +778,9 @@ func TestAuthModeBrowserIgnoresDevice(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"id_token": "browser_mode_token"})
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"id_token": "browser_mode_token",
+		})
 	})
 
 	server := httptest.NewServer(mux)

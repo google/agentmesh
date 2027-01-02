@@ -32,6 +32,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/controlplane"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/logging"
 	"github.com/google/agentmesh/internal/router"
 	"github.com/google/agentmesh/internal/standalone"
@@ -73,14 +74,23 @@ func main() {
 		cpTunables           standalone.ControlPlaneTunables
 		routerTunables       standalone.RouterTunables
 		routerAllowLoopback  bool
+		fipsFlag             bool
 	)
 
 	rootCmd := &cobra.Command{
 		Use:     "agentmesh-one",
 		Short:   "Agent Mesh - all-in-one standalone server",
-		Version: version.String(),
+		Version: version.FullString(),
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			fipsRequired, err := fipsmode.ResolveFlag(fipsFlag)
+			if err != nil {
+				return err
+			}
+			return fipsmode.Validate(fipsRequired)
+		},
 		Run: func(cmd *cobra.Command, args []string) {
 			logging.Setup(logging.Options{Level: logLevel, Format: logFormat})
+			logger.Infof("Agent Mesh standalone starting (version=%s, fips: %s)", version.String(), fipsmode.Summary())
 
 			// Secrets arrive through a file or the environment, never as a
 			// flag value that would sit in `ps` and shell history. Env keeps
@@ -170,6 +180,7 @@ func main() {
 				AllowedAudiences: auds,
 				ControlPlane:     cpTunables,
 				Router:           routerTunables,
+				FIPS:             fipsFlag || fipsmode.Active(),
 			})
 			if err != nil {
 				if tun != nil {
@@ -263,6 +274,7 @@ func main() {
 	rootCmd.Flags().DurationVar(&routerTunables.ShutdownLeaseTTL, "router-shutdown-lease-ttl", router.DefaultShutdownLeaseTTL, "Sent in the embedded router's last lease when it stops: how long it expects to be away, which is how long the control plane keeps listing it (0 sends nothing)")
 	rootCmd.Flags().DurationVar(&routerTunables.AuthDeadline, "router-auth-deadline", router.DefaultAuthDeadline, "The embedded router closes an inbound connection whose peer has not passed the mesh handshake within this time (0 keeps every connection)")
 	rootCmd.Flags().BoolVar(&routerAllowLoopback, "router-allow-loopback", true, "Advertise loopback addresses (disable on public deployments)")
+	rootCmd.PersistentFlags().BoolVar(&fipsFlag, "fips", fipsmode.BuildStrict(), "Require strict FIPS 140-3 runtime enforcement (or env AGENTMESH_FIPS=true); requires a validated Go cryptographic module (GOFIPS140=v1.26.0) and GODEBUG=fips140=only")
 
 	rootCmd.AddCommand(newAdminSubcommands()...)
 

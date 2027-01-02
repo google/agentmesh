@@ -197,7 +197,7 @@ func TestReconcilePubSub(t *testing.T) {
 			if err := topic.Publish(ctx, signedMeshEvent(t, r.cpPriv, banned, time.Now())); err != nil {
 				t.Fatal(err)
 			}
-			waitUntil(t, 5*time.Second, "the ban to reach the node", func() bool { return node.revokedPeers.Contains(banned.String()) })
+			waitUntil(t, 5*time.Second, "the ban to reach the node", func() bool { return node.IsPeerBanned(banned.String()) })
 			if got := r.handshakes.Load(); got != handshakes {
 				t.Fatalf("handshakes = %d, want %d", got, handshakes)
 			}

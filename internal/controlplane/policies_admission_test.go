@@ -17,6 +17,7 @@ package controlplane
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"io"
 	"net/http"
@@ -456,7 +457,7 @@ func TestChallengeClockSkewRecoveryViaDateHeader(t *testing.T) {
 	}
 
 	roundTrips.Store(0)
-	if _, err := skewedCP.FetchRevocations(ctx, enrollResp.BiscuitToken); err != nil {
+	if _, err := skewedCP.FetchRevocations(ctx, enrollResp.BiscuitToken, []ed25519.PublicKey{ed25519.PublicKey(enrollResp.ControlPlanePublicKey)}, nil); err != nil {
 		t.Fatalf("skewed FetchRevocations failed: %v", err)
 	}
 	if got := roundTrips.Load(); got != 2 {

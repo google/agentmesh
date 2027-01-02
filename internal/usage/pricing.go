@@ -48,36 +48,81 @@ type Pricer struct {
 // defaultModelRates provides approximate per-1M-token USD reference rates for
 // common public models so developers get immediate cost and savings estimates
 // without writing YAML. Operators can override any model in gateway.usage.pricing.
+//
+// A key also matches longer IDs that start with it, so a release whose price
+// differs from the shorter ID needs its own row. Long-context surcharges are not
+// modeled. Sources:
+//   - https://platform.claude.com/docs/en/about-claude/pricing
+//   - https://developers.openai.com/api/docs/pricing
+//   - https://ai.google.dev/gemini-api/docs/pricing
 var defaultModelRates = map[string]api.GatewayModelPricing{
 	// Anthropic Claude
+	"claude-fable-5-2":  {InputPerMillion: 8.0, OutputPerMillion: 40.0, CacheReadPerMillion: 0.20, CacheWritePerMillion: 10.0},
+	"claude-fable-5-1":  {InputPerMillion: 10.0, OutputPerMillion: 50.0, CacheReadPerMillion: 0.25, CacheWritePerMillion: 12.5},
+	"claude-fable-5":    {InputPerMillion: 10.0, OutputPerMillion: 50.0, CacheReadPerMillion: 1.0, CacheWritePerMillion: 12.5},
+	"claude-opus-5-6":   {InputPerMillion: 4.0, OutputPerMillion: 20.0, CacheReadPerMillion: 0.20, CacheWritePerMillion: 5.0},
+	"claude-opus-5-5":   {InputPerMillion: 4.0, OutputPerMillion: 20.0, CacheReadPerMillion: 0.20, CacheWritePerMillion: 5.0},
+	"claude-opus-5":     {InputPerMillion: 5.0, OutputPerMillion: 25.0, CacheReadPerMillion: 0.50, CacheWritePerMillion: 6.25},
+	"claude-opus-4-8":   {InputPerMillion: 5.0, OutputPerMillion: 25.0, CacheReadPerMillion: 0.50, CacheWritePerMillion: 6.25},
+	"claude-opus-4-7":   {InputPerMillion: 5.0, OutputPerMillion: 25.0, CacheReadPerMillion: 0.50, CacheWritePerMillion: 6.25},
+	"claude-opus-4-6":   {InputPerMillion: 5.0, OutputPerMillion: 25.0, CacheReadPerMillion: 0.50, CacheWritePerMillion: 6.25},
+	"claude-opus-4-5":   {InputPerMillion: 5.0, OutputPerMillion: 25.0, CacheReadPerMillion: 0.50, CacheWritePerMillion: 6.25},
 	"claude-opus-4":     {InputPerMillion: 15.0, OutputPerMillion: 75.0, CacheReadPerMillion: 1.5, CacheWritePerMillion: 18.75},
+	"claude-sonnet-5-6": {InputPerMillion: 2.0, OutputPerMillion: 10.0, CacheReadPerMillion: 0.10, CacheWritePerMillion: 2.5},
+	"claude-sonnet-5-5": {InputPerMillion: 2.0, OutputPerMillion: 10.0, CacheReadPerMillion: 0.10, CacheWritePerMillion: 2.5},
+	"claude-sonnet-5":   {InputPerMillion: 2.0, OutputPerMillion: 10.0, CacheReadPerMillion: 0.20, CacheWritePerMillion: 2.5},
 	"claude-sonnet-4":   {InputPerMillion: 3.0, OutputPerMillion: 15.0, CacheReadPerMillion: 0.30, CacheWritePerMillion: 3.75},
 	"claude-3-7-sonnet": {InputPerMillion: 3.0, OutputPerMillion: 15.0, CacheReadPerMillion: 0.30, CacheWritePerMillion: 3.75},
 	"claude-3-5-sonnet": {InputPerMillion: 3.0, OutputPerMillion: 15.0, CacheReadPerMillion: 0.30, CacheWritePerMillion: 3.75},
-	"claude-haiku-4":    {InputPerMillion: 0.80, OutputPerMillion: 4.0, CacheReadPerMillion: 0.08, CacheWritePerMillion: 1.0},
+	"claude-haiku-5-5":  {InputPerMillion: 0.10, OutputPerMillion: 0.50, CacheReadPerMillion: 0.01, CacheWritePerMillion: 0.125},
+	"claude-haiku-4":    {InputPerMillion: 1.0, OutputPerMillion: 5.0, CacheReadPerMillion: 0.10, CacheWritePerMillion: 1.25},
 	"claude-3-5-haiku":  {InputPerMillion: 0.80, OutputPerMillion: 4.0, CacheReadPerMillion: 0.08, CacheWritePerMillion: 1.0},
 
 	// OpenAI GPT / o-series / Codex
-	"gpt-5":        {InputPerMillion: 1.25, OutputPerMillion: 10.0, CacheReadPerMillion: 0.125},
-	"gpt-5-mini":   {InputPerMillion: 0.25, OutputPerMillion: 2.0, CacheReadPerMillion: 0.025},
-	"gpt-4.1":      {InputPerMillion: 2.0, OutputPerMillion: 8.0, CacheReadPerMillion: 0.50},
-	"gpt-4.1-mini": {InputPerMillion: 0.40, OutputPerMillion: 1.60, CacheReadPerMillion: 0.10},
-	"gpt-4o":       {InputPerMillion: 2.50, OutputPerMillion: 10.0, CacheReadPerMillion: 1.25},
-	"gpt-4o-mini":  {InputPerMillion: 0.15, OutputPerMillion: 0.60, CacheReadPerMillion: 0.075},
-	"o3":           {InputPerMillion: 2.0, OutputPerMillion: 8.0, CacheReadPerMillion: 0.50},
-	"o4-mini":      {InputPerMillion: 1.10, OutputPerMillion: 4.40, CacheReadPerMillion: 0.275},
-	"codex-mini":   {InputPerMillion: 1.50, OutputPerMillion: 6.0, CacheReadPerMillion: 0.375},
+	"gpt-6.3-astra": {InputPerMillion: 8.0, OutputPerMillion: 40.0, CacheReadPerMillion: 0.40},
+	"gpt-6.2-astra": {InputPerMillion: 8.0, OutputPerMillion: 40.0, CacheReadPerMillion: 0.40},
+	"gpt-6-astra":   {InputPerMillion: 10.0, OutputPerMillion: 50.0, CacheReadPerMillion: 1.0},
+	"gpt-6.2-sol":   {InputPerMillion: 2.0, OutputPerMillion: 10.0, CacheReadPerMillion: 0.10},
+	"gpt-6.1-sol":   {InputPerMillion: 2.0, OutputPerMillion: 10.0, CacheReadPerMillion: 0.10},
+	"gpt-6-sol":     {InputPerMillion: 2.0, OutputPerMillion: 10.0, CacheReadPerMillion: 0.20},
+	"gpt-6.1-terra": {InputPerMillion: 1.0, OutputPerMillion: 5.0, CacheReadPerMillion: 0.05},
+	"gpt-6-luna":    {InputPerMillion: 0.10, OutputPerMillion: 0.50, CacheReadPerMillion: 0.01},
+	"gpt-5.6":       {InputPerMillion: 5.0, OutputPerMillion: 30.0, CacheReadPerMillion: 0.50},
+	"gpt-5.6-terra": {InputPerMillion: 2.0, OutputPerMillion: 12.0, CacheReadPerMillion: 0.20},
+	"gpt-5.6-luna":  {InputPerMillion: 0.20, OutputPerMillion: 1.20, CacheReadPerMillion: 0.02},
+	"gpt-5.5":       {InputPerMillion: 5.0, OutputPerMillion: 30.0, CacheReadPerMillion: 0.50},
+	"gpt-5.4":       {InputPerMillion: 2.50, OutputPerMillion: 15.0, CacheReadPerMillion: 0.25},
+	"gpt-5.4-mini":  {InputPerMillion: 0.75, OutputPerMillion: 4.50, CacheReadPerMillion: 0.075},
+	"gpt-5.4-nano":  {InputPerMillion: 0.20, OutputPerMillion: 1.25, CacheReadPerMillion: 0.02},
+	"gpt-5.3-codex": {InputPerMillion: 1.75, OutputPerMillion: 14.0, CacheReadPerMillion: 0.175},
+	"gpt-5.2":       {InputPerMillion: 1.75, OutputPerMillion: 14.0, CacheReadPerMillion: 0.175},
+	"gpt-5":         {InputPerMillion: 1.25, OutputPerMillion: 10.0, CacheReadPerMillion: 0.125},
+	"gpt-5-mini":    {InputPerMillion: 0.25, OutputPerMillion: 2.0, CacheReadPerMillion: 0.025},
+	"gpt-4.1":       {InputPerMillion: 2.0, OutputPerMillion: 8.0, CacheReadPerMillion: 0.50},
+	"gpt-4.1-mini":  {InputPerMillion: 0.40, OutputPerMillion: 1.60, CacheReadPerMillion: 0.10},
+	"gpt-4o":        {InputPerMillion: 2.50, OutputPerMillion: 10.0, CacheReadPerMillion: 1.25},
+	"gpt-4o-mini":   {InputPerMillion: 0.15, OutputPerMillion: 0.60, CacheReadPerMillion: 0.075},
+	"o3":            {InputPerMillion: 2.0, OutputPerMillion: 8.0, CacheReadPerMillion: 0.50},
+	"o4-mini":       {InputPerMillion: 1.10, OutputPerMillion: 4.40, CacheReadPerMillion: 0.275},
+	"codex-mini":    {InputPerMillion: 1.50, OutputPerMillion: 6.0, CacheReadPerMillion: 0.375},
 
-	// Google Gemini
-	"gemini-3.1-pro":        {InputPerMillion: 2.00, OutputPerMillion: 12.0, CacheReadPerMillion: 0.50},
-	"gemini-3.1-flash-lite": {InputPerMillion: 0.25, OutputPerMillion: 1.50, CacheReadPerMillion: 0.0625},
+	// Google Gemini. The 3.8 and 3.6 Flash rates are the ones from January 1, 2027.
+	"gemini-4-carbon":       {InputPerMillion: 4.0, OutputPerMillion: 20.0, CacheReadPerMillion: 0.20},
+	"gemini-4-neon":         {InputPerMillion: 3.0, OutputPerMillion: 15.0, CacheReadPerMillion: 0.15},
+	"gemini-4-hydrogen":     {InputPerMillion: 1.50, OutputPerMillion: 7.50, CacheReadPerMillion: 0.075},
+	"gemini-helium":         {InputPerMillion: 1.50, OutputPerMillion: 7.50, CacheReadPerMillion: 0.075},
+	"gemini-3.8-flash":      {InputPerMillion: 1.50, OutputPerMillion: 7.50, CacheReadPerMillion: 0.15},
+	"gemini-3.6-flash":      {InputPerMillion: 1.50, OutputPerMillion: 7.50, CacheReadPerMillion: 0.15},
+	"gemini-3.5-flash-lite": {InputPerMillion: 0.30, OutputPerMillion: 2.50, CacheReadPerMillion: 0.03},
+	"gemini-3.1-pro":        {InputPerMillion: 2.00, OutputPerMillion: 12.0, CacheReadPerMillion: 0.20},
+	"gemini-3.1-flash-lite": {InputPerMillion: 0.25, OutputPerMillion: 1.50, CacheReadPerMillion: 0.025},
 	"gemini-3-pro":          {InputPerMillion: 2.00, OutputPerMillion: 12.0, CacheReadPerMillion: 0.50},
-	"gemini-3-flash":        {InputPerMillion: 0.50, OutputPerMillion: 3.00, CacheReadPerMillion: 0.125},
+	"gemini-3-flash":        {InputPerMillion: 0.50, OutputPerMillion: 3.00, CacheReadPerMillion: 0.05},
 	"gemini-pro-latest":     {InputPerMillion: 1.25, OutputPerMillion: 10.0, CacheReadPerMillion: 0.31},
 	"gemini-flash-latest":   {InputPerMillion: 0.30, OutputPerMillion: 2.50, CacheReadPerMillion: 0.075},
 	"gemini-2.5-pro":        {InputPerMillion: 1.25, OutputPerMillion: 10.0, CacheReadPerMillion: 0.31},
 	"gemini-2.5-flash":      {InputPerMillion: 0.30, OutputPerMillion: 2.50, CacheReadPerMillion: 0.075},
-	"gemini-2.5-flash-lite": {InputPerMillion: 0.10, OutputPerMillion: 0.40, CacheReadPerMillion: 0.025},
+	"gemini-2.5-flash-lite": {InputPerMillion: 0.10, OutputPerMillion: 0.40, CacheReadPerMillion: 0.01},
 	"gemini-2.0-flash":      {InputPerMillion: 0.10, OutputPerMillion: 0.40, CacheReadPerMillion: 0.025},
 }
 

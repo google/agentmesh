@@ -628,6 +628,68 @@ func TestOTLPSinkSecurityProtoJSONAndConcurrency(t *testing.T) {
 	wg.Wait()
 }
 
+// TestPricerDefaultRates checks the built-in rates against the providers' price
+// pages, for model IDs as clients send them and as upstreams report them.
+func TestPricerDefaultRates(t *testing.T) {
+	pricer := NewPricer(nil)
+	// 100K uncached input, 10K output, 1M cache reads and 10K cache writes.
+	usage := TokenUsage{InputTokens: 100_000, OutputTokens: 10_000, CacheReadTokens: 1_000_000, CacheCreationTokens: 10_000}
+
+	for _, tc := range []struct {
+		model string
+		want  float64
+	}{
+		{"claude-fable-5-2", 1.50},
+		{"claude-fable-5-1", 1.875},
+		{"claude-opus-5-6", 0.85},
+		{"claude-opus-5", 1.3125},
+		{"claude-opus-4-8", 1.3125},
+		{"claude-opus-4-6", 1.3125},
+		{"claude-opus-4-5-20251101", 1.3125},
+		{"us.anthropic.claude-opus-4-6-v1:0", 1.3125},
+		{"claude-opus-4-1-20250805", 3.9375}, // Opus 4 and 4.1 keep the older rate.
+		{"claude-opus-4-20250514", 3.9375},
+		{"claude-sonnet-5-6", 0.425},
+		{"claude-sonnet-5", 0.525},
+		{"claude-sonnet-4-6", 0.7875},
+		{"claude-haiku-5-5", 0.02625},
+		{"claude-haiku-4-5-20251001", 0.2625},
+		{"claude-haiku-4.5", 0.2625},
+
+		{"gpt-6.3-astra", 1.60},
+		{"gpt-6-astra", 2.50},
+		{"gpt-6.2-sol", 0.40},
+		{"gpt-6-sol", 0.50},
+		{"gpt-6.1-terra", 0.20},
+		{"gpt-6-luna", 0.025},
+		{"gpt-5.6-sol", 1.30},
+		{"gpt-5.6-terra", 0.52},
+		{"gpt-5.5-2026-04-23", 1.30},
+		{"gpt-5.4", 0.65},
+		{"gpt-5.4-mini", 0.195},
+		{"gpt-5.4-nano", 0.0525},
+		{"gpt-5.3-codex", 0.49},
+		{"gpt-5.1", 0.35}, // Same rate as gpt-5.
+
+		{"gemini-4-carbon", 0.80},
+		{"gemini-4-neon", 0.60},
+		{"gemini-3.8-flash", 0.375},
+		{"models/gemini-3.5-flash-lite", 0.085},
+		{"gemini-3.1-pro-preview", 0.52},
+		{"gemini-3-flash-preview", 0.13},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			got, ok := pricer.Estimate(tc.model, usage)
+			if !ok {
+				t.Fatalf("Estimate(%q) found no rate, want $%v", tc.model, tc.want)
+			}
+			if math.Abs(got-tc.want) > 1e-9 {
+				t.Errorf("Estimate(%q) = $%v, want $%v", tc.model, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPricerBedrockAndPrefixBoundaries(t *testing.T) {
 	pricer := NewPricer(nil)
 
@@ -1018,5 +1080,134 @@ func TestOTLPSinkDroppedCounterAndCloseIdle(t *testing.T) {
 	after := readDroppedOTLP()
 	if after <= before {
 		t.Fatalf("gatewayUsageDroppedTotal[otlp] = %v -> %v, want increment on 400 drop", before, after)
+	}
+}
+
+// readUnparsedUsage returns the agentmesh_gateway_usage_unparsed_total counter
+// for protocol and the body_over_cap reason, or 0 when it has never been set.
+func readUnparsedUsage(t *testing.T, protocol string) float64 {
+	t.Helper()
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "agentmesh_gateway_usage_unparsed_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			var gotProtocol, gotReason bool
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "protocol" && lp.GetValue() == protocol {
+					gotProtocol = true
+				}
+				if lp.GetName() == "reason" && lp.GetValue() == "body_over_cap" {
+					gotReason = true
+				}
+			}
+			if gotProtocol && gotReason {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+func TestStreamTapOverCapRecordsZeroTokensAndSaysSo(t *testing.T) {
+	// A non-SSE body past maxTapBufferBytes is never parsed, so the request is
+	// recorded with no tokens at all. That is the documented cap, but it has
+	// to leave a trace: a silent zero is indistinguishable from a response
+	// that really reported nothing.
+	before := readUnparsedUsage(t, api.GatewayProtocolOpenAIChat)
+
+	// Valid JSON carrying real usage, padded past the cap so it is dropped.
+	padding := strings.Repeat("x", maxTapBufferBytes+1)
+	body := `{"model":"gpt-4o","padding":"` + padding + `","usage":{"prompt_tokens":11,"completion_tokens":7}}`
+
+	var (
+		gotModel string
+		gotUsage TokenUsage
+		doneCall int
+	)
+	tap := NewStreamTap(io.NopCloser(strings.NewReader(body)), api.GatewayProtocolOpenAIChat, false, nil,
+		func(model string, u TokenUsage) {
+			doneCall++
+			gotModel = model
+			gotUsage = u
+		})
+	if _, err := io.ReadAll(tap); err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if err := tap.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if doneCall != 1 {
+		t.Fatalf("onDone called %d times, want exactly 1", doneCall)
+	}
+	if gotModel != "" || gotUsage != (TokenUsage{}) {
+		t.Fatalf("over-cap body: got model %q usage %+v, want model %q usage %+v", gotModel, gotUsage, "", TokenUsage{})
+	}
+	if after := readUnparsedUsage(t, api.GatewayProtocolOpenAIChat); after <= before {
+		t.Fatalf("agentmesh_gateway_usage_unparsed_total{protocol=%q,reason=\"body_over_cap\"} = %v -> %v, want an increment so the zero-token record is explainable",
+			api.GatewayProtocolOpenAIChat, before, after)
+	}
+}
+
+func TestStreamTapOverCapOnSSEStreamSaysSo(t *testing.T) {
+	// An SSE stream hits the same cap by a different route: a data: event
+	// larger than maxTapBufferBytes is reset in consumeSSELineLocked. If no
+	// later event carries usage, the request is metered as costing nothing
+	// and that has to leave the same trace as the non-SSE case.
+	before := readUnparsedUsage(t, api.GatewayProtocolOpenAIChat)
+
+	oversized := `{"model":"gpt-4o","padding":"` + strings.Repeat("x", maxTapBufferBytes+1) + `"}`
+	sse := "data: " + oversized + "\n\n"
+
+	var gotUsage TokenUsage
+	tap := NewStreamTap(io.NopCloser(strings.NewReader(sse)), api.GatewayProtocolOpenAIChat, true, nil,
+		func(_ string, u TokenUsage) { gotUsage = u })
+	if _, err := io.ReadAll(tap); err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if err := tap.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if gotUsage != (TokenUsage{}) {
+		t.Fatalf("over-cap SSE stream: got usage %+v, want %+v", gotUsage, TokenUsage{})
+	}
+	if after := readUnparsedUsage(t, api.GatewayProtocolOpenAIChat); after <= before {
+		t.Fatalf("agentmesh_gateway_usage_unparsed_total{protocol=%q,reason=\"body_over_cap\"}: got %v, want more than %v",
+			api.GatewayProtocolOpenAIChat, after, before)
+	}
+}
+
+func TestStreamTapOverCapOnSSEStreamStaysQuietWhenUsageSurvives(t *testing.T) {
+	// One oversized event followed by a normal one that does carry usage.
+	// Nothing was lost from the metering, so this must not be reported as an
+	// unparsed response.
+	before := readUnparsedUsage(t, api.GatewayProtocolGemini)
+
+	oversized := `{"padding":"` + strings.Repeat("x", maxTapBufferBytes+1) + `"}`
+	sse := "data: " + oversized + "\n\n" +
+		"data: {\"modelVersion\":\"gemini-2.5-pro\",\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":9}}\n\n"
+
+	var gotUsage TokenUsage
+	tap := NewStreamTap(io.NopCloser(strings.NewReader(sse)), api.GatewayProtocolGemini, true, nil,
+		func(_ string, u TokenUsage) { gotUsage = u })
+	if _, err := io.ReadAll(tap); err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if err := tap.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if gotUsage.OutputTokens != 9 {
+		t.Fatalf("usage after an oversized event: got %+v, want OutputTokens %d", gotUsage, 9)
+	}
+	if after := readUnparsedUsage(t, api.GatewayProtocolGemini); after != before {
+		t.Fatalf("agentmesh_gateway_usage_unparsed_total{protocol=%q}: got %v, want %v unchanged when usage survived",
+			api.GatewayProtocolGemini, after, before)
 	}
 }

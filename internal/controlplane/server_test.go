@@ -129,16 +129,15 @@ func setupTestServer(t *testing.T, oidcIssuer string, overrides ...func(*Options
 	}
 
 	opts := Options{
-		ListenAddr:            "127.0.0.1:0", // Auto-allocate port
-		DriverName:            "sqlite",
-		DataSourceName:        dbPath,
-		OIDCIssuer:            oidcIssuer,
-		AllowedAudiences:      []string{"agentmesh-audience"},
-		LeaseDuration:         10 * time.Second,
-		KeyRotationInterval:   12 * time.Hour,
-		KeyGracePeriod:        10 * time.Minute,
-		InsecureSkipTLSVerify: true,
-		BiscuitTimeout:        10 * time.Second,
+		ListenAddr:          "127.0.0.1:0", // Auto-allocate port
+		DriverName:          "sqlite",
+		DataSourceName:      dbPath,
+		OIDCIssuer:          oidcIssuer,
+		AllowedAudiences:    []string{"agentmesh-audience"},
+		LeaseDuration:       10 * time.Second,
+		KeyRotationInterval: 12 * time.Hour,
+		KeyGracePeriod:      10 * time.Minute,
+		BiscuitTimeout:      10 * time.Second,
 	}
 	for _, fn := range overrides {
 		fn(&opts)
@@ -233,6 +232,20 @@ func TestControlPlaneBasic(t *testing.T) {
 		}, st)
 		if err != nil {
 			t.Fatalf("failed to create server: %v", err)
+		}
+
+		// /info fails closed until the control plane holds a signing key.
+		uninitRec := httptest.NewRecorder()
+		srv2.HandleInfo(uninitRec, httptest.NewRequest(http.MethodGet, "/info", nil))
+		if uninitRec.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 from /info without signing key, got %d", uninitRec.Code)
+		}
+		pub2, priv2, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		if err := st.SaveInitialKey(context.Background(), priv2, pub2); err != nil {
+			t.Fatalf("save initial key: %v", err)
 		}
 
 		rec := httptest.NewRecorder()

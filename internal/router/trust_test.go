@@ -19,9 +19,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,6 +41,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-msgio"
 	dto "github.com/prometheus/client_model/go"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -605,10 +608,17 @@ func TestMeshEventReplayDedupeAndSyncFloor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var passes atomic.Int32
+		// The fake control plane notes when each pass starts: /keys is the
+		// first request of a pass.
+		var (
+			startsMu sync.Mutex
+			starts   []time.Time
+		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			if req.URL.Path == "/keys" {
-				passes.Add(1)
+				startsMu.Lock()
+				starts = append(starts, time.Now())
+				startsMu.Unlock()
 				_, _ = w.Write(body)
 				return
 			}
@@ -625,6 +635,8 @@ func TestMeshEventReplayDedupeAndSyncFloor(t *testing.T) {
 		}
 		r.trustedPublicKeys = []ed25519.PublicKey{publicKey}
 		r.eventSyncFloor = 300 * time.Millisecond
+		startupBefore := syncPasses(t, syncPassStartup)
+		eventBefore := syncPasses(t, syncPassEvent)
 		r.wg.Add(1)
 		go r.runControlPlaneSyncLoop()
 		t.Cleanup(func() {
@@ -632,27 +644,33 @@ func TestMeshEventReplayDedupeAndSyncFloor(t *testing.T) {
 			r.wg.Wait()
 		})
 
-		// Wait for startup pass (1).
-		deadline := time.Now().Add(2 * time.Second)
-		for passes.Load() < 1 && time.Now().Before(deadline) {
-			time.Sleep(5 * time.Millisecond)
-		}
-		// Fire 10 distinct event triggers rapidly over 50ms: the first runs
-		// immediately (pass 2) and subsequent triggers within the 300ms floor
-		// coalesce into at most one delayed pass (pass 3) after the floor.
+		// Wait for the startup pass to complete, not only to start: triggers
+		// fired while a pass runs collapse into one pass after it.
+		awaitSyncPasses(t, syncPassStartup, startupBefore, 1)
+
+		// The first event after startup runs a pass at once.
+		r.triggerSync()
+		awaitSyncPasses(t, syncPassEvent, eventBefore, 1)
+
+		// A burst inside the floor waits for it. However the burst lands
+		// against the loop, consecutive event passes start at least one
+		// floor apart: the next one runs only once the floor has elapsed
+		// since the previous one completed.
 		for range 10 {
 			r.triggerSync()
-			time.Sleep(5 * time.Millisecond)
 		}
-		if got := passes.Load(); got > 2 {
-			t.Fatalf("passes during floor window = %d, want <= 2", got)
+		awaitSyncPasses(t, syncPassEvent, eventBefore, 2)
+
+		startsMu.Lock()
+		got := append([]time.Time(nil), starts...)
+		startsMu.Unlock()
+		if len(got) < 3 {
+			t.Fatalf("passes started = %d, want at least 3 (startup, first event, coalesced burst)", len(got))
 		}
-		deadline = time.Now().Add(2 * time.Second)
-		for passes.Load() < 3 && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
-		}
-		if got := passes.Load(); got != 3 {
-			t.Fatalf("passes after floor elapsed = %d, want 3 (startup + immediate + 1 coalesced)", got)
+		for i := 2; i < len(got); i++ {
+			if gap := got[i].Sub(got[i-1]); gap < r.eventSyncFloor {
+				t.Errorf("event pass %d started %v after the one before it, want at least the floor %v", i, gap, r.eventSyncFloor)
+			}
 		}
 	})
 
@@ -667,13 +685,13 @@ func TestMeshEventReplayDedupeAndSyncFloor(t *testing.T) {
 			Signature: []byte("sig-ban-1"),
 		}
 		r.handleMeshEvent(ev1)
-		if _, banned := r.bannedPeers.Load(p); !banned {
+		if !r.IsPeerBanned(p) {
 			t.Fatal("peer must be banned after initial BANNED event")
 		}
 		// Control plane unbans peer in a newer /info reconciliation at T2 > T1.
 		t2 := time.Now().Add(time.Second)
 		r.reconcileBannedPeers(nil, t2)
-		if _, banned := r.bannedPeers.Load(p); banned {
+		if r.IsPeerBanned(p) {
 			t.Fatal("peer must be unbanned after reconciliation")
 		}
 		// Replay exact event (caught by dedupe) and same-timestamp different sig
@@ -685,7 +703,7 @@ func TestMeshEventReplayDedupeAndSyncFloor(t *testing.T) {
 			EventTime: timestamppb.New(t1),
 			Signature: []byte("sig-ban-1-re-signed"),
 		})
-		if _, banned := r.bannedPeers.Load(p); banned {
+		if r.IsPeerBanned(p) {
 			t.Fatal("replayed BANNED event must not undo a newer unban")
 		}
 		// A genuinely newer ban at T3 > T2 must apply.
@@ -695,7 +713,7 @@ func TestMeshEventReplayDedupeAndSyncFloor(t *testing.T) {
 			EventTime: timestamppb.New(t2.Add(time.Second)),
 			Signature: []byte("sig-ban-2"),
 		})
-		if _, banned := r.bannedPeers.Load(p); !banned {
+		if !r.IsPeerBanned(p) {
 			t.Fatal("newer BANNED event after unban must apply")
 		}
 	})
@@ -808,4 +826,397 @@ func TestLapsedAdmissionCountedAndPeerRouterRevocation(t *testing.T) {
 			t.Fatalf("ingressTransports after Close = %d, want 0", len(r.ingressTransports))
 		}
 	})
+}
+
+// syncPasses reads agentmesh_router_control_plane_sync_passes_total for one
+// trigger.
+func syncPasses(t *testing.T, trigger string) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := controlPlaneSyncPassesTotal.WithLabelValues(trigger).Write(&m); err != nil {
+		t.Fatalf("read sync passes counter for trigger %q: %v", trigger, err)
+	}
+	return m.GetCounter().GetValue()
+}
+
+// awaitSyncPasses waits until want sync passes started by trigger have
+// completed since the counter read before.
+func awaitSyncPasses(t *testing.T, trigger string, before, want float64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for syncPasses(t, trigger)-before < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s sync passes completed = %v, want %v", trigger, syncPasses(t, trigger)-before, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestRouterSyncRevocationsFailClosedAndReplayProtection(t *testing.T) {
+	cpPub, cpPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, attackerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routerPriv, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routerPeerID, err := peer.IDFromPrivateKey(routerPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routerTok := mintRouterBiscuit(t, cpPriv, routerPeerID, api.RoleRouter)
+
+	victimPeer := newTestPeerID(t)
+	victimTokBytes := mintRouterBiscuit(t, cpPriv, victimPeer, api.RoleNode)
+	victimBiscuit, err := biscuit.Unmarshal(victimTokBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	victimRevID := base64.RawURLEncoding.EncodeToString(victimBiscuit.RevocationIds()[0])
+	evilPeer := newTestPeerID(t)
+
+	var served *api.RevocationsResponse
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/revocations" {
+			http.NotFound(w, r)
+			return
+		}
+		payload, err := proto.Marshal(served)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	newTestRouter := func() *Router {
+		r := &Router{
+			ctx:               context.Background(),
+			privKey:           routerPriv,
+			credential:        credential{biscuit: routerTok},
+			trustedPublicKeys: []ed25519.PublicKey{cpPub},
+			config:            Options{ControlPlaneURL: srv.URL, RequiredRole: api.RoleRouter, BiscuitTimeout: time.Second},
+		}
+		r.admitPeer(victimPeer, time.Now().Add(time.Hour))
+		r.credentials.Store(victimPeer, memberCredential{biscuit: victimBiscuit, key: cpPub})
+		return r
+	}
+
+	now := time.Now().UTC()
+
+	t.Run("unsigned, untrusted, tampered, and stale responses are rejected fail-closed", func(t *testing.T) {
+		r := newTestRouter()
+
+		// Unsigned.
+		served = &api.RevocationsResponse{RevocationIds: []string{victimRevID}, SignTime: timestamppb.New(now)}
+		if err := r.syncRevocations(); err == nil {
+			t.Fatal("syncRevocations accepted unsigned response")
+		}
+
+		// Signed by untrusted key.
+		untrusted := &api.RevocationsResponse{RevocationIds: []string{victimRevID}}
+		if err := api.SignRevocationsResponse(untrusted, 0, attackerPriv, now); err != nil {
+			t.Fatal(err)
+		}
+		served = untrusted
+		if err := r.syncRevocations(); err == nil {
+			t.Fatal("syncRevocations accepted response signed by untrusted key")
+		}
+
+		// Tampered after signing.
+		tampered := &api.RevocationsResponse{RevocationIds: []string{victimRevID}}
+		if err := api.SignRevocationsResponse(tampered, 0, cpPriv, now); err != nil {
+			t.Fatal(err)
+		}
+		tampered.BannedPeerIds = []string{evilPeer.String()}
+		served = tampered
+		if err := r.syncRevocations(); err == nil {
+			t.Fatal("syncRevocations accepted tampered response")
+		}
+
+		// Stale (> 5m old).
+		stale := &api.RevocationsResponse{RevocationIds: []string{victimRevID}}
+		if err := api.SignRevocationsResponse(stale, 0, cpPriv, now.Add(-api.KeysResponseFreshness-time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		served = stale
+		if err := r.syncRevocations(); err == nil {
+			t.Fatal("syncRevocations accepted stale response")
+		}
+
+		if !r.isPeerAuthenticated(victimPeer) {
+			t.Fatal("victimPeer should still be admitted after rejected responses")
+		}
+	})
+
+	t.Run("valid sync evicts revoked biscuit and defeats replay-unban", func(t *testing.T) {
+		r := newTestRouter()
+		priorBannedPeer := newTestPeerID(t)
+		// evilPeer banned at T0+10s via gossip before any /revocations poll.
+		r.revocations.BanPeer(evilPeer.String(), now.Add(-20*time.Second))
+
+		// R0 signed at T0 (now-30s) before evilPeer's ban, carrying
+		// priorBannedPeer so reconcileBannedPeers actually runs, plus revoking victimPeer's biscuit.
+		r0 := &api.RevocationsResponse{
+			QuorumEpoch:       4,
+			RevocationHeadSeq: 1,
+			RevocationIds:     []string{victimRevID},
+			BannedPeerIds:     []string{priorBannedPeer.String()},
+		}
+		if err := api.SignRevocationsResponse(r0, 0, cpPriv, now.Add(-30*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		served = r0
+		if err := r.syncRevocations(); err != nil {
+			t.Fatalf("syncRevocations(R0): %v", err)
+		}
+		if r.isPeerAuthenticated(victimPeer) {
+			t.Fatal("victimPeer with revoked biscuit was not evicted")
+		}
+		if !r.IsPeerBanned(evilPeer) {
+			t.Fatal("replayed R0 from before ban unbanned evilPeer")
+		}
+
+		// Advance to R1 (epoch 4, seq 2, sign_time T1) including evilPeer.
+		r1 := &api.RevocationsResponse{
+			QuorumEpoch:       4,
+			RevocationHeadSeq: 2,
+			RevocationIds:     []string{victimRevID},
+			BannedPeerIds:     []string{priorBannedPeer.String(), evilPeer.String()},
+		}
+		if err := api.SignRevocationsResponse(r1, 0, cpPriv, now.Add(-5*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		served = r1
+		if err := r.syncRevocations(); err != nil {
+			t.Fatalf("syncRevocations(R1): %v", err)
+		}
+
+		// Replaying older R0 must now fail watermark check.
+		served = r0
+		if err := r.syncRevocations(); err == nil {
+			t.Fatal("syncRevocations accepted regressed replay R0 after R1")
+		}
+		if !r.IsPeerBanned(evilPeer) {
+			t.Fatal("evilPeer must remain banned after rejected replay R0")
+		}
+	})
+}
+
+func TestRouterDirectRevocationPushAndStrikeTracker(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cpPub, cpPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routerHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = routerHost.Close() })
+	memberHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = memberHost.Close() })
+
+	received := make(chan *api.MeshEvent, 1)
+	memberHost.SetStreamHandler(api.RevocationPushProtocolID, func(s network.Stream) {
+		defer func() { _ = s.Close() }()
+		rd := msgio.NewVarintReaderSize(s, 64*1024)
+		raw, err := rd.ReadMsg()
+		if err != nil {
+			return
+		}
+		defer rd.ReleaseMsg(raw)
+		var ev api.MeshEvent
+		if proto.Unmarshal(raw, &ev) == nil {
+			received <- &ev
+		}
+	})
+
+	if err := routerHost.Connect(ctx, peer.AddrInfo{ID: memberHost.ID(), Addrs: memberHost.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	r := &Router{
+		ctx:               ctx,
+		Host:              routerHost,
+		trustedPublicKeys: []ed25519.PublicKey{cpPub},
+	}
+	r.admitPeer(memberHost.ID(), time.Now().Add(time.Hour))
+
+	aliceDigest, err := api.SubjectRevocationDigest("https://idp.example", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := &api.MeshEvent{
+		Type:                 api.MeshEvent_SUBJECT_REVOKED,
+		QuorumEpoch:          1,
+		SeqNo:                1,
+		RevocationDigest:     aliceDigest[:],
+		RevocationExpireTime: timestamppb.New(time.Now().Add(time.Hour)),
+	}
+	if err := api.SignMeshEvent(ev, 0, cpPriv, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := r.applyVerifiedRevocationEvent(ev)
+	if err != nil || !applied {
+		t.Fatalf("applyVerifiedRevocationEvent = (%v, %v), want (true, nil)", applied, err)
+	}
+	if applied2, err := r.applyVerifiedRevocationEvent(ev); err != nil || applied2 {
+		t.Fatalf("duplicate applyVerifiedRevocationEvent = (%v, %v), want (false, nil)", applied2, err)
+	}
+	if !r.revocations.IsSubjectDigestRevoked(aliceDigest, time.Now()) {
+		t.Fatal("router did not record SUBJECT_REVOKED digest")
+	}
+	r.pushRevocationToPeers(ev)
+
+	select {
+	case got := <-received:
+		if got.GetType() != api.MeshEvent_SUBJECT_REVOKED || !bytes.Equal(got.GetRevocationDigest(), aliceDigest[:]) {
+			t.Fatalf("unexpected pushed revocation event: %+v", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for direct revocation push from router to member")
+	}
+}
+
+func TestRouterHonestPeerRouterUnknownKeyRotationDoesNotDisconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cpPub1, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cpPriv2, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	routerHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = routerHost.Close() })
+	peerRouterHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = peerRouterHost.Close() })
+
+	if err := peerRouterHost.Connect(ctx, peer.AddrInfo{ID: routerHost.ID(), Addrs: routerHost.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+	r := &Router{
+		ctx:               ctx,
+		Host:              routerHost,
+		trustedPublicKeys: []ed25519.PublicKey{cpPub1},
+		syncTrigger:       make(chan struct{}, 1),
+	}
+	r.admitPeer(peerRouterHost.ID(), time.Now().Add(time.Hour))
+	r.admitPeerRouter(peerRouterHost.ID())
+	routerHost.SetStreamHandler(api.RevocationPushProtocolID, r.HandleRevocationPush)
+
+	// Peer router already rotated to cpPriv2 and pushes 3 valid revocations signed by cpPriv2.
+	for i := 1; i <= 3; i++ {
+		d, _ := api.SubjectRevocationDigest("https://idp.example", fmt.Sprintf("user-%d", i))
+		ev := &api.MeshEvent{
+			Type:             api.MeshEvent_SUBJECT_REVOKED,
+			QuorumEpoch:      1,
+			SeqNo:            uint64(i),
+			RevocationDigest: d[:],
+		}
+		if err := api.SignMeshEvent(ev, 0, cpPriv2, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := proto.Marshal(ev)
+		s, err := peerRouterHost.NewStream(ctx, routerHost.ID(), api.RevocationPushProtocolID)
+		if err != nil {
+			t.Fatalf("iter %d: honest peer router disconnected during rotation: %v", i, err)
+		}
+		_ = msgio.NewVarintWriter(s).WriteMsg(raw)
+		_ = s.Close()
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	if r.revocationStrikes.IsBlocked(peerRouterHost.ID().String(), time.Now()) {
+		t.Fatal("honest peer router must not be blocked on unknown key during rotation")
+	}
+	if len(routerHost.Network().ConnsToPeer(peerRouterHost.ID())) == 0 {
+		t.Fatal("honest peer router must remain connected during key rotation")
+	}
+	select {
+	case <-r.syncTrigger:
+	default:
+		t.Fatal("expected unknown signing key from peer router to trigger async /keys sync")
+	}
+}
+
+func TestRouterEvictsAdmittedPeerOnSubjectAndHWKeyRevocation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cpPub, cpPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routerHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = routerHost.Close() })
+	memberHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = memberHost.Close() })
+	if err := memberHost.Connect(ctx, peer.AddrInfo{ID: routerHost.ID(), Addrs: routerHost.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
+
+	r := &Router{
+		ctx:               ctx,
+		Host:              routerHost,
+		trustedPublicKeys: []ed25519.PublicKey{cpPub},
+		records:           newRecordStore(time.Minute),
+	}
+	aliceDigest, err := api.SubjectRevocationDigest("https://idp.example", "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.admitPeer(memberHost.ID(), time.Now().Add(time.Hour))
+	r.credentials.Store(memberHost.ID(), memberCredential{
+		peerIDs:        []string{memberHost.ID().String()},
+		subjectDigests: [][sha256.Size]byte{aliceDigest},
+	})
+
+	ev := &api.MeshEvent{
+		Type:                 api.MeshEvent_SUBJECT_REVOKED,
+		QuorumEpoch:          1,
+		SeqNo:                1,
+		RevocationDigest:     aliceDigest[:],
+		RevocationExpireTime: timestamppb.New(time.Now().Add(time.Hour)),
+	}
+	if err := api.SignMeshEvent(ev, 0, cpPriv, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if applied, err := r.applyVerifiedRevocationEvent(ev); err != nil || !applied {
+		t.Fatalf("applyVerifiedRevocationEvent = (%v, %v)", applied, err)
+	}
+	if r.isPeerAuthenticated(memberHost.ID()) {
+		t.Fatal("admitted peer with revoked subject was not evicted from authenticatedPeers")
+	}
+	if len(routerHost.Network().ConnsToPeer(memberHost.ID())) != 0 {
+		t.Fatal("admitted peer with revoked subject was not disconnected")
+	}
 }

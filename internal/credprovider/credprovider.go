@@ -25,7 +25,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -40,10 +39,13 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awssts "github.com/aws/aws-sdk-go-v2/service/sts"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 )
 
 const (
@@ -64,10 +66,12 @@ func hardenBrokerHTTPClient(c *http.Client, defaultTimeout time.Duration) *http.
 	if c == nil {
 		return &http.Client{
 			Timeout:       defaultTimeout,
+			Transport:     fipsmode.HTTPTransport(nil),
 			CheckRedirect: refuseHTTPRedirect,
 		}
 	}
 	cp := *c
+	cp.Transport = fipsmode.HTTPTransport(cp.Transport)
 	cp.CheckRedirect = refuseHTTPRedirect
 	return &cp
 }
@@ -85,6 +89,69 @@ func truncateErrorBody(body []byte) string {
 }
 
 type callerBiscuitContextKey struct{}
+type callerRevocationTagsContextKey struct{}
+
+// CallerRevocationTags binds a cached cloud broker token to the caller's
+// peer IDs, targeted subject digests (SHA-256(iss || 0x00 || sub)), Biscuit
+// revocation IDs, and hardware key hashes so revocations purge ONLY affected
+// entries without dropping co-located tenants.
+type CallerRevocationTags struct {
+	PeerIDs        []string
+	SubjectDigests [][sha256.Size]byte
+	BiscuitIDs     []string
+	HWKeyHashes    [][sha256.Size]byte
+	RootKeyIDs     []uint32
+	CachedAt       time.Time
+}
+
+// WithCallerRevocationTags attaches revocation identity tags to ctx for
+// secondary-indexed cloud broker caching and synchronous revocation purge.
+func WithCallerRevocationTags(ctx context.Context, tags CallerRevocationTags) context.Context {
+	cloned := CallerRevocationTags{
+		PeerIDs:        slices.Clone(tags.PeerIDs),
+		SubjectDigests: slices.Clone(tags.SubjectDigests),
+		BiscuitIDs:     slices.Clone(tags.BiscuitIDs),
+		HWKeyHashes:    slices.Clone(tags.HWKeyHashes),
+		RootKeyIDs:     slices.Clone(tags.RootKeyIDs),
+		CachedAt:       tags.CachedAt,
+	}
+	return context.WithValue(ctx, callerRevocationTagsContextKey{}, cloned)
+}
+
+type bypassCacheContextKey struct{}
+
+// WithBypassCache marks ctx so cloud credential brokers skip both cache
+// lookup and cache storage (used for single-shot tp_declassify requests so
+// one-time declassified cloud tokens can never be replayed from broker cache).
+func WithBypassCache(ctx context.Context) context.Context {
+	return context.WithValue(ctx, bypassCacheContextKey{}, true)
+}
+
+// BypassCacheFromContext reports whether ctx requires bypassing broker token caching.
+func BypassCacheFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(bypassCacheContextKey{}).(bool)
+	return v
+}
+
+// CallerRevocationTagsFromContext returns the CallerRevocationTags attached to ctx.
+func CallerRevocationTagsFromContext(ctx context.Context) CallerRevocationTags {
+	if ctx == nil {
+		return CallerRevocationTags{}
+	}
+	tags, _ := ctx.Value(callerRevocationTagsContextKey{}).(CallerRevocationTags)
+	return tags
+}
+
+// PurgeableExchanger is implemented by cloud token exchangers that maintain an
+// in-memory token cache and support synchronous targeted eviction on revocation
+// or hardware-tier downgrade.
+type PurgeableExchanger interface {
+	PurgeMatching(match func(CallerRevocationTags) bool) int
+	PurgeAll()
+}
 
 // WithCallerBiscuit attaches a verified caller Biscuit (such as a narrowed
 // Task Biscuit or an exchanged Delegated Session Biscuit) to ctx so outbound
@@ -120,6 +187,23 @@ type BorderJWTMintFunc func(ctx context.Context, destination, audience string) (
 type cachedBrokerToken struct {
 	token  string
 	expiry time.Time
+	tags   CallerRevocationTags
+}
+
+func purgeMatchingCache(cache *lru.Cache[string, cachedBrokerToken], match func(CallerRevocationTags) bool) int {
+	if cache == nil || match == nil {
+		return 0
+	}
+	var toRemove []string
+	for _, k := range cache.Keys() {
+		if ent, ok := cache.Peek(k); ok && match(ent.tags) {
+			toRemove = append(toRemove, k)
+		}
+	}
+	for _, k := range toRemove {
+		cache.Remove(k)
+	}
+	return len(toRemove)
 }
 
 // StaticSecretExchanger reads a static secret file from the node's secrets
@@ -167,8 +251,42 @@ type OIDCFederationExchanger struct {
 	httpClient             *http.Client
 	iamCredentialsEndpoint string
 
-	mu    sync.Mutex
-	cache *lru.Cache[string, cachedBrokerToken]
+	mu              sync.Mutex
+	cache           *lru.Cache[string, cachedBrokerToken]
+	revocationCheck func(CallerRevocationTags) bool
+}
+
+// SetRevocationCheck installs a synchronous cache-hit revocation predicate.
+func (e *OIDCFederationExchanger) SetRevocationCheck(fn func(CallerRevocationTags) bool) {
+	e.mu.Lock()
+	e.revocationCheck = fn
+	e.mu.Unlock()
+}
+
+// PurgeMatching synchronously evicts cached cloud tokens whose tags match match.
+func (e *OIDCFederationExchanger) PurgeMatching(match func(CallerRevocationTags) bool) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return purgeMatchingCache(e.cache, match)
+}
+
+// PurgeAll clears the exchanger's token cache.
+func (e *OIDCFederationExchanger) PurgeAll() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cache != nil {
+		e.cache.Purge()
+	}
+}
+
+// CacheLen returns the current number of cached tokens.
+func (e *OIDCFederationExchanger) CacheLen() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cache == nil {
+		return 0
+	}
+	return e.cache.Len()
 }
 
 // NewOIDCFederationExchanger constructs an OIDCFederationExchanger for destName.
@@ -210,10 +328,17 @@ func (e *OIDCFederationExchanger) Exchange(ctx context.Context, principal string
 		return "", time.Time{}, err
 	}
 
+	reqStart := time.Now()
+	bypassCache := BypassCacheFromContext(ctx)
 	cacheKey := brokerCacheKey(ctx, e.destName, principal, audience, e.cfg.GetImpersonate(), scopes, resources, rules)
-	if e.cache != nil {
+	if !bypassCache && e.cache != nil {
 		e.mu.Lock()
 		cached, ok := e.cache.Get(cacheKey)
+		revCheck := e.revocationCheck
+		if ok && revCheck != nil && revCheck(cached.tags) {
+			e.cache.Remove(cacheKey)
+			ok = false
+		}
 		e.mu.Unlock()
 		if ok && cached.token != "" && cached.expiry.After(time.Now().Add(10*time.Second)) {
 			return cached.token, cached.expiry, nil
@@ -289,11 +414,17 @@ func (e *OIDCFederationExchanger) Exchange(ctx context.Context, principal string
 		}
 	}
 
-	if e.cache != nil {
-		e.mu.Lock()
-		e.cache.Add(cacheKey, cachedBrokerToken{token: finalToken, expiry: expiry})
+	tags := CallerRevocationTagsFromContext(ctx)
+	tags.CachedAt = reqStart
+	e.mu.Lock()
+	if e.revocationCheck != nil && e.revocationCheck(tags) {
 		e.mu.Unlock()
+		return "", time.Time{}, errors.New("caller credentials revoked during STS exchange")
 	}
+	if !bypassCache && e.cache != nil {
+		e.cache.Add(cacheKey, cachedBrokerToken{token: finalToken, expiry: expiry, tags: tags})
+	}
+	e.mu.Unlock()
 	return finalToken, expiry, nil
 }
 
@@ -356,8 +487,42 @@ type AWSAssumeRoleExchanger struct {
 	httpClient  *http.Client
 	stsEndpoint string
 
-	mu    sync.Mutex
-	cache *lru.Cache[string, cachedBrokerToken]
+	mu              sync.Mutex
+	cache           *lru.Cache[string, cachedBrokerToken]
+	revocationCheck func(CallerRevocationTags) bool
+}
+
+// SetRevocationCheck installs a synchronous cache-hit revocation predicate.
+func (e *AWSAssumeRoleExchanger) SetRevocationCheck(fn func(CallerRevocationTags) bool) {
+	e.mu.Lock()
+	e.revocationCheck = fn
+	e.mu.Unlock()
+}
+
+// PurgeMatching synchronously evicts cached cloud tokens whose tags match match.
+func (e *AWSAssumeRoleExchanger) PurgeMatching(match func(CallerRevocationTags) bool) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return purgeMatchingCache(e.cache, match)
+}
+
+// PurgeAll clears the exchanger's token cache.
+func (e *AWSAssumeRoleExchanger) PurgeAll() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cache != nil {
+		e.cache.Purge()
+	}
+}
+
+// CacheLen returns the current number of cached tokens.
+func (e *AWSAssumeRoleExchanger) CacheLen() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cache == nil {
+		return 0
+	}
+	return e.cache.Len()
 }
 
 // NewAWSAssumeRoleExchanger constructs an AWSAssumeRoleExchanger for destName.
@@ -386,10 +551,17 @@ func (e *AWSAssumeRoleExchanger) Exchange(ctx context.Context, principal string,
 		return "", time.Time{}, err
 	}
 
+	reqStart := time.Now()
+	bypassCache := BypassCacheFromContext(ctx)
 	cacheKey := brokerCacheKey(ctx, e.destName, principal, roleARN, sessionPolicy, nil, nil, rules)
-	if e.cache != nil {
+	if !bypassCache && e.cache != nil {
 		e.mu.Lock()
 		cached, ok := e.cache.Get(cacheKey)
+		revCheck := e.revocationCheck
+		if ok && revCheck != nil && revCheck(cached.tags) {
+			e.cache.Remove(cacheKey)
+			ok = false
+		}
 		e.mu.Unlock()
 		if ok && cached.token != "" && cached.expiry.After(time.Now().Add(10*time.Second)) {
 			return cached.token, cached.expiry, nil
@@ -404,43 +576,40 @@ func (e *AWSAssumeRoleExchanger) Exchange(ctx context.Context, principal string,
 		return "", time.Time{}, fmt.Errorf("mint border JWT for AWS %s: %w", e.destName, err)
 	}
 
-	form := url.Values{}
-	form.Set("Action", "AssumeRoleWithWebIdentity")
-	form.Set("Version", "2011-06-15")
-	form.Set("RoleArn", roleARN)
-	form.Set("RoleSessionName", sanitizeAWSSessionName(principal))
-	form.Set("WebIdentityToken", borderJWT)
-	if sessionPolicy != "" {
-		form.Set("Policy", sessionPolicy)
-	}
-
 	endpoint := strings.TrimSpace(e.stsEndpoint)
 	if endpoint == "" {
 		endpoint = defaultAWSSTSEndpoint
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
-	if err != nil {
-		return "", time.Time{}, err
+	bc := &boundedHTTPClient{client: e.httpClient, limit: maxSTSResponseBytes}
+	stsClient := awssts.New(awssts.Options{
+		Region:       "us-east-1",
+		BaseEndpoint: aws.String(endpoint),
+		HTTPClient:   bc,
+		Credentials:  aws.AnonymousCredentials{},
+		Retryer:      aws.NopRetryer{},
+	})
+	input := &awssts.AssumeRoleWithWebIdentityInput{
+		RoleArn:          aws.String(roleARN),
+		RoleSessionName:  aws.String(sanitizeAWSSessionName(principal)),
+		WebIdentityToken: aws.String(borderJWT),
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		return "", time.Time{}, fmt.Errorf("AWS STS AssumeRoleWithWebIdentity failed: %w", err)
+	if sessionPolicy != "" {
+		input.Policy = aws.String(sessionPolicy)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSTSResponseBytes))
+	out, err := stsClient.AssumeRoleWithWebIdentity(ctx, input)
 	if err != nil {
-		return "", time.Time{}, err
+		return "", time.Time{}, formatAWSSTSError(err, bc.lastStatus, bc.errSnippet.Bytes())
 	}
-	if resp.StatusCode != http.StatusOK {
-		return "", time.Time{}, fmt.Errorf("AWS STS returned %d: %s", resp.StatusCode, truncateErrorBody(body))
+	if out == nil || out.Credentials == nil {
+		return "", time.Time{}, errors.New("AWS STS AssumeRoleWithWebIdentity response missing session token")
 	}
-
-	token, expiry, err := parseAWSAssumeRoleResponse(body)
-	if err != nil {
-		return "", time.Time{}, err
+	token := strings.TrimSpace(aws.ToString(out.Credentials.SessionToken))
+	if token == "" {
+		return "", time.Time{}, errors.New("AWS STS AssumeRoleWithWebIdentity response missing session token")
+	}
+	var expiry time.Time
+	if out.Credentials.Expiration != nil {
+		expiry = *out.Credentials.Expiration
 	}
 	if expiry.IsZero() {
 		expiry = time.Now().Add(15 * time.Minute)
@@ -449,12 +618,87 @@ func (e *AWSAssumeRoleExchanger) Exchange(ctx context.Context, principal string,
 		expiry = jwtExpiry
 	}
 
-	if e.cache != nil {
-		e.mu.Lock()
-		e.cache.Add(cacheKey, cachedBrokerToken{token: token, expiry: expiry})
+	tags := CallerRevocationTagsFromContext(ctx)
+	tags.CachedAt = reqStart
+	e.mu.Lock()
+	if e.revocationCheck != nil && e.revocationCheck(tags) {
 		e.mu.Unlock()
+		return "", time.Time{}, errors.New("caller credentials revoked during AWS STS exchange")
 	}
+	if !bypassCache && e.cache != nil {
+		e.cache.Add(cacheKey, cachedBrokerToken{token: token, expiry: expiry, tags: tags})
+	}
+	e.mu.Unlock()
 	return token, expiry, nil
+}
+
+type boundedReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (b boundedReadCloser) Close() error {
+	return b.closer.Close()
+}
+
+// limitedSnippetBuffer captures at most max bytes written to it so error
+// reporting can include a bounded snippet without buffering large responses.
+type limitedSnippetBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedSnippetBuffer) Write(p []byte) (int, error) {
+	if rem := b.max - b.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			b.buf.Write(p[:rem])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedSnippetBuffer) Bytes() []byte {
+	return b.buf.Bytes()
+}
+
+type boundedHTTPClient struct {
+	client     *http.Client
+	limit      int64
+	lastStatus int
+	errSnippet limitedSnippetBuffer
+}
+
+// Do honors the standard http.Client.Do / aws.HTTPClient contract by returning
+// (resp, nil) on non-200 HTTP responses with resp.Body capped at c.limit so
+// the AWS SDK can deserialize structured STS XML error types.
+func (c *boundedHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	resp, err := c.client.Do(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+	c.lastStatus = resp.StatusCode
+	limited := io.LimitReader(resp.Body, c.limit)
+	if resp.StatusCode != http.StatusOK {
+		c.errSnippet = limitedSnippetBuffer{max: maxSTSErrorSnippetBytes + 1}
+		limited = io.TeeReader(limited, &c.errSnippet)
+	}
+	resp.Body = boundedReadCloser{
+		Reader: limited,
+		closer: resp.Body,
+	}
+	return resp, nil
+}
+
+func formatAWSSTSError(err error, statusCode int, snippet []byte) error {
+	if len(err.Error()) > maxSTSErrorSnippetBytes+128 {
+		return fmt.Errorf("AWS STS AssumeRoleWithWebIdentity failed (status %d): %s", statusCode, truncateErrorBody([]byte(err.Error())))
+	}
+	if statusCode != 0 && statusCode != http.StatusOK && len(snippet) > maxSTSErrorSnippetBytes {
+		return fmt.Errorf("AWS STS AssumeRoleWithWebIdentity failed (%s): %w", truncateErrorBody(snippet), err)
+	}
+	return fmt.Errorf("AWS STS AssumeRoleWithWebIdentity failed: %w", err)
 }
 
 func sanitizeAWSSessionName(principal string) string {
@@ -476,59 +720,6 @@ func sanitizeAWSSessionName(principal string) string {
 		return "mesh-session"
 	}
 	return b.String()
-}
-
-func parseAWSAssumeRoleResponse(body []byte) (string, time.Time, error) {
-	var jsonResp struct {
-		AssumeRoleWithWebIdentityResponse struct {
-			AssumeRoleWithWebIdentityResult struct {
-				Credentials struct {
-					AccessKeyID     string `json:"AccessKeyId"`
-					SecretAccessKey string `json:"SecretAccessKey"`
-					SessionToken    string `json:"SessionToken"`
-					Expiration      any    `json:"Expiration"`
-				} `json:"Credentials"`
-			} `json:"AssumeRoleWithWebIdentityResult"`
-		} `json:"AssumeRoleWithWebIdentityResponse"`
-		SessionToken string `json:"SessionToken"`
-		AccessToken  string `json:"access_token"`
-	}
-	if err := json.Unmarshal(body, &jsonResp); err == nil {
-		creds := jsonResp.AssumeRoleWithWebIdentityResponse.AssumeRoleWithWebIdentityResult.Credentials
-		if creds.SessionToken != "" {
-			var exp time.Time
-			switch v := creds.Expiration.(type) {
-			case string:
-				exp, _ = time.Parse(time.RFC3339, v)
-			case float64:
-				exp = time.Unix(int64(v), 0)
-			}
-			return creds.SessionToken, exp, nil
-		}
-		if jsonResp.SessionToken != "" {
-			return jsonResp.SessionToken, time.Time{}, nil
-		}
-		if jsonResp.AccessToken != "" {
-			return jsonResp.AccessToken, time.Time{}, nil
-		}
-	}
-
-	var xmlResp struct {
-		XMLName xml.Name `xml:"AssumeRoleWithWebIdentityResponse"`
-		Result  struct {
-			Credentials struct {
-				AccessKeyID     string `xml:"AccessKeyId"`
-				SecretAccessKey string `xml:"SecretAccessKey"`
-				SessionToken    string `xml:"SessionToken"`
-				Expiration      string `xml:"Expiration"`
-			} `xml:"Credentials"`
-		} `xml:"AssumeRoleWithWebIdentityResult"`
-	}
-	if err := xml.Unmarshal(body, &xmlResp); err == nil && xmlResp.Result.Credentials.SessionToken != "" {
-		exp, _ := time.Parse(time.RFC3339, strings.TrimSpace(xmlResp.Result.Credentials.Expiration))
-		return strings.TrimSpace(xmlResp.Result.Credentials.SessionToken), exp, nil
-	}
-	return "", time.Time{}, errors.New("unable to parse AWS AssumeRoleWithWebIdentity response")
 }
 
 // PlatformIdentityExchanger fetches an access token from the node's own cloud

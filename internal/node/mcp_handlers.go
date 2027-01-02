@@ -29,6 +29,7 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -105,7 +106,7 @@ func (n *AgentMeshNode) handleListLocalServices(ctx context.Context, req *mcp.Ca
 		typeFilter = parsed
 	}
 	services := n.ListLocalServices(typeFilter)
-	logger.Infof("[ListLocalServices] Filter: %v, Returning %d services", typeFilter, len(services))
+	logger.Infow("[ListLocalServices] Returning services", "filter", typeFilter, "services", len(services))
 	respData, err := json.Marshal(services)
 	if err != nil {
 		return nil, nil, err
@@ -197,7 +198,6 @@ func (n *AgentMeshNode) filterDiscoveredProvidersByLabels(ctx context.Context, p
 		return providers
 	}
 	const maxConcurrent = 8
-	sem := make(chan struct{}, maxConcurrent)
 
 	// Deduplicate peer IDs so a peer hosting multiple services is verified once.
 	uniquePeers := make([]peer.ID, 0, len(providers))
@@ -209,7 +209,7 @@ func (n *AgentMeshNode) filterDiscoveredProvidersByLabels(ctx context.Context, p
 		}
 		pid, err := peer.Decode(p.GetPeerId())
 		if err != nil {
-			logger.Debugf("[Discovery] hiding provider with invalid peer ID %q from discover_remote_services: %v", p.GetPeerId(), err)
+			logger.Debugw("[Discovery] Hiding provider with invalid peer ID from discover_remote_services", "peer_id", p.GetPeerId(), "error", err)
 			continue
 		}
 		p.PeerId = pid.String()
@@ -223,18 +223,18 @@ func (n *AgentMeshNode) filterDiscoveredProvidersByLabels(ctx context.Context, p
 	var (
 		mu      sync.Mutex
 		allowed = make(map[peer.ID]bool, len(uniquePeers))
-		wg      sync.WaitGroup
+		eg      errgroup.Group
 	)
+	eg.SetLimit(maxConcurrent)
 	for _, pid := range uniquePeers {
-		wg.Add(1)
-		go func(pid peer.ID) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				logger.Debugf("[Discovery] hiding provider %s from discover_remote_services: %v", pid, ctx.Err())
-				return
+		if ctx.Err() != nil {
+			logger.Debugw("[Discovery] Hiding provider from discover_remote_services", "peer_id", pid, "error", ctx.Err())
+			continue
+		}
+		eg.Go(func() error {
+			if ctx.Err() != nil {
+				logger.Debugw("[Discovery] Hiding provider from discover_remote_services", "peer_id", pid, "error", ctx.Err())
+				return nil
 			}
 			peerCtx := ctx
 			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -243,15 +243,16 @@ func (n *AgentMeshNode) filterDiscoveredProvidersByLabels(ctx context.Context, p
 				defer cancel()
 			}
 			if vErr := n.VerifyPeerLabels(peerCtx, pid, requiredLabels); vErr != nil {
-				logger.Debugf("[Discovery] hiding provider %s from discover_remote_services: %v", pid, vErr)
-				return
+				logger.Debugw("[Discovery] Hiding provider from discover_remote_services", "peer_id", pid, "error", vErr)
+				return nil
 			}
 			mu.Lock()
 			allowed[pid] = true
 			mu.Unlock()
-		}(pid)
+			return nil
+		})
 	}
-	wg.Wait()
+	_ = eg.Wait()
 
 	filtered := make([]*api.DiscoveredProvider, 0, len(providers))
 	for i, p := range providers {
@@ -319,7 +320,7 @@ func (n *AgentMeshNode) handleCallRemoteTool(ctx context.Context, req *mcp.CallT
 }
 
 func (n *AgentMeshNode) handleCallRemoteToolWithLabels(ctx context.Context, req *mcp.CallToolRequest, params CallRemoteToolParams, extraRequiredLabels map[string]string) (*mcp.CallToolResult, any, error) {
-	logger.Infof("[MCP] call_remote_tool called for peer %s, tool %s", params.PeerID, params.ToolName)
+	logger.Infow("[MCP] call_remote_tool called", "peer_id", params.PeerID, "tool", params.ToolName)
 	targetPeer, err := peer.Decode(params.PeerID)
 	if err != nil {
 		return nil, nil, err
@@ -428,7 +429,7 @@ func (n *AgentMeshNode) handleFindRemoteToolsWithLabels(ctx context.Context, req
 		rows = filterRowsByToolName(rows, params.ToolName)
 	} else if params.Intent != "" {
 		rows = rankRowsByIntent(rows, params.Intent)
-		logger.Debugf("[find_remote_tools] ranked %d rows by intent", len(rows))
+		logger.Debugw("[find_remote_tools] Ranked rows by intent", "rows", len(rows))
 	}
 	return marshalToolRows(rows)
 }
@@ -609,10 +610,10 @@ func (n *AgentMeshNode) fetchToolsForRemoteServiceWithLabels(
 		if errors.Is(err, ErrAuthRejected) {
 			// Not authorized for this service: omit it entirely rather than
 			// leaking its existence ("what you see is what you can do", #176).
-			logger.Debugf("Hiding unauthorized service %s from discovery: %v", targetService, err)
+			logger.Debugw("Hiding unauthorized service from discovery", "peer_id", targetPeer, "service", targetService, "error", err)
 			return nil
 		}
-		logger.Debugf("Failed to connect MCP session for service %s: %v", targetService, err)
+		logger.Debugw("Failed to connect MCP session for service", "peer_id", targetPeer, "service", targetService, "error", err)
 		if serviceNameFilter == "" || connectService == serviceNameFilter {
 			return []remoteToolRow{{
 				PeerID:   targetPeer.String(),
@@ -637,7 +638,7 @@ func (n *AgentMeshNode) fetchToolsForRemoteServiceWithLabels(
 		})
 		return false
 	}); err != nil {
-		logger.Debugf("Failed to list tools for service %s on peer %s: %v", targetService, targetPeer, err)
+		logger.Debugw("Failed to list tools for service", "peer_id", targetPeer, "service", targetService, "error", err)
 		if serviceNameFilter == "" || connectService == serviceNameFilter {
 			return []remoteToolRow{{
 				PeerID:   targetPeer.String(),
@@ -659,43 +660,38 @@ func (n *AgentMeshNode) fanOutFetch(ctx context.Context, peers []peer.ID, servic
 
 func (n *AgentMeshNode) fanOutFetchWithLabels(ctx context.Context, peers []peer.ID, serviceName string, requiredLabels map[string]string) []remoteToolRow {
 	const maxConcurrent = 8
-	sem := make(chan struct{}, maxConcurrent)
 
 	var (
 		mu   sync.Mutex
 		rows []remoteToolRow
+		eg   errgroup.Group
 	)
+	eg.SetLimit(maxConcurrent)
 
-	var wg sync.WaitGroup
 	for _, pid := range peers {
-		pid := pid
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
+		eg.Go(func() error {
 			peerCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 
 			peerRows, err := n.fetchRemoteToolCatalogueWithLabels(peerCtx, pid, serviceName, requiredLabels)
 			if err != nil {
-				logger.Debugf("[find_remote_tools] peer %s skipped: %v", pid, err)
+				logger.Debugw("[find_remote_tools] Peer skipped", "peer_id", pid, "error", err)
 				mu.Lock()
 				rows = append(rows, remoteToolRow{
 					PeerID: pid.String(),
 					Error:  fmt.Sprintf("failed to fetch tool catalogue: %v", err),
 				})
 				mu.Unlock()
-				return
+				return nil
 			}
 
 			mu.Lock()
 			rows = append(rows, peerRows...)
 			mu.Unlock()
-		}()
+			return nil
+		})
 	}
-	wg.Wait()
+	_ = eg.Wait()
 
 	return rows
 }

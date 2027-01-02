@@ -107,7 +107,10 @@
     inputs.forEach(function (el) {
       var key = el.getAttribute('data-cfg');
       if (Object.prototype.hasOwnProperty.call(state, key)) {
-        if (el.value !== state[key]) {
+        // renderAll replaces a name that is not valid yet with its default, so
+        // leave the text alone while it is typed. Blur puts the value in use back.
+        var typing = el === document.activeElement && el.tagName !== 'SELECT';
+        if (!typing && el.value !== state[key]) {
           el.value = state[key];
         }
       }
@@ -280,6 +283,7 @@
         }
         renderAll(true);
       });
+      el.addEventListener('blur', syncControlsFromState);
     });
 
     var quickPreset = document.getElementById('quickPreset');

@@ -33,6 +33,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/google/agentmesh/internal/fipsmode"
 )
 
 type testCA struct {
@@ -180,8 +182,12 @@ func TestLoadCACertPoolAndClientTLSConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClientTLSConfig(single): %v", err)
 	}
-	if cfg.MinVersion != tls.VersionTLS12 {
-		t.Fatalf("MinVersion = %#x, want TLS 1.2 (%#x)", cfg.MinVersion, tls.VersionTLS12)
+	wantMin := uint16(tls.VersionTLS12)
+	if fipsmode.Active() {
+		wantMin = tls.VersionTLS13
+	}
+	if cfg.MinVersion != wantMin {
+		t.Fatalf("MinVersion = %#x, want %#x (fipsActive=%v)", cfg.MinVersion, wantMin, fipsmode.Active())
 	}
 	if cfg.RootCAs == nil {
 		t.Fatal("RootCAs is nil")

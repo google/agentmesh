@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 )
 
 // Service is the contract the ServiceRegistry and ingress server use.
@@ -66,6 +67,7 @@ func newReverseProxy(targetURL string) (*httputil.ReverseProxy, error) {
 	}
 	u := target.url
 	return &httputil.ReverseProxy{
+		Transport: fipsmode.HTTPTransport(nil),
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			noTrailingSlash := pr.In.Header.Get(api.HeaderMeshNoTrailingSlash) == "true"
 			pr.SetURL(u)

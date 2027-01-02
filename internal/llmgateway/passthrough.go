@@ -190,9 +190,26 @@ func streamPassthroughResponse(w http.ResponseWriter, resp *http.Response, proto
 	)
 
 	// Copy safe response headers, omitting hop-by-hop headers for h2c safety.
+	// Connection itself names further headers that apply only to this
+	// connection (RFC 9110 7.6.1), so collect those before the copy the way
+	// net/http/httputil does; otherwise an upstream's connection-specific
+	// header is forwarded verbatim to the client.
+	connHopByHop := make(map[string]bool)
+	for _, v := range resp.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if tok = strings.ToLower(strings.TrimSpace(tok)); tok != "" {
+				connHopByHop[tok] = true
+			}
+		}
+	}
 	for k, vals := range resp.Header {
-		switch strings.ToLower(k) {
-		case "connection", "keep-alive", "transfer-encoding", "proxy-authenticate", "proxy-authorization", "te", "trailers", "upgrade":
+		lower := strings.ToLower(k)
+		switch lower {
+		case "connection", "proxy-connection", "keep-alive", "transfer-encoding",
+			"proxy-authenticate", "proxy-authorization", "te", "trailer", "trailers", "upgrade":
+			continue
+		}
+		if connHopByHop[lower] {
 			continue
 		}
 		for _, v := range vals {

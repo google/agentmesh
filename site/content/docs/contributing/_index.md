@@ -37,7 +37,7 @@ For the security model, token invariants, and scope boundaries of the mesh, see
 
 ## Build
 
-You need Go 1.26.6 or later. Docker is needed for the container tests and the
+You need Go 1.27 or later. Docker is needed for the container tests and the
 linter, and `bats-core` for the end-to-end tests.
 
 ```bash

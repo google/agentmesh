@@ -739,8 +739,7 @@ func TestRouterIngressHandlerEndToEnd(t *testing.T) {
 	})
 
 	t.Run("banned provider returns immediate 404", func(t *testing.T) {
-		r.bannedPeers.Store(provider.ID(), struct{}{})
-		r.records.removePeer(provider.ID())
+		r.BanPeer(provider.ID(), time.Now())
 		resp, err := client.Get(baseURL + "/" + provider.ID().String() + "/a2a/paired/.well-known/agent-card.json")
 		if err != nil {
 			t.Fatalf("GET banned provider: %v", err)
@@ -930,10 +929,10 @@ func TestRevocationSetDoesNotEvictLiveEntries(t *testing.T) {
 		t.Fatalf("biscuit.Unmarshal: %v", err)
 	}
 
-	var set revocationSet
+	var r Router
 	now := time.Now()
 	// Record the first Biscuit's root revocation ID in hex format.
-	set.add(hex.EncodeToString(firstB.RevocationIds()[0]), now.Add(time.Hour))
+	r.recordRevokedBiscuitID(hex.EncodeToString(firstB.RevocationIds()[0]), now.Add(time.Hour))
 
 	// Add 5,000 more live revocations (> old 4096 LRU capacity) plus expired entries.
 	for i := 0; i < 5000; i++ {
@@ -941,16 +940,14 @@ func TestRevocationSetDoesNotEvictLiveEntries(t *testing.T) {
 		id[0] = byte(i >> 8)
 		id[1] = byte(i)
 		id[2] = 1
-		set.add(base64.RawURLEncoding.EncodeToString(id[:]), now.Add(time.Hour))
+		r.recordRevokedBiscuitID(base64.RawURLEncoding.EncodeToString(id[:]), now.Add(time.Hour))
 	}
-	set.mu.Lock()
-	set.entries["already-expired"] = now.Add(-time.Minute)
-	set.mu.Unlock()
+	r.revocations.RevokeBiscuitID("already-expired", now.Add(-time.Minute), now)
 
-	if !set.isRevoked(firstB, now) {
+	if !r.isBiscuitRevoked(firstB) {
 		t.Fatal("first revoked Biscuit was evicted after 5000 inserts; deny list must never evict live entries")
 	}
-	if got := set.activeCount(now); got != 5001 {
+	if got := r.revocations.ActiveBiscuitCount(now); got != 5001 {
 		t.Fatalf("activeCount = %d, want 5001", got)
 	}
 }

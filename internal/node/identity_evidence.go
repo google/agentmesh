@@ -16,12 +16,14 @@ package node
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	stdcrypto "crypto"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -35,71 +37,94 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-type trustedKeySnapshot struct {
-	Key     ed25519.PublicKey
-	SPKIDER []byte
-}
-
-func snapshotControlPlaneKey(key ed25519.PublicKey) (trustedKeySnapshot, error) {
-	if len(key) != ed25519.PublicKeySize {
-		return trustedKeySnapshot{}, fmt.Errorf("invalid Ed25519 key size %d", len(key))
+func marshalPublicKeySPKI(key stdcrypto.PublicKey) ([]byte, error) {
+	if api.IsNilInterfaceOrValue(key) {
+		return nil, fmt.Errorf("public key is nil")
 	}
-	keyCopy := append(ed25519.PublicKey(nil), key...)
-	der, err := x509.MarshalPKIXPublicKey(keyCopy)
+	der, err := x509.MarshalPKIXPublicKey(key)
 	if err != nil {
-		return trustedKeySnapshot{}, fmt.Errorf("marshal Ed25519 SPKI: %w", err)
+		return nil, fmt.Errorf("marshal public key SPKI: %w", err)
 	}
-	return trustedKeySnapshot{
-		Key:     keyCopy,
-		SPKIDER: der,
-	}, nil
+	return der, nil
 }
 
-func (n *AgentMeshNode) trustedKeySnapshot() ([]trustedKeySnapshot, error) {
-	n.keysMu.RLock()
-	trusted := append([]TrustedKey(nil), n.trustedKeys...)
-	n.keysMu.RUnlock()
-
-	snapshots := make([]trustedKeySnapshot, 0, len(trusted))
-	for _, candidate := range trusted {
-		snapshot, err := snapshotControlPlaneKey(candidate.Key)
-		if err != nil {
-			return nil, err
+func trustedControlPlaneKeySPKIs(opts identity.ScopedVerifyOptions) ([][]byte, error) {
+	raw := make([][]byte, 0, len(opts.TrustedLegacy)+len(opts.TrustedTier0)+len(opts.IntermediateCerts))
+	if len(opts.TrustedTier0) > 0 {
+		for _, k := range opts.TrustedTier0 {
+			der, err := marshalPublicKeySPKI(k)
+			if err != nil {
+				return nil, err
+			}
+			raw = append(raw, der)
 		}
-		snapshots = append(snapshots, snapshot)
+		partitionActive := len(opts.PartitionCertChain) > 0 &&
+			api.VerifyPartitionSubEpochCertChain(opts.PartitionCertChain, opts.PartitionRoster, opts.PartitionBaseEpoch, opts.PartitionBaseSalt, opts.PartitionSettings, opts.PartitionAnchorTime, opts.Now) == nil
+		for id, cert := range opts.IntermediateCerts {
+			if cert == nil || cert.GetKeyId() != id {
+				continue
+			}
+			parts, dErr := api.DecodeRootKeyID(id)
+			if dErr != nil {
+				continue
+			}
+			if parts.Class != api.RootKeyClassTier1WorkloadCell &&
+				(parts.Class != api.RootKeyClassTier1PartitionCell || !partitionActive) {
+				continue
+			}
+			if opts.IsIntermediateRevoked != nil && opts.IsIntermediateRevoked(id) {
+				continue
+			}
+			if err := api.VerifyIntermediateIssuerCert(cert, opts.TrustedTier0, opts.Now); err != nil {
+				continue
+			}
+			pub, err := api.ParseSigningPublicKey(cert.GetAlgorithm(), cert.GetPublicKey())
+			if err != nil {
+				continue
+			}
+			der, err := marshalPublicKeySPKI(pub)
+			if err != nil {
+				return nil, err
+			}
+			raw = append(raw, der)
+		}
+	} else {
+		for _, k := range opts.TrustedLegacy {
+			der, err := marshalPublicKeySPKI(k)
+			if err != nil {
+				return nil, err
+			}
+			raw = append(raw, der)
+		}
 	}
-	sort.Slice(snapshots, func(i, j int) bool {
-		return bytes.Compare(snapshots[i].SPKIDER, snapshots[j].SPKIDER) < 0
+	sort.Slice(raw, func(i, j int) bool {
+		return bytes.Compare(raw[i], raw[j]) < 0
 	})
-	return snapshots, nil
-}
-
-func keysFromSnapshot(snapshots []trustedKeySnapshot) []ed25519.PublicKey {
-	keys := make([]ed25519.PublicKey, 0, len(snapshots))
-	for _, snapshot := range snapshots {
-		keys = append(keys, snapshot.Key)
-	}
-	return keys
-}
-
-func findSelectedKey(snapshots []trustedKeySnapshot, selected ed25519.PublicKey) (trustedKeySnapshot, bool) {
-	for _, snapshot := range snapshots {
-		if snapshot.Key.Equal(selected) {
-			return snapshot, true
+	dedup := make([][]byte, 0, len(raw))
+	for _, der := range raw {
+		if len(dedup) > 0 && bytes.Equal(dedup[len(dedup)-1], der) {
+			continue
 		}
+		dedup = append(dedup, der)
 	}
-	return trustedKeySnapshot{}, false
+	return dedup, nil
 }
 
-func (n *AgentMeshNode) stillTrustsKey(selected trustedKeySnapshot) bool {
-	n.keysMu.RLock()
-	defer n.keysMu.RUnlock()
-	for _, candidate := range n.trustedKeys {
-		if candidate.Key.Equal(selected.Key) {
+func spkiSetContains(spkis [][]byte, target []byte) bool {
+	for _, s := range spkis {
+		if bytes.Equal(s, target) {
 			return true
 		}
 	}
 	return false
+}
+
+func (n *AgentMeshNode) stillTrustsKeySPKI(selectedSPKI []byte, now time.Time) bool {
+	spkis, err := trustedControlPlaneKeySPKIs(n.scopedVerifyOptions(now))
+	if err != nil {
+		return false
+	}
+	return spkiSetContains(spkis, selectedSPKI)
 }
 
 func requireIdentityEvidenceTransport(next http.Handler) http.Handler {
@@ -112,10 +137,20 @@ func requireIdentityEvidenceTransport(next http.Handler) http.Handler {
 	})
 }
 
+func requireOperatorCustodyTransport(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !fromOperatorSocket(r) && (r.TLS == nil || len(r.TLS.VerifiedChains) == 0) {
+			writeEvidenceError(w, http.StatusForbidden, "Operator custody socket or verified mTLS required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func writeEvidenceProtoJSON(w http.ResponseWriter, status int, value proto.Message) {
 	body, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(value)
 	if err != nil {
-		logger.Errorf("[IdentityEvidence] Failed to encode response: %v", err)
+		logger.Errorw("[IdentityEvidence] Failed to encode response", "error", err)
 		writeEvidenceError(w, http.StatusInternalServerError, "Failed to encode response")
 		return
 	}
@@ -124,7 +159,7 @@ func writeEvidenceProtoJSON(w http.ResponseWriter, status int, value proto.Messa
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	if _, err := w.Write(body); err != nil {
-		logger.Errorf("[IdentityEvidence] Failed to write response: %v", err)
+		logger.Errorw("[IdentityEvidence] Failed to write response", "error", err)
 	}
 }
 
@@ -159,7 +194,7 @@ func handleIdentityEvidence(n *AgentMeshNode, w http.ResponseWriter, r *http.Req
 			writeEvidenceError(w, http.StatusForbidden, "Local identity is revoked")
 			return
 		}
-		logger.Warnf("[IdentityEvidence] Local identity unavailable: %v", err)
+		logger.Warnw("[IdentityEvidence] Local identity unavailable", "peer_id", n.Host.ID().String(), "error", err)
 		writeEvidenceError(w, http.StatusServiceUnavailable, "Identity evidence unavailable")
 		return
 	}
@@ -195,24 +230,24 @@ func handlePeerEvidence(n *AgentMeshNode, w http.ResponseWriter, r *http.Request
 
 	observation, err := n.fetchPeerBiscuitEvidence(r.Context(), requestedPeer)
 	if err != nil {
-		logger.Warnf("[IdentityEvidence] Peer evidence fetch failed for %s: %v", requestedPeer, err)
+		logger.Warnw("[IdentityEvidence] Peer evidence fetch failed", "peer_id", requestedPeer.String(), "error", err)
 		writeEvidenceError(w, http.StatusBadGateway, "Failed to fetch peer evidence")
 		return
 	}
 	response, err := n.buildPeerEvidence(requestedPeer, observation, time.Now().UTC())
 	if err != nil {
-		logger.Warnf("[IdentityEvidence] Peer evidence verification failed for %s: %v", requestedPeer, err)
+		logger.Warnw("[IdentityEvidence] Peer evidence verification failed", "peer_id", requestedPeer.String(), "error", err)
 		writeEvidenceError(w, http.StatusUnprocessableEntity, "Peer evidence is unverifiable")
 		return
 	}
 	writeEvidenceProtoJSON(w, http.StatusOK, response)
 }
 
-func trustedControlPlaneKeysUnavailable(err error, snapshots []trustedKeySnapshot) error {
+func trustedControlPlaneKeysUnavailable(err error, spkis [][]byte) error {
 	if err != nil {
 		return fmt.Errorf("trusted control-plane keys unavailable: %w", err)
 	}
-	if len(snapshots) == 0 {
+	if len(spkis) == 0 {
 		return fmt.Errorf("trusted control-plane keys unavailable")
 	}
 	return nil
@@ -226,41 +261,61 @@ func (n *AgentMeshNode) buildIdentityEvidence(checkedAt time.Time) (*api.Identit
 	if len(biscuitBytes) == 0 {
 		return nil, fmt.Errorf("node is not enrolled")
 	}
-	snapshots, err := n.trustedKeySnapshot()
-	if unavailable := trustedControlPlaneKeysUnavailable(err, snapshots); unavailable != nil {
+	opts := n.scopedVerifyOptions(checkedAt)
+	keySPKIs, err := trustedControlPlaneKeySPKIs(opts)
+	if unavailable := trustedControlPlaneKeysUnavailable(err, keySPKIs); unavailable != nil {
 		return nil, unavailable
 	}
-	b, selectedKey, err := identity.VerifyBiscuitAndGetKey(biscuitBytes, n.Host.ID(), keysFromSnapshot(snapshots), n.BiscuitTimeout)
+	verified, err := identity.InspectVerifiedBiscuitWithScope(biscuitBytes, n.BiscuitTimeout, opts)
 	if err != nil {
 		return nil, err
 	}
-	selected, ok := findSelectedKey(snapshots, selectedKey)
-	if !ok {
+	b := verified.Biscuit
+	if err := identity.RequireAuthorityBinding(b, n.Host.ID()); err != nil {
+		return nil, err
+	}
+	selectedKey := verified.VerifyingPublicKey
+	if api.IsNilInterfaceOrValue(selectedKey) {
+		selectedKey = verified.VerifyingKey
+	}
+	selectedSPKI, err := marshalPublicKeySPKI(selectedKey)
+	if err != nil {
+		return nil, err
+	}
+	if !spkiSetContains(keySPKIs, selectedSPKI) {
 		return nil, fmt.Errorf("selected verification key is not in the trusted snapshot")
 	}
-	claims, err := extractBiscuitClaims(b, selectedKey, n.BiscuitTimeout, checkedAt)
+	claims, err := extractBiscuitClaims(b, selectedKey, verified.Tier1Scope, n.BiscuitTimeout, checkedAt)
 	if err != nil {
 		return nil, err
 	}
+	effectiveExp := claims.Expiration
+	if !verified.Expiration.IsZero() && verified.Expiration.Before(effectiveExp) {
+		effectiveExp = verified.Expiration.UTC()
+	}
+	postNow := time.Now().UTC()
+	if postNow.Before(checkedAt) {
+		postNow = checkedAt
+	}
 	claimsPID, decErr := peer.Decode(claims.PeerID)
-	if decErr != nil || claimsPID != n.Host.ID() || !n.stillTrustsKey(selected) {
+	if decErr != nil || claimsPID != n.Host.ID() || !n.stillTrustsKeySPKI(selectedSPKI, postNow) {
 		return nil, fmt.Errorf("local peer binding or trust state changed during verification")
 	}
-	if n.peerIsRevoked(n.Host.ID()) || n.IsBiscuitRevoked(b) {
+	if n.peerIsRevoked(n.Host.ID()) || n.IsBiscuitRevoked(b) || n.checkClaimsNotRevoked(verified, postNow) != nil {
 		return nil, errLocalIdentityRevoked
 	}
 	controlPlaneURL, err := n.Store.LoadControlPlaneURL()
 	if err != nil {
 		return nil, fmt.Errorf("control-plane URL unavailable: %w", err)
 	}
-	keyEvidence := make([][]byte, 0, len(snapshots))
-	for _, snapshot := range snapshots {
-		keyEvidence = append(keyEvidence, append([]byte(nil), snapshot.SPKIDER...))
+	keyEvidence := make([][]byte, 0, len(keySPKIs))
+	for _, der := range keySPKIs {
+		keyEvidence = append(keyEvidence, slices.Clone(der))
 	}
 	return &api.IdentityEvidenceResponse{
 		PeerId:                  n.Host.ID().String(),
 		Biscuit:                 append([]byte(nil), biscuitBytes...),
-		BiscuitExpireTime:       timestamppb.New(claims.Expiration),
+		BiscuitExpireTime:       timestamppb.New(effectiveExp),
 		ControlPlaneUrl:         controlPlaneURL,
 		TrustedControlPlaneKeys: keyEvidence,
 		CheckTime:               timestamppb.New(checkedAt),
@@ -271,24 +326,46 @@ func (n *AgentMeshNode) buildPeerEvidence(requested peer.ID, observation peerBis
 	if requested == "" || observation.ConnectionPeer == "" || requested != observation.ConnectionPeer {
 		return nil, fmt.Errorf("requested and connection PeerIDs differ")
 	}
-	snapshots, err := n.trustedKeySnapshot()
-	if unavailable := trustedControlPlaneKeysUnavailable(err, snapshots); unavailable != nil {
+	opts := n.scopedVerifyOptions(checkedAt)
+	keySPKIs, err := trustedControlPlaneKeySPKIs(opts)
+	if unavailable := trustedControlPlaneKeysUnavailable(err, keySPKIs); unavailable != nil {
 		return nil, unavailable
 	}
-	b, selectedKey, err := identity.VerifyBiscuitAndGetKey(observation.Biscuit, observation.ConnectionPeer, keysFromSnapshot(snapshots), n.BiscuitTimeout)
+	verified, err := identity.InspectVerifiedBiscuitWithScope(observation.Biscuit, n.BiscuitTimeout, opts)
 	if err != nil {
 		return nil, err
 	}
-	selected, ok := findSelectedKey(snapshots, selectedKey)
-	if !ok {
+	b := verified.Biscuit
+	if err := identity.RequireAuthorityBinding(b, observation.ConnectionPeer); err != nil {
+		return nil, err
+	}
+	selectedKey := verified.VerifyingPublicKey
+	if api.IsNilInterfaceOrValue(selectedKey) {
+		selectedKey = verified.VerifyingKey
+	}
+	selectedSPKI, err := marshalPublicKeySPKI(selectedKey)
+	if err != nil {
+		return nil, err
+	}
+	if !spkiSetContains(keySPKIs, selectedSPKI) {
 		return nil, fmt.Errorf("selected verification key is not in the trusted snapshot")
 	}
-	claims, err := extractBiscuitClaims(b, selectedKey, n.BiscuitTimeout, checkedAt)
+	claims, err := extractBiscuitClaims(b, selectedKey, verified.Tier1Scope, n.BiscuitTimeout, checkedAt)
 	if err != nil {
 		return nil, err
 	}
+	effectiveExp := claims.Expiration
+	if !verified.Expiration.IsZero() && verified.Expiration.Before(effectiveExp) {
+		effectiveExp = verified.Expiration.UTC()
+	}
+	postNow := time.Now().UTC()
+	if postNow.Before(checkedAt) {
+		postNow = checkedAt
+	}
 	claimsPID, decErr := peer.Decode(claims.PeerID)
-	if decErr != nil || claimsPID != requested || n.peerIsRevoked(requested) || n.IsBiscuitRevoked(b) || !n.stillTrustsKey(selected) {
+	if decErr != nil || claimsPID != requested || n.peerIsRevoked(requested) || n.IsBiscuitRevoked(b) ||
+		n.checkClaimsNotRevoked(verified, postNow) != nil ||
+		!n.stillTrustsKeySPKI(selectedSPKI, postNow) {
 		return nil, fmt.Errorf("peer binding, revocation, or trust state changed during verification")
 	}
 
@@ -299,12 +376,17 @@ func (n *AgentMeshNode) buildPeerEvidence(requested peer.ID, observation peerBis
 	return &api.PeerEvidenceResponse{
 		PeerId:        requested.String(),
 		Biscuit:       append([]byte(nil), observation.Biscuit...),
-		VerifyingKey:  append([]byte(nil), selected.SPKIDER...),
+		VerifyingKey:  slices.Clone(selectedSPKI),
 		Roles:         append([]string(nil), claims.Roles...),
 		Labels:        claims.Labels,
-		ExpireTime:    timestamppb.New(claims.Expiration),
+		ExpireTime:    timestamppb.New(effectiveExp),
 		RevocationIds: revocationIDs,
 		CheckTime:     timestamppb.New(checkedAt),
+		HwTier:        claims.HWTier,
+		HwFamily:      claims.HWFamily,
+		HwKeyHash:     slices.Clone(claims.HWKeyHash),
+		TupleDigest:   slices.Clone(claims.TupleDigest),
+		HwCapMask:     claims.HWCapMask,
 	}, nil
 }
 
@@ -312,18 +394,23 @@ func (n *AgentMeshNode) buildPeerEvidence(requested peer.ID, observation peerBis
 // reconciled against the control plane's ban set by every SyncControlPlane
 // and updated by MeshEvent_BANNED.
 func (n *AgentMeshNode) peerIsRevoked(peerID peer.ID) bool {
-	return n.revokedPeers != nil && n.revokedPeers.Contains(peerID.String())
+	return n.revocations.IsPeerIDBanned(peerID)
 }
 
 type biscuitClaims struct {
-	PeerID     string
-	Roles      []string
-	Labels     map[string]string
-	Expiration time.Time
+	PeerID      string
+	Roles       []string
+	Labels      map[string]string
+	Expiration  time.Time
+	HWTier      api.HardwareTier
+	HWFamily    string
+	HWKeyHash   []byte
+	TupleDigest []byte
+	HWCapMask   uint64
 }
 
-func extractBiscuitClaims(b *biscuit.Biscuit, key ed25519.PublicKey, timeout time.Duration, checkedAt time.Time) (biscuitClaims, error) {
-	authorizer, err := b.Authorizer(key, identity.AuthorizerOptions(timeout)...)
+func extractBiscuitClaims(b *biscuit.Biscuit, key stdcrypto.PublicKey, tier1Scope *api.IssuerScopeConstraints, timeout time.Duration, checkedAt time.Time) (biscuitClaims, error) {
+	authorizer, err := identity.NewScopedAuthorizer(b, key, tier1Scope, timeout)
 	if err != nil {
 		return biscuitClaims{}, err
 	}
@@ -354,7 +441,99 @@ func extractBiscuitClaims(b *biscuit.Biscuit, key ed25519.PublicKey, timeout tim
 		return biscuitClaims{}, err
 	}
 	sort.Strings(roles)
-	return biscuitClaims{PeerID: peerIDs[0], Roles: roles, Labels: labels, Expiration: expiration.UTC()}, nil
+	hwTier, hwFamily, hwKeyHash, tupleDigest, hwCapMask, err := queryHardwarePostureFacts(authorizer)
+	if err != nil {
+		return biscuitClaims{}, err
+	}
+	return biscuitClaims{
+		PeerID:      peerIDs[0],
+		Roles:       roles,
+		Labels:      labels,
+		Expiration:  expiration.UTC(),
+		HWTier:      hwTier,
+		HWFamily:    hwFamily,
+		HWKeyHash:   hwKeyHash,
+		TupleDigest: tupleDigest,
+		HWCapMask:   hwCapMask,
+	}, nil
+}
+
+func queryHardwarePostureFacts(authorizer biscuit.Authorizer) (api.HardwareTier, string, []byte, []byte, uint64, error) {
+	var tier api.HardwareTier
+	tierFacts, err := authorizer.Query(biscuit.Rule{
+		Head: biscuit.Predicate{Name: "q", IDs: []biscuit.Term{biscuit.Variable("r"), biscuit.Variable("n")}},
+		Body: []biscuit.Predicate{{Name: api.FactHWTier, IDs: []biscuit.Term{biscuit.Variable("r"), biscuit.Variable("n")}}},
+	})
+	if err != nil {
+		return 0, "", nil, nil, 0, err
+	}
+	var worstRank int64 = -1
+	for _, f := range tierFacts {
+		if len(f.IDs) != 2 {
+			return 0, "", nil, nil, 0, fmt.Errorf("unexpected %s fact shape", api.FactHWTier)
+		}
+		rTerm, okR := f.IDs[0].(biscuit.Integer)
+		nTerm, okN := f.IDs[1].(biscuit.String)
+		if !okR || !okN {
+			return 0, "", nil, nil, 0, fmt.Errorf("unexpected %s fact type", api.FactHWTier)
+		}
+		t, tErr := api.HardwareTierFromRank(int64(rTerm))
+		if tErr != nil || api.HardwareTierName(t) != string(nTerm) {
+			return 0, "", nil, nil, 0, fmt.Errorf("inconsistent %s(%d, %q)", api.FactHWTier, int64(rTerm), string(nTerm))
+		}
+		if int64(rTerm) > worstRank {
+			worstRank = int64(rTerm)
+			tier = t
+		}
+	}
+
+	families, err := queryStringFacts(authorizer, api.FactHWFamily)
+	if err != nil {
+		return 0, "", nil, nil, 0, err
+	}
+	hwFamily := ""
+	if len(families) > 0 {
+		sort.Strings(families)
+		hwFamily = families[0]
+	}
+
+	queryFirstBytes32 := func(factName string) ([]byte, error) {
+		facts, qErr := authorizer.Query(biscuit.Rule{
+			Head: biscuit.Predicate{Name: "q", IDs: []biscuit.Term{biscuit.Variable("b")}},
+			Body: []biscuit.Predicate{{Name: factName, IDs: []biscuit.Term{biscuit.Variable("b")}}},
+		})
+		if qErr != nil {
+			return nil, qErr
+		}
+		for _, f := range facts {
+			if len(f.IDs) == 1 {
+				if raw, ok := f.IDs[0].(biscuit.Bytes); ok && len(raw) == sha256.Size {
+					return slices.Clone(raw), nil
+				}
+			}
+		}
+		return nil, nil
+	}
+	hwKeyHash, err := queryFirstBytes32(api.FactHWKeyHash)
+	if err != nil {
+		return 0, "", nil, nil, 0, err
+	}
+	tupleDigest, err := queryFirstBytes32(api.FactTupleDigest)
+	if err != nil {
+		return 0, "", nil, nil, 0, err
+	}
+
+	caps, err := queryStringFacts(authorizer, api.FactHWCap)
+	if err != nil {
+		return 0, "", nil, nil, 0, err
+	}
+	var capMask uint64
+	for _, c := range caps {
+		if bit, cErr := api.HardwareCapBitFromName(c); cErr == nil {
+			capMask |= bit
+		}
+	}
+	return tier, hwFamily, hwKeyHash, tupleDigest, capMask, nil
 }
 
 func queryStringFacts(authorizer biscuit.Authorizer, factName string) ([]string, error) {

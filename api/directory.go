@@ -63,11 +63,20 @@ func ValidateDirectoryParameters(replication int, reprovide time.Duration) error
 }
 
 // DirectorySettings are the directory parameters as a member or router
-// applies them.
+// applies them. Zero values on the v2 quorum/diversity/Partition fields keep
+// legacy single-router directory behavior.
 type DirectorySettings struct {
-	Replication int
-	Reprovide   time.Duration
-	RecordTTL   time.Duration
+	Replication          int
+	Reprovide            time.Duration
+	RecordTTL            time.Duration
+	QuorumW              uint32
+	QuorumR              uint32
+	MaxPerHWFamily       uint32
+	MaxPerOperator       uint32
+	MinDomains           uint32
+	MaxPartitionHorizon  time.Duration
+	MinPartitionStratum0 uint32
+	MinPartitionDomains  uint32
 }
 
 // DefaultDirectorySettings is what a member or router runs on when the
@@ -98,5 +107,51 @@ func DirectorySettingsFrom(p *DirectoryParameters) DirectorySettings {
 	if d := p.GetRecordTtl().AsDuration(); p.GetRecordTtl() != nil && d > s.Reprovide {
 		s.RecordTTL = d
 	}
+	s.QuorumW = p.GetQuorumW()
+	s.QuorumR = p.GetQuorumR()
+	s.MaxPerHWFamily = p.GetMaxPerHwFamily()
+	s.MaxPerOperator = p.GetMaxPerOperator()
+	s.MinDomains = p.GetMinDomains()
+	if h := p.GetMaxPartitionHorizon(); h != nil && h.IsValid() && h.AsDuration() > 0 {
+		s.MaxPartitionHorizon = h.AsDuration()
+	}
+	s.MinPartitionStratum0 = p.GetMinPartitionStratum0()
+	s.MinPartitionDomains = p.GetMinPartitionDomains()
 	return s
+}
+
+// ValidateDirectorySettings checks consistency of v1 and v2 quorum, diversity,
+// and partition directory settings.
+func ValidateDirectorySettings(s DirectorySettings) error {
+	if err := ValidateDirectoryParameters(s.Replication, s.Reprovide); err != nil {
+		return err
+	}
+	if (s.QuorumW == 0) != (s.QuorumR == 0) {
+		return fmt.Errorf("quorum_w (%d) and quorum_r (%d) must either both be 0 or both be > 0", s.QuorumW, s.QuorumR)
+	}
+	if s.QuorumW > uint32(s.Replication) {
+		return fmt.Errorf("quorum_w (%d) must not exceed replication (%d)", s.QuorumW, s.Replication)
+	}
+	if s.QuorumR > uint32(s.Replication) {
+		return fmt.Errorf("quorum_r (%d) must not exceed replication (%d)", s.QuorumR, s.Replication)
+	}
+	if s.QuorumW > 0 && uint64(s.QuorumW)+uint64(s.QuorumR) <= uint64(s.Replication) {
+		return fmt.Errorf("quorum_w (%d) + quorum_r (%d) must exceed replication (%d) for quorum intersection", s.QuorumW, s.QuorumR, s.Replication)
+	}
+	if s.MinDomains > uint32(s.Replication) {
+		return fmt.Errorf("min_domains (%d) must not exceed replication (%d)", s.MinDomains, s.Replication)
+	}
+	if s.MaxPartitionHorizon < 0 {
+		return fmt.Errorf("max_partition_horizon must not be negative, got %s", s.MaxPartitionHorizon)
+	}
+	if s.MinPartitionStratum0 == 0 && (s.MinPartitionDomains > 0 || s.MaxPartitionHorizon > 0) {
+		return fmt.Errorf("min_partition_stratum0 must be > 0 when partition parameters (min_partition_domains=%d, max_partition_horizon=%s) are configured", s.MinPartitionDomains, s.MaxPartitionHorizon)
+	}
+	if s.MinPartitionStratum0 > 0 && s.MinPartitionDomains == 0 {
+		return fmt.Errorf("min_partition_domains must be >= 1 when min_partition_stratum0 (%d) is configured", s.MinPartitionStratum0)
+	}
+	if s.MinPartitionStratum0 > 0 && s.MinPartitionDomains > s.MinPartitionStratum0 {
+		return fmt.Errorf("min_partition_domains (%d) must not exceed min_partition_stratum0 (%d)", s.MinPartitionDomains, s.MinPartitionStratum0)
+	}
+	return nil
 }

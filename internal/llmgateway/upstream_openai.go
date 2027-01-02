@@ -256,6 +256,10 @@ func convertOpenAIChatResponse(resp *openai.ChatCompletion) *CanonicalResponse {
 			})
 		}
 		out.StopReason = mapOpenAIFinishReason(ch.FinishReason)
+		// A forced named tool call finishes with an ordinary "stop".
+		if ch.FinishReason == "stop" && len(ch.Message.ToolCalls) > 0 {
+			out.StopReason = StopToolUse
+		}
 	}
 	return out
 }
@@ -381,10 +385,14 @@ func (s *openAIChatStream) Next() bool {
 			}
 			if c.FinishReason != "" {
 				s.closeOpenTools()
+				stop := mapOpenAIFinishReason(c.FinishReason)
+				if c.FinishReason == "stop" && len(s.toolOrder) > 0 {
+					stop = StopToolUse
+				}
 				s.pending = append(s.pending, StreamEvent{
 					Type:       EventMessageDelta,
 					Model:      s.model,
-					StopReason: mapOpenAIFinishReason(c.FinishReason),
+					StopReason: stop,
 				})
 			}
 		}
@@ -440,6 +448,9 @@ func invokeOpenAIResponses(ctx context.Context, client openai.Client, req *Canon
 		resp, err := client.Responses.New(ctx, params)
 		if err != nil {
 			return nil, nil, classifyOpenAIError(err)
+		}
+		if cerr := openAIResponsesStatusError(resp); cerr != nil {
+			return nil, nil, cerr
 		}
 		return convertOpenAIResponsesResponse(resp), nil, nil
 	}
@@ -544,10 +555,58 @@ func buildOpenAIResponsesParams(req *CanonicalRequest, privateZone bool) respons
 	return params
 }
 
+// openAIResponsesStatusError reports a Responses answer whose status says it
+// is not an answer.
+//
+// The call that carried it succeeded, so the SDK returns no error and
+// classifyOpenAIError never sees it; without this check the document reaches
+// convertOpenAIResponsesResponse, which reads a stop reason only from
+// "incomplete" and so hands a failed or cancelled answer to the client as an
+// ordinary finished turn with no content: HTTP 200 and finish_reason "stop".
+// The streaming reader has always reported a failure, on its "response.failed"
+// event, and this is the same report for the path that does not stream.
+//
+// Only a status this gateway knows is not an answer is reported as one. A
+// status a later API adds is logged and passed through, because calling an
+// answer a gateway failure is worse than the empty turn this fixes, and an
+// answer that does not say its status is left alone: the field is a document's
+// to state, not this gateway's to require.
+func openAIResponsesStatusError(resp *responses.Response) *CanonicalError {
+	switch resp.Status {
+	case responses.ResponseStatusCompleted, responses.ResponseStatusIncomplete, "":
+		return nil
+	case responses.ResponseStatusFailed:
+		// Built the way the "response.failed" stream event builds it, so one
+		// upstream failure reads the same whether or not it streamed.
+		code := firstNonEmptyStr(string(resp.Error.Code), "upstream_error")
+		return &CanonicalError{
+			StatusCode: http.StatusBadGateway,
+			Code:       code,
+			Message:    scrubErrorMessage(firstNonEmptyStr(resp.Error.Message, "upstream response failed")),
+			Retryable:  code == "server_error" || code == "rate_limit_exceeded",
+		}
+	case responses.ResponseStatusCancelled, responses.ResponseStatusQueued, responses.ResponseStatusInProgress:
+		// Generation was stopped or has not finished. There is no error to
+		// quote and nothing to retry: a new attempt would be a new request,
+		// not another look at this one.
+		return &CanonicalError{
+			StatusCode: http.StatusBadGateway,
+			Code:       "upstream_response_" + string(resp.Status),
+			Message:    fmt.Sprintf("upstream response did not finish (status %q)", string(resp.Status)),
+			Retryable:  false,
+		}
+	default:
+		logger.Warnw("[Gateway] unrecognized OpenAI Responses status; passing the answer through",
+			"response_id", resp.ID, "status", string(resp.Status))
+		return nil
+	}
+}
+
 func convertOpenAIResponsesResponse(resp *responses.Response) *CanonicalResponse {
 	stop := StopEndTurn
-	if resp.Status == responses.ResponseStatusIncomplete {
-		stop = StopMaxTokens
+	incomplete := resp.Status == responses.ResponseStatusIncomplete
+	if incomplete {
+		stop = mapOpenAIResponsesIncomplete(resp.IncompleteDetails.Reason, resp.ID)
 	}
 	out := &CanonicalResponse{
 		ID:         resp.ID,
@@ -580,7 +639,12 @@ func convertOpenAIResponsesResponse(resp *responses.Response) *CanonicalResponse
 				ToolName:  item.Name,
 				ToolInput: args,
 			})
-			out.StopReason = StopToolUse
+			// An answer that was cut short is cut short whatever it managed
+			// to emit first, so an incomplete status outranks a tool call
+			// here, as it already does on the streaming path.
+			if !incomplete {
+				out.StopReason = StopToolUse
+			}
 		}
 	}
 	return out
@@ -686,7 +750,7 @@ func (s *openAIResponsesStream) Next() bool {
 				}
 			}
 			if ev.Type == "response.incomplete" {
-				stop = StopMaxTokens
+				stop = mapOpenAIResponsesIncomplete(ev.Response.IncompleteDetails.Reason, ev.Response.ID)
 			}
 			s.current = StreamEvent{
 				Type:       EventUsage,
@@ -732,6 +796,40 @@ func (s *openAIResponsesStream) Event() StreamEvent { return s.current }
 func (s *openAIResponsesStream) Err() error         { return s.finishedErr }
 func (s *openAIResponsesStream) Close() error       { return s.stream.Close() }
 
+// mapOpenAIResponsesIncomplete maps a Responses answer's
+// incomplete_details.reason onto the IR.
+//
+// content_filter is the one reason that is not a truncation: generation was
+// stopped by policy, which the other dialects spell "content_filter" (OpenAI
+// chat), "refusal" (Anthropic) and SAFETY (Gemini), and which this gateway
+// already writes back on the way out (openAIResponsesStatus). Reading it as
+// StopMaxTokens tells a client to retry with a larger budget for an answer
+// that will be refused again.
+//
+// Everything else is the answer being cut short: max_output_tokens and
+// max_messages plainly, and steered too, where generation stopped at a safe
+// boundary and a successor response carries the rest. That is the shape of
+// Gemini's CONTINUATION, which #1059 mapped to StopMaxTokens. An unrecognized
+// reason is read the same way, since an incomplete answer is cut short
+// whatever stopped it, and StopEndTurn would call it finished.
+// responseID is carried only so an unrecognized reason can be traced back to
+// the answer it came from; the mapping itself does not depend on it.
+func mapOpenAIResponsesIncomplete(reason string, responseID string) StopReason {
+	switch reason {
+	case "content_filter":
+		return StopContentFilter
+	case "max_output_tokens", "max_messages", "steered", "":
+		// The reasons the Responses API documents apart from
+		// content_filter, and the empty one an answer carrying no
+		// incomplete_details leaves here.
+		return StopMaxTokens
+	default:
+		logger.Warnw("[Gateway] unrecognized OpenAI Responses incomplete reason; reporting the answer as cut short",
+			"reason", reason, "response_id", responseID)
+		return StopMaxTokens
+	}
+}
+
 func mapOpenAIFinishReason(r string) StopReason {
 	switch r {
 	case "length":
@@ -740,7 +838,17 @@ func mapOpenAIFinishReason(r string) StopReason {
 		return StopToolUse
 	case "content_filter":
 		return StopContentFilter
+	case "stop":
+		// A turn that finished normally, named here so the default arm is
+		// left holding only values this gateway does not know.
+		return StopEndTurn
 	default:
+		// See the note in mapAnthropicStopReason: an unmapped value defaults
+		// to a finished turn, so it has to leave a trace or the next new
+		// finish_reason is found by reading the SDK rather than from here.
+		if r != "" {
+			logger.Warnw("[Gateway] unmapped OpenAI finish_reason; treating the turn as finished", "finish_reason", r)
+		}
 		return StopEndTurn
 	}
 }

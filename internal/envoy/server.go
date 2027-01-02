@@ -839,13 +839,33 @@ func mcpCallOfBody(method string, body []byte) (mcpTool string, allowStreamInit 
 
 // isMCPRoute reports whether a request is for an MCP service, by its path or
 // by X-Mesh-Target-Service, so that ext_proc asks Envoy for the body. It
-// ignores letter case, as the evaluator does when it resolves the service.
+// ignores letter case, as the evaluator does when it resolves the service, and
+// matches only MCP service prefixes (not arbitrary non-MCP paths containing
+// "/mcp/" as a subpath).
 func isMCPRoute(path, targetService string) bool {
-	path = strings.ToLower(path)
 	target := strings.ToLower(strings.TrimSpace(targetService))
-	return strings.HasPrefix(path, "/mcp") ||
-		strings.Contains(path, "/mcp/") ||
-		strings.HasPrefix(target, api.ServiceTypeStringMCP+"://")
+	if strings.HasPrefix(target, api.ServiceTypeStringMCP+"://") {
+		return true
+	}
+	path = strings.ToLower(strings.TrimSpace(path))
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
+	}
+	if path == "/mcp" || strings.HasPrefix(path, "/mcp/") {
+		return true
+	}
+	if path == "/mesh/mcp" || strings.HasPrefix(path, "/mesh/mcp/") {
+		return true
+	}
+	if strings.HasPrefix(path, "/mesh/") {
+		rest := strings.TrimPrefix(path, "/mesh/")
+		if _, afterPeer, ok := strings.Cut(rest, "/"); ok {
+			if afterPeer == "mcp" || strings.HasPrefix(afterPeer, "mcp/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // InspectJSONRPCMCPBody inspects a JSON-RPC 2.0 request body for MCP methods

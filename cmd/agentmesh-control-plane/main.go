@@ -25,6 +25,7 @@ import (
 
 	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/internal/controlplane"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/logging"
 	"github.com/google/agentmesh/internal/pprofserver"
 	"github.com/google/agentmesh/internal/secrets"
@@ -67,6 +68,7 @@ var (
 	logLevel                    string
 	logFormat                   string
 	autoApproveEnrollment       bool
+	fipsFlag                    bool
 )
 
 var logger = golog.Logger("agentmesh-control-plane-cli")
@@ -75,9 +77,16 @@ func main() {
 	rootCmd := &cobra.Command{
 		Use:     "agentmesh-control-plane",
 		Short:   "Agent Mesh - Control Plane",
-		Version: version.String(),
+		Version: version.FullString(),
 		// Resolve the DB DSN (may embed a password) before any subcommand runs.
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			fipsRequired, err := fipsmode.ResolveFlag(fipsFlag)
+			if err != nil {
+				return err
+			}
+			if err := fipsmode.Validate(fipsRequired); err != nil {
+				return err
+			}
 			resolved, err := secrets.FromPathOrEnv("db-dsn", dbDSNPath, "AGENTMESH_DB_DSN")
 			if err != nil {
 				return err
@@ -89,6 +98,7 @@ func main() {
 		},
 		Run: func(cmd *cobra.Command, args []string) {
 			logging.Setup(logging.Options{Level: logLevel, Format: logFormat})
+			logger.Infof("Agent Mesh Control Plane starting (version=%s, fips: %s)", version.String(), fipsmode.Summary())
 
 			if issuerFlags.Empty() {
 				logger.Fatalf("OIDC issuer is required (use --issuer or --workload-issuer flag)")
@@ -161,6 +171,7 @@ func main() {
 				AdminToken:                  adminToken,
 				AutoApproveEnrollment:       autoApproveEnrollment,
 				STSIssuerURL:                stsIssuerURL,
+				FIPS:                        fipsFlag || fipsmode.Active(),
 			}
 
 			srv, err := controlplane.NewServer(opts, store)
@@ -179,7 +190,7 @@ func main() {
 			if err != nil {
 				logger.Fatalf("Invalid --ca-cert: %v", err)
 			}
-			mesh, err := controlplane.NewMeshPublisher(cmd.Context(), store, meshReconnectInterval, controlplane.WithMeshPublisherTLSClientConfig(wsTLSConfig))
+			mesh, err := controlplane.NewMeshPublisherWithFIPS(cmd.Context(), store, meshReconnectInterval, fipsFlag || fipsmode.Active(), controlplane.WithMeshPublisherTLSClientConfig(wsTLSConfig))
 			if err != nil {
 				logger.Fatalf("Failed to start mesh event publisher: %v", err)
 			}
@@ -233,10 +244,11 @@ func main() {
 	rootCmd.Flags().DurationVar(&meshReconnectInterval, "mesh-reconnect-interval", controlplane.DefaultMeshReconnectInterval, "How often the event publisher re-reads the router leases and dials any router it is not connected to.")
 	rootCmd.Flags().StringVar(&adminTokenPath, "admin-token-path", "", "Path to file containing the token for authenticating policy REST API requests (or env AGENTMESH_ADMIN_TOKEN)")
 	rootCmd.Flags().StringVar(&stsIssuerURL, "sts-issuer-url", "", "Canonical external URL of this control plane for OIDC/STS issuer and discovery metadata (or env AGENTMESH_STS_ISSUER_URL)")
-	rootCmd.Flags().BoolVar(&insecureSkipTLSVerify, "insecure-skip-tls-verify", false, "Skip TLS verification for OIDC providers")
+	rootCmd.Flags().BoolVar(&insecureSkipTLSVerify, "insecure-skip-tls-verify", false, "Skip TLS verification when fetching OIDC issuer metadata and keys. Risk: anyone on the path to the provider can then forge the identities this control plane admits. Use only for a cluster issuer served with the cluster CA, or a local development issuer.")
 	rootCmd.Flags().StringVar(&logLevel, "log-level", "info", "Log level (debug, info, warn, error)")
 	rootCmd.Flags().StringVar(&logFormat, "log-format", "text", "Log format (text, json)")
 	rootCmd.Flags().BoolVar(&autoApproveEnrollment, "auto-approve-enrollment", false, "Auto-approve valid bootstrap token enrollment requests")
+	rootCmd.PersistentFlags().BoolVar(&fipsFlag, "fips", fipsmode.BuildStrict(), "Require strict FIPS 140-3 runtime enforcement (or env AGENTMESH_FIPS=true); requires a validated Go cryptographic module (GOFIPS140=v1.26.0) and GODEBUG=fips140=only")
 
 	adminCmd := &cobra.Command{
 		Use:   "admin",

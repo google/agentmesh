@@ -234,8 +234,8 @@ func TestBuildPolicyRulesRendersHTTPGrants(t *testing.T) {
 	}
 	texts := PolicyRuleTexts(rules)
 	for _, want := range []string{
-		`granted_service_set("mcp", ["tools"]) <- role("contractor")`,
-		`role_http_method_ok("contractor", "egress", "mam.internal.example.com") <- role("contractor"), method($m), ["GET"].contains($m)`,
+		`granted_service_set("mcp", {"tools"}) <- role("contractor")`,
+		`role_http_method_ok("contractor", "egress", "mam.internal.example.com") <- role("contractor"), method($m), {"GET"}.contains($m)`,
 		`role_http_path_ok("contractor", "egress", "mam.internal.example.com") <- role("contractor"), path($p), $p.starts_with("/v2/public/")`,
 		`granted_service_exact("egress", "mam.internal.example.com") <- role("contractor"), service("egress", "mam.internal.example.com"), role_http_method_ok("contractor", "egress", "mam.internal.example.com"), role_http_path_ok("contractor", "egress", "mam.internal.example.com")`,
 	} {
@@ -380,5 +380,42 @@ func TestCrossRoleHTTPGrantsNoCartesianProduct(t *testing.T) {
 	}
 	if eval("GET", "/issues/42") {
 		t.Error("GET /issues/42 allowed for alice: cross-role Cartesian product!")
+	}
+}
+
+func TestQuoteStringSet(t *testing.T) {
+	tests := []struct {
+		name   string
+		values []string
+		want   string
+	}{
+		{
+			name:   "empty set uses Biscuit v3.3 empty set literal",
+			values: nil,
+			want:   `{,}`,
+		},
+		{
+			name:   "single entry",
+			values: []string{"GET"},
+			want:   `{"GET"}`,
+		},
+		{
+			name:   "deduplicated and sorted entries",
+			values: []string{"POST", "GET", "GET"},
+			want:   `{"GET", "POST"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := quoteStringSet(tt.values)
+			if got != tt.want {
+				t.Fatalf("quoteStringSet(%v) = %q, want %q", tt.values, got, tt.want)
+			}
+			// Verify the rendered set parses back as a Datalog Set expression.
+			if _, err := ParseDatalogRules([]string{`ok($m) <- method($m), ` + got + `.contains($m)`}); err != nil {
+				t.Fatalf("rendered set %q failed to parse as a Datalog rule: %v", got, err)
+			}
+		})
 	}
 }

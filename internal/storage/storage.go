@@ -40,6 +40,14 @@ var (
 	// when the request is no longer pending: someone else approved or
 	// rejected it first.
 	ErrEnrollmentAlreadyResolved = errors.New("enrollment request is already resolved")
+
+	// ErrPolicyEpochConflict is returned by SavePolicyConfigWithApproval when
+	// the persisted policy_epoch no longer matches the caller's expectedEpoch.
+	ErrPolicyEpochConflict = errors.New("policy epoch conflict")
+
+	// ErrRestoreReseedRateLimited is returned when a peer exceeds the durable
+	// per-peer restore_reseed_records cap.
+	ErrRestoreReseedRateLimited = errors.New("restore reseed record limit exceeded")
 )
 
 // KeyPair holds cryptographic key information.
@@ -67,9 +75,32 @@ type RouterLease struct {
 	DHTSize        int
 	// The router's load as of this lease: open inbound connections and the
 	// number it accepts. Listed on /info for members to choose routers by.
-	Connections     int
-	ConnectionLimit int
-	IngressURL      string
+	Connections      int
+	ConnectionLimit  int
+	IngressURL       string
+	Stratum          api.NetworkStratum
+	OperatorDomain   string
+	VRFPublicKeyP256 []byte
+	RedactPeerGraph  bool
+}
+
+// DirectoryEpochState holds the singleton durable Kademlia overlay epoch,
+// 32-byte salt, and latest sequenced revocation head shared across restarts
+// and control-plane replicas.
+type DirectoryEpochState struct {
+	QuorumEpoch        uint64
+	KademliaEpochSalt  []byte
+	RevocationHeadSeq  uint64
+	RevocationHeadHash []byte
+}
+
+// RouterAuthorization stores control-plane-attested topology metadata for a
+// router (never derived from self-declared enrollment labels).
+type RouterAuthorization struct {
+	PeerID           string
+	AllowedStratum   api.NetworkStratum
+	OperatorDomain   string
+	VRFPublicKeyP256 []byte
 }
 
 // User represents a human identity in the mesh.
@@ -116,6 +147,17 @@ type EnrolledNode struct {
 	// it falls silent (DeleteSilentBootstrapNodes), where a regular one is
 	// kept for the full retention. Copied from the token at enrollment.
 	Ephemeral bool
+
+	// Control-plane-verified cryptographic hardware posture persisted at
+	// enrollment/refresh so refreshes, /token/exchange, and /sts/token re-mint
+	// and enforce non-declarable Block-0 hardware facts consistently.
+	HWTier           api.HardwareTier
+	HWFamily         string
+	HWKeyHash        []byte
+	TupleDigest      []byte
+	HWAttestedAt     time.Time
+	HWCapMask        uint64
+	AuditorTierFloor api.HardwareTier
 }
 
 // NodeState is what CheckAdmission says of a node at some instant. "admitted"
@@ -213,6 +255,12 @@ type EnrollmentRequest struct {
 	// approving admin; approval attests them into the minted biscuit.
 	Labels       map[string]string
 	BiscuitToken []byte
+	HWTier       api.HardwareTier
+	HWFamily     string
+	HWKeyHash    []byte
+	TupleDigest  []byte
+	HWAttestedAt time.Time
+	HWCapMask    uint64
 	CreatedAt    time.Time
 	ResolvedAt   *time.Time
 	ResolvedBy   string
@@ -312,6 +360,11 @@ type Store interface {
 
 	// IsIdentityBanned checks if an identity is currently banned.
 	IsIdentityBanned(ctx context.Context, identity string) (bool, error)
+
+	// ListBannedIdentities returns every currently banned OIDC identity key
+	// ("issuer|subject") sorted lexicographically so /revocations can publish
+	// RevokedSubjectDigests for offline catch-up.
+	ListBannedIdentities(ctx context.Context) ([]string, error)
 
 	// ListBannedPeerIDs returns the peer IDs of every currently banned node.
 	// Callers publish this as the complete ban set (see
@@ -494,6 +547,115 @@ type Store interface {
 
 	// IsBiscuitRevoked checks if the given base64url-encoded revocation ID is currently revoked.
 	IsBiscuitRevoked(ctx context.Context, revocationID string, now time.Time) (bool, error)
+
+	// SaveRevokedHWKey persists a canonical 32-byte H(PK_hw) revocation until expiresAt.
+	SaveRevokedHWKey(ctx context.Context, hwKeyHash []byte, expiresAt time.Time) error
+
+	// ListRevokedHWKeys returns all unexpired revoked 32-byte H(PK_hw) hashes
+	// as of now without mutating the table.
+	ListRevokedHWKeys(ctx context.Context, now time.Time) (map[[32]byte]time.Time, error)
+
+	// DeleteExpiredRevokedHWKeys prunes revoked hardware key rows whose
+	// expires_at is <= before, returning how many rows were removed.
+	DeleteExpiredRevokedHWKeys(ctx context.Context, before time.Time) (int64, error)
+
+	// IsHWKeyRevoked reports whether the canonical 32-byte H(PK_hw) hash is revoked at now.
+	IsHWKeyRevoked(ctx context.Context, hwKeyHash []byte, now time.Time) (bool, error)
+
+	// SetNodeAuditorTierFloor records a monotonic auditor hardware-tier downgrade floor on peerID.
+	SetNodeAuditorTierFloor(ctx context.Context, peerID string, tier api.HardwareTier) error
+
+	// GetDirectoryEpochState retrieves the durable singleton directory epoch/salt/revocation head.
+	GetDirectoryEpochState(ctx context.Context) (*DirectoryEpochState, error)
+
+	// SaveDirectoryEpochState persists the singleton directory epoch/salt/revocation head.
+	SaveDirectoryEpochState(ctx context.Context, state *DirectoryEpochState) error
+
+	// InitDirectoryEpochStateIfAbsent atomically inserts initial if no singleton
+	// row exists yet (ON CONFLICT DO NOTHING) and returns the persisted row.
+	InitDirectoryEpochStateIfAbsent(ctx context.Context, initial *DirectoryEpochState) (*DirectoryEpochState, error)
+
+	// CompareAndSwapDirectoryEpochState atomically updates the singleton row
+	// strictly when its current (quorum_epoch, revocation_head_seq) match
+	// (expectedEpoch, expectedSeq). Returns true if the row was updated.
+	CompareAndSwapDirectoryEpochState(ctx context.Context, expectedEpoch, expectedSeq uint64, next *DirectoryEpochState) (bool, error)
+
+	// UpsertRouterAuthorization stores or replaces control-plane-attested stratum,
+	// operator domain, and unique P-256 VRF public key for peerID.
+	UpsertRouterAuthorization(ctx context.Context, auth *RouterAuthorization) error
+
+	// GetRouterAuthorization retrieves the router's attested authorization record.
+	GetRouterAuthorization(ctx context.Context, peerID string) (*RouterAuthorization, error)
+
+	// DeleteRouterAuthorization removes a router's attested authorization record.
+	DeleteRouterAuthorization(ctx context.Context, peerID string) error
+
+	// SaveRevokedIntermediateKey durably records a revoked Tier-1 intermediate
+	// key_id until expiresAt (monotonically extending expiresAt on conflict).
+	SaveRevokedIntermediateKey(ctx context.Context, keyID uint32, expiresAt time.Time) error
+
+	// HasAnyPlaintextSigningKeys reports the total number of rows (including
+	// expired rows) stored in the SQL Ed25519 keyring and OIDC ES256 keyring.
+	HasAnyPlaintextSigningKeys(ctx context.Context) (edCount, oidcCount int, err error)
+
+	// ListRevokedIntermediateKeys returns revoked Tier-1 key IDs without
+	// mutating the table. When now is zero, all recorded revocations (including
+	// expired ones) are returned; otherwise only rows with expires_at > now.
+	ListRevokedIntermediateKeys(ctx context.Context, now time.Time) (map[uint32]time.Time, error)
+
+	// IsIntermediateKeyRevoked reports whether keyID is durably revoked. When
+	// now is zero, any recorded revocation matches regardless of expires_at.
+	IsIntermediateKeyRevoked(ctx context.Context, keyID uint32, now time.Time) (bool, error)
+
+	// IsAdminApprovalDigestConsumed reports whether digest is currently stored
+	// in consumed_admin_approvals and has not yet expired relative to now.
+	IsAdminApprovalDigestConsumed(ctx context.Context, digest [32]byte, now time.Time) (bool, error)
+
+	// ConsumeAdminApprovalDigest atomically records a 32-byte consumed
+	// AdminApprovalBundle digest until expiresAt, pruning expired rows first.
+	// Returns (true, nil) if newly recorded, (false, nil) if already consumed
+	// or if the unexpired table exceeds maxEntries.
+	ConsumeAdminApprovalDigest(ctx context.Context, digest [32]byte, expiresAt, now time.Time, maxEntries int) (bool, error)
+
+	// DeleteAdminApprovalDigest removes a previously consumed digest (used to
+	// roll back on a transient downstream write failure).
+	DeleteAdminApprovalDigest(ctx context.Context, digest [32]byte) error
+
+	// GetPolicyEpoch returns the durable monotonically increasing policy epoch
+	// (starting at 1 before the first policy update).
+	GetPolicyEpoch(ctx context.Context) (uint64, error)
+
+	// GetPolicySnapshot returns roles, bindings, egress destinations,
+	// optional gateway policy, and policy_epoch from a single consistent
+	// database snapshot transaction.
+	GetPolicySnapshot(ctx context.Context) ([]*api.PolicyRole, []*api.PolicyBinding, []*api.EgressDestination, *api.GatewayPolicy, uint64, error)
+
+	// SavePolicyConfigWithApproval atomically verifies expectedEpoch (when
+	// non-nil, returning ErrPolicyEpochConflict on mismatch), consumes
+	// approvalDigest (when non-nil), replaces the policy config, and increments
+	// policy_epoch in a single database transaction. Returns (false, 0, nil) if
+	// the digest was already consumed or the replay table is saturated.
+	SavePolicyConfigWithApproval(ctx context.Context, cfg *api.PolicyConfig, expectedEpoch *uint64, approvalDigest *[32]byte, expiresAt, now time.Time, maxEntries int) (bool, uint64, error)
+
+	// RecordRestoreReseed durably records a Stage-1 post-restore reseed request
+	// for (peerID, entropyEpoch, vmgenid, cloneNonceHW) and returns whether a
+	// snapshot clone was detected (same (peerID, entropyEpoch) seen before,
+	// changed vmgenid, or entropyEpoch <= last recorded epoch) and whether the
+	// exact (peerID, entropyEpoch, cloneNonceHW) triple was already recorded.
+	// Serialized per peer on both PostgreSQL (advisory lock) and SQLite
+	// (BEGIN IMMEDIATE). Detailed nonce records are pruned per peer after 30
+	// days (up to 1024 active records per peer); node_last_reseed is retained
+	// per peer so stale-epoch snapshot restores remain detectable after pruning.
+	RecordRestoreReseed(ctx context.Context, peerID string, entropyEpoch uint64, vmgenid, cloneNonceHW []byte, now time.Time) (cloneDetected bool, duplicateNonce bool, err error)
+
+	// GetPartitionEpochAnchor returns the durable partition horizon anchor timestamp
+	// previously pinned for quorumEpoch, or (zero, false, nil) if none is set.
+	GetPartitionEpochAnchor(ctx context.Context, quorumEpoch uint64) (time.Time, bool, error)
+
+	// PinOrGetPartitionEpochAnchor atomically records candidate as the server-owned
+	// partition horizon anchor timestamp for quorumEpoch if none is stored yet, and
+	// returns the durable anchor timestamp for quorumEpoch.
+	PinOrGetPartitionEpochAnchor(ctx context.Context, quorumEpoch uint64, candidate time.Time) (time.Time, error)
 
 	// Close closes the underlying database connection.
 	Close() error

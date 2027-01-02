@@ -82,37 +82,90 @@ func TargetFactsFromBiscuit(b *biscuit.Biscuit, trustedKeys []ed25519.PublicKey,
 	return out, nil
 }
 
+// TargetFactsFromBiscuitWithScope verifies a provider's own Biscuit via
+// VerifyBiscuitWithScopeAuthorizer (supporting local-dev legacy keys, external KMS/HSM or BFT threshold
+// Tier-0 Ed25519/P-256 roots, and Tier-1 intermediate issuer certs) and
+// extracts its target_fact(type, val) facts.
+func TargetFactsFromBiscuitWithScope(raw []byte, timeout time.Duration, opts ScopedVerifyOptions) ([]biscuit.Fact, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("provider biscuit verification failed: empty biscuit")
+	}
+	if len(raw) > maxTier1BiscuitBytes {
+		return nil, fmt.Errorf("provider biscuit verification failed: size %d exceeds maximum %d bytes", len(raw), maxTier1BiscuitBytes)
+	}
+	if !opts.RequireStrictRootKeyID && len(opts.TrustedTier0) == 0 {
+		parsed, err := UnmarshalInboundWithOptions(raw, opts.Inbound)
+		if err != nil {
+			return nil, fmt.Errorf("failed to unmarshal node identity: %w", err)
+		}
+		if parsed.Biscuit.RootKeyID() == nil {
+			return TargetFactsFromBiscuit(parsed.Biscuit, opts.TrustedLegacy, timeout)
+		}
+	}
+	_, auth, _, _, _, _, err := VerifyBiscuitWithScopeAuthorizer(raw, "", timeout, opts)
+	if err != nil {
+		return nil, fmt.Errorf("provider biscuit verification failed: %w", err)
+	}
+	var out []biscuit.Fact
+	for _, rule := range api.TargetFactRules {
+		factSet, qErr := auth.Query(rule)
+		if qErr != nil {
+			return nil, fmt.Errorf("failed to query target facts: %w", qErr)
+		}
+		for _, fact := range factSet {
+			out = append(out, fact)
+		}
+	}
+	return out, nil
+}
+
 // IngressEvalParams configures Datalog + TAR + ServiceIngress.allow evaluation
 // for an external HTTP ingress request in INGRESS_AUTH_MODE_EDGE. Method and
 // Path are present on every ingress request (it is HTTP); the credential is a
 // bearer over HTTPS, so there is no connection peer to bind it to.
 type IngressEvalParams struct {
-	ServiceType        string
-	ServiceName        string
-	Method             string
-	Path               string
-	MCPTool            string
-	AllowMCPStreamInit bool
-	TargetFacts        []biscuit.Fact
-	MeshPolicyRules    []biscuit.Rule
-	LocalPolicies      []biscuit.Policy
-	LocalChecks        []biscuit.Check
-	LocalRules         []biscuit.Rule
-	Allow              []string
-	RequireTaskScope   bool
-	MaxTaskTTL         time.Duration
-	Timeout            time.Duration
+	ServiceType          string
+	ServiceName          string
+	Method               string
+	Path                 string
+	MCPTool              string
+	AllowMCPStreamInit   bool
+	TargetFacts          []biscuit.Fact
+	MeshPolicyRules      []biscuit.Rule
+	LocalPolicies        []biscuit.Policy
+	LocalChecks          []biscuit.Check
+	LocalRules           []biscuit.Rule
+	Allow                []string
+	RequireTaskScope     bool
+	MaxTaskTTL           time.Duration
+	Timeout              time.Duration
+	AuditorTierFloorRank int64
+	RequireHWPoP         bool
+	HWPoPPreCheckOnly    bool
+	HWPoPTarget          string
+	HWPoPNonceCache      *HWPoPNonceCache
+	TargetFlowRoles      []api.FlowRole
+	TargetScope          string
+	PayloadSHA256        []byte
+	DeclassifyNonceCache *HWPoPNonceCache
+	Now                  time.Time
 }
 
 func (p IngressEvalParams) meshRequest() MeshRequest {
 	return MeshRequest{
-		ServiceType:        p.ServiceType,
-		ServiceName:        p.ServiceName,
-		HasHTTP:            p.Method != "",
-		Method:             p.Method,
-		Path:               p.Path,
-		MCPTool:            p.MCPTool,
-		AllowMCPStreamInit: p.AllowMCPStreamInit,
+		ServiceType:          p.ServiceType,
+		ServiceName:          p.ServiceName,
+		HasHTTP:              p.Method != "",
+		Method:               p.Method,
+		Path:                 p.Path,
+		MCPTool:              p.MCPTool,
+		AllowMCPStreamInit:   p.AllowMCPStreamInit,
+		AuditorTierFloorRank: p.AuditorTierFloorRank,
+		RequireHWPoP:         p.RequireHWPoP,
+		HWPoPPreCheckOnly:    p.HWPoPPreCheckOnly,
+		HWPoPTarget:          p.HWPoPTarget,
+		HWPoPNonceCache:      p.HWPoPNonceCache,
+		Now:                  p.Now,
 	}
 }
 
@@ -128,17 +181,22 @@ func (p IngressEvalParams) meshPolicy() MeshPolicy {
 
 // IngressCallerResult describes an authorized external ingress caller.
 type IngressCallerResult struct {
-	Principal     string
-	Roles         []string
-	Labels        map[string]string
-	Claims        map[string][]string
-	TaskName      string
-	ActorNodeID   string
-	IdentityFacts map[string][]string
+	Principal       string
+	Roles           []string
+	Labels          map[string]string
+	Claims          map[string][]string
+	TaskName        string
+	ActorNodeID     string
+	IdentityFacts   map[string][]string
+	EffectiveHWRank int64
+	EffectiveHWTier api.HardwareTier
+	HWFamily        string
 }
 
-func runIngressAuthorizer(authorizer biscuit.Authorizer, p IngressEvalParams) ([]string, error) {
-	if err := AuthorizeMeshRequest(authorizer, p.meshRequest(), p.meshPolicy()); err != nil {
+func runIngressAuthorizer(authorizer biscuit.Authorizer, p IngressEvalParams, parsed *ParsedInboundBiscuit) ([]string, error) {
+	req := p.meshRequest()
+	req.ParsedInbound = parsed
+	if err := AuthorizeMeshRequest(authorizer, req, p.meshPolicy()); err != nil {
 		return nil, err
 	}
 
@@ -175,16 +233,20 @@ func ValidateIngressCallerPreDial(claims *VerifiedBiscuitClaims, p IngressEvalPa
 	if (p.RequireTaskScope || p.MaxTaskTTL > 0) && len(claims.TaskRules) == 0 {
 		return nil, fmt.Errorf("task-scoped credential (tar_block) is required")
 	}
+	evalNow := p.Now
+	if evalNow.IsZero() {
+		evalNow = time.Now()
+	}
 	if p.MaxTaskTTL > 0 {
 		if claims.Expiration.IsZero() {
 			return nil, fmt.Errorf("credential expiration is required when max_task_ttl is configured")
 		}
-		if remaining := time.Until(claims.Expiration); remaining > p.MaxTaskTTL {
+		if remaining := claims.Expiration.Sub(evalNow); remaining > p.MaxTaskTTL {
 			return nil, fmt.Errorf("credential remaining lifetime %s exceeds max_task_ttl %s", remaining.Round(time.Second), p.MaxTaskTTL)
 		}
 	}
 	if len(claims.TaskRules) > 0 {
-		if err := api.EvaluateTaskRules(claims.TaskRules, p.meshRequest().TaskRequest(), time.Now()); err != nil {
+		if err := api.EvaluateTaskRules(claims.TaskRules, p.meshRequest().TaskRequest(), evalNow); err != nil {
 			return nil, err
 		}
 	}
@@ -206,13 +268,34 @@ func AuthorizeIngressDelegatedBiscuit(claims *VerifiedBiscuitClaims, p IngressEv
 		return nil, err
 	}
 
-	authorizer, err := newAuthorizer(claims.Biscuit, claims.VerifyingKey, p.Timeout)
+	authorizer, err := claims.NewAuthorizer(p.Timeout)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create biscuit authorizer: %w", err)
 	}
-	roles, err := runIngressAuthorizer(authorizer, p)
+	roles, err := runIngressAuthorizer(authorizer, p, claims.Parsed)
 	if err != nil {
 		return nil, err
+	}
+	// Enforce chronological runtime tainting and P-256 tp_declassify on
+	// external HTTP ingress (/mesh/ingress/1.0.0) using the root-verified
+	// authorizer (never allowing tainted Biscuits to bypass via edge ingress).
+	if claims.Parsed != nil && (len(claims.Parsed.TaskRules) > 0 || len(claims.Parsed.ThirdPartyBlocks) > 0) {
+		targetScope := p.TargetScope
+		if targetScope == "" && p.ServiceType != "" && p.ServiceName != "" {
+			targetScope = api.CanonicalServiceKey(p.ServiceType + "://" + p.ServiceName)
+		}
+		if _, tErr := EvaluateTaskAndTaintChain(claims.Parsed, TaintEvaluationRequest{
+			TaskRequest:          p.meshRequest().TaskRequest(),
+			TargetFlowRoles:      p.TargetFlowRoles,
+			TargetScope:          targetScope,
+			PayloadSHA256:        p.PayloadSHA256,
+			DeclassifyNonceCache: p.DeclassifyNonceCache,
+			PreCheckOnly:         p.HWPoPPreCheckOnly,
+			Authorizer:           authorizer,
+			Now:                  p.Now,
+		}); tErr != nil {
+			return nil, tErr
+		}
 	}
 
 	actorNodeID := claims.ActorNodePeerID
@@ -236,13 +319,26 @@ func AuthorizeIngressDelegatedBiscuit(claims *VerifiedBiscuitClaims, p IngressEv
 		}
 	}
 
+	effRank := claims.EffectiveHWRank
+	if p.AuditorTierFloorRank > effRank {
+		effRank = p.AuditorTierFloorRank
+	}
+	effTier, tErr := api.HardwareTierFromRank(effRank)
+	if tErr != nil {
+		effTier = api.HardwareTier_HARDWARE_TIER_4_SOFTWARE_ONLY
+		effRank = api.HardwareRankSoftwareOnly
+	}
+
 	return &IngressCallerResult{
-		Principal:     claims.Principal(),
-		Roles:         roles,
-		Labels:        labels,
-		Claims:        attestedClaims,
-		TaskName:      claims.InnermostTaskName(),
-		ActorNodeID:   actorNodeID,
-		IdentityFacts: idMap,
+		Principal:       claims.Principal(),
+		Roles:           roles,
+		Labels:          labels,
+		Claims:          attestedClaims,
+		TaskName:        claims.InnermostTaskName(),
+		ActorNodeID:     actorNodeID,
+		IdentityFacts:   idMap,
+		EffectiveHWRank: effRank,
+		EffectiveHWTier: effTier,
+		HWFamily:        claims.HWFamily,
 	}, nil
 }

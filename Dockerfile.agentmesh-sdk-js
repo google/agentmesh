@@ -9,7 +9,7 @@
 # need; it is not a dependency of the SDK.
 
 # Stage 1: Build
-FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS builder
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS builder
 WORKDIR /src
 COPY sdk/js/package.json sdk/js/package-lock.json sdk/js/.npmrc ./
 RUN npm ci --no-fund --no-audit
@@ -28,7 +28,11 @@ RUN npm run build && npm run examples \
     && node -e 'import("@a2a-js/sdk")'
 
 # Stage 2: Final
-FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
+# Remove unused global package managers (npm, corepack, yarn) from the runtime
+# stage so transitive npm CLI dependencies do not expand the attack surface.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack \
+    /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /opt/yarn*
 WORKDIR /app
 COPY --from=builder --chown=node:node /src/package.json ./
 COPY --from=builder --chown=node:node /src/dist ./dist

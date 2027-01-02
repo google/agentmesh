@@ -60,11 +60,11 @@ let routerAddr: string;
 
 /** One ed25519 key usable both as a biscuit root and for plain signatures. */
 class SigningKey {
-  readonly biscuit: InstanceType<Wasm["KeyPair"]>;
+  readonly biscuit: InstanceType<Wasm["PrivateKey"]>;
   readonly identity: Identity;
   constructor() {
-    this.biscuit = new wasm.KeyPair(wasm.SignatureAlgorithm.Ed25519);
-    this.identity = Identity.fromSeed(new Uint8Array(Buffer.from(this.biscuit.getPrivateKey().toString().replace(/^ed25519-private\//, ""), "hex")));
+    this.biscuit = new wasm.PrivateKey(wasm.SignatureAlgorithm.Ed25519);
+    this.identity = Identity.fromSeed(new Uint8Array(Buffer.from(this.biscuit.toString().replace(/^ed25519-private\//, ""), "hex")));
   }
   get pub(): Uint8Array {
     return this.identity.publicKeyRaw;
@@ -74,7 +74,7 @@ class SigningKey {
     b.addFact(wasm.Fact.fromString(`node(${JSON.stringify(peerId)})`));
     b.addFact(wasm.Fact.fromString("expiration(2035-01-01T00:00:00Z)"));
     b.addFact(wasm.Fact.fromString(`role(${JSON.stringify(role)})`));
-    return b.build(this.biscuit.getPrivateKey()).toBytes();
+    return b.build(this.biscuit).toBytes();
   }
 }
 

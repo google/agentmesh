@@ -16,6 +16,8 @@ package node
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -24,6 +26,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +36,9 @@ import (
 	cpclient "github.com/google/agentmesh/internal/controlplane/client"
 	"github.com/google/agentmesh/internal/credprovider"
 	"github.com/google/agentmesh/internal/envoy"
+	"github.com/google/agentmesh/internal/fipsmode"
+	"github.com/google/agentmesh/internal/identity"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -128,9 +134,13 @@ func newEgressServiceForNode(node *AgentMeshNode, d *api.EgressDestination, secr
 		node:        node,
 		destination: cloned,
 		info: &api.ServiceInfo{
-			Type:        api.ServiceType_SERVICE_TYPE_EGRESS,
-			Name:        d.GetName(),
-			Description: "egress to " + target.Scheme + "://" + target.Host,
+			Type:                 api.ServiceType_SERVICE_TYPE_EGRESS,
+			Name:                 d.GetName(),
+			Description:          "egress to " + target.Scheme + "://" + target.Host,
+			FlowRoles:            defaultEgressFlowRoles(d.GetFlowRoles()),
+			TaintLabels:          slices.Clone(d.GetTaintLabels()),
+			MinCallerHwTier:      d.GetMinHwTier(),
+			RequiredCallerHwCaps: d.GetRequiredHwCaps(),
 		},
 		target:         target,
 		secretsDir:     secretsDir,
@@ -148,18 +158,30 @@ func (s *EgressService) initExchanger() {
 		return
 	}
 	if b := s.destination.GetBroker(); b != nil {
+		var brokerHTTP *http.Client
+		if s.node != nil {
+			brokerHTTP = s.node.restoreGatedHTTPClient(15 * time.Second)
+		}
 		switch kind := b.GetKind().(type) {
 		case *api.CredentialBroker_OidcFederation:
 			if kind.OidcFederation != nil {
-				s.exchanger = credprovider.NewOIDCFederationExchanger(s.destination.GetName(), kind.OidcFederation, s.mintBorderJWT, nil)
+				ex := credprovider.NewOIDCFederationExchanger(s.destination.GetName(), kind.OidcFederation, s.mintBorderJWT, brokerHTTP)
+				if s.node != nil {
+					ex.SetRevocationCheck(s.node.isBrokerTagsRevoked)
+				}
+				s.exchanger = ex
 			}
 		case *api.CredentialBroker_AwsAssumeRole:
 			if kind.AwsAssumeRole != nil {
-				s.exchanger = credprovider.NewAWSAssumeRoleExchanger(s.destination.GetName(), kind.AwsAssumeRole, s.mintBorderJWT, nil)
+				ex := credprovider.NewAWSAssumeRoleExchanger(s.destination.GetName(), kind.AwsAssumeRole, s.mintBorderJWT, brokerHTTP)
+				if s.node != nil {
+					ex.SetRevocationCheck(s.node.isBrokerTagsRevoked)
+				}
+				s.exchanger = ex
 			}
 		case *api.CredentialBroker_PlatformIdentity:
 			if kind.PlatformIdentity != nil {
-				s.exchanger = credprovider.NewPlatformIdentityExchanger(s.destination.GetName(), kind.PlatformIdentity, nil)
+				s.exchanger = credprovider.NewPlatformIdentityExchanger(s.destination.GetName(), kind.PlatformIdentity, brokerHTTP)
 			}
 		}
 	}
@@ -169,11 +191,8 @@ func (s *EgressService) mintBorderJWT(ctx context.Context, destination, audience
 	if s.node == nil {
 		return "", time.Time{}, errors.New("egress service has no node attached for STS minting")
 	}
-	biscuitBytes := CallerBiscuitFromContext(ctx)
-	if len(biscuitBytes) == 0 {
-		biscuitBytes = s.node.GetIdentity()
-	}
-	resp, err := s.node.MintBorderJWT(ctx, biscuitBytes, destination, audience)
+	payloadDigest, _ := declassifiedPayloadFromContext(ctx)
+	resp, err := s.node.MintBorderJWTWithPayload(ctx, CallerBiscuitFromContext(ctx), destination, audience, payloadDigest)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -212,6 +231,27 @@ func (s *EgressService) SetExchanger(ex CloudTokenExchanger) {
 	s.isStaticSecret = false
 }
 
+// egressSplitTransport routes tracked local taint-domain requests onto a
+// dedicated non-pooling HTTP/1.1 transport so every tracked request always
+// dials an isolated per-request taintGuardedConn (no reuse of idle unguarded
+// connections and no cross-domain HTTP/2 multiplexing).
+type egressSplitTransport struct {
+	pooled      *http.Transport
+	dialGuarded func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func (t *egressSplitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if meta, ok := outboundFlowMetaFromContext(req.Context()); ok && meta.hasLocalDomain && len(meta.flowRoles) > 0 {
+		tr := t.pooled.Clone()
+		tr.DialContext = t.dialGuarded
+		tr.DisableKeepAlives = true
+		tr.ForceAttemptHTTP2 = false
+		tr.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+		return tr.RoundTrip(req)
+	}
+	return t.pooled.RoundTrip(req)
+}
+
 // Init builds the reverse proxy and confirms the named credential is
 // readable, so a destination whose credential the platform did not deliver is
 // refused here, visibly, instead of answering 502 to every request.
@@ -229,22 +269,65 @@ func (s *EgressService) Init(ctx context.Context) error {
 		s.signer = signer
 	}
 	allowLocal := s.allowsLocalTarget()
-	var baseTransport *http.Transport
+	dialGuarded := func(ctx context.Context, _, addr string) (net.Conn, error) {
+		if s.node != nil && s.node.restoreFrozen.Load() {
+			return nil, ErrRestoreGateFrozen
+		}
+		conn, err := dialSafeEgressTCP(ctx, addr, allowLocal)
+		if err != nil {
+			return nil, err
+		}
+		if s.node != nil {
+			if meta, ok := outboundFlowMetaFromContext(ctx); ok && meta.hasLocalDomain && len(meta.flowRoles) > 0 {
+				gc, gErr := newTaintGuardedConn(conn, &s.node.taintCtrl, &s.node.activeStreams, meta, s.node.inboundVerifyOptions())
+				if gErr != nil {
+					return nil, gErr
+				}
+				if s.node.restoreFrozen.Load() {
+					HardRSTConn(conn)
+					_ = gc.Close()
+					return nil, ErrRestoreGateFrozen
+				}
+				return gc, nil
+			}
+			if s.node.restoreFrozen.Load() {
+				HardRSTConn(conn)
+				return nil, ErrRestoreGateFrozen
+			}
+		}
+		return conn, nil
+	}
+	var pooledBase *http.Transport
+	fipsActive := (s.node != nil && s.node.config.FIPS) || fipsmode.Active()
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
 		cloned := dt.Clone()
-		cloned.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
-			return dialSafeEgressTCP(ctx, addr, allowLocal)
+		tlsCfg, err := fipsmode.TLSConfigForMode(cloned.TLSClientConfig, fipsActive)
+		if err != nil {
+			return fmt.Errorf("egress TLS config: %w", err)
 		}
-		baseTransport = cloned
+		cloned.TLSClientConfig = tlsCfg
+		cloned.DialContext = dialGuarded
+		pooledBase = cloned
 	} else {
-		baseTransport = &http.Transport{
-			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-				return dialSafeEgressTCP(ctx, addr, allowLocal)
-			},
+		tlsCfg, err := fipsmode.TLSConfigForMode(nil, fipsActive)
+		if err != nil {
+			return fmt.Errorf("egress TLS config: %w", err)
+		}
+		pooledBase = &http.Transport{
+			TLSClientConfig: tlsCfg,
+			DialContext:     dialGuarded,
 		}
 	}
-	s.proxyTransport = baseTransport
-	var proxyTransport http.RoundTripper = baseTransport
+	s.proxyTransport = pooledBase
+	// Tracked local taint-domain requests never share pooled HTTP/1.1 idle
+	// connections or multiplexed HTTP/2 connections across domains; each
+	// tracked request uses a dedicated non-pooling HTTP/1.1 Transport so
+	// dialGuarded always constructs an isolated per-request taintGuardedConn
+	// with SO_LINGER=0 hard-RST semantics.
+	var proxyTransport http.RoundTripper = &egressSplitTransport{
+		pooled:      pooledBase,
+		dialGuarded: dialGuarded,
+	}
 	if s.signer != nil {
 		proxyTransport = &egressSigningRoundTripper{base: proxyTransport, svc: s}
 	}
@@ -257,7 +340,7 @@ func (s *EgressService) Init(ctx context.Context) error {
 				refuse(w, http.StatusBadGateway, "egress request signing failed", proxyStatusConfigurationError)
 				return
 			}
-			logger.Warnf("[Egress] %s: proxy error: %v", s.info.Name, err)
+			logger.Warnw("[Egress] Proxy error", "destination", s.info.Name, "error", err)
 			w.WriteHeader(http.StatusBadGateway)
 		},
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -285,6 +368,9 @@ func (s *EgressService) Init(ctx context.Context) error {
 						break
 					}
 				}
+			}
+			if meta, ok := outboundFlowMetaFromContext(pr.In.Context()); ok && meta.hasLocalDomain && len(meta.flowRoles) > 0 {
+				pr.Out.Close = true
 			}
 			// What the caller sent authenticated it to the node, and what the
 			// node knows about the caller is for policy; none of it is for the
@@ -407,7 +493,7 @@ func (s *EgressService) extractCallerContext(ctx context.Context) egressCallerCo
 		if pid, err := s.node.localPeerID(); err == nil {
 			ec.actorNode = pid.String()
 		} else {
-			logger.Warnf("[Egress] %s: failed to resolve local peer ID for caller context: %v", s.info.Name, err)
+			logger.Warnw("[Egress] Failed to resolve local peer ID for caller context", "destination", s.info.Name, "error", err)
 		}
 	}
 	rawBiscuit := CallerBiscuitFromContext(ctx)
@@ -430,18 +516,100 @@ func (s *EgressService) extractCallerContext(ctx context.Context) egressCallerCo
 			ec.rules = claims.TaskRules
 			return ec
 		} else {
-			logger.Debugf("[Egress] %s: failed to verify caller biscuit for egress context: %v", s.info.Name, err)
+			logger.Debugw("[Egress] Failed to verify caller biscuit for egress context", "destination", s.info.Name, "error", err)
 		}
 	}
 	return ec
 }
 
-func (s *EgressService) resolveAuthorization(ctx context.Context) (string, egressCallerContext, error) {
-	ec := s.extractCallerContext(ctx)
-	if s.exchanger == nil {
-		return "", ec, nil
+func (s *EgressService) verifyCallerContext(ctx context.Context) (egressCallerContext, tokenCacheTags, bool, error) {
+	var ec egressCallerContext
+	var tags tokenCacheTags
+	var localPID peer.ID
+	if s.node != nil {
+		if pid, err := s.node.localPeerID(); err == nil {
+			localPID = pid
+			ec.actorNode = pid.String()
+			if s.node.revocations.IsPeerIDBanned(pid) {
+				return ec, tags, false, fmt.Errorf("egress node %s is banned", pid)
+			}
+			tags.PeerIDs = append(tags.PeerIDs, pid.String())
+		}
 	}
-	tok, _, err := s.exchanger.Exchange(ctx, ec.principal, ec.rules)
+	rawBiscuit := CallerBiscuitFromContext(ctx)
+	if len(rawBiscuit) == 0 && s.node != nil {
+		rawBiscuit = s.node.GetIdentity()
+	}
+	if s.node == nil {
+		return ec, tags, false, nil
+	}
+	if len(rawBiscuit) == 0 {
+		return ec, tags, false, fmt.Errorf("missing caller biscuit for egress %s", s.destination.GetName())
+	}
+	claims, err := s.node.VerifyLocalBiscuit(rawBiscuit)
+	if err != nil {
+		return ec, tags, false, fmt.Errorf("caller biscuit rejected for egress %s: %w", s.destination.GetName(), err)
+	}
+	ec.principal = claims.Principal()
+	ec.roles = claims.Roles
+	ec.claims = claims.Claims
+	ec.labels = claims.Labels
+	if claims.ActorNodePeerID != "" {
+		ec.actorNode = claims.ActorNodePeerID
+	}
+	ec.task = claims.InnermostTaskName()
+	ec.rules = claims.TaskRules
+	tags = tagsFromVerifiedClaims(claims)
+	if localPID != "" && !slices.Contains(tags.PeerIDs, localPID.String()) {
+		tags.PeerIDs = append(tags.PeerIDs, localPID.String())
+	}
+	hasDeclassify := false
+	if claims.Parsed != nil {
+		for _, tp := range claims.Parsed.ThirdPartyBlocks {
+			if tp != nil && tp.Kind == api.FactTPDeclassify {
+				hasDeclassify = true
+				break
+			}
+		}
+	}
+	return ec, tags, hasDeclassify, nil
+}
+
+func (s *EgressService) exchangeToken(ctx context.Context) (string, time.Time, egressCallerContext, error) {
+	var ec egressCallerContext
+	if s.node != nil {
+		var tags tokenCacheTags
+		var hasDeclassify bool
+		var err error
+		ec, tags, hasDeclassify, err = s.verifyCallerContext(ctx)
+		if err != nil {
+			return "", time.Time{}, ec, err
+		}
+		ctx = credprovider.WithCallerRevocationTags(ctx, credprovider.CallerRevocationTags{
+			PeerIDs:        tags.PeerIDs,
+			SubjectDigests: tags.SubjectDigests,
+			BiscuitIDs:     tags.BiscuitIDs,
+			HWKeyHashes:    tags.HWKeyHashes,
+			RootKeyIDs:     tags.RootKeyIDs,
+		})
+		if payloadDigest, _ := declassifiedPayloadFromContext(ctx); hasDeclassify || len(payloadDigest) > 0 {
+			ctx = credprovider.WithBypassCache(ctx)
+		}
+	} else {
+		ec = s.extractCallerContext(ctx)
+	}
+	if s.exchanger == nil {
+		return "", time.Time{}, ec, nil
+	}
+	tok, exp, err := s.exchanger.Exchange(ctx, ec.principal, ec.rules)
+	if err != nil {
+		return "", time.Time{}, ec, err
+	}
+	return tok, exp, ec, nil
+}
+
+func (s *EgressService) resolveAuthorization(ctx context.Context) (string, egressCallerContext, error) {
+	tok, _, ec, err := s.exchangeToken(ctx)
 	if err != nil {
 		return "", ec, err
 	}
@@ -517,13 +685,25 @@ func (n *AgentMeshNode) syncEgressAssignments(ctx context.Context, controlPlaneU
 	if errors.Is(err, cpclient.ErrNotFound) {
 		// A control plane predating egress destinations assigns none; the
 		// node keeps whatever it serves and does not report an error.
-		logger.Debugf("[Egress] control plane %s has no /egress endpoint; no destinations assigned", controlPlaneURL)
+		logger.Debugw("[Egress] Control plane has no /egress endpoint; no destinations assigned", "url", controlPlaneURL)
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return n.applyEgressAssignments(ctx, resp.GetEgress())
+	applyErr := n.applyEgressAssignments(ctx, resp.GetEgress())
+	// Always fetch sanitized mesh-wide egress flow classifications
+	// even if applyEgressAssignments returned a partial error, reconcile/remove
+	// withdrawn destinations, and propagate any metadata fetch error.
+	var metaErr error
+	metaResp, mErr := n.controlPlane(controlPlaneURL).FetchEgressFlowMetadata(ctx, token)
+	if mErr != nil {
+		metaErr = fmt.Errorf("fetch egress flow metadata: %w", mErr)
+		logger.Warnf("[Egress] %v", metaErr)
+	} else if metaResp != nil {
+		n.replaceEgressFlowMetadata(metaResp.GetEgress())
+	}
+	return errors.Join(applyErr, metaErr)
 }
 
 func (n *AgentMeshNode) applyEgressAssignments(ctx context.Context, assigned []*api.EgressDestination) error {
@@ -571,6 +751,7 @@ func (n *AgentMeshNode) applyEgressAssignments(ctx context.Context, assigned []*
 			withdrawStale(d.GetName(), regErr)
 			continue
 		}
+		n.SetServiceFlowMetadata(api.EgressServicePrefix+d.GetName(), defaultEgressFlowRoles(d.GetFlowRoles()), d.GetTaintLabels())
 		registered++
 		logger.Infof("[Egress] Serving egress://%s -> %s (assigned by the control plane)", d.GetName(), api.EgressTargetURL(d))
 	}
@@ -612,7 +793,7 @@ func (n *AgentMeshNode) applyPendingEgress(ctx context.Context) {
 		return
 	}
 	if err := n.applyEgressAssignments(ctx, pending); err != nil {
-		logger.Warnf("[Egress] applying assignments received before start: %v", err)
+		logger.Warnw("[Egress] Applying assignments received before start", "error", err)
 	}
 }
 
@@ -661,29 +842,130 @@ func handleLocalEgress(node *AgentMeshNode, w http.ResponseWriter, r *http.Reque
 		refuse(w, http.StatusForbidden, "Forbidden: provider does not attest the egress floor", proxyStatusDenied)
 		return
 	}
-	identity := node.GetRequestIdentity(r.Context())
-	if len(identity) == 0 {
+	target := api.EgressServicePrefix + host
+	var flowRoles []api.FlowRole
+	var taintLabels []string
+	if svc.Info() != nil {
+		flowRoles = svc.Info().GetFlowRoles()
+		taintLabels = svc.Info().GetTaintLabels()
+	}
+	flowRoles = defaultEgressFlowRoles(flowRoles)
+
+	localPID, _ := node.localPeerID()
+	allowedScopes := []string{target, host}
+	if localPID != "" {
+		allowedScopes = append([]string{target + "@" + localPID.String()}, allowedScopes...)
+	}
+	var payloadSHA256 []byte
+	if attr, ok := CallerAttributionFromContext(r.Context()); ok && attr.TaintDomainID != 0 {
+		if node.callerOrWorkingHasDeclassify(r.Context(), attr.TaintDomainID, flowRoles, node.inboundVerifyOptions()) {
+			var bErr error
+			payloadSHA256, bErr = bufferDeclassifyPayload(r, localPID.String(), node.CloneGeneration(), upstreamPath)
+			if bErr != nil {
+				recordEgressDecision(host, egressOutcomeDeny)
+				status := http.StatusBadRequest
+				if errors.Is(bErr, errDeclassifyBodyTooLarge) {
+					status = http.StatusRequestEntityTooLarge
+				}
+				refuse(w, status, bErr.Error(), proxyStatusDenied)
+				return
+			}
+		}
+	}
+	sealedIdentity, domainID, hasLocalDomain, idErr := node.outboundBiscuitForTarget(r.Context(), target, flowRoles, allowedScopes, payloadSHA256)
+	if idErr != nil || len(sealedIdentity) == 0 {
+		if errors.Is(idErr, identity.ErrFlowTaintDenied) {
+			recordEgressDecision(host, egressOutcomeDeny)
+			refuse(w, http.StatusForbidden, "Authorization denied by taint barrier", proxyStatusDenied)
+			return
+		}
 		http.Error(w, "node has no credential yet", http.StatusServiceUnavailable)
 		return
 	}
-	target := api.EgressServicePrefix + host
 	reqCtx := RequestContext{
-		PeerID:   node.Host.ID(),
-		Protocol: "local-api",
-		Target:   target,
-		HTTP:     &HTTPRequestFacts{Method: r.Method, Path: "/" + upstreamPath},
-		Egress:   egressFactsFor(svc),
-		Local:    true,
+		PeerID:              node.Host.ID(),
+		Protocol:            "local-api",
+		Target:              target,
+		HTTP:                &HTTPRequestFacts{Method: r.Method, Path: "/" + upstreamPath},
+		Egress:              egressFactsFor(svc),
+		Local:               true,
+		TargetFlowRoles:     flowRoles,
+		AllowedTargetScopes: allowedScopes,
+		PayloadSHA256:       payloadSHA256,
 	}
-	if err := node.VerifyBiscuitToken(identity, reqCtx); err != nil {
+	if hasLocalDomain {
+		reqCtx.TaintDomainID = domainID
+	}
+	authStartedAt := time.Now()
+	verified, err := node.verifyBiscuitTokenDetailed(sealedIdentity, reqCtx)
+	if err != nil {
 		recordEgressDecision(host, egressOutcomeDeny)
 		refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
 		return
 	}
+	streamTags := verified.streamTags
+	usedDeclassify := verified.usedDeclassify
+	declassifyEpoch := verified.declassifyEpoch
+	reqStreamCtx, cleanupStream, revoked, flowErr := node.registerHTTPFlowStream(w, r, streamTags, domainID, hasLocalDomain, flowRoles, usedDeclassify, declassifyEpoch, authStartedAt)
+	if flowErr != nil {
+		recordEgressDecision(host, egressOutcomeDeny)
+		refuse(w, http.StatusForbidden, "Authorization denied by taint barrier", proxyStatusDenied)
+		return
+	}
+	if revoked {
+		recordEgressDecision(host, egressOutcomeDeny)
+		refuse(w, http.StatusForbidden, "Authorization revoked", proxyStatusDenied)
+		return
+	}
+	defer cleanupStream()
 	recordEgressDecision(host, egressOutcomeAllow)
+	if usedDeclassify {
+		sanitizeDeclassifiedHTTPHeaders(r)
+	}
 	r.Header.Del(api.HeaderMeshBiscuit)
 	r.Header.Set(api.HeaderPeerID, node.Host.ID().String())
 	r.URL.Path = "/" + upstreamPath
 	r.URL.RawPath = ""
-	svc.Handler().ServeHTTP(w, r.WithContext(WithCallerBiscuit(r.Context(), identity)))
+	if hasLocalDomain && len(flowRoles) > 0 && r.Body != nil && r.Body != http.NoBody {
+		r.Body = &taintGuardedReadCloser{
+			ReadCloser:        r.Body,
+			ctrl:              &node.taintCtrl,
+			domainID:          domainID,
+			flowRoles:         flowRoles,
+			allowDeclassified: usedDeclassify,
+			declassifyEpoch:   declassifyEpoch,
+		}
+	}
+	reqStreamCtx = withOutboundFlowMeta(reqStreamCtx, outboundFlowMeta{
+		node:              node,
+		domainID:          domainID,
+		hasLocalDomain:    hasLocalDomain,
+		flowRoles:         flowRoles,
+		taintLabels:       taintLabels,
+		allowDeclassified: usedDeclassify,
+		declassifyEpoch:   declassifyEpoch,
+		tags:              streamTags,
+	})
+	outW := w
+	var barrierW *taintBarrierResponseWriter
+	if hasLocalDomain && hasTaintTriggerRole(flowRoles) {
+		barrierW = &taintBarrierResponseWriter{
+			w:         w,
+			ctrl:      &node.taintCtrl,
+			streams:   &node.activeStreams,
+			opts:      node.inboundVerifyOptions(),
+			domainID:  domainID,
+			srcRoles:  flowRoles,
+			srcLabels: taintLabels,
+		}
+		outW = barrierW
+	}
+	callCtx := WithCallerBiscuit(reqStreamCtx, sealedIdentity)
+	if usedDeclassify && len(payloadSHA256) == sha256.Size {
+		callCtx = withDeclassifiedPayload(callCtx, payloadSHA256, verified.consumedDeclassifyNonces)
+	}
+	svc.Handler().ServeHTTP(outW, r.WithContext(callCtx))
+	if barrierW != nil {
+		barrierW.EnsureBarrierAfterHandler()
+	}
 }

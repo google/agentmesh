@@ -17,7 +17,6 @@ package router
 import (
 	"net"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
@@ -46,6 +45,13 @@ const (
 	leaseRejected     = "rejected"
 )
 
+// What started a control plane sync pass.
+const (
+	syncPassStartup  = "startup"
+	syncPassEvent    = "event"
+	syncPassInterval = "interval"
+)
+
 // Outcomes of a go-away sent to a member.
 const (
 	goAwayOK          = "ok"
@@ -68,6 +74,14 @@ var (
 			Help: "Control-plane lease renewal attempts by outcome",
 		},
 		[]string{"result"},
+	)
+
+	controlPlaneSyncPassesTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "agentmesh_router_control_plane_sync_passes_total",
+			Help: "Control plane sync passes completed, by what started them: startup, a mesh event, or the sync interval",
+		},
+		[]string{"trigger"},
 	)
 
 	goAwaySentTotal = promauto.NewCounterVec(
@@ -101,6 +115,9 @@ func init() {
 	}
 	for _, v := range []string{leaseOK, leaseUnreachable, leaseUnauthorized, leaseRejected} {
 		leaseRenewalsTotal.WithLabelValues(v)
+	}
+	for _, v := range []string{syncPassStartup, syncPassEvent, syncPassInterval} {
+		controlPlaneSyncPassesTotal.WithLabelValues(v)
 	}
 	for _, reason := range []api.RouterGoAway_Reason{api.RouterGoAway_DRAINING, api.RouterGoAway_OVERLOADED} {
 		for _, v := range []string{goAwayOK, goAwayUnsupported, goAwayFailed} {
@@ -239,8 +256,8 @@ func (c *routerStateCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	ch <- prometheus.MustNewConstMetric(c.connectionsDesc, prometheus.GaugeValue, float64(inbound), "inbound")
 	ch <- prometheus.MustNewConstMetric(c.connectionsDesc, prometheus.GaugeValue, float64(outbound), "outbound")
-	ch <- prometheus.MustNewConstMetric(c.bannedDesc, prometheus.GaugeValue, float64(syncMapLen(&r.bannedPeers)))
-	ch <- prometheus.MustNewConstMetric(c.revokedDesc, prometheus.GaugeValue, float64(r.revokedTokens.activeCount(time.Now())))
+	ch <- prometheus.MustNewConstMetric(c.bannedDesc, prometheus.GaugeValue, float64(r.revocations.BannedPeerCount()))
+	ch <- prometheus.MustNewConstMetric(c.revokedDesc, prometheus.GaugeValue, float64(r.revocations.ActiveBiscuitCount(time.Now())))
 	ch <- prometheus.MustNewConstMetric(c.dhtDesc, prometheus.GaugeValue, float64(r.DHT.RoutingTable().Size()))
 	ch <- prometheus.MustNewConstMetric(c.recordsDesc, prometheus.GaugeValue, float64(r.records.size()))
 
@@ -250,15 +267,6 @@ func (c *routerStateCollector) Collect(ch chan<- prometheus.Metric) {
 	if !expiry.IsZero() {
 		ch <- prometheus.MustNewConstMetric(c.biscuitExpiryDesc, prometheus.GaugeValue, float64(expiry.Unix()))
 	}
-}
-
-func syncMapLen(m *sync.Map) int {
-	n := 0
-	m.Range(func(_, _ any) bool {
-		n++
-		return true
-	})
-	return n
 }
 
 // serveMetrics opens the operator listener: /metrics, /healthz, /readyz and

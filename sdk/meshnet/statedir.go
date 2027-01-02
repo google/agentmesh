@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	"github.com/google/agentmesh/internal/fipsmode"
 	"github.com/google/agentmesh/internal/identity"
 	"github.com/google/agentmesh/internal/node"
 	"github.com/google/agentmesh/internal/tlsconfig"
@@ -202,6 +203,7 @@ func (s *Server) newAgentMeshNode(store *node.Store, privKey crypto.PrivKey) (*n
 		TokenSource:               s.tokenSource(),
 		AllowInsecureControlPlane: s.AllowInsecure,
 		CACertPath:                strings.TrimSpace(s.CACertPath),
+		FIPS:                      s.fipsResolved || s.FIPS || fipsmode.Active(),
 		DisableFatalExit:          true,
 		OnStreamRefused:           s.onStreamRefused,
 		BiscuitTimeout:            s.biscuitTimeout,

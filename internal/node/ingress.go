@@ -137,11 +137,11 @@ func (n *AgentMeshNode) logIngressURLs(info *api.ServiceInfo) {
 	}
 	urls := n.routerIngressURLs()
 	if len(urls) == 0 {
-		logger.Infof("[Ingress] Service %s/%s configured for %s ingress; no router currently advertises an ingress_url", typeStr, info.GetName(), modeStr)
+		logger.Infow("[Ingress] Service configured for ingress; no router currently advertises an ingress_url", "target", typeStr+"://"+info.GetName(), "mode", modeStr)
 		return
 	}
 	for _, base := range urls {
-		logger.Infof("[Ingress] Public %s ingress URL for %s/%s: %s/%s/%s/%s", modeStr, typeStr, info.GetName(), base, pid.String(), typeStr, info.GetName())
+		logger.Infow("[Ingress] Public ingress URL", "target", typeStr+"://"+info.GetName(), "mode", modeStr, "url", base+"/"+pid.String()+"/"+typeStr+"/"+info.GetName())
 	}
 }
 
@@ -165,19 +165,19 @@ func (n *AgentMeshNode) StartExternalIngressServer(ctx context.Context) error {
 	}
 
 	n.startBackground(func() {
-		logger.Infof("[Ingress] Starting external ingress HTTP server on protocol %s", api.IngressProtocolID)
+		logger.Infow("[Ingress] Starting external ingress HTTP server", "protocol", api.IngressProtocolID)
 		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			logger.Errorf("[Ingress] External ingress server error: %v", err)
+			logger.Errorw("[Ingress] External ingress server error", "error", err)
 		}
 	})
 
 	n.startBackground(func() {
 		<-ctx.Done()
 		if err := server.Close(); err != nil {
-			logger.Errorf("[Ingress] Failed to close external ingress server: %v", err)
+			logger.Errorw("[Ingress] Failed to close external ingress server", "error", err)
 		}
 		if err := listener.Close(); err != nil {
-			logger.Errorf("[Ingress] Failed to close external ingress listener: %v", err)
+			logger.Errorw("[Ingress] Failed to close external ingress listener", "error", err)
 		}
 	})
 
@@ -186,6 +186,10 @@ func (n *AgentMeshNode) StartExternalIngressServer(ctx context.Context) error {
 
 func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n.restoreFrozen.Load() {
+			http.Error(w, "Service Unavailable: Post-Restore Entropy Gate Frozen", http.StatusServiceUnavailable)
+			return
+		}
 		rc := &readCloserWithCount{ReadCloser: r.Body}
 		// The router caps the body on its public listener; cap it here too so
 		// the node does not take the router's word for it.
@@ -252,19 +256,20 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 			http.Error(w, "Invalid remote peer", http.StatusBadRequest)
 			return
 		}
-		if n.revokedPeers != nil && n.revokedPeers.Contains(remotePeer.String()) {
+		if n.revocations.IsPeerIDBanned(remotePeer) {
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
-			logger.Warnf("[ExternalIngress] Refusing banned peer %s", remotePeer)
+			logger.Warnw("[ExternalIngress] Refusing banned peer", "peer_id", remotePeer)
 			refuse(w, http.StatusForbidden, "Peer is revoked", proxyStatusDenied)
 			return
 		}
 		if n.externalIngressLimiter != nil && !n.externalIngressLimiter.Allow(remotePeer.String()) {
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeRateLimited).Inc()
-			logger.Warnf("[ExternalIngress] Rate limit exceeded for router %s", remotePeer)
+			logger.Warnw("[ExternalIngress] Rate limit exceeded for router", "peer_id", remotePeer)
 			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
 			return
 		}
 
+		authStartedAt := time.Now()
 		// Verify the forwarding peer is an enrolled, non-revoked router holding
 		// role("mesh:role:router") bound to remotePeer in Block 0.
 		routerBiscuitHeader := r.Header.Get(api.HeaderMeshBiscuit)
@@ -282,19 +287,19 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 		routerClaims, err := n.VerifyLocalBiscuit(routerBiscuitBytes)
 		if err != nil {
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
-			logger.Warnf("[ExternalIngress] Router biscuit verification failed for %s: %v", remotePeer, err)
+			logger.Warnw("[ExternalIngress] Router biscuit verification failed", "peer_id", remotePeer, "error", err)
 			refuse(w, http.StatusForbidden, "Router authentication failed", proxyStatusDenied)
 			return
 		}
 		if err := identity.RequireAuthorityBinding(routerClaims.Biscuit, remotePeer); err != nil {
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
-			logger.Warnf("[ExternalIngress] Router biscuit binding mismatch for %s: %v", remotePeer, err)
+			logger.Warnw("[ExternalIngress] Router biscuit binding mismatch", "peer_id", remotePeer, "error", err)
 			refuse(w, http.StatusForbidden, "Router authentication failed", proxyStatusDenied)
 			return
 		}
 		if !slices.Contains(routerClaims.Roles, api.RoleRouter) {
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
-			logger.Warnf("[ExternalIngress] Peer %s lacks %s role on %s", remotePeer, api.RoleRouter, api.IngressProtocolID)
+			logger.Warnw("[ExternalIngress] Peer lacks the router role", "peer_id", remotePeer, "role", api.RoleRouter, "protocol", api.IngressProtocolID)
 			refuse(w, http.StatusForbidden, "Forbidden: only enrolled routers may forward external ingress", proxyStatusDenied)
 			return
 		}
@@ -314,7 +319,7 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 		ing := svc.Info().GetIngress()
 		if ing == nil {
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeNotFound).Inc()
-			logger.Warnf("[ExternalIngress] Refusing external ingress to internal-only service %s://%s from router %s", serviceTypeStr, truncateForLog(serviceName), remotePeer)
+			logger.Warnw("[ExternalIngress] Refusing external ingress to internal-only service", "target", serviceTypeStr+"://"+truncateForLog(serviceName), "router_peer_id", remotePeer)
 			http.Error(w, "Service not found", http.StatusNotFound)
 			return
 		}
@@ -335,7 +340,7 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 
 		if wireMode := strings.TrimSpace(r.Header.Get(api.HeaderMeshIngress)); wireMode != "" && wireMode != modeStr {
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
-			logger.Warnf("[ExternalIngress] Router %s sent mode %q for %s://%s configured as %q", remotePeer, truncateForLog(wireMode), serviceTypeStr, serviceName, modeStr)
+			logger.Warnw("[ExternalIngress] Router sent an ingress mode the service is not configured for", "router_peer_id", remotePeer, "requested_mode", truncateForLog(wireMode), "target", serviceTypeStr+"://"+serviceName, "mode", modeStr)
 			refuse(w, http.StatusForbidden, "Ingress auth mode mismatch", proxyStatusDenied)
 			return
 		}
@@ -349,7 +354,7 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 		if err := n.requireOwnIngressGrant(serviceTypeStr, serviceName, modeStr); err != nil {
 			if stopped, transient := authorizerLimit(err); stopped {
 				externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeUndecided).Inc()
-				logger.Warnf("[ExternalIngress] Own ingress grant for %s undecided via router %s: %v", target, remotePeer, err)
+				logger.Warnw("[ExternalIngress] Own ingress grant undecided", "target", target, "router_peer_id", remotePeer, "error", err)
 				status := http.StatusInternalServerError
 				if transient {
 					status = http.StatusGatewayTimeout
@@ -358,12 +363,24 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 				return
 			}
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
-			logger.Warnf("[ExternalIngress] Refusing %s ingress to %s via router %s: %v", modeStr, target, remotePeer, err)
+			logger.Warnw("[ExternalIngress] Refusing ingress the node's role does not grant", "mode", modeStr, "target", target, "router_peer_id", remotePeer, "error", err)
 			refuse(w, http.StatusForbidden, "Forbidden: this node's role does not grant external ingress for the service", proxyStatusDenied)
 			return
 		}
 
 		if effectiveMode == api.IngressAuthMode_INGRESS_AUTH_MODE_PASSTHROUGH {
+			streamTags := tagsFromVerifiedClaims(routerClaims)
+			if !slices.Contains(streamTags.PeerIDs, remotePeer.String()) {
+				streamTags.PeerIDs = append(streamTags.PeerIDs, remotePeer.String())
+			}
+			reqCtx, cleanupStream, revoked := n.registerHTTPStream(w, r, streamTags, authStartedAt)
+			if revoked {
+				externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
+				refuse(w, http.StatusForbidden, "Authorization revoked", proxyStatusDenied)
+				return
+			}
+			defer cleanupStream()
+
 			sanitizeInboundConnectionHeaders(r.Header)
 			api.SanitizeExternalIngressHeaders(r.Header, false)
 			r.Header.Set(api.HeaderPeerID, remotePeer.String())
@@ -381,7 +398,28 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 				"path", backendPath,
 			)
 			rewriteExternalIngressRequestPath(r, parts, upstreamPath)
-			svc.Handler().ServeHTTP(w, r)
+			outReq := r.WithContext(reqCtx)
+			if serviceType == api.ServiceType_SERVICE_TYPE_MCP {
+				canonicalTarget := api.CanonicalServiceKey(target)
+				var manifestSources [][]byte
+				if svc.Info() != nil && len(svc.Info().GetToolManifestSha256()) > 0 {
+					manifestSources = append(manifestSources, svc.Info().GetToolManifestSha256())
+				}
+				if d, ok := n.GetPinnedMCPToolManifest(canonicalTarget); ok {
+					manifestSources = append(manifestSources, d[:])
+				}
+				pinnedDigest, hasPin, mergeErr := identity.MergePinnedToolManifests(manifestSources...)
+				if mergeErr != nil {
+					externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
+					refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
+					return
+				}
+				if hasPin {
+					n.serveHTTPMCPWithPinnedDigest(w, outReq, canonicalTarget, remotePeer.String(), pinnedDigest, svc.Handler())
+					return
+				}
+			}
+			svc.Handler().ServeHTTP(w, outReq)
 			return
 		}
 
@@ -417,7 +455,7 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 
 		if callerBiscuitHeader == "" {
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeUnauthenticated).Inc()
-			logger.Warnf("[ExternalIngress] Missing caller biscuit on edge ingress request from router %s for %s", remotePeer, target)
+			logger.Warnw("[ExternalIngress] Missing caller biscuit on edge ingress request", "router_peer_id", remotePeer, "target", target)
 			http.Error(w, "Missing caller credentials on edge ingress request", http.StatusUnauthorized)
 			return
 		}
@@ -425,14 +463,44 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 		callerBiscuitBytes, err := identity.DecodeBase64Biscuit(callerBiscuitHeader)
 		if err != nil {
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeInvalid).Inc()
-			logger.Warnf("[ExternalIngress] Invalid caller biscuit encoding via router %s for %s: %v", remotePeer, target, err)
+			logger.Warnw("[ExternalIngress] Invalid caller biscuit encoding", "router_peer_id", remotePeer, "target", target, "error", err)
 			http.Error(w, "Invalid caller biscuit encoding", http.StatusBadRequest)
 			return
 		}
 		verifiedCaller, err := n.VerifyLocalBiscuit(callerBiscuitBytes)
 		if err != nil {
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
-			logger.Warnf("[ExternalIngress] Caller biscuit verification failed via router %s for %s: %v", remotePeer, target, err)
+			logger.Warnw("[ExternalIngress] Caller biscuit verification failed", "router_peer_id", remotePeer, "target", target, "error", err)
+			refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
+			return
+		}
+
+		now := time.Now()
+		auditorFloorRank := n.auditorTierFloorForPeers(verifiedCaller.PeerIDs(), now)
+		minCallerTier := svc.Info().GetMinCallerHwTier()
+		reqCallerCaps := svc.Info().GetRequiredCallerHwCaps()
+		if minCallerTier != api.HardwareTier_HARDWARE_TIER_UNSPECIFIED {
+			isDelegated := verifiedCaller.ActorNodePeerID != "" && verifiedCaller.NodePeerID == ""
+			if !verifiedCaller.HasHWTier || (isDelegated && !verifiedCaller.HasActorHWTier) {
+				externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
+				logger.Warnf("[ExternalIngress] Caller missing hardware tier attestation for %s (requires %s)", target, api.HardwareTierName(minCallerTier))
+				refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
+				return
+			}
+			effRank := verifiedCaller.EffectiveHWRank
+			if auditorFloorRank > effRank {
+				effRank = auditorFloorRank
+			}
+			if !api.HardwareTierMeetsMin(effRank, minCallerTier) {
+				externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
+				logger.Warnf("[ExternalIngress] Caller effective hardware rank %d does not satisfy service min_caller_hw_tier %v for %s", effRank, minCallerTier, target)
+				refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
+				return
+			}
+		}
+		if reqCallerCaps != 0 && !api.HardwareCapMaskSatisfies(verifiedCaller.EffectiveHWCapMask, reqCallerCaps) {
+			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
+			logger.Warnf("[ExternalIngress] Caller effective hardware capabilities 0x%x do not satisfy required 0x%x for %s", verifiedCaller.EffectiveHWCapMask, reqCallerCaps, target)
 			refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
 			return
 		}
@@ -440,24 +508,33 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 		evalParams, err := n.buildExternalIngressEvalParams(serviceTypeStr, serviceName, r.Method, backendPath, ing.GetAllow())
 		if err != nil {
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
-			logger.Warnf("[ExternalIngress] Failed to build evaluation context for %s: %v", target, err)
+			logger.Warnw("[ExternalIngress] Failed to build evaluation context", "router_peer_id", remotePeer, "target", target, "principal", verifiedCaller.Principal(), "error", err)
 			refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusConfigurationError)
 			return
 		}
+		evalParams.AuditorTierFloorRank = auditorFloorRank
+		evalParams.RequireHWPoP = api.HardwareTierRequiresHWPoP(minCallerTier)
+		evalParams.HWPoPTarget = canonicalHTTPTarget(target+backendPath, r.URL.RawQuery)
+		evalParams.HWPoPNonceCache = n.getHWPoPNonceCache()
+		evalParams.TargetFlowRoles = svc.Info().GetFlowRoles()
+		evalParams.TargetScope = api.CanonicalServiceKey(target)
+		evalParams.DeclassifyNonceCache = n.getDeclassifyNonceCache()
+		evalParams.Now = now
 
 		if serviceType == api.ServiceType_SERVICE_TYPE_MCP {
 			preParams := evalParams
 			preParams.AllowMCPStreamInit = true
+			preParams.HWPoPPreCheckOnly = true
 			if _, authErr := identity.AuthorizeIngressDelegatedBiscuit(verifiedCaller, preParams); authErr != nil {
 				externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
-				logger.Warnf("[ExternalIngress] Pre-body MCP AuthZ failed via router %s for %s: %v", remotePeer, target, authErr)
+				logger.Warnw("[ExternalIngress] Pre-body MCP AuthZ failed", "router_peer_id", remotePeer, "target", target, "principal", verifiedCaller.Principal(), "error", authErr)
 				refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
 				return
 			}
 			mcpTool, allowInit, bodyErr := api.InspectMCPHTTPRequestBody(r, api.DefaultMaxMCPBodyInspectBytes)
 			if bodyErr != nil {
 				externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
-				logger.Warnf("[ExternalIngress] MCP body inspection failed via router %s for %s: %v", remotePeer, target, bodyErr)
+				logger.Warnw("[ExternalIngress] MCP body inspection failed", "router_peer_id", remotePeer, "target", target, "principal", verifiedCaller.Principal(), "error", bodyErr)
 				refuse(w, http.StatusRequestEntityTooLarge, bodyErr.Error(), proxyStatusDenied)
 				return
 			}
@@ -468,7 +545,7 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 		callerRes, err := identity.AuthorizeIngressDelegatedBiscuit(verifiedCaller, evalParams)
 		if err != nil {
 			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
-			logger.Warnf("[ExternalIngress] AuthZ denied via router %s for %s: %v", remotePeer, target, err)
+			logger.Warnw("[ExternalIngress] AuthZ denied", "router_peer_id", remotePeer, "target", target, "principal", verifiedCaller.Principal(), "error", err)
 			refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
 			return
 		}
@@ -514,12 +591,62 @@ func (n *AgentMeshNode) externalIngressHandler() http.Handler {
 			"path", backendPath,
 		)
 
-		rewriteExternalIngressRequestPath(r, parts, upstreamPath)
-		ctx := r.Context()
-		if len(callerBiscuitBytes) > 0 {
-			ctx = WithCallerBiscuit(ctx, callerBiscuitBytes)
+		streamTags := mergeTokenCacheTags(tagsFromVerifiedClaims(verifiedCaller), tagsFromVerifiedClaims(routerClaims))
+		if !slices.Contains(streamTags.PeerIDs, remotePeer.String()) {
+			streamTags.PeerIDs = append(streamTags.PeerIDs, remotePeer.String())
 		}
-		svc.Handler().ServeHTTP(w, r.WithContext(ctx))
+		reqCtx, cleanupStream, revoked := n.registerHTTPStream(w, r, streamTags, authStartedAt)
+		if revoked {
+			externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
+			refuse(w, http.StatusForbidden, "Authorization revoked", proxyStatusDenied)
+			return
+		}
+		defer cleanupStream()
+		if len(callerBiscuitBytes) > 0 {
+			reqCtx = WithCallerBiscuit(reqCtx, callerBiscuitBytes)
+		}
+
+		rewriteExternalIngressRequestPath(r, parts, upstreamPath)
+		outReq := r.WithContext(reqCtx)
+		if serviceType == api.ServiceType_SERVICE_TYPE_MCP {
+			canonicalTarget := api.CanonicalServiceKey(target)
+			var manifestSources [][]byte
+			if len(svc.Info().GetToolManifestSha256()) > 0 {
+				manifestSources = append(manifestSources, svc.Info().GetToolManifestSha256())
+			}
+			if d, ok := n.GetPinnedMCPToolManifest(canonicalTarget); ok {
+				manifestSources = append(manifestSources, d[:])
+			}
+			for _, tr := range verifiedCaller.TaskRules {
+				if d := tr.GetPinnedToolManifests()[canonicalTarget]; len(d) > 0 {
+					manifestSources = append(manifestSources, d)
+				}
+			}
+			auth, aErr := verifiedCaller.NewAuthorizer(n.BiscuitTimeout)
+			if aErr != nil {
+				externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
+				refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
+				return
+			}
+			if authManifests, mErr := identity.ExtractAuthorityToolManifests(auth); mErr != nil {
+				externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
+				refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
+				return
+			} else if d, ok := authManifests[canonicalTarget]; ok {
+				manifestSources = append(manifestSources, d[:])
+			}
+			pinnedDigest, hasPin, mergeErr := identity.MergePinnedToolManifests(manifestSources...)
+			if mergeErr != nil {
+				externalIngressRequestsTotal.WithLabelValues(modeMetric, externalIngressOutcomeDeny).Inc()
+				refuse(w, http.StatusForbidden, "Authorization failed", proxyStatusDenied)
+				return
+			}
+			if hasPin {
+				n.serveHTTPMCPWithPinnedDigest(w, outReq, canonicalTarget, remotePeer.String(), pinnedDigest, svc.Handler())
+				return
+			}
+		}
+		svc.Handler().ServeHTTP(w, outReq)
 	})
 }
 
@@ -532,25 +659,31 @@ func (n *AgentMeshNode) requireOwnIngressGrant(svcType, svcName, mode string) er
 	if len(token) == 0 {
 		return errors.New("node holds no credential")
 	}
-	keys := n.trustedPublicKeys()
-	if len(keys) == 0 {
+	now := time.Now()
+	opts := n.scopedVerifyOptions(now)
+	if len(opts.TrustedTier0) == 0 && len(opts.TrustedLegacy) == 0 {
 		return errors.New("no trusted control plane keys loaded")
 	}
 	pid, err := n.localPeerID()
 	if err != nil {
 		return err
 	}
-	b, key, err := identity.VerifyBiscuitAndGetKey(token, pid, keys, n.BiscuitTimeout)
+	parsed, _, key, _, _, tier1Cert, err := identity.VerifyBiscuitWithScopeAuthorizer(token, pid, n.BiscuitTimeout, opts)
 	if err != nil {
 		return fmt.Errorf("own credential: %w", err)
 	}
-	if n.IsBiscuitRevoked(b) {
+	if n.IsBiscuitRevoked(parsed.Biscuit) {
 		return errors.New("own credential is revoked")
+	}
+	var tier1Scope *api.IssuerScopeConstraints
+	if tier1Cert != nil {
+		tier1Scope = tier1Cert.GetScope()
 	}
 	n.MeshPolicyMu.RLock()
 	meshRules := n.MeshPolicyRules
 	n.MeshPolicyMu.RUnlock()
-	return identity.RequireIngress(b, key, svcType, svcName, mode, meshRules, n.BiscuitTimeout)
+	auditorFloorRank := n.auditorTierFloorForPeers([]string{pid.String()}, now)
+	return identity.RequireIngressWithKey(parsed.Biscuit, key, svcType, svcName, mode, meshRules, auditorFloorRank, n.BiscuitTimeout, tier1Scope)
 }
 
 func (n *AgentMeshNode) buildExternalIngressEvalParams(serviceType, serviceName, method, path string, allow []string) (identity.IngressEvalParams, error) {

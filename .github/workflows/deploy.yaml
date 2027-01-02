@@ -25,13 +25,75 @@ env:
 
 jobs:
   publish:
-    name: Publish Images
+    name: Publish Images (${{ matrix.name }}${{ matrix.fips && '-fips' || '' }})
     runs-on: ubuntu-latest
     permissions:
       packages: write
       contents: read
-    timeout-minutes: 100
-    
+      id-token: write
+      attestations: write
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: agentmesh-control-plane
+            dockerfile: Dockerfile.agentmesh-control-plane
+            fips: false
+            multiarch_on_branch: false
+          - name: agentmesh-control-plane
+            dockerfile: Dockerfile.agentmesh-control-plane
+            fips: true
+            multiarch_on_branch: true
+          - name: agentmesh-router
+            dockerfile: Dockerfile.agentmesh-router
+            fips: false
+            multiarch_on_branch: false
+          - name: agentmesh-router
+            dockerfile: Dockerfile.agentmesh-router
+            fips: true
+            multiarch_on_branch: true
+          - name: agentmesh-node
+            dockerfile: Dockerfile.agentmesh-node
+            fips: false
+            multiarch_on_branch: true
+          - name: agentmesh-node
+            dockerfile: Dockerfile.agentmesh-node
+            fips: true
+            multiarch_on_branch: true
+          - name: agentmesh-console
+            dockerfile: Dockerfile.agentmesh-console
+            fips: false
+            multiarch_on_branch: false
+          - name: agentmesh-console
+            dockerfile: Dockerfile.agentmesh-console
+            fips: true
+            multiarch_on_branch: true
+          - name: agentmesh-webapp
+            dockerfile: Dockerfile.agentmesh-webapp
+            fips: false
+            multiarch_on_branch: false
+          - name: agentmesh-one
+            dockerfile: Dockerfile.agentmesh-one
+            fips: false
+            multiarch_on_branch: false
+          - name: agentmesh-one
+            dockerfile: Dockerfile.agentmesh-one
+            fips: true
+            multiarch_on_branch: true
+          # The SDK images carry the example programs the docs embed, as the
+          # testnet canaries and probes run them. Built from the commit, not from
+          # npm or PyPI, so bananas exercises the SDK at the same commit as the
+          # Go components it talks to.
+          - name: agentmesh-sdk-js
+            dockerfile: Dockerfile.agentmesh-sdk-js
+            fips: false
+            multiarch_on_branch: false
+          - name: agentmesh-sdk-python
+            dockerfile: Dockerfile.agentmesh-sdk-python
+            fips: false
+            multiarch_on_branch: false
+
     steps:
     - name: Check out code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,191 +113,94 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
 
-    - name: Extract metadata for Control Plane
-      id: meta-cp
+    - name: Compute build timestamp
+      id: build-meta
+      run: echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+    - name: Extract metadata for ${{ matrix.name }}${{ matrix.fips && ' (FIPS)' || '' }}
+      id: meta
       uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
       with:
-        images: ${{ env.REGISTRY }}/google/agentmesh-control-plane
+        images: ${{ env.REGISTRY }}/google/${{ matrix.name }}
         tags: |
-          type=ref,event=branch
-          type=ref,event=tag
-          type=raw,value=${{ github.sha }}
-          type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+          type=ref,event=branch,suffix=${{ matrix.fips && '-fips' || '' }}
+          type=ref,event=tag,suffix=${{ matrix.fips && '-fips' || '' }}
+          type=raw,value=${{ github.sha }}${{ matrix.fips && '-fips' || '' }}
+          type=raw,value=latest${{ matrix.fips && '-fips' || '' }},enable={{is_default_branch}}
+          type=raw,value=stable${{ matrix.fips && '-fips' || '' }},enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
 
-    - name: Build and push Control Plane image
+    - name: Build local image for pre-push vulnerability gate
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
       with:
         context: .
-        file: Dockerfile.agentmesh-control-plane
-        build-args: VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
-        platforms: ${{ github.ref_type == 'tag' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-        push: true
-        tags: ${{ steps.meta-cp.outputs.tags }}
-        labels: ${{ steps.meta-cp.outputs.labels }}
+        file: ${{ matrix.dockerfile }}
+        build-args: |
+          VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          REVISION=${{ github.sha }}
+          CREATED=${{ steps.build-meta.outputs.created }}
+          FIPS=${{ matrix.fips && '1' || '0' }}
+          GOFIPS140_VERSION=v1.26.0
+        platforms: linux/amd64
+        load: true
+        tags: ${{ matrix.name }}${{ matrix.fips && '-fips' || '' }}:scan
 
-    - name: Extract metadata for Router
-      id: meta-router
-      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+    - name: Gate on Critical/High fixable CVEs before publishing
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       with:
-        images: ${{ env.REGISTRY }}/google/agentmesh-router
-        tags: |
-          type=ref,event=branch
-          type=ref,event=tag
-          type=raw,value=${{ github.sha }}
-          type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+        image-ref: ${{ matrix.name }}${{ matrix.fips && '-fips' || '' }}:scan
+        format: table
+        severity: CRITICAL,HIGH
+        ignore-unfixed: true
+        exit-code: '1'
 
-    - name: Build and push Router image
+    - name: Build and push ${{ matrix.name }}${{ matrix.fips && ' (FIPS)' || '' }} image
+      id: build
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
       with:
         context: .
-        file: Dockerfile.agentmesh-router
-        build-args: VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
-        platforms: ${{ github.ref_type == 'tag' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+        file: ${{ matrix.dockerfile }}
+        build-args: |
+          VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          REVISION=${{ github.sha }}
+          CREATED=${{ steps.build-meta.outputs.created }}
+          FIPS=${{ matrix.fips && '1' || '0' }}
+          GOFIPS140_VERSION=v1.26.0
+        platforms: ${{ (github.ref_type == 'tag' || matrix.multiarch_on_branch) && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
         push: true
-        tags: ${{ steps.meta-router.outputs.tags }}
-        labels: ${{ steps.meta-router.outputs.labels }}
+        provenance: mode=max
+        sbom: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
 
-    - name: Extract metadata for Node
-      id: meta-node
-      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+    - name: Generate SPDX SBOM for ${{ matrix.name }}${{ matrix.fips && ' (FIPS)' || '' }}
+      uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
       with:
-        images: ${{ env.REGISTRY }}/google/agentmesh-node
-        tags: |
-          type=ref,event=branch
-          type=ref,event=tag
-          type=raw,value=${{ github.sha }}
-          type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+        image: ${{ env.REGISTRY }}/google/${{ matrix.name }}@${{ steps.build.outputs.digest }}
+        format: spdx-json
+        output-file: ${{ matrix.name }}${{ matrix.fips && '-fips' || '' }}.spdx.json
+        upload-artifact: false
+        upload-release-assets: false
 
-    - name: Build and push Node image
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+    - name: Upload SPDX SBOM artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        context: .
-        file: Dockerfile.agentmesh-node
-        build-args: VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
-        platforms: linux/amd64,linux/arm64
-        push: true
-        tags: ${{ steps.meta-node.outputs.tags }}
-        labels: ${{ steps.meta-node.outputs.labels }}
+        name: sbom-${{ matrix.name }}${{ matrix.fips && '-fips' || '' }}
+        path: ${{ matrix.name }}${{ matrix.fips && '-fips' || '' }}.spdx.json
+        retention-days: 90
 
-    - name: Extract metadata for agentmesh-console
-      id: meta-console
-      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+    - name: Attest SLSA v1 build provenance
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
       with:
-        images: ${{ env.REGISTRY }}/google/agentmesh-console
-        tags: |
-          type=ref,event=branch
-          type=ref,event=tag
-          type=raw,value=${{ github.sha }}
-          type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+        subject-name: ${{ env.REGISTRY }}/google/${{ matrix.name }}
+        subject-digest: ${{ steps.build.outputs.digest }}
 
-    - name: Build and push agentmesh-console image
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-      with:
-        context: .
-        file: Dockerfile.agentmesh-console
-        build-args: VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
-        platforms: ${{ github.ref_type == 'tag' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-        push: true
-        tags: ${{ steps.meta-console.outputs.tags }}
-        labels: ${{ steps.meta-console.outputs.labels }}
+    - name: Install Cosign
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
-    - name: Extract metadata for agentmesh-webapp
-      id: meta-webapp
-      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-      with:
-        images: ${{ env.REGISTRY }}/google/agentmesh-webapp
-        tags: |
-          type=ref,event=branch
-          type=ref,event=tag
-          type=raw,value=${{ github.sha }}
-          type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
-
-    - name: Build and push agentmesh-webapp image
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-      with:
-        context: .
-        file: Dockerfile.agentmesh-webapp
-        build-args: VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
-        platforms: ${{ github.ref_type == 'tag' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-        push: true
-        tags: ${{ steps.meta-webapp.outputs.tags }}
-        labels: ${{ steps.meta-webapp.outputs.labels }}
-
-    - name: Extract metadata for agentmesh-one
-      id: meta-agentmesh-one
-      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-      with:
-        images: ${{ env.REGISTRY }}/google/agentmesh-one
-        tags: |
-          type=ref,event=branch
-          type=ref,event=tag
-          type=raw,value=${{ github.sha }}
-          type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
-
-    - name: Build and push agentmesh-one image
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-      with:
-        context: .
-        file: Dockerfile.agentmesh-one
-        build-args: VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
-        platforms: ${{ github.ref_type == 'tag' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-        push: true
-        tags: ${{ steps.meta-agentmesh-one.outputs.tags }}
-        labels: ${{ steps.meta-agentmesh-one.outputs.labels }}
-
-    # The SDK images carry the example programs the docs embed, as the
-    # testnet canaries and probes run them. Built from the commit, not from
-    # npm or PyPI, so bananas exercises the SDK at the same commit as the
-    # Go components it talks to.
-    - name: Extract metadata for agentmesh-sdk-js
-      id: meta-sdk-js
-      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-      with:
-        images: ${{ env.REGISTRY }}/google/agentmesh-sdk-js
-        tags: |
-          type=ref,event=branch
-          type=ref,event=tag
-          type=raw,value=${{ github.sha }}
-          type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
-
-    - name: Build and push agentmesh-sdk-js image
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-      with:
-        context: .
-        file: Dockerfile.agentmesh-sdk-js
-        platforms: ${{ github.ref_type == 'tag' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-        push: true
-        tags: ${{ steps.meta-sdk-js.outputs.tags }}
-        labels: ${{ steps.meta-sdk-js.outputs.labels }}
-
-    - name: Extract metadata for agentmesh-sdk-python
-      id: meta-sdk-python
-      uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-      with:
-        images: ${{ env.REGISTRY }}/google/agentmesh-sdk-python
-        tags: |
-          type=ref,event=branch
-          type=ref,event=tag
-          type=raw,value=${{ github.sha }}
-          type=raw,value=latest,enable={{is_default_branch}}
-          type=raw,value=stable,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
-
-    - name: Build and push agentmesh-sdk-python image
-      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-      with:
-        context: .
-        file: Dockerfile.agentmesh-sdk-python
-        platforms: ${{ github.ref_type == 'tag' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-        push: true
-        tags: ${{ steps.meta-sdk-python.outputs.tags }}
-        labels: ${{ steps.meta-sdk-python.outputs.labels }}
+    - name: Sign published image digest with keyless Cosign (GitHub OIDC)
+      env:
+        IMAGE_REF: ${{ env.REGISTRY }}/google/${{ matrix.name }}@${{ steps.build.outputs.digest }}
+      run: cosign sign --yes "${IMAGE_REF}"
 
   deploy:
     name: Deploy to GKE
@@ -267,7 +232,7 @@ jobs:
           fi
 
       - name: Google Auth
-        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ vars.WIF_PROVIDER_NAME }}
           service_account: ${{ vars.SERVICE_ACCOUNT_EMAIL }}
@@ -830,7 +795,9 @@ jobs:
 
           # The SDK canaries that ran an SDK agent, replaced by these.
           kubectl delete deployment js-canary-${ENV_NAME} python-canary-${ENV_NAME} js-agent-canary-${ENV_NAME} python-agent-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --ignore-not-found
-          envsubst '${ENV_NAME} ${NAMESPACE} ${IMAGE_TAG}' < .github/k8s/agentmesh-sdk-canary-template.yaml | kubectl apply -f -
+          export CANARY_SCRIPT_SHA
+          CANARY_SCRIPT_SHA=$(sed -n '/^  canary\.sh: |/,/^---$/p' .github/k8s/agentmesh-sdk-canary-template.yaml | sha256sum | awk '{print $1}')
+          envsubst '${ENV_NAME} ${NAMESPACE} ${IMAGE_TAG} ${CANARY_SCRIPT_SHA}' < .github/k8s/agentmesh-sdk-canary-template.yaml | kubectl apply -f -
           for lang in js python; do
             kubectl rollout status deployment/${lang}-a2a-canary-${ENV_NAME} -n ${CANARY_NAMESPACE} --timeout=180s || {
               echo "${lang} A2A canary deployment failed: the ${lang} caller could not reach the echo agent."

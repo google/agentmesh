@@ -31,7 +31,7 @@ export function loadBiscuit(): Promise<BiscuitWasm> {
 }
 
 /** Datalog evaluation budget, as in internal/identity.AuthorizerOptions. */
-export const AUTHORIZER_LIMITS = { max_facts: 1000, max_iterations: 100, max_time_micro: 1_000_000 };
+export const AUTHORIZER_LIMITS = { max_facts: 1000, max_iterations: 100, max_time_micro: 1_000_000, max_steps: 100_000 };
 
 /**
  * Runs an authorize or query call under AUTHORIZER_LIMITS. biscuit-wasm
@@ -57,7 +57,14 @@ export function withinLimits<T>(run: () => T): T {
 }
 
 function isTimeout(err: unknown): boolean {
-  return typeof err === "object" && err !== null && (err as { RunLimit?: unknown }).RunLimit === "Timeout";
+  if (typeof err !== "object" || err === null) {
+    return false;
+  }
+  const e = err as { type?: unknown; value?: unknown };
+  if (e.type !== "run_limit") {
+    return false;
+  }
+  return e.value === "timeout" || (typeof e.value === "object" && e.value !== null && (e.value as { type?: unknown }).type === "timeout");
 }
 
 export const ROLE_ROUTER = "mesh:role:router";
@@ -112,19 +119,24 @@ function describe(err: unknown): string {
 type QueriedFact = { terms(): unknown[] };
 
 function isAlreadySealedError(err: unknown): boolean {
-  if (err === "AlreadySealed") {
+  if (typeof err === "object" && err !== null && (err as { type?: unknown }).type === "already_sealed") {
     return true;
   }
   const text = describe(err).toLowerCase();
-  return text.includes("alreadysealed") || text.includes("already sealed");
+  return text.includes("already_sealed") || text.includes("already sealed");
 }
 
 function isDeserializationError(err: unknown): boolean {
   if (typeof err !== "object" || err === null) {
     return false;
   }
-  const format = (err as { Format?: unknown }).Format;
-  return typeof format === "object" && format !== null && "DeserializationError" in (format as Record<string, unknown>);
+  const e = err as { type?: unknown; value?: unknown };
+  return (
+    e.type === "format" &&
+    typeof e.value === "object" &&
+    e.value !== null &&
+    (e.value as { type?: unknown }).type === "deserialization_error"
+  );
 }
 
 function parseWithTrustedKeys(

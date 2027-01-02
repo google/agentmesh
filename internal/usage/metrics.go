@@ -75,6 +75,14 @@ var (
 		[]string{"sink"},
 	)
 
+	gatewayUsageUnparsedTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "agentmesh_gateway_usage_unparsed_total",
+			Help: "Responses recorded with zero tokens because their usage could not be read, by protocol and reason",
+		},
+		[]string{"protocol", "reason"},
+	)
+
 	gatewayModeGauge = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "agentmesh_gateway_mode",
