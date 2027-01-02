@@ -49,3 +49,10 @@ Enforce strict modularity in testing. The repository uses a defined testing pyra
 * There are two public testnets available `hub.sam-mesh.dev` that is deployed from the latest released tag and `bananas.sam-mesh.dev` that is deployed from the `main` branch. 
 * Their configurations can be found under `.github/k8s`.
 * Their deployments are managed under `.github/workflows/deploy.yaml`.
+
+## 7. Git Hygiene
+* Keep each PR focused on one logical change; do not mix unrelated fixes, drive-by refactors, or stray/build files.
+* Use 1 commit per PR, or a small logical stack (at most 10 self-contained commits that each build and pass tests).
+* Keep history linear: rebase onto `main` rather than creating merge commits.
+* Do not leave `WIP`, `fixup!`, `squash!`, empty, or "address review" commits; fold follow-up edits into the commit they belong to with `git rebase -i`.
+* Format commit subjects as `<area>: <summary>` or `<type>(<scope>): <summary>` (aim for <= 72 characters, max 100), with a blank line separating subject and body.
