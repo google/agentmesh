@@ -20,6 +20,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -133,6 +134,18 @@ func TestVerifyJWT(t *testing.T) {
 		_, _, err := VerifyJWT(ctx, tokenStr, allowedAudiences, providers)
 		if err == nil {
 			t.Fatal("expected error for alg=none token")
+		}
+	})
+
+	t.Run("expired token is rejected", func(t *testing.T) {
+		claims := validClaims()
+		claims["exp"] = time.Now().Add(-time.Minute).Unix()
+		tokenStr := signToken(t, key, testKID, claims)
+
+		_, _, err := VerifyJWT(ctx, tokenStr, allowedAudiences, providers)
+		var expired *oidc.TokenExpiredError
+		if !errors.As(err, &expired) {
+			t.Fatalf("expected TokenExpiredError, got: %v", err)
 		}
 	})
 
