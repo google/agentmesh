@@ -1754,3 +1754,46 @@ func TestOAuthRevoke_RejectsUnauthenticatedSealedOrRouterBiscuit(t *testing.T) {
 		t.Fatalf("authenticateSidecarCaller must still accept unauthenticated socket request with no mesh credential")
 	}
 }
+
+func TestExchangeSubjectJWTReusesCredentialUntilCloseToExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		left time.Duration
+		want int32
+	}{
+		{"more than 10s left", time.Minute, 1},
+		{"less than 10s left", 9 * time.Second, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSTSNodeHarness(t)
+			expiry := time.Now().Add(tc.left)
+			credential, err := identity.MintBootstrapBiscuitToken(h.cpPriv, h.peerID, api.RoleNode, expiry, nil, nil)
+			if err != nil {
+				t.Fatalf("MintBootstrapBiscuitToken: %v", err)
+			}
+			payload, err := proto.Marshal(&api.TokenExchangeResponse{BiscuitToken: credential, ExpireTime: timestamppb.New(expiry)})
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			var exchanges atomic.Int32
+			cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				exchanges.Add(1)
+				w.Header().Set("Content-Type", "application/x-protobuf")
+				_, _ = w.Write(payload)
+			}))
+			t.Cleanup(cp.Close)
+			if err := h.node.Store.SaveControlPlaneURL(cp.URL); err != nil {
+				t.Fatalf("SaveControlPlaneURL: %v", err)
+			}
+			subjectJWT := makeCompactTestJWT(t, "https://idp.example", "alice")
+			for range 2 {
+				if _, err := h.node.ExchangeSubjectJWT(t.Context(), subjectJWT, api.TokenTypeJWT, nil, false); err != nil {
+					t.Fatalf("ExchangeSubjectJWT: %v", err)
+				}
+			}
+			if got := exchanges.Load(); got != tc.want {
+				t.Fatalf("two calls made %d exchanges, want %d", got, tc.want)
+			}
+		})
+	}
+}

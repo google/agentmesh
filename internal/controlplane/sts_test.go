@@ -136,10 +136,13 @@ func TestTokenExchangeStatelessAndRoleIsolation(t *testing.T) {
 		t.Fatalf("ListNodes: %v", err)
 	}
 
+	// Earlier than the default lifetime of a delegated credential.
+	aliceExpiry := time.Now().UTC().Add(30 * time.Minute).Truncate(time.Second)
 	aliceJWT := mintOIDC(map[string]interface{}{
 		"sub":            "alice-sub",
 		"email":          "alice@example.com",
 		"email_verified": true,
+		"exp":            aliceExpiry.Unix(),
 	})
 
 	ts := time.Now().UnixMilli()
@@ -182,6 +185,12 @@ func TestTokenExchangeStatelessAndRoleIsolation(t *testing.T) {
 	}
 	if exResp.Subject != "alice@example.com" {
 		t.Fatalf("Subject = %q, want alice@example.com", exResp.Subject)
+	}
+	if got := exResp.GetExpireTime().AsTime(); !got.Equal(aliceExpiry) {
+		t.Fatalf("ExpireTime = %v, want the expiry of the JWT %v", got, aliceExpiry)
+	}
+	if got := biscuitExpiration(t, exResp.BiscuitToken, cpPubKey, srv.config.BiscuitTimeout); !got.Equal(aliceExpiry) {
+		t.Fatalf("credential expires at %v, want the expiry of the JWT %v", got, aliceExpiry)
 	}
 	if slices.Contains(exResp.Roles, "node-admin-role") {
 		t.Fatalf("delegated token leaked node:<peer> role: %v", exResp.Roles)
