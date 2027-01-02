@@ -34,6 +34,23 @@ serves the destination. You need a Google Cloud project where you can
 create a Workload Identity Pool and a service account. The [Cloud Run
 guide](../cloud-run/) gives you such a control plane.
 
+## Try the exchange locally
+
+From the repository root, run this test without a Google Cloud project:
+
+```sh
+go test -count=1 -v ./tests/integration -run '^TestGoogleCloudEgress$'
+```
+
+The test starts `agentmesh-one` and `agentmesh-node` on loopback. A local STS
+checks the control plane's signature, the audience, the member and the acting
+node. A stand-in for Vertex AI checks the bearer token on Alice's
+`generateContent` request. Bob's request and Alice's request to a different
+path both return 403 without another token exchange or upstream call.
+
+The test accepts the federated token directly. The live setup below also
+requires Google IAM to impersonate the service account.
+
 ## 1. Trust the control plane in Google Cloud
 
 The control plane is an OIDC issuer. Its issuer URL must use `https`.
