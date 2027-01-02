@@ -22,12 +22,15 @@ libp2p:
 The URL has the shape agentmesh-node's egress proxy takes, /mesh/<peer-id>/<type>/
 <name>/<path>. The card of an agent behind a agentmesh-node comes back rewritten to
 that shape, as the node's egress proxy serves it, so a stock A2A client
-bootstraps from it unchanged. The host is ignored: httpx lowercases it, and a
+bootstraps from it unchanged. The client's connect and read timeouts apply, and
+httpx's default is 5 seconds, so set a longer one for an agent that takes its
+time to answer. The host is ignored: httpx lowercases it, and a
 peer ID is not case-insensitive. Response bodies stream, so `message/stream`
 works."""
 
 from __future__ import annotations
 
+import math
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, AsyncIterator, Iterator
 
@@ -44,7 +47,6 @@ if TYPE_CHECKING:
     from .session import MeshSession
 
 _REQUEST_TIMEOUT = 60.0
-_DEFAULT_READ_TIMEOUT = _REQUEST_TIMEOUT
 
 
 def split_mesh_url(url: httpx.URL) -> tuple[str, str, str]:
@@ -60,6 +62,15 @@ def split_mesh_url(url: httpx.URL) -> tuple[str, str, str]:
     if not peer_id or len(parts) < 2 or not parts[0] or not parts[1]:
         raise httpx.UnsupportedProtocol(f"a mesh URL names a peer, a service type and a name, got {url}")
     return peer_id, f"{parts[0]}://{parts[1]}", "/" + rest + (f"?{query}" if query else "")
+
+
+def _timeout_for(request: httpx.Request, phase: str, default: float) -> float:
+    """The client's timeout for a phase of the request, "connect" or "read":
+    unbounded if the client disabled it, the default if it set none."""
+    timeouts = request.extensions.get("timeout")
+    if not isinstance(timeouts, dict) or phase not in timeouts:
+        return default
+    return math.inf if timeouts[phase] is None else timeouts[phase]
 
 
 @contextmanager
@@ -80,14 +91,10 @@ def _httpx_errors(
 
 
 class _BodyStream(httpx.AsyncByteStream):
-    def __init__(self, response: StreamedResponse, request: httpx.Request) -> None:
+    def __init__(self, response: StreamedResponse, request: httpx.Request, read_timeout: float) -> None:
         self._response = response
         self._request = request
-        timeout_options = request.extensions.get("timeout")
-        timeout = timeout_options.get("read") if isinstance(timeout_options, dict) else None
-        # Bound the body read when httpx leaves read unset/disabled so a hung peer
-        # cannot hold the caller indefinitely.
-        self._read_timeout = _DEFAULT_READ_TIMEOUT if timeout is None else timeout
+        self._read_timeout = read_timeout
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         body = self._response.iter_body()
@@ -118,7 +125,8 @@ class MeshTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         peer_text, service, target = split_mesh_url(request.url)
         with _httpx_errors(request, httpx.ConnectError, httpx.ConnectTimeout, "timed out connecting to the peer"):
-            peer_id = await self._session._egress_peer(peer_text, service)  # noqa: SLF001 - the session's verified egress path, not a caller option
+            with trio.fail_after(_timeout_for(request, "connect", self._timeout)):
+                peer_id = await self._session._egress_peer(peer_text, service)  # noqa: SLF001 - the session's verified egress path, not a caller option
         body = await request.aread()
         headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in request.headers.raw]
         biscuit = getattr(self._session, "biscuit", None)
@@ -132,6 +140,7 @@ class MeshTransport(httpx.AsyncBaseTransport):
                     biscuit = seal_biscuit_for_wire(raw)
                 except NotABiscuitError:
                     biscuit = raw
+        read_timeout = _timeout_for(request, "read", self._timeout)
         # ReadError even for a stream that never opened: unlike ConnectError, it does
         # not tell the caller that a retry is safe.
         with _httpx_errors(request, httpx.ReadError, httpx.ReadTimeout, "timed out waiting for the mesh response"):
@@ -143,9 +152,9 @@ class MeshTransport(httpx.AsyncBaseTransport):
                 target,
                 headers=headers,
                 body=body,
-                timeout=self._timeout,
+                timeout=read_timeout,
             )
-        return httpx.Response(response.status, headers=response.raw_headers, stream=_BodyStream(response, request), request=request)
+        return httpx.Response(response.status, headers=response.raw_headers, stream=_BodyStream(response, request, read_timeout), request=request)
 
 
 __all__ = ("MESH_PATH_PREFIX", "MeshTransport", "split_mesh_url")

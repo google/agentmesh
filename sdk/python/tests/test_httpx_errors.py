@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from types import SimpleNamespace
 
 import h11
 import httpx
 import pytest
 import trio
+from trio.testing import MockClock
 
 from agent_mesh import httpx_transport
 from agent_mesh.httpx_transport import MeshTransport
@@ -85,3 +87,60 @@ def test_a_refusal_of_the_mesh_is_not_a_transport_failure(monkeypatch):
     with pytest.raises(PermissionError) as caught:
         _get(monkeypatch, connect=refusal)
     assert caught.value is refusal
+
+
+@pytest.mark.parametrize(
+    ("timeout", "connect", "read"),
+    [
+        (httpx.Timeout(9, connect=1, read=2), 1, 2),
+        (httpx.Timeout(None), math.inf, math.inf),
+        (httpx.Timeout(None, connect=1), 1, math.inf),
+        (None, 7, 7),
+    ],
+)
+@pytest.mark.parametrize("step", ["connect", "respond", "body"])
+def test_the_client_timeout_bounds_every_step(monkeypatch, step, timeout, connect, read):
+    """Each step takes 100s, so it ends at its timeout or, unbounded, after those 100s."""
+
+    async def egress_peer(peer, service):
+        if step == "connect":
+            await trio.sleep(100)
+        return peer
+
+    class Response:
+        status = 200
+        raw_headers = ()
+
+        async def iter_body(self):
+            if step == "body":
+                await trio.sleep(100)
+            yield b"done"
+
+        async def aclose(self):
+            return None
+
+    async def open_request(*args, timeout, **kwargs):
+        with trio.fail_after(timeout):
+            if step == "respond":
+                await trio.sleep(100)
+        return Response()
+
+    monkeypatch.setattr(httpx_transport, "open_http_request", open_request)
+    session = SimpleNamespace(host=None, biscuit=b"fixture", _egress_peer=egress_peer)
+    extensions = {} if timeout is None else {"timeout": timeout.as_dict()}
+    limit = connect if step == "connect" else read
+
+    async def run() -> None:
+        start = trio.current_time()
+        # Not through a client: it would add its own timeout to a request without one.
+        request = httpx.Request("GET", URL, extensions=extensions)
+        if limit == math.inf:
+            response = await MeshTransport(session, timeout=7).handle_async_request(request)
+            assert await response.aread() == b"done"
+        else:
+            with pytest.raises(httpx.ConnectTimeout if step == "connect" else httpx.ReadTimeout):
+                response = await MeshTransport(session, timeout=7).handle_async_request(request)
+                await response.aread()
+        assert trio.current_time() - start == pytest.approx(min(limit, 100))
+
+    trio.run(run, clock=MockClock(autojump_threshold=0))
