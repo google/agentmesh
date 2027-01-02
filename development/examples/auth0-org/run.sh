@@ -42,8 +42,10 @@ WORK_DIR="$(mktemp -d)"
 failures=0
 
 cleanup() {
-  # shellcheck disable=SC2046
-  kill -9 $(jobs -p) 2>/dev/null || true
+  local pid
+  for pid in $(jobs -p); do
+    kill -9 "${pid}" 2>/dev/null || true
+  done
   wait 2>/dev/null || true
   if [[ "${KEEP_WORK_DIR:-0}" == "1" ]]; then
     echo "Work directory kept: ${WORK_DIR}"
