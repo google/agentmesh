@@ -68,6 +68,7 @@ func TestNormalizeControlPlaneURL(t *testing.T) {
 		"bananas.sam-mesh.dev":          "https://bananas.sam-mesh.dev",
 		"http://localhost:8080":         "http://localhost:8080",
 		"https://bananas.sam-mesh.dev/": "https://bananas.sam-mesh.dev",
+		"HTTPS://Bananas.sam-mesh.dev":  "HTTPS://Bananas.sam-mesh.dev",
 	}
 	for in, want := range cases {
 		if got := normalizeControlPlaneURL(in); got != want {
@@ -148,6 +149,67 @@ func TestDecideJoinAction(t *testing.T) {
 					tt.identityExists, tt.hasPubKey, tt.interactive, tt.controlPlaneAddr, tt.stored, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDecideBootstrapRun(t *testing.T) {
+	const a, b = "https://a.example.com", "https://b.example.com"
+
+	tests := []struct {
+		name                                         string
+		identityExists, hasPubKey, join, interactive bool
+		controlPlaneAddr, stored                     string
+		want                                         bootstrapRunAction
+	}{
+		{"same control plane: reuse", true, true, false, false, a, a, bootstrapReuseStored},
+		{"same control plane written differently: reuse", true, true, false, false, "HTTPS://A.example.com:443/", a, bootstrapReuseStored},
+		{"same control plane written differently with --join: reuse, not enroll", true, true, true, false, "https://a.example.com:443", a, bootstrapReuseStored},
+		{"no --control-plane: reuse", true, true, false, false, "", a, bootstrapReuseStored},
+		{"same control plane with --join: reuse", true, true, true, true, a, a, bootstrapReuseStored},
+		{"other mesh: stored-identity path, which fails closed", true, true, false, false, b, a, bootstrapReuseStored},
+		{"other mesh with --join, no terminal: fail closed", true, true, true, false, b, a, bootstrapFatalMismatchNoTTY},
+		{"other mesh with --join on a terminal: confirm the switch", true, true, true, true, b, a, bootstrapConfirmSwitch},
+		{"no stored identity: enroll", false, true, true, false, b, a, bootstrapEnroll},
+		{"no control plane key: enroll", true, false, false, false, a, a, bootstrapEnroll},
+		{"no stored control plane: enroll", true, true, true, false, a, "", bootstrapEnroll},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := decideBootstrapRun(tt.identityExists, tt.hasPubKey, tt.join, tt.interactive, tt.controlPlaneAddr, tt.stored)
+			if got != tt.want {
+				t.Errorf("decideBootstrapRun(%v, %v, %v, %v, %q, %q) = %v, want %v",
+					tt.identityExists, tt.hasPubKey, tt.join, tt.interactive, tt.controlPlaneAddr, tt.stored, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestControlPlanesMatch(t *testing.T) {
+	tests := []struct {
+		a, b string
+		want bool
+	}{
+		{"https://cp.example.com", "https://cp.example.com", true},
+		{"https://cp.example.com:443", "https://cp.example.com", true},
+		{"http://cp.example.com:80", "http://cp.example.com", true},
+		{"HTTPS://CP.Example.com", "https://cp.example.com", true},
+		{"https://cp.example.com.", "https://cp.example.com", true},
+		{"https://cp.example.com//", "https://cp.example.com", true},
+		{"cp.example.com", "https://cp.example.com/", true},
+		{"/ip4/127.0.0.1/tcp/4001", "/ip4/127.0.0.1/tcp/4001", true},
+		{"https://cp.example.com", "https://other.example.com", false},
+		{"https://cp.example.com:8443", "https://cp.example.com", false},
+		{"http://cp.example.com", "https://cp.example.com", false},
+		{"/ip4/127.0.0.1/tcp/4001", "/ip4/127.0.0.1/tcp/4002", false},
+	}
+	for _, tt := range tests {
+		if got := controlPlanesMatch(tt.a, tt.b); got != tt.want {
+			t.Errorf("controlPlanesMatch(%q, %q) = %v, want %v", tt.a, tt.b, got, tt.want)
+		}
+		if got := controlPlanesMatch(tt.b, tt.a); got != tt.want {
+			t.Errorf("controlPlanesMatch(%q, %q) = %v, want %v", tt.b, tt.a, got, tt.want)
+		}
 	}
 }
 
