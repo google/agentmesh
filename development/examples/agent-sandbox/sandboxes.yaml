@@ -1,0 +1,121 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sandboxes
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: edge-node-only
+  namespace: sandboxes
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agentmesh
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: edge
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-a
+  namespace: sandboxes
+---
+apiVersion: agents.x-k8s.io/v1beta1
+kind: Sandbox
+metadata:
+  name: agent-a
+  namespace: sandboxes
+spec:
+  podTemplate:
+    spec:
+      serviceAccountName: agent-a
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: curlimages/curl:8.24.0
+          command: [sleep, infinity]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: mesh-token
+              mountPath: /var/run/secrets/mesh
+              readOnly: true
+      volumes:
+        - name: mesh-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: agentmesh-audience
+                  # The shortest lifetime Kubernetes allows.
+                  expirationSeconds: 600
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-b
+  namespace: sandboxes
+---
+apiVersion: agents.x-k8s.io/v1beta1
+kind: Sandbox
+metadata:
+  name: agent-b
+  namespace: sandboxes
+spec:
+  podTemplate:
+    spec:
+      serviceAccountName: agent-b
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: curlimages/curl:8.24.0
+          command: [sleep, infinity]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: mesh-token
+              mountPath: /var/run/secrets/mesh
+              readOnly: true
+      volumes:
+        - name: mesh-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: agentmesh-audience
+                  expirationSeconds: 600
