@@ -1,5 +1,6 @@
 {
   "roles": [
+    { "name": "mesh:role:node", "allowed_publish": ["mcp://status", "mcp://calc"] },
     { "name": "status-reader", "allowed_services": ["mcp://status"], "allowed_targets": ["*"] },
     { "name": "calc-user", "allowed_services": ["mcp://calc"], "allowed_targets": ["*"] }
   ],
