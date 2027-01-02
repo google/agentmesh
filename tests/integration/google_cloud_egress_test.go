@@ -61,6 +61,8 @@ func TestGoogleCloudEgress(t *testing.T) {
 	accessToken := rand.Text()
 	var exchanges, calls atomic.Int32
 	var actor atomic.Value
+	// Handlers run outside the test goroutine. Report the failure and
+	// reject the request here; only the caller below can use Fatalf.
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/token" {
 			exchanges.Add(1)
@@ -69,19 +71,27 @@ func TestGoogleCloudEgress(t *testing.T) {
 				r.PostForm.Get("subject_token_type") != api.TokenTypeJWT ||
 				r.PostForm.Get("requested_token_type") != api.TokenTypeAccessToken ||
 				r.PostForm.Get("audience") != audience || r.PostForm.Get("scope") != scope {
-				t.Error("unexpected STS exchange")
+				t.Errorf("STS got %s with audience %q and scope %q, want POST token exchange for %q with %q",
+					r.Method, r.PostForm.Get("audience"), r.PostForm.Get("scope"), audience, scope)
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			token, err := verifier.Verify(r.Context(), r.PostForm.Get("subject_token"))
-			if err != nil || token.Subject != "alice@example.com" {
-				t.Errorf("expected a valid border JWT for Alice: %v", err)
+			if err != nil {
+				t.Errorf("verify border JWT: %v", err)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if got, want := token.Subject, "alice@example.com"; got != want {
+				t.Errorf("border JWT sub = %q, want %q", got, want)
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
 			var claims struct{ Act struct{ Sub string } }
 			if err := token.Claims(&claims); err != nil {
-				t.Error(err)
+				t.Errorf("decode border JWT claims: %v", err)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
 			}
 			actor.Store(claims.Act.Sub)
 			w.Header().Set("Content-Type", "application/json")
@@ -92,7 +102,8 @@ func TestGoogleCloudEgress(t *testing.T) {
 		if r.Host != host || r.Method != http.MethodPost || r.URL.Path != path ||
 			r.Header.Get("Authorization") != "Bearer "+accessToken ||
 			r.Header.Get(api.HeaderMeshAuthentication) != "" || r.Header.Get(api.HeaderMeshBiscuit) != "" {
-			t.Error("unexpected Vertex request or credential")
+			t.Errorf("Vertex got %s %s%s, want POST %s%s with only the federated credential",
+				r.Method, r.Host, r.URL.Path, host, path)
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -173,12 +184,13 @@ egress:
 			t.Fatalf("expected an egress policy denial, got Proxy-Status %q", resp.Header.Get("Proxy-Status"))
 		}
 		if resp.StatusCode != want || exchanges.Load() != 1 || calls.Load() != 1 {
-			t.Fatalf("want HTTP %d with one exchange and one upstream request in total", want)
+			t.Fatalf("%s POST %s: got HTTP %d, STS=%d Vertex=%d, want HTTP %d, STS=1 Vertex=1",
+				member, target, resp.StatusCode, exchanges.Load(), calls.Load(), want)
 		}
 	}
 	check("Alice", alice, path, http.StatusOK)
-	if actor.Load() != gateway.peerID.String() {
-		t.Fatal("act.sub does not identify the egress node")
+	if got, want := actor.Load(), gateway.peerID.String(); got != want {
+		t.Fatalf("act.sub = %q, want egress peer %q", got, want)
 	}
 	check("Bob", bob, path, http.StatusForbidden)
 	check("Alice", alice, "/v1/projects/demo/locations/us-central1/endpoints", http.StatusForbidden)
