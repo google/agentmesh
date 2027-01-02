@@ -168,19 +168,21 @@ func listSkill(w io.Writer, targets []skill.Target, home string) error {
 func printSkillNextSteps(w io.Writer) {
 	_, _ = fmt.Fprint(w, `
 Next steps:
-  1. Start a node in the background (prints its endpoint and API token file):
+  1. Start the local gateway or join a mesh:
+       agentmesh-node init --service   # local LLM gateway (no mesh required)
+     Or start a mesh node directly:
        agentmesh-node run --daemonize
-     If it reports the node is not enrolled, run the join command it prints
-     first, then re-run it.
-  2. Point your agent at http://127.0.0.1:8080/mcp, authenticated with the
-     header "X-Mesh-Authentication: Bearer <token>". For example:
-       Claude Code   claude mcp add --transport http agentmesh \
-                       http://127.0.0.1:8080/mcp \
-                       --header "X-Mesh-Authentication: Bearer <token>"
-       Antigravity   add that URL as "serverUrl", with the same header, to
-                       ~/.gemini/config/mcp_config.json
-     Other agents: https://google.github.io/agentmesh/docs/guides/connecting-agents/
-  3. Restart your agent so it picks up the skill and the mesh tools.
+     (If it reports the node is not enrolled, run the join command it prints first.)
+  2. Register the stdio MCP bridge (no hardcoded bearer tokens, auto-starts gateway):
+       Claude Code   claude mcp add --transport stdio agentmesh -- agentmesh-node mcp-stdio
+       Codex CLI     codex mcp add agentmesh -- agentmesh-node mcp-stdio
+       Gemini CLI    gemini mcp add -s user agentmesh agentmesh-node mcp-stdio
+       Antigravity   add {"mcpServers":{"agentmesh":{"command":"agentmesh-node","args":["mcp-stdio"]}}}
+                     to ~/.gemini/config/mcp_config.json (or: agy plugin install agents/)
+     Remote/HTTP-only clients can instead connect to http://127.0.0.1:8080/mcp with
+     "X-Mesh-Authentication: Bearer <token>" (see
+     https://google.github.io/agentmesh/docs/guides/connecting-agents/).
+  3. Restart your agent if it loads MCP tools only at startup.
 `)
 }
 

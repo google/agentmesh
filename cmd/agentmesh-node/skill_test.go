@@ -47,6 +47,12 @@ func TestSkillCmdInstallAndList(t *testing.T) {
 	if !strings.Contains(out.String(), "Next steps:") {
 		t.Errorf("install must guide the user to the next step, got:\n%s", out.String())
 	}
+	if !strings.Contains(out.String(), "agentmesh-node mcp-stdio") {
+		t.Errorf("install next steps must recommend agentmesh-node mcp-stdio, got:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "claude mcp add --transport http") {
+		t.Errorf("install next steps should recommend stdio over HTTP bearer tokens for local CLIs, got:\n%s", out.String())
+	}
 
 	out.Reset()
 	cmd = newSkillCmd()

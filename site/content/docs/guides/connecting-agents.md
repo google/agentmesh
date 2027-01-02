@@ -48,7 +48,18 @@ respects workspace and trust-zone modes (`mesh`, `public`, `both`,
 The repository ships a portable [Agent Plugins v1.0.0](https://agent-plugins.org)
 package under `agents/` (`agents/plugin.json`, `agents/mcp.json`, and
 `agents/skills/agentmesh/SKILL.md`, also installed to `/usr/share/agentmesh/plugin/`
-by `.deb`/`.rpm`/`.apk` packages).
+by `.deb`/`.rpm`/`.apk` packages and `$(brew --prefix)/share/agentmesh/plugin`
+by Homebrew). Alongside the v1.0.0 manifests, `agents/` ships client
+compatibility manifests (`mcp_config.json` for Antigravity native mode,
+`gemini-extension.json` for Gemini CLI, and `.claude-plugin/plugin.json` +
+`.mcp.json` for Claude Code) so each harness loads both the `agentmesh` skill
+and `agentmesh-node mcp-stdio`:
+
+```bash
+agy plugin install ./agents          # Antigravity (or /usr/share/agentmesh/plugin)
+gemini extensions install ./agents   # Gemini CLI (or: gemini extensions link ./agents)
+claude --plugin-dir ./agents         # Claude Code (loads plugin + MCP for the session)
+```
 
 Instead of pasting bearer tokens into each IDE's MCP config, `agents/mcp.json`
 launches `agentmesh-node mcp-stdio`:
@@ -143,7 +154,7 @@ Tools tell an agent what it can do. A skill tells it when and how to use
 them. `agentmesh-node` ships one:
 
 ```bash
-agentmesh-node skill install            # ~/.claude/skills/, ~/.gemini/config/skills/, and ~/.codex/skills/
+agentmesh-node skill install            # ~/.claude/skills/, ~/.gemini/config/skills/, ~/.gemini/skills/, and ~/.codex/skills/
 agentmesh-node skill install --project  # ./.claude/skills/ and ./.agents/skills/ in the current repository
 agentmesh-node skill install --dir DIR  # anywhere else
 agentmesh-node skill list               # where it is installed and whether it is current
@@ -162,7 +173,8 @@ afterwards so that it loads both the skill and the tools.
 claude mcp add --transport stdio agentmesh -- agentmesh-node mcp-stdio
 ```
 
-Or connect directly over Streamable HTTP:
+Or load the plugin bundle directly for a session with `claude --plugin-dir ./agents`.
+To connect directly over Streamable HTTP instead:
 
 ```bash
 claude mcp add --transport http agentmesh http://127.0.0.1:8080/mcp \
@@ -198,17 +210,39 @@ agentmesh-node wrap -- codex
 ```
 
 `wrap` points Codex at `http://127.0.0.1:8080/v1` (`/v1/responses`) with an
-ephemeral session key. `agentmesh-node skill install` writes the skill into
-`~/.codex/skills/agentmesh/SKILL.md`. To also call mesh MCP tools from Codex,
-register `http://127.0.0.1:8080/mcp` with `X-Mesh-Authentication: Bearer <token>`
-in `~/.codex/config.toml`.
+ephemeral session key, and `agentmesh-node skill install` writes the skill into
+`~/.codex/skills/agentmesh/SKILL.md`.
+
+**Recommended MCP setup (zero hardcoded tokens, live mode/mesh refresh):**
+
+```bash
+codex mcp add agentmesh -- agentmesh-node mcp-stdio
+```
+
+Or add the `[mcp_servers.agentmesh]` table directly to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.agentmesh]
+command = "agentmesh-node"
+args = ["mcp-stdio"]
+```
+
+If Codex cannot launch a local stdio server (for example when connecting to a
+remote node), register `http://127.0.0.1:8080/mcp` with
+`X-Mesh-Authentication: Bearer <token>` in `~/.codex/config.toml`.
 
 ## Google Antigravity
 
 **Recommended (zero hardcoded tokens, auto-starts gateway, live tool refresh):**
 
-Add to `~/.gemini/config/mcp_config.json` (or install the portable Agent Plugins
-v1.0.0 package from `agents/`):
+Install the plugin bundle directly from a source checkout (or from
+`/usr/share/agentmesh/plugin` / `$(brew --prefix)/share/agentmesh/plugin`):
+
+```bash
+agy plugin install ./agents
+```
+
+Or register the stdio bridge in `~/.gemini/config/mcp_config.json`:
 
 ```json
 {
@@ -237,6 +271,38 @@ Or connect over Streamable HTTP directly:
 Antigravity picks up the change without a restart. `agentmesh-node skill install`
 writes the skill to Antigravity's global skills directory. `--project` writes
 it to `.agents/skills/` in the workspace instead.
+
+## Gemini CLI
+
+Run Gemini CLI through the local gateway with:
+
+```bash
+agentmesh-node wrap -- gemini
+```
+
+**Recommended MCP setup (zero hardcoded tokens, auto-starts gateway, live tool refresh):**
+
+```bash
+gemini mcp add -s user agentmesh agentmesh-node mcp-stdio
+```
+
+Or install the `agents/` directory as a Gemini CLI extension (installs both the
+`agentmesh` MCP server and the `agentmesh` skill):
+
+```bash
+gemini extensions install ./agents
+# or, from a source checkout:
+gemini extensions link ./agents
+```
+
+`agentmesh-node skill install` writes the skill to `~/.gemini/skills/agentmesh/SKILL.md`
+for Gemini CLI (`--project` writes to `.agents/skills/` in the workspace). To
+connect over Streamable HTTP instead:
+
+```bash
+gemini mcp add -s user -t http agentmesh http://127.0.0.1:8080/mcp \
+  -H "X-Mesh-Authentication: Bearer <token>"
+```
 
 ## VS Code and GitHub Copilot
 

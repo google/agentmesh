@@ -38,6 +38,7 @@ func TestTargetPaths(t *testing.T) {
 	want := map[string]bool{
 		filepath.Join("/home/u", ".claude", "skills", Name, "SKILL.md"):           true,
 		filepath.Join("/home/u", ".gemini", "config", "skills", Name, "SKILL.md"): true,
+		filepath.Join("/home/u", ".gemini", "skills", Name, "SKILL.md"):           true,
 		filepath.Join("/home/u", ".codex", "skills", Name, "SKILL.md"):            true,
 	}
 	for _, target := range user {
@@ -178,6 +179,70 @@ func TestAgentPluginManifestV1(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(agentsDir, "skills", Name, fileName)); err != nil {
 		t.Errorf("agents plugin missing skills/%s/%s: %v", Name, fileName, err)
+	}
+}
+
+func TestAgentPluginClientCompatibility(t *testing.T) {
+	agentsDir := filepath.Join("..", "..", "agents")
+
+	var basePlugin map[string]any
+	pluginRaw, err := os.ReadFile(filepath.Join(agentsDir, "plugin.json"))
+	if err != nil {
+		t.Fatalf("reading agents/plugin.json: %v", err)
+	}
+	if err := json.Unmarshal(pluginRaw, &basePlugin); err != nil {
+		t.Fatalf("parsing agents/plugin.json: %v", err)
+	}
+
+	// All client-specific MCP manifests must mirror agents/mcp.json's stdio command.
+	for _, relPath := range []string{
+		"mcp_config.json",
+		".mcp.json",
+		"gemini-extension.json",
+	} {
+		raw, err := os.ReadFile(filepath.Join(agentsDir, relPath))
+		if err != nil {
+			t.Fatalf("reading agents/%s: %v", relPath, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("parsing agents/%s: %v", relPath, err)
+		}
+		servers, ok := doc["mcpServers"].(map[string]any)
+		if !ok {
+			t.Fatalf("agents/%s missing mcpServers object", relPath)
+		}
+		am, ok := servers["agentmesh"].(map[string]any)
+		if !ok {
+			t.Fatalf("agents/%s missing mcpServers.agentmesh entry", relPath)
+		}
+		if got := am["command"]; got != "agentmesh-node" {
+			t.Errorf("agents/%s mcpServers.agentmesh.command = %v, want %q", relPath, got, "agentmesh-node")
+		}
+		args, ok := am["args"].([]any)
+		if !ok || len(args) != 1 || args[0] != "mcp-stdio" {
+			t.Errorf("agents/%s mcpServers.agentmesh.args = %#v, want [\"mcp-stdio\"]", relPath, am["args"])
+		}
+	}
+
+	// Client plugin/extension manifests that declare metadata must stay synced with plugin.json.
+	for _, relPath := range []string{
+		"gemini-extension.json",
+		filepath.Join(".claude-plugin", "plugin.json"),
+	} {
+		raw, err := os.ReadFile(filepath.Join(agentsDir, relPath))
+		if err != nil {
+			t.Fatalf("reading agents/%s: %v", relPath, err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("parsing agents/%s: %v", relPath, err)
+		}
+		for _, field := range []string{"name", "version", "description"} {
+			if got, want := doc[field], basePlugin[field]; got != want {
+				t.Errorf("agents/%s %s = %v, want %v", relPath, field, got, want)
+			}
+		}
 	}
 }
 

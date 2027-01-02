@@ -47,18 +47,31 @@ approve it before running anything.
    force the flow with `--auth-mode device` (also `oob`, `browser`, or the
    default `auto`); `--auth-mode device` fails fast if the provider has no
    device endpoint. Enrollment is a one-time step per machine.
-4. Read the node API token from the file named in step 2, then register the MCP
-   endpoint `http://127.0.0.1:8080/mcp` with the header
-   `X-Mesh-Authentication: Bearer <token>`. Claude Code:
-   `claude mcp add --transport http agentmesh http://127.0.0.1:8080/mcp --header "X-Mesh-Authentication: Bearer <token>"`.
-   Antigravity: add the same URL as `serverUrl` with the same header to
-   `~/.gemini/config/mcp_config.json`.
-5. Tell the user to restart the agent session, since MCP tools load at startup.
+4. Register the local stdio MCP bridge (`agentmesh-node mcp-stdio`) so no bearer
+   token is hardcoded in agent configs, the gateway auto-starts when needed,
+   `wrap` session tokens are inherited, and mode switches push live tool
+   updates:
+   - **Claude Code:**
+     `claude mcp add --transport stdio agentmesh -- agentmesh-node mcp-stdio`
+   - **Codex CLI:**
+     `codex mcp add agentmesh -- agentmesh-node mcp-stdio`
+   - **Gemini CLI:**
+     `gemini mcp add -s user agentmesh agentmesh-node mcp-stdio`
+   - **Antigravity:** add `{"mcpServers":{"agentmesh":{"command":"agentmesh-node","args":["mcp-stdio"]}}}`
+     to `~/.gemini/config/mcp_config.json` (or install the `agents/` plugin).
 
-MCP clients need that HTTP endpoint. For everything else — shell commands and
-direct HTTP calls to the node — see
-[Talk To The Node Over HTTP](#talk-to-the-node-over-http): the Unix socket gets
-you in without a token.
+   Only if the MCP client runs remotely or in a container and cannot launch
+   `agentmesh-node mcp-stdio`, read the node API token from the file named in
+   step 2 (`~/.config/agentmesh/api-token`) and register `http://127.0.0.1:8080/mcp`
+   with `X-Mesh-Authentication: Bearer <token>`.
+5. Tell the user to restart the agent session if their client loads MCP tools
+   only at startup.
+
+Use `agentmesh-node mcp-stdio` when the client runs on the same machine; use the
+Streamable HTTP endpoint only when a client is remote or cannot launch stdio
+servers. For everything else — shell commands and direct HTTP calls to the
+node — see [Talk To The Node Over HTTP](#talk-to-the-node-over-http): the Unix
+socket gets you in without a token.
 
 If setup is stuck in a half-configured state, ask the user before starting over:
 stop the node, run `agentmesh-node reset --all --yes` for a clean slate, then go back
@@ -270,9 +283,10 @@ the returned `local_proxy_url` (append `/v1/chat/completions`).
 
 Authenticate as described in
 [Talk To The Node Over HTTP](#talk-to-the-node-over-http): over the socket when
-there is one, otherwise with the token from your own MCP configuration. The
-`/v1` endpoints also accept that token as `Authorization`, so an OpenAI SDK can
-pass it as its `api_key`.
+there is one, otherwise with the node API token from
+`~/.config/agentmesh/api-token` (passed via file substitution, never pasted
+inline). The `/v1` endpoints also accept that token as `Authorization`, so an
+OpenAI SDK can pass it as its `api_key`.
 
 ```bash
 curl --unix-socket ~/.config/agentmesh/agentmesh.sock \

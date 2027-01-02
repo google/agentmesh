@@ -53,6 +53,7 @@ func UserTargets(home string) []Target {
 	return []Target{
 		{Agent: "Claude", Root: filepath.Join(home, ".claude", "skills")},
 		{Agent: "Antigravity", Root: filepath.Join(home, ".gemini", "config", "skills")},
+		{Agent: "Gemini CLI", Root: filepath.Join(home, ".gemini", "skills")},
 		{Agent: "Codex", Root: filepath.Join(home, ".codex", "skills")},
 	}
 }
@@ -61,7 +62,7 @@ func UserTargets(home string) []Target {
 func ProjectTargets(dir string) []Target {
 	return []Target{
 		{Agent: "Claude", Root: filepath.Join(dir, ".claude", "skills")},
-		{Agent: "Antigravity", Root: filepath.Join(dir, ".agents", "skills")},
+		{Agent: "Antigravity / Gemini CLI / Codex", Root: filepath.Join(dir, ".agents", "skills")},
 	}
 }
 

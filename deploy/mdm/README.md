@@ -30,8 +30,10 @@ Puppet).
      on macOS, `/etc/claude-code/managed-settings.json` on Linux,
      `C:\Program Files\ClaudeCode\managed-settings.json` on Windows).
    - **Portable Agent Plugins v1.0.0 (`agents/`):** Install the `agents/`
-     package (`plugin.json`, `mcp.json`, `skills/agentmesh/SKILL.md`) into
-     Antigravity, Claude Code, Codex, Cursor, or VS Code. It invokes
+     package (`plugin.json`, `mcp.json`, `skills/agentmesh/SKILL.md`, plus
+     client compatibility manifests `mcp_config.json`, `gemini-extension.json`,
+     and `.claude-plugin/plugin.json` / `.mcp.json`) into Antigravity, Claude
+     Code, Codex, Cursor, Gemini CLI, or VS Code. It invokes
      `agentmesh-node mcp-stdio` with zero hardcoded tokens and dynamically
      surfaces private mesh MCP tools whenever `mesh` or `both` mode is active.
 
