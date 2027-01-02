@@ -339,7 +339,8 @@ in as the client's transport.
 - The A2A JavaScript SDK takes a `fetch` for its client. `session.fetch()`
   is the fetch.
 - The A2A Python SDK takes an `httpx.AsyncClient` for its client.
-  `httpx.AsyncClient(transport=MeshTransport(session))` is the client.
+  `httpx.AsyncClient(transport=MeshTransport(session), timeout=60)` is the
+  client. Without `timeout`, httpx gives the agent 5 seconds to answer.
 
 Install the A2A SDK next to the mesh SDK:
 
