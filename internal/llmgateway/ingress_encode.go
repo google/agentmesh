@@ -856,6 +856,14 @@ func (e *StreamEncoder) writeOpenAIResponsesEvent(ev StreamEvent) error {
 						"content": []any{},
 					},
 				})
+				_ = e.writeSSE("response.content_part.added", map[string]any{
+					"type":            "response.content_part.added",
+					"sequence_number": nextSeq(),
+					"item_id":         e.textItemID,
+					"output_index":    e.textOutputIndex,
+					"content_index":   0,
+					"part":            map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
+				})
 			}
 			e.accumText.WriteString(ev.TextDelta)
 			return e.writeSSE("response.output_text.delta", map[string]any{
@@ -897,16 +905,22 @@ func (e *StreamEncoder) finishOpenAIResponses() error {
 			"text":            txt,
 		})
 		e.seq++
+		part := map[string]any{"type": "output_text", "text": txt, "annotations": []any{}}
+		_ = e.writeSSE("response.content_part.done", map[string]any{
+			"type":            "response.content_part.done",
+			"sequence_number": e.seq,
+			"item_id":         itemID,
+			"output_index":    outIdx,
+			"content_index":   0,
+			"part":            part,
+		})
+		e.seq++
 		msgItem := map[string]any{
-			"id":     itemID,
-			"type":   "message",
-			"status": "completed",
-			"role":   "assistant",
-			"content": []map[string]any{{
-				"type":        "output_text",
-				"text":        txt,
-				"annotations": []any{},
-			}},
+			"id":      itemID,
+			"type":    "message",
+			"status":  "completed",
+			"role":    "assistant",
+			"content": []map[string]any{part},
 		}
 		_ = e.writeSSE("response.output_item.done", map[string]any{
 			"type":            "response.output_item.done",
