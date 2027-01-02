@@ -267,7 +267,30 @@ instrumentation as much as in the logic.
    whose help text does not name the risk of loosening it. Ask whether the
    flag is needed at all when the safe default covers every deployment.
 
-## 7. Review output
+## 7. PR scope and git hygiene
+
+### Why
+
+Agent Mesh merges pull requests linearly onto `main`. A PR that mixes unrelated
+changes, adds drive-by edits, or carries merge and review-fixup commits slows
+review and breaks `git bisect`.
+
+### Rules
+
+1. **One logical change per PR.** Flag PRs that combine unrelated fixes,
+   features, or drive-by refactors/reformatting outside the stated change, and
+   ask the author to split them into separate PRs.
+2. **No stray or unexplained files.** Flag unrelated file edits, leftover debug
+   output, or local/editor/build artifacts that do not belong in the diff.
+3. **Clean linear commits.** Keep history linear on `main` (no merge commits),
+   with 1 commit or a small stack of self-contained commits (10 max), clear
+   scoped subjects (`<area>: <summary>` or `<type>(<scope>): <summary>`), and
+   no empty, `WIP`, `fixup!`, `squash!`, or "address review" commits. If a PR
+   splits one logical change across noisy back-and-forth commits (for example,
+   adding code in one commit and reverting or rewriting it in the next), ask
+   the author to squash them with `git rebase -i`.
+
+## 8. Review output
 
 - Group findings by the section numbers above so the author can see which
   rule applies.

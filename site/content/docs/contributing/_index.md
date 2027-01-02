@@ -93,6 +93,31 @@ The container tests build images only when they are absent. After you change
 a binary, run `make docker-build` before you run them again, or the tests
 run the old code.
 
+## Pull requests and git hygiene
+
+Pull requests land on `main` with linear history (rebase and merge). Keep each
+PR focused on one logical change so reviewers can follow it and `git bisect`
+stays useful:
+
+- Use 1 commit for most changes, or a small stack of up to 10 self-contained
+  commits where each commit compiles and passes tests on its own.
+- Rebase onto `main` instead of merging `main` into your branch.
+- Fold `WIP`, `fixup!`, `squash!`, lint fixes, and review-feedback edits into
+  the commit they belong to rather than leaving them as extra commits.
+- Write each subject as `<area>: <summary>` (for example,
+  `node: reject expired router leases`) or `<type>(<scope>): <summary>` (for
+  example, `fix(sdk/python): raise httpx errors from MeshTransport`). Aim for
+  72 characters or fewer (100 max), and leave a blank line before the body.
+- Leave unrelated edits, formatting changes, local configs, and build outputs
+  out of the PR.
+
+Rebase and tidy your commits before pushing:
+
+```bash
+git fetch upstream && git rebase upstream/main
+git rebase -i upstream/main
+```
+
 ## A local mesh in kind
 
 `development/kind/` brings up a control plane, a router, a console and Dex
